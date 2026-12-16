@@ -1,0 +1,559 @@
+//! Posting operations: `post`, `reply`, `dm`, `machine_row` and `standup`.
+
+use crate::error::{ChatError, Result};
+use crate::store::{
+    dm_room, is_machine, is_verify_sender, now_ts, payload_for, sign_row, ChatStore,
+};
+use crate::types::ChatRow;
+use fleetd_infra::crypto;
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+
+/// Options for posting a row to a room.
+#[derive(Debug, Clone, Default)]
+pub struct PostOptions {
+    pub sign_seed: Option<[u8; 32]>,
+    pub origin: Option<String>,
+    pub idem_key: Option<String>,
+    pub ts_override: Option<String>,
+    /// A machine writer's own operation key (gen3 post.py machine_row `key`): the row's id is [`keyed_id`] of the sender
+    /// and this key, so a retry after a lost answer finds the row its first try wrote and writes nothing.
+    pub row_key: Option<String>,
+    /// gen3 post.py machine_row `next`: the one command the inbox names as the reader's next step for the row
+    /// (chatread/inbox.py). Carried as the row's top-level `next` field.
+    pub next: Option<String>,
+    /// gen3 post.py machine_row `tagged`: the sealed form a program wrote in the tagged form (tags.rs `sealed_of`);
+    /// the program is its own door, so the field must be the one the text's tags make.
+    pub tagged: Option<serde_json::Value>,
+    /// gen3 post.py machine_row `ambient`: the row is a record, never a wake — carried as the row's `ambient` field.
+    pub ambient: bool,
+}
+
+/// Extract `@mentions` from message text (lowercased, deduplicated, preserving order).
+pub fn extract_mentions(text: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for token in text.split_whitespace() {
+        const WRAP_CHARS: &[char] = &['(', ')', '[', ']', '"', '\''];
+        let trimmed = token.trim_matches(WRAP_CHARS);
+        if let Some(rest) = trimmed.strip_prefix('@') {
+            let clean = rest
+                .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.');
+            if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+                let norm = clean.to_lowercase();
+                if seen.insert(norm.clone()) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Generate a deterministic-length 12-hex row ID.
+pub fn make_row_id(room: &str, ts: &str, from: &str, text: &str) -> String {
+    let nonce = crypto::random_bytes::<8>()
+        .map(|b| crypto::hex_encode(&b))
+        .unwrap_or_else(|_| "0000000000000000".into());
+    let material = format!("{room}|{ts}|{from}|{text}|{nonce}");
+    crypto::hex_encode(&crypto::blake3_hash(material.as_bytes()))[..12].to_string()
+}
+
+/// The row id a keyed machine row gets (gen3 post.py:1596-1599 `keyed_id`): the writer's label and its own operation key,
+/// hashed, in the shape of a minted id.
+pub fn keyed_id(who: &str, key: &str) -> String {
+    crypto::sha256_hex(format!("machine_row\0{who}\0{key}").as_bytes())[..12].to_string()
+}
+
+/// Compare the payload-bearing fields of a retried keyed row (Gen3 `_KEYED_FIELDS` + `payload_for`).
+/// Retry timestamp, minted ID, and signature envelope are excluded.
+fn keyed_rows_match(prior: &ChatRow, candidate: &ChatRow) -> bool {
+    prior.from == candidate.from
+        && prior.text == candidate.text
+        && prior.reply_to == candidate.reply_to
+        && prior.rts == candidate.rts
+        && prior.rfrom == candidate.rfrom
+        && prior.rtext == candidate.rtext
+        && prior.react == candidate.react
+        && prior.un == candidate.un
+        && prior.tts == candidate.tts
+        && prior.tfrom == candidate.tfrom
+        && prior.vlane == candidate.vlane
+        && prior.vtip == candidate.vtip
+        && prior.vrid == candidate.vrid
+        && prior.vref == candidate.vref
+        && prior.origin == candidate.origin
+        && prior.foreign == candidate.foreign
+        && payload_for(prior) == payload_for(candidate)
+}
+
+fn sync_room_data(path: &std::path::Path) -> Result<()> {
+    let mut open = OpenOptions::new();
+    open.write(true);
+    let file = fleetd_infra::fs::open_no_follow(path, &mut open, true)?;
+    if !file.metadata()?.is_file() {
+        return Err(ChatError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        )));
+    }
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Sign (outside lock), then under exclusive OS room lock: check idempotency (`KeyReused` on
+/// mismatch, fsync + return existing row on match), stamp `ksig.at`, and append durably.
+fn commit_row(
+    store: &ChatStore,
+    resolved: &str,
+    mut row: ChatRow,
+    opts: &PostOptions,
+) -> Result<ChatRow> {
+    if let Some(ref seed) = opts.sign_seed {
+        sign_row(&mut row, seed)?;
+    }
+
+    let lock = store.room_lock(resolved)?;
+    let room_path = store.room_path(resolved);
+
+    if opts.row_key.is_some() || opts.idem_key.is_some() {
+        // gen3 post.py:1702-1712: check row_key and idem_key in one incremental span-index pass
+        // instead of re-reading the entire room file (twice when both keys are set).
+        let wanted_id = opts.row_key.is_some().then_some(row.id.as_deref()).flatten();
+        match crate::span_index::find_prior_for_commit_path(
+            &room_path,
+            wanted_id,
+            opts.idem_key.as_deref(),
+        )? {
+            crate::span_index::CommitPrior::ByRowKey(prior) => {
+                if !keyed_rows_match(&prior, &row) {
+                    return Err(ChatError::KeyReused(format!(
+                        "chat.post: operation key for row {} was already used with other words; nothing was written",
+                        row.id.unwrap_or_default()
+                    )));
+                }
+                sync_room_data(&room_path)?;
+                return Ok(*prior);
+            }
+            crate::span_index::CommitPrior::ByIdemKey(prior) => {
+                if !keyed_rows_match(&prior, &row) {
+                    let key = opts.idem_key.as_deref().unwrap_or_default();
+                    return Err(ChatError::KeyReused(format!(
+                        "operation key {key:?} in {resolved} was already used with other words; nothing was written"
+                    )));
+                }
+                sync_room_data(&room_path)?;
+                return Ok(*prior);
+            }
+            crate::span_index::CommitPrior::None => {}
+        }
+    }
+
+    store.append_row_locked(resolved, &mut row, opts.idem_key.is_some() || opts.row_key.is_some())?;
+    drop(lock);
+    Ok(row)
+}
+
+/// Post a plain message to `room` (checking idempotency under room lock if `idem_key` is set).
+pub fn post(
+    store: &ChatStore,
+    room: &str,
+    from: &str,
+    text: &str,
+    opts: &PostOptions,
+) -> Result<ChatRow> {
+    let from = from.trim();
+    if from.is_empty() {
+        return Err(ChatError::InvalidInput("sender `from` cannot be empty".into()));
+    }
+    if text.trim().is_empty() {
+        return Err(ChatError::InvalidInput("message `text` cannot be empty".into()));
+    }
+
+    let resolved = store.resolve_dm_target(room)?;
+
+    let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
+    let mut row = ChatRow::new(&ts, from, text);
+    row.id = Some(match &opts.row_key {
+        Some(key) => keyed_id(from, key),
+        None => make_row_id(&resolved, &ts, from, text),
+    });
+    let mentions = extract_mentions(text);
+    if !mentions.is_empty() {
+        row.to = Some(mentions);
+    }
+    row.origin = opts.origin.clone();
+    row.idem_key = opts.idem_key.clone();
+    if let Some(next) = &opts.next {
+        row.extra
+            .insert("next".into(), serde_json::Value::String(next.clone()));
+    }
+    if let Some(tagged) = &opts.tagged {
+        row.extra.insert(crate::tags::FIELD.into(), tagged.clone());
+    }
+    if opts.ambient {
+        row.extra.insert("ambient".into(), serde_json::Value::Bool(true));
+    }
+
+    commit_row(store, &resolved, row, opts)
+}
+
+/// Reply to an existing row (by row ID or timestamp) in `room`.
+pub fn reply(
+    store: &ChatStore,
+    room: &str,
+    from: &str,
+    reply_to_id: &str,
+    text: &str,
+    opts: &PostOptions,
+) -> Result<ChatRow> {
+    let from = from.trim();
+    if from.is_empty() {
+        return Err(ChatError::InvalidInput("sender `from` cannot be empty".into()));
+    }
+    if text.trim().is_empty() {
+        return Err(ChatError::InvalidInput("message `text` cannot be empty".into()));
+    }
+    let resolved = store.resolve_dm_target(room)?;
+    let target = match crate::span_index::find_reply_target_path(&store.room_path(&resolved), reply_to_id)? {
+        Some(row) => row,
+        None => crate::rotate::find_rotated_reply_target(store, &resolved, reply_to_id).ok_or_else(|| {
+            ChatError::NotFound(format!("reply target {reply_to_id} not found in {resolved}"))
+        })?,
+    };
+
+    let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
+    let mut row = ChatRow::new(&ts, from, text);
+    row.id = Some(make_row_id(&resolved, &ts, from, text));
+    row.reply_to = target
+        .id
+        .clone()
+        .or_else(|| (!target.ts.is_empty()).then(|| target.ts.clone()));
+    if !target.ts.is_empty() {
+        row.rts = Some(target.ts.clone());
+    }
+    if !target.from.is_empty() {
+        row.rfrom = Some(target.from.clone());
+    }
+    row.rtext = target.text.clone();
+    let mut mentions = extract_mentions(text);
+    let parent_from = target.from.trim().to_lowercase();
+    if !parent_from.is_empty() && !mentions.contains(&parent_from) {
+        mentions.push(parent_from);
+    }
+    if !mentions.is_empty() {
+        row.to = Some(mentions);
+    }
+    row.origin = opts.origin.clone();
+    row.idem_key = opts.idem_key.clone();
+
+    commit_row(store, &resolved, row, opts)
+}
+
+/// Send a DM to `recipient` (automatically resolves `.dm-redirect` chains).
+pub fn dm(
+    store: &ChatStore,
+    recipient: &str,
+    from: &str,
+    text: &str,
+    opts: &PostOptions,
+) -> Result<(String, ChatRow)> {
+    let from = from.trim();
+    if from.is_empty() {
+        return Err(ChatError::InvalidInput("sender `from` cannot be empty".into()));
+    }
+    if text.trim().is_empty() {
+        return Err(ChatError::InvalidInput("message `text` cannot be empty".into()));
+    }
+    if recipient.trim().is_empty() {
+        return Err(ChatError::InvalidInput("DM `recipient` cannot be empty".into()));
+    }
+    let lane = dm_room(recipient);
+    let resolved = store.resolve_dm_target(&lane)?;
+    let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
+    let mut row = ChatRow::new(&ts, from, text);
+    row.id = Some(make_row_id(&resolved, &ts, from, text));
+    let mut mentions = extract_mentions(text);
+    let recip_norm = recipient.trim().to_lowercase();
+    if !recip_norm.is_empty() && !mentions.contains(&recip_norm) {
+        mentions.insert(0, recip_norm);
+    }
+    row.to = Some(mentions);
+    row.origin = opts.origin.clone();
+    row.idem_key = opts.idem_key.clone();
+
+    let row = commit_row(store, &resolved, row, opts)?;
+    Ok((resolved, row))
+}
+
+/// Post a machine subsystem row (`chat.machine_row`), keyed by the writer's operation `key` when it has one (gen3
+/// post.py machine_row `key`: the id is [`keyed_id`], a retry returns the first row).
+/// Refuses to write a `VERIFY`-class subsystem row unsigned.
+pub fn machine_row(
+    store: &ChatStore,
+    room: &str,
+    subsystem: &str,
+    text: &str,
+    machine_seed: Option<&[u8; 32]>,
+    key: Option<&str>,
+) -> Result<ChatRow> {
+    machine_row_next(store, room, subsystem, text, machine_seed, key, None)
+}
+
+/// [`machine_row`] with gen3 post.py machine_row's `tagged` and `ambient`: `tagged` is the sealed form the text's own
+/// tags make (tags.rs `sealed_of`) — a sealed form that is not the one the text opens with writes nothing — and
+/// `ambient` marks the row a record that wakes no wait.
+#[allow(clippy::too_many_arguments)]
+pub fn machine_row_sealed(
+    store: &ChatStore,
+    room: &str,
+    subsystem: &str,
+    text: &str,
+    machine_seed: Option<&[u8; 32]>,
+    key: Option<&str>,
+    tagged: Option<serde_json::Value>,
+    ambient: bool,
+) -> Result<ChatRow> {
+    if let Some(field) = &tagged {
+        if crate::tags::sealed_of(text).as_ref() != Some(field) {
+            return Err(ChatError::InvalidInput(
+                "machine_row: a sealed form is the one its text opens with".into(),
+            ));
+        }
+    }
+    let mut opts = machine_options(subsystem, machine_seed, key, None)?;
+    opts.tagged = tagged;
+    opts.ambient = ambient;
+    post(store, room, subsystem, text, &opts)
+}
+
+/// [`machine_row`] with gen3 post.py machine_row's `next`: the one command the inbox names as the reader's next
+/// step for the row (chatread/inbox.py), carried as the row's top-level `next` field.
+pub fn machine_row_next(
+    store: &ChatStore,
+    room: &str,
+    subsystem: &str,
+    text: &str,
+    machine_seed: Option<&[u8; 32]>,
+    key: Option<&str>,
+    next: Option<&str>,
+) -> Result<ChatRow> {
+    let opts = machine_options(subsystem, machine_seed, key, next)?;
+    post(store, room, subsystem, text, &opts)
+}
+
+/// A page must both wake the recipient and stay in their inbox until acknowledged. A plain
+/// machine row in a DM room has neither the private routing field nor the sealed obligation.
+pub fn machine_page(store: &ChatStore, subsystem: &str, recipient: &str, text: &str, key: &str, machine_seed: Option<&[u8; 32]>) -> Result<ChatRow> {
+    let opts = machine_options(subsystem, machine_seed, Some(key), None)?;
+    let (rows, failed) = crate::roster::roster_checked_shared(store);
+    let seat = crate::postop::Poster::require_joined(store, recipient, &rows, failed).map_err(ChatError::InvalidInput)?;
+    let room = dm_room(&seat);
+    if seat == subsystem || store.resolve_dm_target(&room)? != room {
+        return Err(ChatError::InvalidInput("page recipient is the sender or its DM lane was redirected".into()));
+    }
+    // Seal only this exact ask, never other markup from a remembered page or a build log.
+    let field = serde_json::json!([{"tag":"ask", "attrs":{
+        "id":key, "of":recipient, "wants":format!("{}{key}", crate::tags::PAGE_WANTS)
+    }}]);
+    if key.is_empty() || crate::tags::sealed_of(text).as_ref() != Some(&field) {
+        return Err(ChatError::InvalidInput("page must be one obligation for this recipient and key".into()));
+    }
+    let mut row = ChatRow::new(now_ts(), subsystem, text);
+    row.id = Some(keyed_id(subsystem, key));
+    row.origin = opts.origin.clone();
+    row.extra.insert("dm".into(), seat.clone().into());
+    row.extra.insert(crate::tags::FIELD.into(), field.clone());
+    let stored = commit_row(store, &room, row, &opts)?;
+    if stored.extra.get("dm").and_then(|v| v.as_str()) != Some(seat.as_str()) || stored.extra.get(crate::tags::FIELD) != Some(&field) {
+        return Err(ChatError::KeyReused("prior row is not the requested page".into()));
+    }
+    Ok(stored)
+}
+
+fn machine_options(subsystem: &str, machine_seed: Option<&[u8; 32]>, key: Option<&str>, next: Option<&str>) -> Result<PostOptions> {
+    if !is_machine(subsystem) {
+        return Err(ChatError::InvalidInput(format!(
+            "{subsystem:?} is not a registered machine subsystem"
+        )));
+    }
+    if is_verify_sender(subsystem) && machine_seed.is_none() {
+        return Err(ChatError::SigningRequired(format!(
+            "VERIFY subsystem {subsystem:?} cannot post unsigned"
+        )));
+    }
+    Ok(PostOptions {
+        sign_seed: machine_seed.copied(),
+        origin: Some("fleetd".into()),
+        row_key: key.map(str::to_owned),
+        next: next.map(str::to_owned),
+        ..Default::default()
+    })
+}
+
+/// Post a structured standup row into `room`.
+pub fn standup(
+    store: &ChatStore,
+    room: &str,
+    from: &str,
+    done: &str,
+    next: &str,
+    blockers: Option<&str>,
+    opts: &PostOptions,
+) -> Result<ChatRow> {
+    let blocker_line = blockers.unwrap_or("none");
+    let body = format!("[STANDUP] done: {done} | next: {next} | blockers: {blocker_line}");
+    post(store, room, from, &body, opts)
+}
+
+/// Owner click-to-react toggle (gen3 `post.py:owner_react`), written through the single canonical
+/// `ChatStore::append_row_locked` writer.
+pub fn owner_react(
+    store: &ChatStore,
+    room: &str,
+    row_id: &str,
+    code: &str,
+    who: &str,
+) -> std::result::Result<serde_json::Value, String> {
+    let raw = code.trim();
+    let e = if !raw.chars().any(|c| (c as u32) > 127) {
+        let wrapped = if raw.starts_with(':') { raw.to_string() } else { format!(":{}:", raw.trim_matches(':')) };
+        crate::emoji::expand(&wrapped)
+    } else {
+        raw.to_string()
+    };
+    if e.is_empty() || e.chars().count() > 8 || e.chars().any(|c| (c as u32) < 128) {
+        return Err(format!("unknown emoji '{code}'"));
+    }
+    let guard = store.room_lock(room).map_err(|err| format!("room lock: {err}"))?;
+    let checked = crate::rows::read_checked(store, room);
+    if checked.fault.as_deref() == Some("unreadable") {
+        return Err(format!("the room index can't answer for {room} yet; nothing was written"));
+    }
+    let target = checked.rows.iter().rev().find(|r| {
+        r.get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| id == row_id || id.starts_with(row_id))
+    });
+    let Some(target) = target else {
+        return Err(format!("no row {row_id} in {room}"));
+    };
+    if target.get("react").is_some_and(|v| !v.is_null() && v != &serde_json::Value::Bool(false)) {
+        return Err(format!("row {row_id} is not a message"));
+    }
+    let tts = target.get("ts").cloned().unwrap_or(serde_json::Value::Null);
+    let tfrom = target.get("from").cloned().unwrap_or(serde_json::Value::Null);
+    let mut on = false;
+    for r in &checked.rows {
+        if r.get("react").and_then(serde_json::Value::as_str) == Some(e.as_str())
+            && r.get("from").and_then(serde_json::Value::as_str) == Some(who)
+            && r.get("tts") == Some(&tts)
+            && r.get("tfrom") == Some(&tfrom)
+        {
+            on = !crate::render::truthy(r.get("un"));
+        }
+    }
+    let mut row = serde_json::json!({"ts": now_ts(), "from": who, "react": e, "tts": tts, "tfrom": tfrom});
+    if on {
+        row["un"] = serde_json::Value::Bool(true);
+    }
+    let mut chat_row: ChatRow = serde_json::from_value(row.clone())
+        .map_err(|err| format!("reaction row: {err}"))?;
+    store
+        .append_row_locked(room, &mut chat_row, false)
+        .map_err(|err| format!("append reaction: {err}"))?;
+    drop(guard);
+    Ok(row)
+}
+
+#[cfg(test)]
+mod failopen_hardening_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let suffix = crypto::hex_encode(&crypto::random_bytes::<6>().unwrap_or([0x41; 6]));
+            let dir = std::env::temp_dir().join(format!("fleet-failopen-post-{tag}-{suffix}"));
+            fs::create_dir_all(dir.join("chat")).unwrap();
+            fs::create_dir_all(dir.join("global")).unwrap();
+            Self(dir)
+        }
+
+        fn store(&self) -> ChatStore {
+            let store = ChatStore::new(self.0.join("chat"), self.0.join("global"));
+            store.ensure_dirs().unwrap();
+            store
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn row_key_retry_fails_closed_when_room_unwritable() {
+        let scratch = Scratch::new("row-key");
+        let store = scratch.store();
+        let opts = PostOptions {
+            row_key: Some("op-rk-1".into()),
+            ts_override: Some("2026-12-10T08:00:00Z".into()),
+            ..Default::default()
+        };
+        let first = post(&store, "ops", "alice", "hello", &opts).unwrap();
+        let room_file = store.room_path("ops");
+        fs::set_permissions(&room_file, fs::Permissions::from_mode(0o444)).unwrap();
+        let retry = post(&store, "ops", "alice", "hello", &opts);
+        let _ = fs::set_permissions(&room_file, fs::Permissions::from_mode(0o600));
+        assert!(
+            matches!(retry, Err(ChatError::Io(_))),
+            "row_key retry must fail closed on EACCES instead of swallowing sync open error (first={first:?}, retry={retry:?})"
+        );
+    }
+
+    #[test]
+    fn idem_key_retry_fails_closed_when_room_unwritable() {
+        let scratch = Scratch::new("idem-key");
+        let store = scratch.store();
+        let opts = PostOptions {
+            idem_key: Some("op-idem-1".into()),
+            ts_override: Some("2026-12-10T08:00:00Z".into()),
+            ..Default::default()
+        };
+        let first = post(&store, "ops", "alice", "hello", &opts).unwrap();
+        let room_file = store.room_path("ops");
+        fs::set_permissions(&room_file, fs::Permissions::from_mode(0o444)).unwrap();
+        let retry = post(&store, "ops", "alice", "hello", &opts);
+        let _ = fs::set_permissions(&room_file, fs::Permissions::from_mode(0o600));
+        assert!(
+            matches!(retry, Err(ChatError::Io(_))),
+            "idem_key retry must fail closed on EACCES instead of swallowing sync open error (first={first:?}, retry={retry:?})"
+        );
+    }
+
+    #[test]
+    fn sync_room_data_rejects_symlink_and_non_regular() {
+        let scratch = Scratch::new("sync-room");
+        let real = scratch.0.join("real.jsonl");
+        fs::write(&real, b"{}\n").unwrap();
+        let link = scratch.0.join("link.jsonl");
+        symlink(&real, &link).unwrap();
+        let dir = scratch.0.join("subdir");
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(matches!(sync_room_data(&link), Err(ChatError::Io(_))));
+        assert!(matches!(
+            sync_room_data(Path::new("/dev/null")),
+            Err(ChatError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(sync_room_data(&dir), Err(ChatError::Io(_))));
+        assert!(sync_room_data(&real).is_ok());
+    }
+}
+

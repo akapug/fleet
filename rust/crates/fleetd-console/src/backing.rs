@@ -1,0 +1,1544 @@
+//! Bounded typed readers over the files neighbouring duties own.
+//!
+//! The console never owns these facts and never invents an empty answer for an unreadable
+//! source (`DECISIONS.md` (plan home) 3:11am PT: readers never collapse). Every reader enforces byte/row
+//! bounds sourced from `ConsoleSettings`, reports what it read, and preserves unknown fields
+//! through `#[serde(default, flatten)] pub extra: Map<String, Value>`.
+
+use crate::registry::{Page, SourceKind};
+use crate::settings::ConsoleSettings;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use fleetd_infra::crypto::blake2b_hex;
+use fleetd_infra::fs::{open_no_follow, HeldDirectory};
+use fleetd_infra::json::encode_compact_sorted;
+use fleetd_infra::time::UtcTimestamp;
+use fleetd_seats::identity::{by_name, parse_face_rows};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadLimits {
+    pub max_json_document_bytes: usize,
+    pub max_log_read_bytes: usize,
+    pub max_log_rows: usize,
+    pub lands_shown: usize,
+    pub max_directory_records: usize,
+    pub events_tail_bytes: usize,
+    pub signing_rows_shown: usize,
+    pub morning_trend_file: String,
+}
+
+impl ReadLimits {
+    pub fn from_settings(settings: &ConsoleSettings) -> Self {
+        Self {
+            max_json_document_bytes: settings.max_json_document_bytes,
+            max_log_read_bytes: settings.max_log_read_bytes,
+            max_log_rows: settings.max_log_rows,
+            lands_shown: settings.lands_shown,
+            max_directory_records: settings.max_directory_records,
+            events_tail_bytes: settings.events_tail_bytes,
+            signing_rows_shown: settings.signing_rows_shown,
+            morning_trend_file: settings.morning_trend_file.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FollowRowsReader(crate::home_work::TaskRows);
+
+impl std::fmt::Debug for FollowRowsReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FollowRowsReader(..)")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BackingStore {
+    root: PathBuf,
+    global_root: Option<PathBuf>,
+    limits: ReadLimits,
+    follow: Arc<Mutex<crate::estate_readers::FollowCache>>,
+    follow_fill: Arc<Mutex<()>>,
+    follow_rows: Option<FollowRowsReader>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct SourceReport {
+    pub name: String,
+    pub path: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub bounded: bool,
+    pub bytes_read: u64,
+}
+
+impl SourceReport {
+    pub fn ready(name: &str, path: &Path, bounded: bool, bytes_read: u64) -> Self {
+        Self {
+            name: name.to_owned(),
+            path: path.display().to_string(),
+            state: "ok".into(),
+            why: None,
+            bounded,
+            bytes_read,
+        }
+    }
+
+    pub fn unknown(name: &str, path: &Path, bounded: bool, why: impl Into<String>) -> Self {
+        Self {
+            name: name.to_owned(),
+            path: path.display().to_string(),
+            state: "unknown".into(),
+            why: Some(why.into()),
+            bounded,
+            bytes_read: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PageData {
+    pub state: String,
+    pub sources: Vec<SourceReport>,
+    #[serde(default, flatten)]
+    pub facts: Map<String, Value>,
+}
+
+impl PageData {
+    pub fn unknown(report: SourceReport) -> Self {
+        let mut facts = Map::new();
+        facts.insert("document".into(), Value::Null);
+        Self {
+            state: "unknown".into(),
+            sources: vec![report],
+            facts,
+        }
+    }
+
+    /// Whether this read found nothing at all: every source is absent, or its record list is empty. Looking again costs
+    /// next to nothing, so a person's visit is never served such an answer from the hold (a gauge's draw is, as any other).
+    pub(crate) fn found_nothing(&self) -> bool {
+        let absent = ReadError::NotFound.to_string();
+        let no_source = !self.sources.is_empty() && self.sources.iter().all(|s| s.state == "unknown" && s.why.as_deref() == Some(absent.as_str()));
+        no_source || self.facts.get("records").and_then(Value::as_array).is_some_and(Vec::is_empty)
+    }
+
+    pub fn ready(reports: Vec<SourceReport>, facts: Map<String, Value>) -> Self {
+        let state = if reports.iter().any(|report| report.state == "ok") {
+            "ok"
+        } else {
+            "unknown"
+        };
+        Self {
+            state: state.into(),
+            sources: reports,
+            facts,
+        }
+    }
+}
+
+/// Where duty 14's slice record lives (gen3 learn_actuator.py:287), as a page names its source.
+const SLICE_STORE: &str = "<global>/.state/owner-actuators.sqlite";
+
+/// The Slice page's data from duty 14's record (gen3 learn_actuator.py `slice_view`): UNKNOWN with its why when the record
+/// has no lines (gen3 console_pages.py:1411 `slice_draw`'s first branch), else the record, its own state under `record`.
+pub fn slice_page(record: Value) -> PageData {
+    let mut facts = match record {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let state = facts.remove("state");
+    if matches!(facts.get("lines"), None | Some(Value::Null)) {
+        let why = facts.get("why").and_then(Value::as_str).unwrap_or("unread").to_owned();
+        return PageData::unknown(SourceReport::unknown("slice record", Path::new(SLICE_STORE), true, why));
+    }
+    facts.insert("record".into(), state.unwrap_or(Value::Null));
+    PageData::ready(vec![SourceReport::ready("slice record", Path::new(SLICE_STORE), true, 0)], facts)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ReadError {
+    NotFound,
+    TooLarge,
+    Shape(String),
+    Io(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "not found"),
+            Self::TooLarge => write!(f, "source exceeds the configured byte bound"),
+            Self::Shape(why) => write!(f, "shape unreadable: {why}"),
+            Self::Io(why) => write!(f, "read failed: {why}"),
+        }
+    }
+}
+
+impl BackingStore {
+    pub fn new(root: impl Into<PathBuf>, limits: ReadLimits) -> Self {
+        Self {
+            root: root.into(),
+            global_root: None,
+            limits,
+            follow: Arc::new(Mutex::new(Default::default())),
+            follow_fill: Arc::new(Mutex::new(())),
+            follow_rows: None,
+        }
+    }
+
+    pub fn with_global_root(mut self, global: impl Into<PathBuf>) -> Self {
+        self.global_root = Some(global.into());
+        self
+    }
+
+    pub fn with_follow_rows(mut self, rows: crate::home_work::TaskRows) -> Self {
+        self.follow_rows = Some(FollowRowsReader(rows));
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn limits(&self) -> &ReadLimits { &self.limits }
+    pub(crate) fn follow_cache(&self) -> &Mutex<crate::estate_readers::FollowCache> { &self.follow }
+    pub(crate) fn follow_fill(&self) -> &Mutex<()> { &self.follow_fill }
+    pub(crate) fn follow_rows(&self) -> Option<&crate::home_work::TaskRows> {
+        self.follow_rows.as_ref().map(|r| &r.0)
+    }
+
+    pub(crate) fn global_dir(&self) -> PathBuf {
+        if let Some(g) = &self.global_root {
+            return g.clone();
+        }
+        let child = self.root.join("_global");
+        if child.exists() {
+            return child;
+        }
+        if let Some(parent) = self.root.parent() {
+            if parent.file_name().and_then(|n| n.to_str()) == Some("_global") {
+                return parent.to_path_buf();
+            }
+        }
+        child
+    }
+
+    pub(crate) fn global_path(&self, name: &str) -> PathBuf {
+        self.global_dir().join(name)
+    }
+
+    pub(crate) fn run_path(&self, name: &str) -> PathBuf {
+        self.root.join("run").join(name)
+    }
+
+    pub(crate) fn user_home(&self) -> Option<PathBuf> {
+        let g = self.global_dir();
+        if g.file_name().and_then(|n| n.to_str()) != Some("_global") {
+            return None;
+        }
+        let fleet = g.parent()?;
+        fleet.parent().map(Path::to_path_buf)
+    }
+
+    pub(crate) fn user_cache_fleet(&self) -> Option<PathBuf> {
+        self.user_home().map(|h| h.join(".cache/fleet"))
+    }
+
+    pub fn read_page(&self, page: &Page, arg: &str, query: &Map<String, Value>) -> PageData {
+        match page.source {
+            // Home and Work have no file of their own: the console reads them through its bound readers
+            // (crate::home_work), and a store asked for them directly says so.
+            SourceKind::Aggregate | SourceKind::TaskFold => PageData::unknown(SourceReport::unknown(
+                page.key,
+                &self.root,
+                true,
+                "read through the console's bound readers (home_work), never a file of its own",
+            )),
+            SourceKind::DecisionQueue => self.read_decisions(),
+            SourceKind::Gen5 => PageData::unknown(SourceReport::unknown(
+                page.key,
+                &self.root,
+                true,
+                "read through the console's Gen5Board (crate::gen5_board), never a file of its own",
+            )),
+            // The chat page reads duty 9's store through chat::ChatPage, bound by the composition; a console without it
+            // says so rather than reading a room file of its own.
+            SourceKind::ChatLog => PageData::unknown(SourceReport::unknown(
+                "chat store",
+                &self.root.join("chat"),
+                true,
+                "the chat store is not bound to this console",
+            )),
+            SourceKind::SeatRecords | SourceKind::RosterRecords => self.read_seats(),
+            // Duty 10's board, read through the front's op (crate::live::capacity); the seat records carry no running, cap or
+            // room, and reading them drew every row "?" (12-15 walk).
+            SourceKind::Capacity => PageData::unknown(SourceReport::unknown(
+                "capacity board",
+                Path::new("<in-process>"),
+                true,
+                "duty 10's fleet capacity board is not bound to this console",
+            )),
+            SourceKind::Burndown => self.read_document_page("burndown", self.global("burndown.json")),
+            SourceKind::ProjectRegistry => {
+                self.read_document_page("project registry", self.global("registry.json"))
+            }
+            SourceKind::LaneRegistry => {
+                self.read_document_page("lane registry", self.global("registry.json"))
+            }
+            SourceKind::Vitals => self.read_document_page("vitals", self.run("vitals.json")),
+            SourceKind::SettingsFold => {
+                self.read_document_page("settings fold", self.root.join("settings/fold.json"))
+            }
+            SourceKind::Features => self.read_features(),
+            SourceKind::Experts => self.read_directory_page("experts", &self.root.join("experts")),
+            SourceKind::Nodes => self.read_document_page("node capacity", self.global("capacity.json")),
+            SourceKind::BigAsks => self.read_document_page("big asks", self.global("big-asks.json")),
+            SourceKind::Actuators => self.read_document_page("actuators", self.global("actuators.json")),
+            SourceKind::Plan => self.read_document_page("planner read-out", self.global("plan.json")),
+            SourceKind::Health => PageData::unknown(SourceReport::unknown(
+                "front in-memory gauges",
+                Path::new("<in-memory>"),
+                true,
+                "front gauges are not bound to this console",
+            )),
+            SourceKind::Quota => self.read_document_page("accounts", self.global("accounts.json")),
+            SourceKind::Sessions => {
+                self.read_document_page("session catalog", self.global("session-catalog.json"))
+            }
+            SourceKind::Fire => self.read_document_page("fire record", self.run("fire-record.json")),
+            SourceKind::Configs => self.read_document_page("configs", self.global("configs.json")),
+            SourceKind::AgentMap => self.read_document_page("agent map", self.global("agentmap.json")),
+            SourceKind::Sensors => self.read_sensors(arg),
+            SourceKind::Loop => crate::estate_readers::read_loop(
+                self,
+                self.global("loop-state.json"),
+                query.get("seat").and_then(Value::as_str).unwrap_or(""),
+            ),
+            SourceKind::Models => self.read_document_page("models", self.global("models.json")),
+            SourceKind::MorningLog => self.read_jsonl_page("morning satisfaction", self.morning_trend_path()),
+            SourceKind::Whispers => self.read_jsonl_page("whisper fire log", self.run("hooks-fire.jsonl")),
+            // Duty 14's record, bound by the composition (`Console::with_slice`); never a file of the console's own.
+            SourceKind::Slice => PageData::unknown(SourceReport::unknown(
+                "slice record",
+                Path::new(SLICE_STORE),
+                true,
+                "duty 14's slice record is not bound to this console",
+            )),
+            SourceKind::Utilization => self.read_jsonl_page("utilization ledger", self.global("utilization.jsonl")),
+            SourceKind::Trace => self.read_jsonl_page("trace index", self.global("trace-index.jsonl")),
+            SourceKind::Landed => self.read_jsonl_page("land ledger", self.global("lands.jsonl")),
+            SourceKind::Signing => self.read_signing(),
+            SourceKind::Pulse => self.read_jsonl_page("pulse", self.global("pulse.jsonl")),
+        }
+    }
+
+    /// Fresh, uncached receipts tail for `/signing?part=receipts` (`fleetd/console_signing.py:27-31`).
+    pub fn read_signing_receipts(&self) -> PageData {
+        let path = self.global(".state/events.jsonl");
+        let fallback = self.global("events.jsonl");
+        let target = if path.exists() { path } else { fallback };
+        match read_jsonl_tail::<EventReceipt>(
+            &target,
+            self.limits.events_tail_bytes,
+            self.limits.signing_rows_shown,
+        ) {
+            Ok((rows, bytes)) => {
+                let report = SourceReport::ready("fab receipts journal", &target, true, bytes);
+                let mut facts = Map::new();
+                facts.insert("part".into(), Value::String("receipts".into()));
+                facts.insert("count".into(), Value::from(rows.len()));
+                facts.insert("rows".into(), serde_json::to_value(rows).unwrap_or(Value::Null));
+                PageData::ready(vec![report], facts)
+            }
+            Err(why) => {
+                let mut data = PageData::unknown(SourceReport::unknown(
+                    "fab receipts journal",
+                    &target,
+                    true,
+                    why.to_string(),
+                ));
+                data.facts.insert("part".into(), Value::String("receipts".into()));
+                data.facts.insert("rows".into(), Value::Null);
+                data
+            }
+        }
+    }
+
+    /// Check whether `seat` exists (and is open) for `/sensors/<seat>?stream=1` and compute its live change token
+    /// from gen3's real sources (seat record, transcript, fire log, friction ledger — never invented `sensors.json`).
+    pub fn sensors_generation(&self, seat: &str) -> Option<u64> {
+        let global = self.global_dir();
+        crate::sensors::generation(&self.root, &global, &self.limits, seat)
+    }
+
+    fn global(&self, name: &str) -> PathBuf {
+        self.global_path(name)
+    }
+
+    fn run(&self, name: &str) -> PathBuf {
+        self.run_path(name)
+    }
+
+    fn morning_trend_path(&self) -> PathBuf {
+        let template = &self.limits.morning_trend_file;
+        let gdir = self.global_dir();
+        let global_str = gdir.display().to_string();
+        let fleet_str = gdir.parent().unwrap_or(&self.root).display().to_string();
+        let resolved = template
+            .replace("{global}", &global_str)
+            .replace("{fleet}", &fleet_str);
+        let candidate = PathBuf::from(&resolved);
+        if candidate.exists() {
+            candidate
+        } else {
+            self.global("morning-satisfaction.jsonl")
+        }
+    }
+
+    fn read_decisions(&self) -> PageData {
+        let cards_path = self.global("owner-decisions.jsonl");
+        let asks_path = self.global("owner-asks.jsonl");
+        let cards = read_jsonl_tail::<DecisionCard>(
+            &cards_path,
+            self.limits.max_log_read_bytes,
+            self.limits.max_log_rows,
+        );
+        let asks = read_jsonl_tail::<OwnerAsk>(
+            &asks_path,
+            self.limits.max_log_read_bytes,
+            self.limits.max_log_rows,
+        );
+        let mut reports = Vec::new();
+        let mut facts = Map::new();
+        match cards {
+            Ok((rows, bytes)) => {
+                reports.push(SourceReport::ready("owner decision ledger", &cards_path, true, bytes));
+                let open = rows
+                    .iter()
+                    .filter(|row| row.status.as_deref() == Some("open"))
+                    .count();
+                let undelivered = rows.iter().filter(|row| row.delivered_ref.is_null()).count();
+                facts.insert(
+                    "decisions".into(),
+                    serde_json::to_value(rows).unwrap_or(Value::Null),
+                );
+                facts.insert(
+                    "counts".into(),
+                    serde_json::json!({"open": open, "undelivered": undelivered}),
+                );
+            }
+            Err(why) => {
+                reports.push(SourceReport::unknown(
+                    "owner decision ledger",
+                    &cards_path,
+                    true,
+                    why.to_string(),
+                ));
+                facts.insert("decisions".into(), Value::Null);
+            }
+        }
+        match asks {
+            Ok((rows, bytes)) => {
+                reports.push(SourceReport::ready("owner ask ledger", &asks_path, true, bytes));
+                facts.insert(
+                    "asks".into(),
+                    serde_json::to_value(rows).unwrap_or(Value::Null),
+                );
+            }
+            Err(why) => {
+                reports.push(SourceReport::unknown(
+                    "owner ask ledger",
+                    &asks_path,
+                    true,
+                    why.to_string(),
+                ));
+                facts.insert("asks".into(), Value::Null);
+            }
+        }
+        facts.insert("write".into(), Value::Bool(true));
+        facts.insert("answers".into(), serde_json::json!([]));
+        PageData::ready(reports, facts)
+    }
+
+    fn read_seats(&self) -> PageData {
+        self.read_seats_stated(None)
+    }
+
+    /// The seat records under `<root>/seats`, each named by its own `seat` or else its file's stem, and, when `walk` is
+    /// bound, each stated by it (`state`, `reason`) over the record as it reads, never over a field the record carries.
+    pub fn read_seats_stated(&self, walk: Option<&dyn crate::seat_walk::SeatWalk>) -> PageData {
+        self.read_seats_with_walk(walk).0
+    }
+
+    /// Same as [`Self::read_seats_stated`], also returning the walk's process census when walked so `/team` and `/roster`
+    /// reuse the exact same walk without walking `/proc` twice.
+    pub(crate) fn read_seats_with_walk(
+        &self,
+        walk: Option<&dyn crate::seat_walk::SeatWalk>,
+    ) -> (PageData, Option<fleetd_seats::census::Census>) {
+        let path = self.root.join("seats");
+        match read_json_dir_named::<Map<String, Value>>(
+            &path,
+            self.limits.max_directory_records,
+            self.limits.max_json_document_bytes,
+        ) {
+            Ok((named, bytes)) => {
+                let stems: Vec<String> = named.iter().map(|(stem, _)| stem.clone()).collect();
+                let named: Vec<(String, Map<String, Value>)> = named
+                    .into_iter()
+                    .map(|(stem, map)| {
+                        let seat = map.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&stem).to_owned();
+                        (seat, map)
+                    })
+                    .collect();
+                // No seat, no walk: a new install has an empty seats folder, and reading every process for it finds nothing.
+                let walked = walk.filter(|_| !named.is_empty()).map(|walk| crate::seat_walk::coalesced_walk(&self.root, walk, &named));
+                // The walk's own books (crate::seat_card): each row's nine trait badges, and a stopped test seat past its
+                // end date archived where the gatherer reads it.
+                let books = walk.and_then(|walk| walk.global_dir()).map(|global| {
+                    (global, read_face_book(global, self.limits.max_json_document_bytes), fleetd_seats::record::now_epoch())
+                });
+                let show_claimed_faces = walk.is_none_or(|walk| walk.show_claimed_faces());
+                // The board's version sensor (crate::seat_walk::versions): each seat's harness badge, and the Orca line.
+                let versions = match (&books, walk) {
+                    (Some((_, _, now)), Some(walk)) => walk.versions(*now).map(|v| (v, *now)),
+                    _ => None,
+                };
+                let shared_culture = books.as_ref().map(|(global, _, _)| {
+                    let walked_culture = walked.as_ref().and_then(|w| w.culture.clone()).unwrap_or_default();
+                    let hub = global.join("skills-hub");
+                    let snap = crate::seat_culture::HubSnapshot::load(&hub);
+                    let culture = crate::seat_culture::Culture {
+                        vendor_words: walked_culture.vendor_words,
+                        user_home: walked_culture.user_home,
+                        hub: Some(hub),
+                        assistant_on_path: walked_culture.assistant_on_path,
+                        assistant_name: walked_culture.assistant_name,
+                        hook_rows: Some(std::sync::Arc::new(fleetd_seats::seathooks::HookRows::of_estate(global))),
+                        guides: walked_culture.guides,
+                    };
+                    (culture, snap)
+                });
+                let mut rows = Vec::with_capacity(named.len());
+                for (i, (seat, map)) in named.iter().enumerate() {
+                    let mut row = match serde_json::from_value::<SeatRecord>(Value::Object(map.clone())) {
+                        Ok(rec) => serde_json::to_value(rec).unwrap_or(Value::Null),
+                        Err(err) => {
+                            let why = format!("{}: {err}", path.join(format!("{seat}.json")).display());
+                            return (PageData::unknown(SourceReport::unknown("seat records", &path, true, why)), None);
+                        }
+                    };
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("seat".into(), Value::String(seat.clone()));
+                        if !show_claimed_faces { obj.remove("face"); }
+                        if let Some((state, reason)) = walked.as_ref().and_then(|w| w.states.get(i)) {
+                            let ended = books.as_ref().and_then(|(global, _, now)| crate::seat_card::archive_if_ended(global, seat, map, state, *now));
+                            let (state, reason) = match ended {
+                                Some(because) => ("Archived".to_owned(), because),
+                                None => (state.clone(), reason.clone()),
+                            };
+                            obj.insert("state".into(), Value::String(state));
+                            obj.insert("reason".into(), Value::String(reason));
+                        }
+                        if let Some((global, faces, _)) = &books {
+                            let waiter = match walked.as_ref().and_then(|w| w.waiters.as_ref()) {
+                                Some(map) => match map.get(seat) {
+                                    Some(ids) if !ids.is_empty() => crate::seat_culture::WaiterState::Live(ids.clone()),
+                                    _ => match walked
+                                        .as_ref()
+                                        .and_then(|w| w.census.as_ref())
+                                        .and_then(|c| c.waiters_unproven.get(seat))
+                                        .and_then(|v| v.first())
+                                    {
+                                        Some((pid, why)) => crate::seat_culture::WaiterState::Unproven(*pid, why.clone()),
+                                        None => crate::seat_culture::WaiterState::None,
+                                    },
+                                },
+                                None => crate::seat_culture::WaiterState::Unmeasured,
+                            };
+                            let (culture, hub_snap) = match &shared_culture {
+                                Some((c, s)) => (c.clone(), s.as_ref()),
+                                None => (crate::seat_culture::Culture::default(), None),
+                            };
+                            let live = crate::seat_culture::Live { waiter, culture, max_bytes: self.limits.max_json_document_bytes };
+                            let mut traits = crate::seat_card::traits_cached((seat, &stems[i], map), (&self.root, global), faces, &live, hub_snap);
+                            if let (Some((v, now)), Some(badges)) = (&versions, traits.as_object_mut()) {
+                                badges.insert("harness".into(), crate::seat_card::eval_harness(seat, v, *now));
+                            }
+                            if !show_claimed_faces {
+                                if let Some(face) = traits.get_mut("face").filter(|face| face["color"] == "green") {
+                                    face["detail"] = Value::String("face claimed".into());
+                                }
+                            }
+                            obj.insert("traits".into(), traits);
+                        }
+                    }
+                    rows.push(row);
+                }
+                let report = SourceReport::ready("seat records", &path, true, bytes);
+                let mut facts = Map::new();
+                facts.insert("count".into(), Value::from(rows.len()));
+                facts.insert("records".into(), Value::Array(rows));
+                if let Some(orca) = versions.as_ref().and_then(|(v, _)| v.get("orca")) {
+                    facts.insert("orca".into(), orca.clone());
+                }
+                if let Some((_, Faces::Ready(faces), _)) = books {
+                    if show_claimed_faces {
+                        let worn: Map<String, Value> = named.iter().filter_map(|(seat, _)| {
+                            let face = faces.get(seat).filter(|face| !face.trim().is_empty())?;
+                            Some((seat.clone(), Value::String(face.clone())))
+                        }).collect();
+                        if !worn.is_empty() { facts.insert("faces".into(), Value::Object(worn)); }
+                    }
+                }
+                let census = if let Some(w) = walked {
+                    match w.panes {
+                        Some(Ok(n)) => {
+                            facts.insert("panes".into(), Value::from(n));
+                        }
+                        Some(Err(why)) => {
+                            facts.insert("pane_error".into(), Value::String(why));
+                        }
+                        None => {}
+                    }
+                    w.census
+                } else {
+                    None
+                };
+                (PageData::ready(vec![report], facts), census)
+            }
+            Err(why) => {
+                let mut data = PageData::unknown(SourceReport::unknown(
+                    "seat records",
+                    &path,
+                    true,
+                    why.to_string(),
+                ));
+                data.facts.insert("records".into(), Value::Null);
+                (data, None)
+            }
+        }
+    }
+
+    fn read_sensors(&self, arg: &str) -> PageData {
+        let global = self.global_dir();
+        crate::sensors::read_page(&self.root, &global, &self.limits, arg)
+    }
+
+    pub(crate) fn read_signing(&self) -> PageData {
+        let chain_state = self.global(".state/attest-chain.jsonl");
+        let chain_path = if chain_state.exists() {
+            chain_state
+        } else {
+            self.global("attest-chain.jsonl")
+        };
+        let raw = match read_bounded_bytes(&chain_path, self.limits.max_log_read_bytes) {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                let mut data = PageData::unknown(SourceReport::unknown(
+                    "attestation chain",
+                    &chain_path,
+                    true,
+                    why.to_string(),
+                ));
+                data.facts.insert("rows".into(), Value::Null);
+                data.facts.insert("parts".into(), serde_json::json!(["receipts"]));
+                let lands = crate::estate_readers::signing_lands(self);
+                data.facts.insert("lands".into(), lands);
+                data.facts.insert("seats".into(), signing_seats_divergence());
+                return data;
+            }
+        };
+        let bytes_read = raw.len() as u64;
+        let (tail_rows, chain_doc) =
+            build_signing_chain_doc(&chain_path, &raw, self.limits.signing_rows_shown);
+        let mut reports = vec![SourceReport::ready("attestation chain", &chain_path, true, bytes_read)];
+        let mut facts = Map::new();
+        facts.insert("rows".into(), Value::Array(tail_rows));
+        facts.insert("parts".into(), serde_json::json!(["receipts"]));
+        // The lands section is the second surface of the trunk-lands facts /landed reads (two-surfaces premise):
+        // estate_readers::signing_lands builds them through the same land_entries machinery and the same
+        // notary reader (/landed uses landed_notary_labels over the same folder).
+        let lands = crate::estate_readers::signing_lands(self);
+        let lands_state = lands.get("state").and_then(Value::as_str).unwrap_or("unknown");
+        reports.push(if lands_state == "ok" {
+            SourceReport::ready(
+                "land receipts",
+                &self.global(".state/trunk-lands"),
+                true,
+                lands.get("bytes_read").and_then(Value::as_u64).unwrap_or(0),
+            )
+        } else {
+            SourceReport::unknown(
+                "land receipts",
+                &self.global(".state/trunk-lands"),
+                true,
+                lands.get("why").and_then(Value::as_str).unwrap_or("the land folder does not read"),
+            )
+        });
+        facts.insert("lands".into(), lands);
+        facts.insert("seats".into(), signing_seats_divergence());
+        let Some(chain) = chain_doc else {
+            return PageData::ready(reports, facts);
+        };
+        facts.insert("chain".into(), chain);
+
+        let ev_state = self.global(".state/events.jsonl");
+        let ev_path = if ev_state.exists() {
+            ev_state
+        } else {
+            self.global("events.jsonl")
+        };
+        let (ev_doc, ev_report) = read_events_tail_doc(
+            &ev_path,
+            self.limits.events_tail_bytes,
+            self.limits.signing_rows_shown,
+        );
+        if let Some(rep) = ev_report {
+            reports.push(rep);
+        }
+        facts.insert("events".into(), ev_doc);
+        if let Some(now) = UtcTimestamp::now() {
+            facts.insert("read_at".into(), serde_json::json!(now.as_unix_f64()));
+        }
+        PageData::ready(reports, facts)
+    }
+
+    fn read_document_page(&self, name: &str, path: PathBuf) -> PageData {
+        crate::estate_readers::read_document_named(self, name, path)
+    }
+
+    fn read_jsonl_page(&self, name: &str, path: PathBuf) -> PageData {
+        crate::estate_readers::read_jsonl_named(self, name, path)
+    }
+
+    fn read_directory_page(&self, _name: &str, path: &Path) -> PageData {
+        crate::estate_readers::read_experts(self, path)
+    }
+
+    fn read_features(&self) -> PageData {
+        crate::estate_readers::read_features(self)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeatRecord {
+    #[serde(default)]
+    pub seat: String,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub updated: Option<f64>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionCard {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub ts: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub asker: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub verdict: Value,
+    #[serde(default)]
+    pub delivered_ref: Value,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OwnerAsk {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub ts: Option<String>,
+    #[serde(default)]
+    pub ask: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub done_ref: Value,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventReceipt {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub ts: Option<String>,
+    #[serde(default)]
+    pub op: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A state file opened for reading without following a symlink at its last component, and only when it is a regular
+/// file: a planted link or a FIFO is an unreadable source, never another file's bytes or a hung read.
+pub(crate) fn open_read(path: &Path) -> std::io::Result<File> {
+    let file = open_no_follow(path, OpenOptions::new().read(true), true)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Bounded, symlink-safe, racy-clean (2 s) stat-keyed cache for console backing reads
+/// (`read_json_document`, `read_json_dir_named`, `read_bounded_text`, `read_jsonl_tail`,
+/// `roster`, `seat_card`, and `owner_reads`). Registered once in `fleetd_infra::heap::register`.
+const FILE_CACHE_MAX_ENTRIES: usize = 1024;
+const FILE_CACHE_MAX_BYTES: usize = 16 << 20;
+const FILE_CACHE_MAX_ITEM_BYTES: usize = 2 << 20;
+const FILE_CACHE_RACY_NS: i64 = 2_000_000_000;
+
+type FileStamp = (u64, u64, u64, i64, i64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum CacheSlice {
+    Whole,
+    Tail(u64),
+}
+
+struct CachedFileEntry {
+    tick: u64,
+    stamp: FileStamp,
+    start: u64,
+    bytes: Arc<[u8]>,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct StatFileCache {
+    tick: u64,
+    bytes: usize,
+    entries: BTreeMap<(PathBuf, CacheSlice), CachedFileEntry>,
+}
+
+impl StatFileCache {
+    fn remove_key(&mut self, key: &(PathBuf, CacheSlice)) {
+        if let Some(old) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn insert(&mut self, key: (PathBuf, CacheSlice), stamp: FileStamp, start: u64, bytes: Arc<[u8]>) {
+        if bytes.len() > FILE_CACHE_MAX_ITEM_BYTES {
+            return;
+        }
+        let approx_bytes = key.0.as_os_str().len().saturating_add(bytes.len()).saturating_add(96);
+        if approx_bytes > FILE_CACHE_MAX_BYTES {
+            return;
+        }
+        self.remove_key(&key);
+        while self.entries.len() >= FILE_CACHE_MAX_ENTRIES
+            || self.bytes.saturating_add(approx_bytes) > FILE_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove_key(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.bytes = self.bytes.saturating_add(approx_bytes);
+        self.entries.insert(key, CachedFileEntry { tick, stamp, start, bytes, approx_bytes });
+    }
+}
+
+static FILE_CACHE: OnceLock<Mutex<StatFileCache>> = OnceLock::new();
+
+fn file_cache() -> &'static Mutex<StatFileCache> {
+    FILE_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![file_cache_census()]));
+        Mutex::new(StatFileCache::default())
+    })
+}
+
+/// Heap-census reading for `backing.rs:FILE_CACHE` (reported via `fleetd_infra::heap::registered`).
+pub fn file_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "console.backing.file_cache",
+        "backing.rs:FILE_CACHE",
+        "console stat-keyed file cache",
+    )
+    .bound(FILE_CACHE_MAX_ENTRIES)
+    .bound_bytes(FILE_CACHE_MAX_BYTES as u64);
+    let Some(cache) = FILE_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
+}
+
+fn meta_stamp(meta: &fs::Metadata) -> (FileStamp, bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+        let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+        let now_ns = fleetd_infra::time::unix_now_ns().and_then(|ns| i64::try_from(ns).ok());
+        let settled = now_ns
+            .is_some_and(|now| i128::from(now) - i128::from(mtime_ns.max(ctime_ns)) > i128::from(FILE_CACHE_RACY_NS));
+        ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
+    }
+    #[cfg(not(unix))]
+    {
+        ((0, 0, meta.len(), 0, 0), false)
+    }
+}
+
+/// Stat-keyed, symlink-safe bounded whole-file read returning shared bytes (`Arc<[u8]>`).
+/// Preserves `open_read` / `read_bounded_file` semantics on symlinks, FIFOs, missing, and oversize files.
+pub(crate) fn read_cached_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Arc<[u8]>, ReadError> {
+    let key = (path.to_path_buf(), CacheSlice::Whole);
+    let pre = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if meta.len() > max_bytes as u64 {
+                if let Ok(mut c) = file_cache().lock() {
+                    c.remove_key(&key);
+                }
+                return Err(ReadError::TooLarge);
+            }
+            let (stamp, settled) = meta_stamp(&meta);
+            if settled {
+                if let Ok(mut c) = file_cache().lock() {
+                    if c.entries.get(&key).is_some_and(|e| e.stamp == stamp) {
+                        c.tick = c.tick.wrapping_add(1);
+                        let tick = c.tick;
+                        if let Some(entry) = c.entries.get_mut(&key) {
+                            entry.tick = tick;
+                            return Ok(Arc::clone(&entry.bytes));
+                        }
+                    }
+                }
+            }
+            Some(stamp)
+        }
+        _ => {
+            if let Ok(mut c) = file_cache().lock() {
+                c.remove_key(&key);
+            }
+            None
+        }
+    };
+    let file = match open_read(path) {
+        Ok(f) => f,
+        Err(e) => {
+            if let Ok(mut c) = file_cache().lock() {
+                c.remove_key(&key);
+            }
+            return Err(map_io(e));
+        }
+    };
+    let post_meta = file.metadata().map_err(map_io)?;
+    let bytes = read_bounded_file(file, max_bytes)?;
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    let (post_stamp, post_settled) = meta_stamp(&post_meta);
+    if pre == Some(post_stamp) && post_settled {
+        if let Ok(mut c) = file_cache().lock() {
+            c.insert(key, post_stamp, 0, Arc::clone(&arc));
+        }
+    }
+    Ok(arc)
+}
+
+/// Stat-keyed, symlink-safe bounded tail read returning `(raw_tail_bytes, start_offset)`.
+pub(crate) fn read_cached_tail_bytes(path: &Path, max_bytes: usize) -> Result<(Arc<[u8]>, u64), ReadError> {
+    let key = (path.to_path_buf(), CacheSlice::Tail(max_bytes as u64));
+    let pre = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let (stamp, settled) = meta_stamp(&meta);
+            if settled {
+                if let Ok(mut c) = file_cache().lock() {
+                    if c.entries.get(&key).is_some_and(|e| e.stamp == stamp) {
+                        c.tick = c.tick.wrapping_add(1);
+                        let tick = c.tick;
+                        if let Some(entry) = c.entries.get_mut(&key) {
+                            entry.tick = tick;
+                            return Ok((Arc::clone(&entry.bytes), entry.start));
+                        }
+                    }
+                }
+            }
+            Some(stamp)
+        }
+        _ => {
+            if let Ok(mut c) = file_cache().lock() {
+                c.remove_key(&key);
+            }
+            None
+        }
+    };
+    let mut file = match open_read(path) {
+        Ok(f) => f,
+        Err(e) => {
+            if let Ok(mut c) = file_cache().lock() {
+                c.remove_key(&key);
+            }
+            return Err(map_io(e));
+        }
+    };
+    let post_meta = file.metadata().map_err(map_io)?;
+    let len = post_meta.len();
+    let start = len.saturating_sub(max_bytes as u64);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).map_err(map_io)?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(map_io)?;
+    if bytes.len() > max_bytes {
+        bytes.truncate(max_bytes);
+    }
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    let (post_stamp, post_settled) = meta_stamp(&post_meta);
+    if pre == Some(post_stamp) && post_settled {
+        if let Ok(mut c) = file_cache().lock() {
+            c.insert(key, post_stamp, start, Arc::clone(&arc));
+        }
+    }
+    Ok((arc, start))
+}
+
+pub(crate) fn read_json_document(path: &Path, max_bytes: usize) -> Result<(Value, u64), ReadError> {
+    let bytes = read_cached_bounded_bytes(path, max_bytes)?;
+    let value = serde_json::from_slice(&bytes).map_err(|err| ReadError::Shape(err.to_string()))?;
+    Ok((value, bytes.len() as u64))
+}
+
+/// Claim book projected by seat name. Unreadable is not the same as unclaimed.
+pub enum Faces { Absent, Ready(BTreeMap<String, String>), Broken(String) }
+
+/// Read the canonical `.state/faces.json`, falling back to the old root-level book only when absent.
+pub fn read_face_book(global_dir: &Path, max_bytes: usize) -> Faces {
+    let root = match std::path::absolute(global_dir).and_then(|path| HeldDirectory::open(&path)) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Faces::Absent,
+        Err(e) => return Faces::Broken(format!("{}: {e}", global_dir.display())),
+    };
+    let state_path = global_dir.join(".state");
+    let state = match root.open_dir_child(OsStr::new(".state")) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Faces::Broken(format!("{}: {e}", state_path.display())),
+    };
+    let dirs = state.as_ref().map(|dir| (dir, state_path.as_path())).into_iter().chain([(&root, global_dir)]);
+    let name = OsStr::new("faces.json");
+    for (dir, parent) in dirs {
+        let file = match dir.open_read(name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Faces::Broken(format!("{}: {e}", parent.join(name).display())),
+        };
+        let read = read_bounded_file(file, max_bytes).and_then(|bytes| {
+            serde_json::from_slice::<Map<String, Value>>(&bytes).map_err(|e| ReadError::Shape(e.to_string()))
+        });
+        return match read {
+            // The old console reader accepted a seat-name-to-string book.
+            Ok(map) if map.values().all(Value::is_string) => Faces::Ready(map.into_iter().filter_map(|(name, face)| {
+                if let Value::String(face) = face { Some((name, face)) } else { None }
+            }).collect()),
+            Ok(map) => match parse_face_rows(map) {
+                Ok(rows) => Faces::Ready(by_name(&rows)),
+                Err(e) => Faces::Broken(format!("{}: {e}", parent.join(name).display())),
+            },
+            Err(e) => Faces::Broken(format!("{}: {e}", parent.join(name).display())),
+        };
+    }
+    Faces::Absent
+}
+
+pub(crate) fn read_jsonl_tail<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    max_bytes: usize,
+    max_rows: usize,
+) -> Result<(Vec<T>, u64), ReadError> {
+    let (raw, start) = read_cached_tail_bytes(path, max_bytes)?;
+    let bytes_read = raw.len() as u64;
+    let slice: &[u8] = if start > 0 {
+        if let Some(nl) = raw.iter().position(|byte| *byte == b'\n') {
+            &raw[nl + 1..]
+        } else {
+            &[]
+        }
+    } else {
+        &raw
+    };
+    let mut rows = Vec::new();
+    for line in slice
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(max_rows)
+    {
+        rows.push(
+            serde_json::from_slice::<T>(line).map_err(|err| ReadError::Shape(err.to_string()))?,
+        );
+    }
+    rows.reverse();
+    Ok((rows, bytes_read))
+}
+
+/// [`read_json_dir_named`], each row beside its file's stem.
+pub(crate) fn read_json_dir_named<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    max_records: usize,
+    max_document_bytes: usize,
+) -> Result<(Vec<(String, T)>, u64), ReadError> {
+    let entries = fs::read_dir(path).map_err(map_io)?;
+    let mut names = Vec::new();
+    for entry in entries.take(max_records + 1) {
+        let entry = entry.map_err(map_io)?;
+        if entry.path().extension().and_then(|x| x.to_str()) == Some("json") {
+            names.push(entry.path());
+        }
+    }
+    if names.len() > max_records {
+        return Err(ReadError::TooLarge);
+    }
+    names.sort();
+    let mut rows = Vec::new();
+    let mut bytes_read = 0;
+    for name in names {
+        let (value, bytes) = read_json_document(&name, max_document_bytes)?;
+        bytes_read += bytes;
+        let stem = name.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+        rows.push((
+            stem,
+            serde_json::from_value(value).map_err(|err| ReadError::Shape(err.to_string()))?,
+        ));
+    }
+    Ok((rows, bytes_read))
+}
+
+pub(crate) fn read_bounded_text(path: &Path, max_bytes: usize) -> Result<(String, u64), ReadError> {
+    let bytes = read_cached_bounded_bytes(path, max_bytes)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|err| ReadError::Shape(err.to_string()))?
+        .to_owned();
+    let len = text.len() as u64;
+    Ok((text, len))
+}
+
+fn map_io(err: std::io::Error) -> ReadError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        ReadError::NotFound
+    } else {
+        ReadError::Io(err.to_string())
+    }
+}
+
+const ATTEST_CORE_KEYS: [&str; 11] = [
+    "v",
+    "op",
+    "premise_id",
+    "root",
+    "project",
+    "digest",
+    "ts",
+    "source",
+    "attest_by",
+    "supersedes",
+    "supersedes_record",
+];
+
+fn parse_stamp_epoch(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) if !s.trim().is_empty() => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .or_else(|| UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64)),
+        _ => None,
+    }
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
+    read_cached_bounded_bytes(path, max_bytes).map(|arc| arc.to_vec())
+}
+
+fn read_bounded_file(file: File, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
+    let meta = file.metadata().map_err(map_io)?;
+    if !meta.is_file() {
+        return Err(ReadError::Io("not a regular file".into()));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ReadError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(map_io)?;
+    if bytes.len() > max_bytes {
+        return Err(ReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Whole-chain verifier matching gen3 `fleetd/hooks/premise/_verify.py:verify_chain`:
+/// confirms predecessor linkage and recomputes every record's blake2b-256 `rec_hash`.
+fn verify_premise_chain(records: &[Map<String, Value>]) -> (bool, String) {
+    let mut prev = "";
+    for (i, rec) in records.iter().enumerate() {
+        let rec_prev = rec.get("prev").and_then(Value::as_str).unwrap_or("");
+        let pid = rec.get("premise_id").and_then(Value::as_str).unwrap_or("");
+        if rec_prev != prev {
+            return (false, format!("record {i} ({pid}): prev breaks the chain"));
+        }
+        let mut core = Map::new();
+        for key in ATTEST_CORE_KEYS {
+            let val = rec
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()));
+            core.insert(key.to_owned(), val);
+        }
+        let canon = encode_compact_sorted(&Value::Object(core)).unwrap_or_default();
+        let expected = blake2b_hex(format!("{canon}{prev}").as_bytes(), 32);
+        let got = rec.get("rec_hash").and_then(Value::as_str).unwrap_or("");
+        if got != expected {
+            return (
+                false,
+                format!("record {i} ({pid}): rec_hash does not recompute"),
+            );
+        }
+        prev = got;
+    }
+    let suffix = if records.len() == 1 { "" } else { "s" };
+    (true, format!("chain verified ({} record{suffix})", records.len()))
+}
+
+/// The `/signing` seats section is a decided divergence: gen3 read each seat proxy's `notary:` block and
+/// ran `fleet notary status`/`digest` (console_signing.py `seat_logs_read`, which falls back to
+/// `{"state": "no reader"}` when its reader module is absent). Gen5 keeps that machinery in fleetd-front
+/// (src/notary/mod.rs `serve`, the `status`/`digest` verbs), and fleetd-front uses fleetd-console —
+/// the dependency runs front → console, so the console cannot reach it. The page's own `no reader`
+/// state (pages_tail_gen3.rs `draw_signing_agents`) renders it honestly.
+fn signing_seats_divergence() -> Value {
+    serde_json::json!({
+        "state": "no reader",
+        "why": "the seat notary status and digest machinery lives in fleetd-front (notary serve); fleetd-front uses fleetd-console, not the reverse",
+    })
+}
+
+/// Build the gen3 `Chain.read` payload (`fleetd/console_signing.py:436-484`) alongside
+/// the legacy tail rows. Returns `None` for the `chain` object when the file carries a
+/// pre-built `signing_snapshot` fixture so snapshot tests keep their embedded fields.
+fn build_signing_chain_doc(path: &Path, raw: &[u8], shown: usize) -> (Vec<Value>, Option<Value>) {
+    let partial = !raw.is_empty() && !raw.ends_with(b"\n");
+    let complete = if partial {
+        raw.iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(&raw[..0], |i| &raw[..i])
+    } else {
+        raw
+    };
+    let mut non_empty = 0usize;
+    let mut records: Vec<Map<String, Value>> = Vec::new();
+    for line in complete.split(|&b| b == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        non_empty += 1;
+        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(line) {
+            records.push(map);
+        }
+    }
+    let bad_lines = non_empty.saturating_sub(records.len());
+    let tail_start = records.len().saturating_sub(shown);
+    let tail_rows: Vec<Value> = records[tail_start..]
+        .iter()
+        .cloned()
+        .map(Value::Object)
+        .collect();
+    let is_snapshot = bad_lines == 0
+        && records
+            .iter()
+            .any(|m| m.get("signing_snapshot").and_then(Value::as_bool) == Some(true));
+    if is_snapshot {
+        return (tail_rows, None);
+    }
+
+    let (ok, detail) = if non_empty == 0 {
+        (true, String::new())
+    } else if records.is_empty() {
+        let s = if bad_lines == 1 { "" } else { "s" };
+        (
+            false,
+            format!("{bad_lines} unparseable or non-object line{s} in chain (0 valid records)"),
+        )
+    } else {
+        let (mut ok, mut detail) = verify_premise_chain(&records);
+        if bad_lines > 0 {
+            let s = if bad_lines == 1 { "" } else { "s" };
+            let note = format!("{bad_lines} unparseable or non-object line{s} in chain");
+            detail = if ok { note } else { format!("{detail}; {note}") };
+            ok = false;
+        }
+        (ok, detail)
+    };
+
+    let head = records.last();
+    let prefix_verified = ok;
+    let (verified_val, detail_out) = if partial && ok {
+        let note = match head {
+            Some(h) => {
+                let idx = h
+                    .get("chain_index")
+                    .filter(|v| !v.is_null())
+                    .map_or_else(
+                        || "?".to_owned(),
+                        |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                    );
+                format!("links unbroken through #{idx}; final record incomplete")
+            }
+            None => "no complete records; final record incomplete".to_owned(),
+        };
+        (Value::Null, note)
+    } else if ok {
+        (Value::Bool(true), String::new())
+    } else {
+        (Value::Bool(false), detail)
+    };
+
+    let oldest = records.first().and_then(|r| parse_stamp_epoch(r.get("ts")));
+    let newest = head.and_then(|r| parse_stamp_epoch(r.get("ts")));
+    let head_index = head
+        .and_then(|r| r.get("chain_index").cloned())
+        .unwrap_or(Value::Null);
+    let head_hash = head
+        .and_then(|r| r.get("rec_hash").and_then(Value::as_str))
+        .unwrap_or("");
+    let shown_records: Vec<Value> = if shown == 0 {
+        Vec::new()
+    } else {
+        records[tail_start..]
+            .iter()
+            .rev()
+            .cloned()
+            .map(Value::Object)
+            .collect()
+    };
+    let chain = serde_json::json!({
+        "state": "ok",
+        "path": path.display().to_string(),
+        "count": records.len(),
+        "verified": verified_val,
+        "detail": detail_out,
+        "prefix_verified": prefix_verified,
+        "partial": partial,
+        "head_index": head_index,
+        "head_hash": head_hash,
+        "newest": newest,
+        "oldest": oldest,
+        "records": shown_records,
+    });
+    (tail_rows, Some(chain))
+}
+
+fn read_events_tail_rows(
+    path: &Path,
+    tail_bytes: usize,
+    shown: usize,
+) -> Result<(Vec<Value>, u64), ReadError> {
+    let (raw, start) = read_cached_tail_bytes(path, tail_bytes)?;
+    let bytes_read = raw.len() as u64;
+    let slice: &[u8] = if start > 0 {
+        if let Some(nl) = raw.iter().position(|byte| *byte == b'\n') {
+            &raw[nl + 1..]
+        } else {
+            &[]
+        }
+    } else {
+        &raw
+    };
+    let mut rows = Vec::new();
+    for line in slice.split(|byte| *byte == b'\n').rev() {
+        if rows.len() >= shown {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let mut projected = Map::new();
+        for key in ["ts", "actor", "verb", "target", "summary"] {
+            projected.insert(key.to_owned(), obj.get(key).cloned().unwrap_or(Value::Null));
+        }
+        rows.push(Value::Object(projected));
+    }
+    Ok((rows, bytes_read))
+}
+
+fn read_events_tail_doc(
+    path: &Path,
+    tail_bytes: usize,
+    shown: usize,
+) -> (Value, Option<SourceReport>) {
+    match read_events_tail_rows(path, tail_bytes, shown) {
+        Ok((rows, bytes_read)) => (
+            serde_json::json!({
+                "state": "ok",
+                "path": path.display().to_string(),
+                "rows": rows,
+            }),
+            Some(SourceReport::ready("host activity journal", path, true, bytes_read)),
+        ),
+        Err(ReadError::NotFound) => (
+            serde_json::json!({
+                "state": "absent",
+                "path": path.display().to_string(),
+                "rows": [],
+            }),
+            None,
+        ),
+        Err(err) => (
+            serde_json::json!({
+                "state": "unreadable",
+                "path": path.display().to_string(),
+                "why": err.to_string(),
+                "rows": [],
+            }),
+            None,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod p3_read_rate_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    fn thread_rchar() -> u64 {
+        let raw = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+        raw.lines()
+            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            .expect("rchar line")
+    }
+
+    #[test]
+    fn p3_console_file_cache_drops_steady_state_rchar_and_preserves_edit_symlink_and_census_invariants() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-console-rr-p3-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let seats_dir = root.join("seats");
+        fs::create_dir_all(&seats_dir).unwrap();
+
+        // Plant 50 seat JSON files (~2 KiB each = ~100 KiB) + a 512 KiB JSONL tail file.
+        let pad = "s".repeat(1900);
+        for i in 0..50 {
+            let doc = serde_json::json!({"seat": format!("seat-{i:02}"), "state": "Alive", "pad": pad});
+            fs::write(seats_dir.join(format!("seat-{i:02}.json")), serde_json::to_vec(&doc).unwrap()).unwrap();
+        }
+        let log_path = root.join("events.jsonl");
+        let mut log_buf = String::new();
+        let lpad = "e".repeat(400);
+        for i in 0..1200 {
+            let row = serde_json::json!({"id": format!("ev-{i}"), "ts": "2026-12-13T10:00:00Z", "op": "tick", "pad": lpad});
+            log_buf.push_str(&row.to_string());
+            log_buf.push('\n');
+        }
+        fs::write(&log_path, log_buf.as_bytes()).unwrap();
+
+        // Settle only this reader's clock, not the other tests sharing this process.
+        let settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+
+        // Cold pass: reads all 50 seat JSONs (~100 KiB) + 512 KiB tail (~612 KiB total).
+        let b0 = thread_rchar();
+        let (rows0, bytes0) = read_json_dir_named::<Map<String, Value>>(&seats_dir, 512, 1 << 20).unwrap();
+        let (tail0, tbytes0) = read_jsonl_tail::<Value>(&log_path, 512 << 10, 64).unwrap();
+        let cold_rchar = thread_rchar().saturating_sub(b0);
+        assert_eq!(rows0.len(), 50);
+        assert_eq!(tail0.len(), 64);
+        assert!(bytes0 >= 90_000 && tbytes0 >= 500_000);
+        assert!(cold_rchar >= 550_000, "cold pass should read >= 550 KiB, got {cold_rchar}");
+
+        // Warm steady-state: 20 full passes over all 50 seats + 512 KiB tail (would be ~12 MiB uncached!).
+        let b1 = thread_rchar();
+        for _ in 0..20 {
+            let (rows, bytes) = read_json_dir_named::<Map<String, Value>>(&seats_dir, 512, 1 << 20).unwrap();
+            let (tail, tbytes) = read_jsonl_tail::<Value>(&log_path, 512 << 10, 64).unwrap();
+            assert_eq!(rows.len(), 50);
+            assert_eq!(bytes, bytes0);
+            assert_eq!(tail.len(), 64);
+            assert_eq!(tbytes, tbytes0);
+        }
+        let warm_rchar = thread_rchar().saturating_sub(b1);
+        eprintln!("P3_BENCH console_backing: cold_1x={cold_rchar} B, warm_20x={warm_rchar} B (uncached_20x~{} B)", cold_rchar * 20);
+        assert!(
+            warm_rchar < 64_000,
+            "20 warm passes must hit stat-keyed cache (got {warm_rchar} B vs cold 1x {cold_rchar} B)"
+        );
+
+        drop(settled);
+        // Control 1: in-place edit is observed immediately (never serves stale data).
+        let edited = seats_dir.join("seat-00.json");
+        fs::write(&edited, br#"{"seat":"seat-00","state":"Retired"}"#).unwrap();
+        let (doc_after, _) = read_json_document(&edited, 1 << 20).unwrap();
+        assert_eq!(doc_after["state"], "Retired");
+
+        // Control 2: replacing a cached file with a symlink fails closed (never hits stale cache or follows symlink).
+        let target = root.join("secret.json");
+        fs::write(&target, br#"{"secret":true}"#).unwrap();
+        let link_seat = seats_dir.join("seat-01.json");
+        fs::remove_file(&link_seat).unwrap();
+        symlink(&target, &link_seat).unwrap();
+        assert!(read_json_document(&link_seat, 1 << 20).is_err(), "symlink must fail closed");
+
+        // Control 3: heap_census reports bounded owner in both direct reading and fleetd_infra::heap::registered().
+        let reading = file_cache_census();
+        assert_eq!(reading.owner, "console.backing.file_cache");
+        assert!(reading.entries >= 49, "expected >= 49 cached entries, got {}", reading.entries);
+        assert_eq!(reading.bound, Some(FILE_CACHE_MAX_ENTRIES));
+        assert_eq!(reading.bound_bytes, Some(FILE_CACHE_MAX_BYTES as u64));
+        assert!(reading.bytes.unwrap_or(0) > 0);
+        assert!(
+            fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.backing.file_cache"),
+            "console.backing.file_cache must be registered in fleetd_infra::heap::registered()"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

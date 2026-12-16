@@ -1,0 +1,912 @@
+{
+ "judge": [
+  {
+   "name": "every flag",
+   "now": 1796990000,
+   "settings": {},
+   "before": [
+    "load node-z",
+    "runaway node-a ninfer.service"
+   ],
+   "nodes": [
+    {
+     "host": "node-a",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       87,
+       118
+      ],
+      [
+       "/mnt/cold",
+       95,
+       27
+      ],
+      [
+       "/scratch",
+       50,
+       200
+      ]
+     ],
+     "hot": [
+      {
+       "gen": "0.1",
+       "path": "/home/op/fabd-rb/hot",
+       "real": "/scratch/fabd-rb/hot",
+       "mount": "/scratch",
+       "gb": "300",
+       "target_gb": "95"
+      },
+      {
+       "gen": "gen1",
+       "path": "/home/op/fab",
+       "real": "/home/op/fab",
+       "mount": "/",
+       "gb": "7",
+       "target_gb": "0"
+      }
+     ],
+     "du_rc": 0,
+     "run": [
+      {
+       "unit": "fab-abc-1234",
+       "silent_s": 8000,
+       "cpu_ms_s": 3
+      },
+      {
+       "unit": "fab-x-svc1",
+       "silent_s": 9000,
+       "cpu_ms_s": 0
+      },
+      {
+       "unit": "fab-y-busy",
+       "silent_s": 9000,
+       "cpu_ms_s": 900
+      }
+     ],
+     "load": {
+      "load1": 40,
+      "load5": 48.7,
+      "threads": 32
+     },
+     "procs": [
+      {
+       "cores": 21.5,
+       "cgroup": "/user.slice/user-1000.slice/app.slice/ninfer.service",
+       "pid": 4242,
+       "comm": "ninfer"
+      },
+      {
+       "cores": 30,
+       "cgroup": "/fab.slice/fab-job.service",
+       "pid": 11,
+       "comm": "cargo"
+      },
+      {
+       "cores": 12,
+       "cgroup": "/",
+       "pid": 2,
+       "comm": "kworker"
+      }
+     ]
+    },
+    {
+     "host": "node-b",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       71,
+       163
+      ]
+     ],
+     "hot": [
+      {
+       "gen": "0.1",
+       "path": "/home/op/fabd-rb/hot",
+       "real": "/mnt/p4/fabd-rb/hot",
+       "mount": "/mnt/p4",
+       "gb": "TIMEOUT",
+       "target_gb": "TIMEOUT"
+      }
+     ],
+     "du_rc": 124,
+     "run": [],
+     "load": {
+      "load1": 1,
+      "load5": 2,
+      "threads": 40
+     },
+     "procs": [
+      {
+       "cores": 14,
+       "cgroup": "/user.slice/x.scope",
+       "pid": 77,
+       "comm": "python3"
+      },
+      {
+       "cores": 9.5,
+       "cgroup": "/user.slice/y.scope/",
+       "pid": 78,
+       "comm": "node"
+      }
+     ]
+    },
+    {
+     "host": "node-c",
+     "reachable": false,
+     "df": [],
+     "hot": [],
+     "du_rc": 255,
+     "run": [],
+     "load": null,
+     "procs": []
+    },
+    {
+     "host": "node-d",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       10,
+       500
+      ]
+     ],
+     "hot": [
+      {
+       "gen": "0.1",
+       "path": "/home/op/fabd-rb/hot",
+       "real": "/home/op/fabd-rb/hot",
+       "mount": "/home/op/fabd-rb/hot",
+       "gb": "400",
+       "target_gb": "10"
+      },
+      {
+       "gen": "0.1",
+       "path": "/home/fleet/fabd-rb/hot",
+       "real": "/data/hot",
+       "mount": "/data",
+       "gb": "260",
+       "target_gb": "?"
+      }
+     ],
+     "du_rc": 1,
+     "run": [],
+     "load": {
+      "load1": 9,
+      "load5": 9,
+      "threads": 0
+     },
+     "procs": [
+      {
+       "cores": 50,
+       "cgroup": "/user.slice/z.scope",
+       "pid": 5,
+       "comm": "llama"
+      }
+     ]
+    },
+    {
+     "host": "node-e",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       20,
+       100
+      ]
+     ],
+     "hot": [],
+     "du_rc": 255,
+     "run": [],
+     "load": null,
+     "procs": [
+      {
+       "cores": 40,
+       "cgroup": "/user.slice/w.scope",
+       "pid": 6,
+       "comm": "train"
+      }
+     ]
+    }
+   ],
+   "server": [
+    {
+     "inv_node": "node-a"
+    },
+    {
+     "cap": "node-a",
+     "gb": 80
+    },
+    {
+     "inv_node": "node-b"
+    },
+    {
+     "cap": "node-b",
+     "gb": 40.5
+    },
+    {
+     "inv_node": "node-d"
+    },
+    {
+     "cap": "node-d",
+     "gb": 60
+    },
+    {
+     "gc": "node-a",
+     "at": 1796989900,
+     "target": "target-cap: 95G over 80G",
+     "kept_live": true
+    },
+    {
+     "gc": "node-b",
+     "at": 1796989900,
+     "target": "target-cap: 39G within 40G",
+     "kept_live": false
+    },
+    {
+     "run": "proj-a",
+     "node": "node-a",
+     "jobs": 5,
+     "cores": 220
+    },
+    {
+     "run": "proj-b",
+     "node": "node-a",
+     "jobs": 1,
+     "cores": 16
+    },
+    {
+     "run": "proj-a",
+     "node": "node-b",
+     "jobs": 3,
+     "cores": 192
+    },
+    {
+     "run": null,
+     "node": "node-b",
+     "jobs": 1,
+     "cores": 2.5
+    },
+    {
+     "run": "proj-c",
+     "node": "node-d",
+     "jobs": 1,
+     "cores": 10.5
+    },
+    {
+     "wall": "job_svc1",
+     "ms": 50000000
+    },
+    {
+     "wall": "job_live2",
+     "ms": 86400000
+    },
+    {
+     "done": "proj-a",
+     "jobs": 238
+    },
+    {
+     "done": "proj-b",
+     "jobs": 11
+    },
+    {
+     "done": "proj-c",
+     "jobs": 11
+    },
+    {
+     "queued": "proj-b",
+     "job": "job_q1",
+     "wait_s": 1800,
+     "pin": null,
+     "why": null
+    },
+    {
+     "queued": "proj-b",
+     "job": "job_q2",
+     "wait_s": 400,
+     "pin": "node-b",
+     "why": "CORE_BLOCKED: placement: node-a is not the pinned host node-b; node-b has 0 free cores (judged 2026-12-11T12:00:00Z)"
+    },
+    {
+     "queued": "proj-c",
+     "job": "job_q3",
+     "wait_s": 350,
+     "pin": "node-a",
+     "why": "placement: node-b is not the pinned host node-a"
+    },
+    {
+     "queued": "proj-d",
+     "job": "job_q4",
+     "wait_s": null,
+     "pin": null,
+     "why": null
+    },
+    {
+     "queued": "proj-e",
+     "job": "job_q5",
+     "wait_s": 100,
+     "pin": null,
+     "why": null
+    },
+    {
+     "queued": "proj-c",
+     "job": "job_q6",
+     "wait_s": 4000,
+     "pin": null,
+     "why": null
+    },
+    {
+     "live": "job_live1",
+     "project": "proj-a",
+     "node": "node-a",
+     "kind": "cargo-test",
+     "since": 1796982800,
+     "argv": "cargo test -p x"
+    },
+    {
+     "live": "job_live2",
+     "project": "proj-b",
+     "node": "node-b",
+     "kind": "cargo-test",
+     "since": 1796900000,
+     "argv": null
+    },
+    {
+     "live": "job_live3",
+     "project": "proj-a",
+     "node": "node-b",
+     "kind": "rare",
+     "since": 1796890001,
+     "argv": "x"
+    },
+    {
+     "live": "job_live4",
+     "project": "proj-a",
+     "node": "node-b",
+     "kind": "cargo-test",
+     "since": 1796989400,
+     "argv": null
+    },
+    {
+     "live": "job_live5",
+     "project": "proj-a",
+     "node": "node-a",
+     "kind": "cargo-test",
+     "since": 1796985999.5,
+     "argv": ""
+    },
+    {
+     "usual": "cargo-test",
+     "s": 1800,
+     "n": 12
+    },
+    {
+     "usual": "rare",
+     "s": 10,
+     "n": 2
+    },
+    {
+     "dup": [
+      "job_d1",
+      "job_d2"
+     ],
+     "project": "proj-a",
+     "ref": "0123456789abcdef0123",
+     "argv": "cargo build"
+    },
+    {
+     "hold": "node-b",
+     "cores": 4,
+     "id": "b1",
+     "holder": "seat",
+     "why": "booked"
+    },
+    {
+     "hold": "node-e",
+     "cores": null,
+     "id": null,
+     "holder": null,
+     "why": "maint"
+    },
+    {
+     "loadavg": [
+      1,
+      2,
+      3
+     ]
+    }
+   ]
+  },
+  {
+   "name": "settings moved",
+   "now": 1796990000,
+   "settings": {
+    "fab_share.share_pct": 95,
+    "fab_share.queue_wait_s": 300,
+    "fab_share.share_wait_s": 60,
+    "fab_share.runaway_ignore": "",
+    "fab_share.fab_cgroup": "",
+    "fab_share.node_load_pct": 150.5,
+    "fab_share.wall_factor": 1.5,
+    "fab_share.runaway_cores": 2.5,
+    "fab_share.hot_max_gb": 500,
+    "fab_share.boot_pct": 90,
+    "fab_share.stall_min": 200,
+    "fab_share.service_wall_h": 24,
+    "fab_share.gc_fresh_s": 60,
+    "fab_share.pin_reason_chars": 10
+   },
+   "before": null,
+   "nodes": [
+    {
+     "host": "node-a",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       87,
+       118
+      ],
+      [
+       "/mnt/cold",
+       95,
+       27
+      ],
+      [
+       "/scratch",
+       50,
+       200
+      ]
+     ],
+     "hot": [
+      {
+       "gen": "0.1",
+       "path": "/home/op/fabd-rb/hot",
+       "real": "/scratch/fabd-rb/hot",
+       "mount": "/scratch",
+       "gb": "300",
+       "target_gb": "95"
+      },
+      {
+       "gen": "gen1",
+       "path": "/home/op/fab",
+       "real": "/home/op/fab",
+       "mount": "/",
+       "gb": "7",
+       "target_gb": "0"
+      }
+     ],
+     "du_rc": 0,
+     "run": [
+      {
+       "unit": "fab-abc-1234",
+       "silent_s": 8000,
+       "cpu_ms_s": 3
+      },
+      {
+       "unit": "fab-x-svc1",
+       "silent_s": 9000,
+       "cpu_ms_s": 0
+      },
+      {
+       "unit": "fab-y-busy",
+       "silent_s": 9000,
+       "cpu_ms_s": 900
+      }
+     ],
+     "load": {
+      "load1": 40,
+      "load5": 48.7,
+      "threads": 32
+     },
+     "procs": [
+      {
+       "cores": 21.5,
+       "cgroup": "/user.slice/user-1000.slice/app.slice/ninfer.service",
+       "pid": 4242,
+       "comm": "ninfer"
+      },
+      {
+       "cores": 30,
+       "cgroup": "/fab.slice/fab-job.service",
+       "pid": 11,
+       "comm": "cargo"
+      },
+      {
+       "cores": 12,
+       "cgroup": "/",
+       "pid": 2,
+       "comm": "kworker"
+      }
+     ]
+    },
+    {
+     "host": "node-b",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       71,
+       163
+      ]
+     ],
+     "hot": [
+      {
+       "gen": "0.1",
+       "path": "/home/op/fabd-rb/hot",
+       "real": "/mnt/p4/fabd-rb/hot",
+       "mount": "/mnt/p4",
+       "gb": "TIMEOUT",
+       "target_gb": "TIMEOUT"
+      }
+     ],
+     "du_rc": 124,
+     "run": [],
+     "load": {
+      "load1": 1,
+      "load5": 2,
+      "threads": 40
+     },
+     "procs": [
+      {
+       "cores": 14,
+       "cgroup": "/user.slice/x.scope",
+       "pid": 77,
+       "comm": "python3"
+      },
+      {
+       "cores": 9.5,
+       "cgroup": "/user.slice/y.scope/",
+       "pid": 78,
+       "comm": "node"
+      }
+     ]
+    },
+    {
+     "host": "node-c",
+     "reachable": false,
+     "df": [],
+     "hot": [],
+     "du_rc": 255,
+     "run": [],
+     "load": null,
+     "procs": []
+    },
+    {
+     "host": "node-d",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       10,
+       500
+      ]
+     ],
+     "hot": [
+      {
+       "gen": "0.1",
+       "path": "/home/op/fabd-rb/hot",
+       "real": "/home/op/fabd-rb/hot",
+       "mount": "/home/op/fabd-rb/hot",
+       "gb": "400",
+       "target_gb": "10"
+      },
+      {
+       "gen": "0.1",
+       "path": "/home/fleet/fabd-rb/hot",
+       "real": "/data/hot",
+       "mount": "/data",
+       "gb": "260",
+       "target_gb": "?"
+      }
+     ],
+     "du_rc": 1,
+     "run": [],
+     "load": {
+      "load1": 9,
+      "load5": 9,
+      "threads": 0
+     },
+     "procs": [
+      {
+       "cores": 50,
+       "cgroup": "/user.slice/z.scope",
+       "pid": 5,
+       "comm": "llama"
+      }
+     ]
+    },
+    {
+     "host": "node-e",
+     "reachable": true,
+     "df": [
+      [
+       "/",
+       20,
+       100
+      ]
+     ],
+     "hot": [],
+     "du_rc": 255,
+     "run": [],
+     "load": null,
+     "procs": [
+      {
+       "cores": 40,
+       "cgroup": "/user.slice/w.scope",
+       "pid": 6,
+       "comm": "train"
+      }
+     ]
+    }
+   ],
+   "server": [
+    {
+     "inv_node": "node-a"
+    },
+    {
+     "cap": "node-a",
+     "gb": 80
+    },
+    {
+     "inv_node": "node-b"
+    },
+    {
+     "cap": "node-b",
+     "gb": 40.5
+    },
+    {
+     "inv_node": "node-d"
+    },
+    {
+     "cap": "node-d",
+     "gb": 60
+    },
+    {
+     "gc": "node-a",
+     "at": 1796989900,
+     "target": "target-cap: 95G over 80G",
+     "kept_live": true
+    },
+    {
+     "gc": "node-b",
+     "at": 1796989900,
+     "target": "target-cap: 39G within 40G",
+     "kept_live": false
+    },
+    {
+     "run": "proj-a",
+     "node": "node-a",
+     "jobs": 5,
+     "cores": 220
+    },
+    {
+     "run": "proj-b",
+     "node": "node-a",
+     "jobs": 1,
+     "cores": 16
+    },
+    {
+     "run": "proj-a",
+     "node": "node-b",
+     "jobs": 3,
+     "cores": 192
+    },
+    {
+     "run": null,
+     "node": "node-b",
+     "jobs": 1,
+     "cores": 2.5
+    },
+    {
+     "run": "proj-c",
+     "node": "node-d",
+     "jobs": 1,
+     "cores": 10.5
+    },
+    {
+     "wall": "job_svc1",
+     "ms": 50000000
+    },
+    {
+     "wall": "job_live2",
+     "ms": 86400000
+    },
+    {
+     "done": "proj-a",
+     "jobs": 238
+    },
+    {
+     "done": "proj-b",
+     "jobs": 11
+    },
+    {
+     "done": "proj-c",
+     "jobs": 11
+    },
+    {
+     "queued": "proj-b",
+     "job": "job_q1",
+     "wait_s": 1800,
+     "pin": null,
+     "why": null
+    },
+    {
+     "queued": "proj-b",
+     "job": "job_q2",
+     "wait_s": 400,
+     "pin": "node-b",
+     "why": "CORE_BLOCKED: placement: node-a is not the pinned host node-b; node-b has 0 free cores (judged 2026-12-11T12:00:00Z)"
+    },
+    {
+     "queued": "proj-c",
+     "job": "job_q3",
+     "wait_s": 350,
+     "pin": "node-a",
+     "why": "placement: node-b is not the pinned host node-a"
+    },
+    {
+     "queued": "proj-d",
+     "job": "job_q4",
+     "wait_s": null,
+     "pin": null,
+     "why": null
+    },
+    {
+     "queued": "proj-e",
+     "job": "job_q5",
+     "wait_s": 100,
+     "pin": null,
+     "why": null
+    },
+    {
+     "queued": "proj-c",
+     "job": "job_q6",
+     "wait_s": 4000,
+     "pin": null,
+     "why": null
+    },
+    {
+     "live": "job_live1",
+     "project": "proj-a",
+     "node": "node-a",
+     "kind": "cargo-test",
+     "since": 1796982800,
+     "argv": "cargo test -p x"
+    },
+    {
+     "live": "job_live2",
+     "project": "proj-b",
+     "node": "node-b",
+     "kind": "cargo-test",
+     "since": 1796900000,
+     "argv": null
+    },
+    {
+     "live": "job_live3",
+     "project": "proj-a",
+     "node": "node-b",
+     "kind": "rare",
+     "since": 1796890001,
+     "argv": "x"
+    },
+    {
+     "live": "job_live4",
+     "project": "proj-a",
+     "node": "node-b",
+     "kind": "cargo-test",
+     "since": 1796989400,
+     "argv": null
+    },
+    {
+     "live": "job_live5",
+     "project": "proj-a",
+     "node": "node-a",
+     "kind": "cargo-test",
+     "since": 1796985999.5,
+     "argv": ""
+    },
+    {
+     "usual": "cargo-test",
+     "s": 1800,
+     "n": 12
+    },
+    {
+     "usual": "rare",
+     "s": 10,
+     "n": 2
+    },
+    {
+     "dup": [
+      "job_d1",
+      "job_d2"
+     ],
+     "project": "proj-a",
+     "ref": "0123456789abcdef0123",
+     "argv": "cargo build"
+    },
+    {
+     "hold": "node-b",
+     "cores": 4,
+     "id": "b1",
+     "holder": "seat",
+     "why": "booked"
+    },
+    {
+     "hold": "node-e",
+     "cores": null,
+     "id": null,
+     "holder": null,
+     "why": "maint"
+    },
+    {
+     "loadavg": [
+      1,
+      2,
+      3
+     ]
+    }
+   ]
+  },
+  {
+   "name": "nothing to read",
+   "now": 1796990000,
+   "settings": {},
+   "before": [],
+   "nodes": [],
+   "server": []
+  }
+ ],
+ "probe": [
+  {
+   "name": "whole",
+   "out": "DF / 87 118\nDF /scratch 79 107\nDF / 88 117\nRUN fab-abc-1234 8000 3\nRUN fab-neg-1 5 -2\nRUN bad x 1\nLOAD 40.00 48.70 32\nPROC 21.50 /user.slice/a.service 4242 ninfer\nPROC 1.20 /fab.slice/x 1 cargo\nPROC x /y 1 z\nnoise\n",
+   "rc": 0,
+   "dout": "HOT 0.1 /home/op/fabd-rb/hot /scratch/fabd-rb/hot /scratch 300 95\nHOT gen1 /home/op/fab /home/op/fab / 7\nHOT 0.1 a b c TIMEOUT\n",
+   "drc": 0
+  },
+  {
+   "name": "dark",
+   "out": "",
+   "rc": 255,
+   "dout": "",
+   "drc": 124
+  },
+  {
+   "name": "cut short",
+   "out": "partial\nLOAD 1 2 x\n",
+   "rc": 124,
+   "dout": "",
+   "drc": 0
+  }
+ ],
+ "db": {
+  "now": 1796990000,
+  "hist": 50000,
+  "loadavg": [
+   1.234,
+   2.5,
+   3.456
+  ],
+  "sql": "CREATE TABLE projects(project_id TEXT, display_name TEXT);\nCREATE TABLE jobs(project_id TEXT, job_id TEXT, state TEXT, selected_node_id TEXT, cpu_millicores INTEGER, wall_ms INTEGER);\nCREATE TABLE job_results(project_id TEXT, job_id TEXT, finished_at INTEGER);\nCREATE TABLE job_queue(project_id TEXT, job_id TEXT, not_before INTEGER, last_reason TEXT);\nCREATE TABLE job_specs(project_id TEXT, job_id TEXT, created_at INTEGER, spec TEXT);\nCREATE TABLE attempts(project_id TEXT, job_id TEXT, node_id TEXT, state TEXT, executor_report BLOB);\nCREATE TABLE finished_jobs(project_id TEXT, job_id TEXT, finished_at REAL);\nCREATE TABLE node_holds(node_id TEXT, reason TEXT, book TEXT, until INTEGER);\nINSERT INTO projects VALUES ('prj_1','proj-a'),('prj_2','proj-b'),('prj_3',NULL);\nINSERT INTO jobs VALUES ('prj_1','job_r1','RUNNING','node-a',64000,0),('prj_1','job_r2','DISPATCHED','node-a',32000,86400000),('prj_2','job_r3','RUNNING','node-b',16500,NULL),('prj_3','job_r4','RUNNING','node-b',1000,0),('prj_2','job_q1','ACCEPTED',NULL,8000,0),('prj_1','job_q2','ACCEPTED',NULL,8000,0),('prj_1','job_q3','ACCEPTED',NULL,8000,0),('prj_1','job_q4','ACCEPTED',NULL,1000,0),('prj_9','job_q5','ACCEPTED',NULL,1000,0),('prj_1','job_done','SUCCEEDED','node-a',1000,0);\nINSERT INTO job_results VALUES ('prj_1','job_a',1796989000000),('prj_1','job_b',1796989500000),('prj_2','job_c',1796980000000),('prj_3','job_d',1796989999000);\nINSERT INTO job_queue VALUES ('prj_2','job_q1',0,'NO_NODE_NOW: waiting'),('prj_1','job_q2',0,NULL),('prj_1','job_q3',0,'placement: node-b has 0 free cores'),('prj_1','job_q4',0,NULL),('prj_9','job_q5',0,42);\nINSERT INTO job_specs VALUES ('prj_2','job_q1',1796989000,'{\"argv\":[\"cargo\",\"test\"],\"tip\":\"aaa\",\"repo_id\":\"r1\"}'),('prj_1','job_q2',1796989400000,'{\"placement\":{\"host\":\"node-b\",\"strict\":true},\"argv\":[\"make\"],\"tree\":\"t1\",\"repo_id\":\"r1\"}'),('prj_1','job_q3',NULL,'not json'),('prj_1','job_q4',1796989900,'{\"placement\":{\"host\":\"node-a\",\"strict\":false},\"argv\":[\"make\"],\"tree\":\"t1\",\"repo_id\":\"r1\"}'),('prj_1','job_r1',1796980000,'{\"argv\":[\"cargo\",\"build\",\"--release\"],\"tip\":\"bbb\",\"repo_id\":\"r2\",\"env\":{\"A\":\"1\"}}'),('prj_1','job_r2',1796980000,'{\"argv\":[\"cargo\",\"build\",\"--release\"],\"tip\":\"bbb\",\"repo_id\":\"r2\",\"env\":{\"A\":\"1\"}}'),('prj_2','job_r3',1796980000,'{\"argv\":[\"serve\"],\"tip\":\"ccc\"}');\nINSERT INTO attempts VALUES ('prj_1','job_r1','node-a','LAUNCHED','{\"contention\":{\"kind\":\"cargo-build\"},\"running_since\":1796980000}'),('prj_1','job_r2','node-a','LAUNCHED','{\"contention\":{\"kind\":\"cargo-build\"},\"running_since\":1796985000.5}'),('prj_2','job_r3','node-b','LAUNCHED','not json'),('prj_3','job_r4','node-b','LAUNCHED','{\"contention\":{\"kind\":\"lint\"},\"running_since\":1796989000}'),('prj_1','job_done','node-a','LAUNCHED','{\"contention\":{\"kind\":\"x\"},\"running_since\":1}'),('prj_1','h1','node-a','FINISHED','{\"contention\":{\"kind\":\"cargo-build\"},\"running_since\":1796900000}'),('prj_1','h2','node-a','FINISHED','{\"contention\":{\"kind\":\"cargo-build\"},\"running_since\":1796900000}'),('prj_1','h3','node-a','FINISHED','{\"contention\":{\"kind\":\"cargo-build\"},\"running_since\":1796900000}'),('prj_1','h4','node-a','FINISHED','{\"contention\":{\"kind\":\"cargo-build\"},\"running_since\":1796999000}'),('prj_1','h5','node-a','FINISHED','{\"contention\":{\"kind\":\"other\"},\"running_since\":1796900000}');\nINSERT INTO finished_jobs VALUES ('prj_1','h1',1796900600.0),('prj_1','h2',1796901200.0),('prj_1','h3',1796900300.0),('prj_1','h4',1796900000.0),('prj_1','h5',1796900100.0);\nINSERT INTO node_holds VALUES ('node-a','maint: research',NULL,1796999999),('node-b','book','{\"cores\":4,\"id\":\"bk1\",\"holder\":\"seat-x\"}',1796999999),('node-b','old','{\"cores\":2}',1796000000),('node-c','whole booking','{\"cores\":8,\"whole\":true}',1796999999);\n",
+  "inventory": "[[node]]\nhost = \"node-a\"\ncapabilities = { target_cap_gb = 80, threads = 32 }\n\n[[node]]\nhost = \"node-b\"\nlogin = { user = \"fab\" }\ncapabilities = { target_cap_gb = 40.5 }\n\n[[node]]\nhost = \"node-c\"\nstatus = \"decommissioned\"\ncapabilities = { target_cap_gb = 10 }\n\n[[other]]\nhost = \"x\"\n",
+  "node_gc": {
+   "/x/node-a": {
+    "last_gc_at": 1796989000,
+    "last_gc_tail": [
+     "sweep",
+     "target-cap: 79G within 80G"
+    ]
+   },
+   "node-b": {
+    "last_gc_at": 1796989000,
+    "last_gc_target": "target-cap: 50G over 40G",
+    "last_gc_tail": [
+     "target-cap: 50G over 40G: 3 preserved"
+    ]
+   }
+  }
+ }
+}

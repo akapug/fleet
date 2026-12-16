@@ -1,0 +1,2147 @@
+//! Delivery/wake cursors (`chat.caught_up`, `chat.delivered`) and the live `WakePlane`
+//! (`chat.wait`, `chat.rung`, `chat.wait_down`, `chat.wait_carry`, `chat.rapid_wait`).
+
+use crate::duty::map_err;
+use crate::error::{ChatError, Result};
+use crate::nativejoin::{session_busy, WaitFence};
+use crate::roster::aliases_for;
+use crate::store::{slug, ChatStore, DM_PREFIX};
+use crate::types::ChatRow;
+use fleetd_infra::{crypto, duty::Refusal};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// How many room writes the plane remembers for `since`; a wait whose token is older reads "any room may have moved".
+const WRITTEN_KEPT: usize = 4096;
+
+/// Maximum reap marks kept on `WakePlane`, oldest dropped first (gen3 `fleetd/chatread/wake.py:123` `MAX_REAP_MARKS`).
+const MAX_REAP_MARKS: usize = 1024;
+
+/// Maximum entries retained in each per-seat map on `WakeState` (`armed`/`armed_at`, `retired_gen`, `carried`).
+/// Active parked waiters are never evicted; past the cap the oldest idle entry is dropped first.
+const MAX_WAKE_SEAT_MAP: usize = 4096;
+
+/// Combined ceiling reported for `chat.wake.seats` (`armed` + `retired_gen` + `carried`).
+const MAX_WAKE_SEATS: usize = MAX_WAKE_SEAT_MAP * 3;
+
+/// Idle TTL (24h) for inactive per-seat marks (`armed`/`armed_at`, `retired_gen`, `carried`): long enough that
+/// same-day `waiter_epoch` (`fresh_evidence`, fleet/675) and carry/retire checks always see active seats while
+/// dead/ephemeral seats are reaped during mutations and non-blocking census.
+const WAKE_SEAT_IDLE_TTL_S: f64 = 24.0 * 3600.0;
+
+/// Maximum bytes to read in one room during caught_up to avoid timing out the client socket (`parts/caughtup.py:22`).
+pub const MAX_COUNT_BYTES: usize = 65536;
+
+/// The crates' `chat.caught_up_count_bytes` key (`parts/caughtup.py:20`).
+pub const COUNT_KEY: &str = "chat.caught_up_count_bytes";
+
+/// `chat.caught_up`'s answer: the lines it prints and the exit code (`parts/caughtup.py:106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaughtUpReport {
+    pub lines: Vec<String>,
+    pub notes: Vec<String>,
+    pub rc: i64,
+}
+
+/// `chat.delivered`'s answer: the notes discharge left, and the receipt ids it saw whole (`delivery.py:724`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredReport {
+    pub room: String,
+    pub seat: String,
+    pub delivered: usize,
+    pub notes: Vec<String>,
+}
+
+/// `_passed(room, cur, end, seat, sc)`: (rows by sender, addressed count, complete) between `cur` and the room's `end` image,
+/// read from the file once (`parts/caughtup.py:26`). Complete unless the read hit `chat.caught_up_count_bytes`' cap.
+pub fn passed(
+    store: &ChatStore,
+    room: &str,
+    cur: Option<&Map<String, Value>>,
+    end: &Map<String, Value>,
+    seat: &str,
+    sc: &crate::deliverable::Scope,
+) -> (BTreeMap<String, usize>, usize, bool) {
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    let mut addressed = 0usize;
+    let same =
+        cur.is_some_and(|c| c.get("dev") == end.get("dev") && c.get("ino") == end.get("ino"));
+    if !same {
+        return (by, addressed, false);
+    }
+    let cur = cur.expect("same generation implies a cursor");
+    let start = int_off(cur);
+    let stop = int_off(end);
+    if stop <= start {
+        return (by, addressed, true);
+    }
+    let cap = (store.settings().int(COUNT_KEY).max(0) as usize).min(MAX_COUNT_BYTES);
+    let path = store.room_path(room);
+    let Ok(mut fh) = fs::File::open(&path) else {
+        return (by, addressed, false);
+    };
+    use std::io::{Read, Seek};
+    if fh.seek(std::io::SeekFrom::Start(start)).is_err() {
+        return (by, addressed, false);
+    }
+    let want = (stop - start).min(cap as u64) as usize;
+    let mut data = Vec::with_capacity(want);
+    if fh.take(want as u64).read_to_end(&mut data).is_err() {
+        return (by, addressed, false);
+    }
+    let complete = (stop - start) <= cap as u64;
+    let pieces: Vec<&[u8]> = data.split(|b| *b == b'\n').collect();
+    let upto = if complete {
+        pieces.len()
+    } else {
+        pieces.len().saturating_sub(1)
+    };
+    for chunk in &pieces[..upto] {
+        if chunk.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(chunk) else {
+            continue;
+        };
+        let Value::Object(row) = row else { continue };
+        if crate::render::truthy(row.get("ack")) {
+            continue;
+        }
+        let who = crate::render::py_str(row.get("from").unwrap_or(&Value::Null));
+        let who = if who.is_empty() { "?".to_string() } else { who };
+        *by.entry(who).or_default() += 1;
+        if crate::deliverable::deliverable(&store.settings(), &row, seat, room, sc, false, true) {
+            addressed += 1;
+        }
+    }
+    (by, addressed, complete)
+}
+
+fn int_off(row: &Map<String, Value>) -> u64 {
+    row.get("off").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// `chat.caught_up`: move the caller's delivery and wake positions in each room it looks at (or the one `room` names) to the
+/// room's end, the seat's own position too, and answer how many rows it passed over, by sender, and how many were addressed
+/// to it (`parts/caughtup.py:86`). A row passed over this way is not a row delivered, and an ask among them stays the seat's.
+pub fn caught_up(
+    store: &ChatStore,
+    seat: &str,
+    session: Option<&str>,
+    room: Option<&str>,
+) -> Result<CaughtUpReport> {
+    let seat = seat.trim();
+    if seat.is_empty() {
+        return Err(ChatError::InvalidInput("seat cannot be empty".into()));
+    }
+    let sc = crate::delivery::seat_scope(store, seat);
+    let primary = sc.home.clone().unwrap_or_else(|| "main".to_string());
+    let rooms: Vec<String> = match room {
+        Some(r) => vec![r.to_string()],
+        None => crate::wake::scan_rooms(store, &primary, seat, sc.home.as_deref(), None),
+    };
+    let canonical_sid: Option<String> = {
+        let rows = crate::roster::load_roster_doc(store);
+        crate::roster::seat_row(seat, &rows)
+            .and_then(|r| r.get("session").and_then(Value::as_str))
+            .filter(|s| !s.is_empty() && Some(*s) != session)
+            .map(str::to_string)
+    };
+    let mut total: BTreeMap<String, usize> = BTreeMap::new();
+    let mut addressed = 0usize;
+    let mut short: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for r in &rooms {
+        let outcome: std::result::Result<(), String> = (|| {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(st) = fs::metadata(store.room_path(r)) else { return Ok(()); };
+            let (dev, ino, size) = (st.dev(), st.ino(), st.size());
+            let at_end = |c: Option<Value>| -> bool {
+                c.and_then(|v| v.as_object().cloned()).is_some_and(|m| {
+                    m.get("dev").and_then(Value::as_u64) == Some(dev)
+                        && m.get("ino").and_then(Value::as_u64) == Some(ino)
+                        && m.get("off").and_then(Value::as_u64) == Some(size)
+                })
+            };
+            let cur = crate::cursor::checked(store, r, seat, session, false).0;
+            let seat_cur = session.and_then(|_| crate::cursor::checked(store, r, seat, None, false).0);
+            let can_cur = canonical_sid.as_deref().and_then(|s| crate::cursor::checked(store, r, seat, Some(s), false).0);
+            if at_end(cur) && (session.is_none() || at_end(seat_cur)) && (canonical_sid.is_none() || at_end(can_cur)) {
+                return Ok(());
+            }
+            let _held = crate::cursor::moving(store, r, seat, session).map_err(|e| e.to_string())?;
+            let end = crate::wake::baseline(store, r, false, None).map_err(|e| e.to_string())?;
+            if end.get("dev").is_none_or(Value::is_null) { return Ok(()); }
+            let cur = crate::cursor::checked(store, r, seat, session, false).0.and_then(|v| v.as_object().cloned());
+            let (by, mine, whole) = passed(store, r, cur.as_ref(), &end, seat, &sc);
+            let commit_one = |sess: Option<&str>| {
+                crate::cursor::commit(store, r, seat, sess, Some(end.clone()), Some(end.clone())).map_err(|e| e.to_string())
+            };
+            commit_one(session)?;
+            if session.is_some() { commit_one(None)?; }
+            if let Some(sid) = canonical_sid.as_deref() { commit_one(Some(sid))?; }
+            for (who, n) in by { *total.entry(who).or_default() += n; }
+            addressed += mine;
+            if !whole { short.push(r.clone()); }
+            Ok(())
+        })();
+        if let Err(e) = outcome { failed.push(format!("{r} ({e})")); }
+    }
+    let count: usize = total.values().sum();
+    let mut ranked: Vec<(String, usize)> = total.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let senders = ranked.iter().map(|(who, n)| format!("{who} {n}")).collect::<Vec<_>>().join(", ");
+    let room_count = rooms.len().saturating_sub(failed.len());
+    let plural = |n: usize, one: &str| if n == 1 { one.to_string() } else { format!("{one}s") };
+    let tail = if senders.is_empty() { String::new() } else { format!(": {senders}") };
+    let mut lines = vec![format!(
+        "[fleet chat] caught up {seat} in {room_count} {}: passed over {}{count} {} ({addressed} addressed to you){tail}",
+        plural(room_count, "room"),
+        if short.is_empty() { "" } else { "at least " },
+        plural(count, "row"),
+    )];
+    if !short.is_empty() {
+        lines.push(format!(
+            "[fleet chat] counted only the first {} bytes past your old position in: {} (setting {COUNT_KEY})",
+            store.settings().int(COUNT_KEY), short.join(", ")
+        ));
+    }
+    if !failed.is_empty() {
+        lines.push(format!("[fleet chat] these rooms did not move and stay where they stood: {}", failed.join("; ")));
+    }
+    Ok(CaughtUpReport { lines, notes: Vec::new(), rc: i64::from(!failed.is_empty()) })
+}
+
+/// `chat.delivered`: the second half of a seat's read. Files the read's receipt into the delivery pass, which discharges the
+/// rows it showed whole and consumes the owner-unread marker (`delivery.py:724`). -> the op's answer notes.
+pub fn delivered(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    got: &Map<String, Value>,
+    cut: Option<&str>,
+    whole_ids: &[String],
+) -> Result<DeliveredReport> {
+    let seat = seat.trim();
+    if seat.is_empty() {
+        return Err(ChatError::InvalidInput("seat cannot be empty".into()));
+    }
+    let resolved = store.resolve_dm_target(room)?;
+    let notes = crate::delivery::delivered(store, &resolved, seat, session, got, cut, whole_ids);
+    let delivered = got
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    Ok(DeliveredReport {
+        room: resolved,
+        seat: seat.to_string(),
+        delivered,
+        notes,
+    })
+}
+
+/// Request parameters for `WakePlane::wait`.
+#[derive(Debug, Clone)]
+pub struct WaitRequest {
+    pub seat: String,
+    pub session: Option<String>,
+    /// The seat's primary room: the request's `room`, else its home room (gen3 ops.py:949 `primary = room or _home_room`).
+    /// It orders the walk and keys the waiter; it never narrows it. The seat's DM lane, its home, main and every room a
+    /// write named are still looked at (gen3 wake.py:1391 `scan_rooms`).
+    pub primary: String,
+    pub ambient: bool,
+    pub follow: bool,
+    pub kind: Option<String>,
+    pub token: Option<String>,
+    pub release: Option<String>,
+    pub hold_ms: u64,
+    pub pid: Option<u64>,
+    pub start: Option<u64>,
+    /// The unrung rings the plane holds (setting `chat.wait_rings_max`): past it the oldest is evicted, and a
+    /// `chat.rung` naming it is told so.
+    pub rings_max: usize,
+}
+
+/// Result of a `chat.wait` call (gen3 `wake.hold` wire shape).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitOutcome {
+    pub ring: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    pub token: String,
+    pub instance_id: String,
+    pub superseded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<String>,
+    pub timed_out: bool,
+    pub rooms: Vec<String>,
+    pub rows: Vec<ChatRow>,
+    /// Why the wait fell back rather than refusing (an unreadable home checkout), when it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl WaitOutcome {
+    fn empty(token: String, instance_id: String, superseded: bool, moved: Option<String>, timed_out: bool) -> Self {
+        Self { ring: None, line: None, digest: None, token, instance_id, superseded, moved, timed_out, rooms: Vec::new(), rows: Vec::new(), notes: Vec::new() }
+    }
+}
+
+/// Exact file position of the last offered row in one room so `chat.rung` advances ONLY to what was offered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OfferedPos {
+    dev: u64,
+    ino: u64,
+    off: u64,
+    ct: Option<i64>,
+    rid: Option<String>,
+    anchor: Option<String>,
+    skip: Option<String>,
+}
+
+fn is_addressed_to_row(store: &ChatStore, room: &str, row: &Map<String, Value>, my_names: &BTreeSet<String>) -> bool {
+    let from = row.get("from").and_then(Value::as_str).unwrap_or("");
+    if let Some(owner) = room.strip_prefix(DM_PREFIX) {
+        if my_names.iter().any(|m| slug(m) == owner || crate::store::seat_key(m) == owner)
+            && !my_names.iter().any(|m| m.eq_ignore_ascii_case(from))
+        {
+            return true;
+        }
+    }
+    if row.get("to").and_then(Value::as_array).is_some_and(|rs| {
+        rs.iter().filter_map(Value::as_str).any(|r| my_names.iter().any(|m| m.eq_ignore_ascii_case(r)))
+    }) || row.get("rfrom").and_then(Value::as_str).is_some_and(|rf| my_names.iter().any(|m| m.eq_ignore_ascii_case(rf))) {
+        return true;
+    }
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let name_vec: Vec<String> = my_names.iter().cloned().collect();
+    let settings = store.settings();
+    // A pair's standing room is a conversation (chat.pair_room_addressed): the partner's row is addressed to this seat, @ or
+    // not, as deliverable::deliverable reads it for the boundary; without it a --room wait stayed quiet on a meld turn.
+    if crate::address::mentions_any(text, &name_vec) || crate::deliverable::pair_row(&settings, row, room, &name_vec) {
+        return true;
+    }
+    let owner = crate::needs_act::owner_rail(row, &settings);
+    crate::address::broadcast(text, settings.flag("wake.broadcast_lead_only"), owner)
+}
+
+#[derive(Debug, Clone)]
+struct ParkedWaiter {
+    seat_lower: String,
+    session: Option<String>,
+    kind: Option<String>,
+    room: String,
+    ambient: bool,
+    pid: Option<u64>,
+    start: Option<u64>,
+    retired: bool,
+    // Set on first admission, not inferred from kind: seat-wide takeover keys both modes as None.
+    once_mark: Option<u64>,
+    carry_release: Option<String>,
+}
+
+/// A newly admitted one-shot arm: seat, process id, and process start time.
+pub type OnWait = Arc<dyn Fn(&str, u64, u64) + Send + Sync>;
+
+#[derive(Clone)]
+struct WaitListener(OnWait);
+
+impl std::fmt::Debug for WaitListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("WaitListener") }
+}
+
+struct StaleCandidate {
+    wid: u64,
+    kind: Option<String>,
+    room: String,
+    ambient: bool,
+    pid: u64,
+    start: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingRing {
+    seat_lower: String,
+    session: Option<String>,
+    positions: BTreeMap<String, OfferedPos>,
+    #[serde(skip)]
+    seq: u64,
+    /// The doorbell offer this ring carries (`look::Look::offer`), confirmed with the ring (gen3 wake.py:1554 `rung`).
+    bell: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ScanProgress {
+    dev: u64,
+    ino: u64,
+    off: u64,
+    ct: Option<i64>,
+    rid: Option<String>,
+    skip: Option<String>,
+}
+
+type ScanKey = (String, Option<String>, bool, String);
+type HeldKey = (String, Option<String>, bool);
+type ReapKey = (String, Option<String>, u64);
+
+#[derive(Debug, Clone)]
+struct CarriedEntry {
+    release: String,
+    seq: u64,
+    at: f64,
+}
+
+#[derive(Debug, Default)]
+struct WakeState {
+    generation: u64,
+    arm_seq: u64,
+    carry_seq: u64,
+    armed: BTreeMap<(String, Option<String>), u64>,
+    /// When each `armed` mark was set, in Unix seconds on the same basis as a row's `ts` (gen3 `owedindex.waiter_epoch`).
+    /// `armed` stays the identity token `is_current` compares; this is the wall clock a census reads as the seat's waiter
+    /// epoch, so `fresh_evidence` never compares a monotonic counter to a timestamp.
+    armed_at: BTreeMap<(String, Option<String>), f64>,
+    /// `(retired_generation, stamped_epoch_s)` per seat.
+    retired_gen: BTreeMap<String, (u64, f64)>,
+    carried: BTreeMap<String, CarriedEntry>,
+    next_waiter_id: u64,
+    waiters: BTreeMap<u64, ParkedWaiter>,
+    on_wait: Option<WaitListener>,
+    /// Bounded incarnation reap marks `(seat_lower, kind, pid) -> Option<start>` (gen3 `wake.py:516` `_reaped`).
+    reaped: BTreeMap<ReapKey, Option<u64>>,
+    reaped_order: std::collections::VecDeque<ReapKey>,
+    rings: BTreeMap<String, PendingRing>,
+    ring_seq: u64,
+    evicted: std::collections::VecDeque<(String, String)>,
+    rings_max: usize,
+    written: std::collections::VecDeque<(u64, String)>,
+    forgot: u64,
+    scan_progress: BTreeMap<ScanKey, ScanProgress>,
+    held_rooms: BTreeMap<HeldKey, BTreeSet<String>>,
+    /// When (Unix seconds) each seat's last wait left the plane answered (a ring, a digest, a hold that ran out, a carry),
+    /// so its client is re-arming: the plane's own "rang" stamp, gen3's ended row `once`/`warm-expiry` read inside
+    /// beacons.rearm_grace_s. A superseded or stopped wait stamps nothing, and an explicit stop forgets the stamp.
+    rang: BTreeMap<String, f64>,
+    /// The rooms each seat's last scans could not read past (`UnreadScan::blind`): a parked wait of that seat is no wake
+    /// path for rows there, and the beacon census reads it so (12-09: fleet-rebuild-neon's wait sat parked, `covered`, and
+    /// rang neither of two rows addressed to it).
+    blind: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn parse_token_gen(instance: &str, token: Option<&str>) -> Option<(u64, bool)> {
+    let mut parts = token?.split(':');
+    let inst = parts.next()?;
+    let gen = parts.next()?.parse::<u64>().ok()?;
+    let partial = match parts.next() { None => false, Some("more") if parts.next().is_none() => true, _ => return None };
+    (inst == instance).then_some((gen, partial))
+}
+
+impl WakeState {
+    fn is_current(&self, seat_lower: &str, kind: &Option<String>, mark: u64) -> bool {
+        self.armed.get(&(seat_lower.to_string(), kind.clone())).is_some_and(|&cur| cur == mark)
+    }
+    fn admit_once(&mut self, waiter_id: u64, mark: u64) -> Option<WaitListener> {
+        self.waiters.get_mut(&waiter_id)?.once_mark = Some(mark);
+        self.on_wait.clone()
+    }
+    fn is_retired(&self, waiter_id: u64) -> bool {
+        self.waiters.get(&waiter_id).is_some_and(|w| w.retired)
+    }
+    fn mark_reaped(&mut self, seat_lower: String, kind: Option<String>, pid: u64, start: Option<u64>) {
+        let key = (seat_lower, kind, pid);
+        if self.reaped.insert(key.clone(), start).is_none() {
+            self.reaped_order.push_back(key);
+        }
+        while self.reaped.len() > MAX_REAP_MARKS {
+            let Some(oldest) = self.reaped_order.pop_front() else { break };
+            self.reaped.remove(&oldest);
+        }
+    }
+    fn clear_stale_reap_mark(&mut self, seat_lower: &str, kind: &Option<String>, pid: Option<u64>, start: Option<u64>) {
+        let (Some(pid), Some(start)) = (pid, start) else { return };
+        let key = (seat_lower.to_string(), kind.clone(), pid);
+        if self.reaped.get(&key).is_some_and(|marked| marked.is_some_and(|m| m != start)) {
+            self.reaped.remove(&key);
+            self.reaped_order.retain(|k| k != &key);
+        }
+    }
+    fn is_reaped(&self, seat_lower: &str, kind: &Option<String>, pid: Option<u64>, start: Option<u64>) -> bool {
+        let Some(pid) = pid else { return false };
+        let key = (seat_lower.to_string(), kind.clone(), pid);
+        let Some(&marked) = self.reaped.get(&key) else { return false };
+        start.is_none() || marked.is_none() || marked == start
+    }
+    fn retired_before(&self, instance: &str, seat_lower: &str, token: Option<&str>) -> bool {
+        let Some(&(ret_gen, _)) = self.retired_gen.get(seat_lower) else { return false };
+        parse_token_gen(instance, token).is_some_and(|(tok_gen, _)| tok_gen < ret_gen)
+    }
+    fn moved_to(&self, seat_lower: &str, release: Option<&str>, waiter_id: u64) -> Option<String> {
+        if let Some(rel) = self.waiters.get(&waiter_id).and_then(|w| w.carry_release.as_ref()) {
+            if release != Some(rel.as_str()) { return Some(rel.clone()); }
+        }
+        let target = &self.carried.get(seat_lower)?.release;
+        (release? != target.as_str()).then(|| target.clone())
+    }
+    fn has_active_waiter(&self, seat_lower: &str, kind: Option<&Option<String>>) -> bool {
+        self.waiters.values().any(|w| {
+            !w.retired
+                && w.seat_lower == seat_lower
+                && kind.is_none_or(|k| &w.kind == k)
+        })
+    }
+    fn record_arm(&mut self, seat_lower: String, kind: Option<String>, mark: u64, now_s: f64) {
+        let key = (seat_lower, kind);
+        self.armed.insert(key.clone(), mark);
+        self.armed_at.insert(key, now_s);
+        self.prune_seats(now_s);
+    }
+    fn record_retired(&mut self, seat_lower: String, gen: u64, now_s: f64) {
+        self.retired_gen.insert(seat_lower, (gen, now_s));
+        self.prune_seats(now_s);
+    }
+    fn record_carried(&mut self, seat_lower: String, release: String, now_s: f64) {
+        self.carry_seq = self.carry_seq.saturating_add(1);
+        let seq = self.carry_seq;
+        self.carried.insert(seat_lower, CarriedEntry { release, seq, at: now_s });
+        self.prune_seats(now_s);
+    }
+    fn prune_seats(&mut self, now_s: f64) {
+        self.prune_seats_with_limits(now_s, MAX_WAKE_SEAT_MAP, WAKE_SEAT_IDLE_TTL_S);
+    }
+    fn prune_seats_with_limits(&mut self, now_s: f64, cap: usize, idle_ttl_s: f64) {
+        let cutoff = now_s - idle_ttl_s;
+        let expired_arms: Vec<(String, Option<String>)> = self
+            .armed_at
+            .iter()
+            .filter(|((s, k), &at)| at > 0.0 && at < cutoff && !self.has_active_waiter(s, Some(k)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired_arms {
+            self.armed.remove(&k);
+            self.armed_at.remove(&k);
+        }
+        while self.armed.len() > cap {
+            let victim = self
+                .armed
+                .iter()
+                .filter(|((s, k), _)| !self.has_active_waiter(s, Some(k)))
+                .min_by_key(|(_, &mark)| mark)
+                .map(|(k, _)| k.clone());
+            let Some(k) = victim else { break };
+            self.armed.remove(&k);
+            self.armed_at.remove(&k);
+        }
+        self.retired_gen.retain(|_, &mut (_, at)| !(at > 0.0 && at < cutoff));
+        while self.retired_gen.len() > cap {
+            let Some(victim) = self
+                .retired_gen
+                .iter()
+                .min_by_key(|(_, &(gen, _))| gen)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.retired_gen.remove(&victim);
+        }
+        let expired_carried: Vec<String> = self
+            .carried
+            .iter()
+            .filter(|(s, e)| e.at > 0.0 && e.at < cutoff && !self.has_active_waiter(s, None))
+            .map(|(s, _)| s.clone())
+            .collect();
+        for s in expired_carried {
+            self.carried.remove(&s);
+        }
+        while self.carried.len() > cap {
+            let victim = self
+                .carried
+                .iter()
+                .filter(|(s, _)| !self.has_active_waiter(s, None))
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(s, _)| s.clone());
+            let Some(s) = victim else { break };
+            self.carried.remove(&s);
+        }
+    }
+    fn rooms_since_token(&self, instance: &str, token: Option<&str>) -> Option<BTreeSet<String>> {
+        let (gen, partial) = parse_token_gen(instance, token)?;
+        if partial || gen > self.generation || gen < self.forgot { return None; }
+        Some(self.written.iter().filter(|(g, _)| *g > gen).map(|(_, r)| r.clone()).collect())
+    }
+    fn hold(&mut self, id: String, mut ring: PendingRing, max: usize) {
+        self.ring_seq = self.ring_seq.saturating_add(1);
+        ring.seq = self.ring_seq;
+        self.rings_max = max.max(1);
+        while self.rings.len() >= max.max(1) {
+            let Some(oldest) = self.rings.iter().min_by_key(|(_, r)| r.seq).map(|(k, _)| k.clone()) else { break };
+            if let Some(gone) = self.rings.remove(&oldest) { self.evicted.push_back((oldest, gone.seat_lower)); }
+            while self.evicted.len() > max.max(1) { self.evicted.pop_front(); }
+        }
+        self.rings.insert(id, ring);
+    }
+    fn set_held_rooms(&mut self, key: HeldKey, rooms: BTreeSet<String>) {
+        if rooms.is_empty() { self.held_rooms.remove(&key); return; }
+        if self.held_rooms.len() > 4096 { self.held_rooms.clear(); }
+        self.held_rooms.insert(key, rooms);
+    }
+}
+
+/// In-process event notification plane for `chat.wait`, `chat.rung`, `chat.wait_down`,
+/// `chat.wait_carry`, and `chat.rapid_wait`. Zero polling: waiters park on `Condvar` until
+/// `notify_room` / `RoomWatch` / `notify` / `wait_down` / `wait_carry` / takeover or deadline.
+#[derive(Debug)]
+pub struct WakePlane {
+    instance: String,
+    state: Mutex<WakeState>,
+    cond: Condvar,
+}
+
+impl Default for WakePlane {
+    fn default() -> Self { Self::new() }
+}
+
+impl WakePlane {
+    pub fn new() -> Self {
+        let instance = crypto::hex_encode(&crypto::random_bytes::<16>().unwrap_or([0u8; 16]));
+        Self { instance, state: Mutex::new(WakeState::default()), cond: Condvar::new() }
+    }
+
+    /// Bind the front's one-shot arm listener. It runs synchronously outside the plane lock.
+    pub fn on_wait(&self, listener: OnWait) {
+        if let Ok(mut guard) = self.state.lock() {
+            let old = guard.on_wait.replace(WaitListener(listener));
+            drop(guard);
+            drop(old);
+        }
+    }
+
+    /// A proved one-shot still on this plane, not an arm stamp or a superseded wait unwinding.
+    pub fn parked_once(&self, seat: &str) -> bool {
+        let want = seat.trim().to_lowercase();
+        self.state.lock().is_ok_and(|g| g.waiters.values().any(|w| {
+            !w.retired && w.seat_lower == want && w.once_mark.is_some_and(|m| g.is_current(&want, &w.kind, m))
+        }))
+    }
+
+    pub fn parked(&self, seat: &str) -> bool {
+        let want = seat.trim().to_lowercase();
+        self.state.lock().map(|g| g.waiters.values().any(|w| w.seat_lower == want && !w.retired)).unwrap_or(true)
+    }
+
+    /// Whether `seat`'s last wait left this plane answered no more than `grace` seconds before `now`: its client is due to
+    /// re-arm, so the seat reads re-arming, not deaf (gen3 beacons.py `once_age` over the plane instead of a registry row).
+    pub fn rang_within(&self, seat: &str, now: f64, grace: f64) -> bool {
+        let want = seat.trim().to_lowercase();
+        self.state.lock().map(|g| g.rang.get(&want).is_some_and(|&at| now - at <= grace)).unwrap_or(true)
+    }
+
+    /// The rooms the seat's parked waits cannot read past, by its last scan of each; empty when every room it scanned
+    /// advanced. A wait parked over a blind room is parked, not a wake path (the beacon census's `nonwaking`).
+    pub fn blind(&self, seat: &str) -> Vec<String> {
+        let want = seat.trim().to_lowercase();
+        self.state.lock().map(|g| g.blind.get(&want).map(|r| r.iter().cloned().collect()).unwrap_or_default()).unwrap_or_default()
+    }
+
+    /// gen3 `owedindex.waiter_epoch`'s socket arm, as a wall-clock Unix-seconds f64 for `fresh_evidence`: when this
+    /// seat's NEWEST wait armed (gen3 keeps one slot per seat and overwrites it on each new incarnation, so the newest
+    /// wins; gen5 keys arms per `kind`, so this takes the latest across them). Kept after the wait dies (a stop can tell
+    /// one armed and ended unseen, fleet/675). `0.0` is "no arm ever recorded", never an arm at the epoch — the caller
+    /// drops it so every row does not read as fresh. A seat with no arm here answers `None`.
+    pub fn waiter_epoch(&self, seat: &str) -> Option<f64> {
+        let want = seat.trim().to_lowercase();
+        let guard = self.state.lock().ok()?;
+        guard.armed_at.iter()
+            .filter(|((s, _), _)| s == &want)
+            .map(|(_, &at)| at)
+            .reduce(f64::max)
+            .filter(|at| *at > 0.0)
+    }
+
+    pub fn notify(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.saturating_add(1);
+            guard.forgot = guard.generation;
+            self.cond.notify_all();
+        }
+    }
+
+    pub fn wait_down(&self, seat: &str, waiter: Option<(u64, u64)>) -> usize {
+        let target = seat.trim().to_lowercase();
+        let mut count = 0usize;
+        if let Ok(mut guard) = self.state.lock() {
+            let mut marks = Vec::new();
+            for w in guard.waiters.values_mut() {
+                if w.seat_lower != target || w.retired { continue; }
+                if waiter.is_none_or(|(pid, start)| w.pid == Some(pid) && w.start == Some(start)) {
+                    w.retired = true;
+                    if let Some((pid, start)) = waiter {
+                        marks.push((w.seat_lower.clone(), w.kind.clone(), pid, Some(start)));
+                    }
+                    count += 1;
+                }
+            }
+            for (s, k, p, st) in marks {
+                guard.mark_reaped(s, k, p, st);
+            }
+            if waiter.is_none() {
+                guard.generation = guard.generation.saturating_add(1);
+                let g = guard.generation;
+                guard.armed.retain(|(s, _), _| s != &target);
+                guard.rang.remove(&target);
+                guard.armed_at.retain(|(s, _), _| s != &target);
+                guard.record_retired(target.clone(), g, crate::readop::now_epoch_f64());
+                self.cond.notify_all();
+            } else if count > 0 {
+                guard.generation = guard.generation.saturating_add(1);
+                self.cond.notify_all();
+            }
+        }
+        count
+    }
+
+    pub fn wait_carry(&self, seat: &str, release: Option<&str>) -> usize {
+        let target = seat.trim().to_lowercase();
+        let mut count = 0usize;
+        if let Ok(mut guard) = self.state.lock() {
+            match release {
+                Some(rel) => { guard.record_carried(target.clone(), rel.to_string(), crate::readop::now_epoch_f64()); }
+                None => { guard.carried.remove(&target); }
+            }
+            for w in guard.waiters.values_mut() {
+                if w.seat_lower == target && !w.retired {
+                    w.carry_release = release.map(str::to_owned);
+                    count += 1;
+                }
+            }
+            guard.generation = guard.generation.saturating_add(1);
+            self.cond.notify_all();
+        }
+        count
+    }
+
+    /// Confirm a ring returned by `chat.wait`, advancing the wake cursor ONLY to the exact offered position
+    /// (preserving held/done state and never jumping over rows that arrived after the offer).
+    pub fn rung(&self, store: &ChatStore, seat: &str, ring: &str) -> Result<usize> {
+        let seat_lower = seat.trim().to_lowercase();
+        let pending = {
+            let mut guard = self.state.lock().map_err(|_| ChatError::UnknownStorage("wake plane lock poisoned".into()))?;
+            match guard.rings.get(ring) {
+                Some(entry) if entry.seat_lower == seat_lower => guard.rings.remove(ring),
+                Some(_) => return Err(ChatError::Unauthorized(format!("ring {ring} belongs to another seat"))),
+                None if guard.evicted.iter().any(|(id, who)| id == ring && *who == seat_lower) => {
+                    return Err(ChatError::NotFound(format!(
+                        "ring {ring} was evicted unrung: the wait plane holds at most {} unrung rings (setting chat.wait_rings_max); its rows stay unrung, and this seat's next wait rings them again",
+                        guard.rings_max
+                    )));
+                }
+                None => None,
+            }
+        };
+        // The plane's own copy is gone after a front restart; the ring kept on disk at its offer stands in (ringkeep.rs).
+        let kept = crate::ringkeep::take(store, &seat_lower, ring)
+            .and_then(|v| serde_json::from_value::<PendingRing>(v).ok())
+            .filter(|r| r.seat_lower == seat_lower);
+        let Some(entry) = pending.or(kept) else { return Ok(0); };
+        for (room, pos) in &entry.positions {
+            let _held = crate::cursor::moving(store, room, seat, entry.session.as_deref())?;
+            commit_offered_wake(store, room, seat, entry.session.as_deref(), pos)?;
+            if entry.session.is_some() {
+                commit_offered_wake(store, room, seat, None, pos)?;
+            }
+        }
+        if let Some(bell) = entry.bell.as_deref() {
+            crate::look::rung(store, seat, bell, crate::look::epoch_now())?;
+        }
+        Ok(1)
+    }
+
+    /// Whether `token` is one this plane minted and still resolves: a wait carrying it resumes from it, any other wait is a
+    /// catch-up look (gen3 ops.py:149 `plane.since(token) is None`). Evidence for the registry row, never a decision.
+    pub(crate) fn carries_token(&self, token: Option<&str>) -> bool {
+        token.is_some() && self.state.lock().is_ok_and(|g| g.rooms_since_token(&self.instance, token).is_some())
+    }
+
+    /// Park on `Condvar` until a matching room write (`notify_room` / `RoomWatch`), retire/takeover/carry,
+    /// or `hold_ms` / `deadline` expires. Never polls. When `watch` is absent or not holding, performs a
+    /// bounded final scan before timing out.
+    pub fn wait(
+        &self,
+        store: &ChatStore,
+        req: &WaitRequest,
+        deadline: Instant,
+        watch: Option<&crate::wake::RoomWatch>,
+    ) -> std::result::Result<WaitOutcome, Refusal> {
+        self.wait_with_fence(store, req, deadline, watch, None)
+    }
+
+    pub(crate) fn wait_with_fence(
+        &self,
+        store: &ChatStore,
+        req: &WaitRequest,
+        deadline: Instant,
+        watch: Option<&crate::wake::RoomWatch>,
+        fence: Option<&WaitFence<'_>>,
+    ) -> std::result::Result<WaitOutcome, Refusal> {
+        let seat = req.seat.trim();
+        if seat.is_empty() { return Err(map_err(ChatError::InvalidInput("seat cannot be empty".into()))); }
+        let seat_lower = seat.to_lowercase();
+        let cutoff = deadline.checked_sub(Duration::from_millis(200)).unwrap_or(deadline);
+        let start = Instant::now();
+        let park_until = if fence.is_some() {
+            let reserve = Duration::from_millis(store.settings().usize("chat.wait_final_fence_reserve_ms") as u64);
+            cutoff.checked_sub(reserve).unwrap_or(start).max(start)
+        } else {
+            cutoff
+        };
+        let end = park_until.min(start + fleetd_infra::time::safe_duration_secs(req.hold_ms as f64 / 1000.0));
+
+        let (waiter_id, mark) = {
+            let mut guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
+            guard.clear_stale_reap_mark(&seat_lower, &req.kind, req.pid, req.start);
+            if guard.is_reaped(&seat_lower, &req.kind, req.pid, req.start) {
+                let tok = format!("{}:{}", self.instance, guard.generation);
+                return Ok(WaitOutcome::empty(tok, self.instance.clone(), true, None, false));
+            }
+            guard.next_waiter_id = guard.next_waiter_id.saturating_add(1);
+            let id = guard.next_waiter_id;
+            guard.arm_seq = guard.arm_seq.saturating_add(1);
+            let mark = guard.arm_seq;
+            // The wall-clock arm stamp, on the same Unix-seconds basis as a row's `ts` (gen3 `owedindex.waiter_epoch`):
+            // `arm_seq` is a monotonic counter and stays the identity token only. This is what the census reads as the
+            // seat's waiter epoch, so `fresh_evidence` never compares a counter to a timestamp.
+            let armed_at = crate::readop::now_epoch_f64();
+            guard.waiters.insert(id, ParkedWaiter {
+                seat_lower: seat_lower.clone(), session: req.session.clone(), kind: req.kind.clone(), room: req.primary.clone(),
+                ambient: req.ambient, pid: req.pid, start: req.start, retired: false, once_mark: None, carry_release: None,
+            });
+            guard.record_arm(seat_lower.clone(), req.kind.clone(), mark, armed_at);
+            self.cond.notify_all();
+            (id, mark)
+        };
+
+        let result = self.wait_loop(store, req, &seat_lower, waiter_id, mark, end, watch, fence, cutoff);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.waiters.remove(&waiter_id);
+            // Neon ec8e3b2f6da3 P2: the blind reading is of the seat's parked waits; it ends with the last of them, so no
+            // stopped waiter leaves one behind for a later census or a later wait.
+            if !guard.waiters.values().any(|w| w.seat_lower == seat_lower) {
+                guard.blind.remove(&seat_lower);
+            }
+            if result.as_ref().is_ok_and(|o| !o.superseded) {
+                if guard.rang.len() > 4096 { guard.rang.clear(); }
+                guard.rang.insert(seat_lower, crate::readop::now_epoch_f64());
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_loop(
+        &self,
+        store: &ChatStore,
+        req: &WaitRequest,
+        seat_lower: &str,
+        waiter_id: u64,
+        mark: u64,
+        end: Instant,
+        watch: Option<&crate::wake::RoomWatch>,
+        fence: Option<&WaitFence<'_>>,
+        cutoff: Instant,
+    ) -> std::result::Result<WaitOutcome, Refusal> {
+        let my_names = aliases_for(store, &req.seat);
+        let max_rows = (!req.follow).then(|| store.settings().usize("chat.wait_max_rows"));
+        let scan_cutoff = fence.map(|_| cutoff);
+        let mut base_token = req.token.clone();
+        let mut armed_pass = req.token.is_none();
+        let mut final_pass = false;
+        let mut final_guard = None;
+        let names_vec: Vec<String> = my_names.iter().cloned().collect();
+        // gen3 wake.py:1593 `catch_up`: a token this plane did not mint, or none, is the first look, until a whole look.
+        // The rooms of rows the last look held un-rung persist on the plane across hold_ms timeouts so the next wait
+        // carrying bare `tok` still scans and rechecks them without flipping `catch_up` (gen3 wake.py:1632,1645).
+        let held_key: HeldKey = (seat_lower.to_string(), req.session.clone(), req.ambient);
+        let (mut catch_up, mut held_rooms) = self.state.lock().map(|g| (
+            g.rooms_since_token(&self.instance, req.token.as_deref()).is_none(),
+            g.held_rooms.get(&held_key).cloned().unwrap_or_default(),
+        )).unwrap_or_else(|_| (true, BTreeSet::new()));
+        let mut recheck_at: Option<Instant> = None;
+        let mut once = req.pid.filter(|&pid| pid > 0 && !req.follow).zip(req.start);
+
+        loop {
+            // Acquire before the final watch drain and scan, never while the waiter is parked. Keep it
+            // across a retry of that look, so its negative answer and any offered ring use the same binding.
+            if let Some(fence) = fence.filter(|_| final_guard.is_none() && Instant::now() >= end) {
+                final_guard = Some(fence.hold(store, cutoff)?);
+            }
+            if final_guard.is_some() && Instant::now() >= cutoff {
+                return Err(session_busy());
+            }
+            if let Some(w) = watch.filter(|w| w.watched()) {
+                w.drain();
+            }
+            let (mine_gen, hint, saved_progress) = {
+                let mut guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
+                let tok = format!("{}:{}", self.instance, guard.generation);
+                if guard.is_retired(waiter_id)
+                    || guard.is_reaped(seat_lower, &req.kind, req.pid, req.start)
+                    || !guard.is_current(seat_lower, &req.kind, mark)
+                    || guard.retired_before(&self.instance, seat_lower, base_token.as_deref())
+                {
+                    return Ok(WaitOutcome::empty(tok, self.instance.clone(), true, None, false));
+                }
+                if let Some(rel) = guard.moved_to(seat_lower, req.release.as_deref(), waiter_id) {
+                    return Ok(WaitOutcome::empty(base_token.unwrap_or(tok), self.instance.clone(), false, Some(rel), false));
+                }
+                // Gen3 ops.py on_wait: publish only after the first live admission, never on a rescan.
+                if let Some((pid, start)) = once.take() {
+                    if let Some(WaitListener(listener)) = guard.admit_once(waiter_id, mark) {
+                        drop(guard);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            listener(req.seat.trim(), pid, start);
+                        }));
+                        continue; // Recheck in case the listener itself retired this wait.
+                    }
+                }
+                let prog: BTreeMap<String, ScanProgress> = guard.scan_progress.iter()
+                    .filter(|((s, sess, amb, _), _)| s == seat_lower && *sess == req.session && *amb == req.ambient)
+                    .map(|((_, _, _, r), p)| (r.clone(), p.clone()))
+                    .collect();
+                (guard.generation, guard.rooms_since_token(&self.instance, base_token.as_deref()), prog)
+            };
+            let mut hint = hint.map(|mut h| {
+                h.extend(held_rooms.iter().cloned());
+                h
+            });
+            // A row the doorbell still holds (a rest's aside, a busy turn's hook window, a wall's
+            // reset, an owed row a ring announced) stands behind the wake cursor with no write
+            // naming its room: gen3 wake.py `hold` runs `look` every pass and `due` still rings the
+            // persisted rows at the recheck, so the held rows' rooms join the hint (an empty hint
+            // alone would skip the look that rechecks them).
+            if let Some(h) = hint.as_mut() {
+                if let Ok(st) = crate::doorbell::load(store, &req.seat) {
+                    for e in st.owed.iter().chain(st.unrung.iter()) {
+                        if let Some(room) = e.get("room").and_then(Value::as_str) {
+                            h.insert(room.to_string());
+                        }
+                    }
+                }
+            }
+
+            let tok = format!("{}:{mine_gen}", self.instance);
+            if hint.as_ref().is_none_or(|h| !h.is_empty()) {
+                let is_arm = std::mem::replace(&mut armed_pass, false);
+                let scan = scan_unread_for_wait(
+                    store, &req.seat, req.session.as_deref(), &req.primary, &my_names,
+                    req.ambient, hint.as_ref(), &saved_progress, max_rows, scan_cutoff, is_arm,
+                );
+                crate::cursor::check_cutoff(scan_cutoff).map_err(|_| session_busy())?;
+                let mut scan = scan.map_err(|err| match err {
+                    ChatError::Io(e) if scan_cutoff.is_some() && e.kind() == std::io::ErrorKind::TimedOut => session_busy(),
+                    err => map_err(err),
+                })?;
+                if let Ok(mut guard) = self.state.lock() {
+                    let rooms = guard.blind.entry(seat_lower.to_string()).or_default();
+                    // Neon ec8e3b2f6da3 P2: a room a full pass no longer reads (removed, left) keeps no blind verdict.
+                    if scan.full { rooms.retain(|r| scan.blind.contains_key(r)); }
+                    for (room, blind) in std::mem::take(&mut scan.blind) {
+                        if blind { rooms.insert(room); } else { rooms.remove(&room); }
+                    }
+                    if rooms.is_empty() { guard.blind.remove(seat_lower); }
+                    if guard.blind.len() > 4096 { guard.blind.clear(); }
+                }
+                if !scan.progress_updates.is_empty() {
+                    if let Ok(mut guard) = self.state.lock() {
+                        if guard.scan_progress.len() > 4096 { guard.scan_progress.clear(); }
+                        for (room, upd) in std::mem::take(&mut scan.progress_updates) {
+                            let key = (seat_lower.to_string(), req.session.clone(), req.ambient, room);
+                            match upd {
+                                Some(p) => { guard.scan_progress.insert(key, p); }
+                                None => { guard.scan_progress.remove(&key); }
+                            }
+                        }
+                    }
+                }
+                recheck_at = None;
+                let mut held_now = false;
+                if scan.rows.is_empty() {
+                    if !held_rooms.is_empty() {
+                        held_rooms.clear();
+                        if let Ok(mut guard) = self.state.lock() { guard.held_rooms.remove(&held_key); }
+                    }
+                } else {
+                    // The doorbell decides whether what the scan found rings now (look.rs, gen3 wake.py:1441 `look`).
+                    let more = scan.has_more || scan.partial || scan.omitted > 0;
+                    let settings = store.settings();
+                    let found: Vec<crate::look::Found> = scan.room_rows.iter().zip(&scan.found)
+                        .map(|((room, row), (at, start))| crate::look::Found {
+                            room: room.clone(), row: row.clone(), at: *at, start: *start,
+                            line: crate::wake::delivery_line(row, &where_tag(room), &req.seat, &names_vec, &settings),
+                        })
+                        .collect();
+                    let now_s = crate::look::epoch_now();
+                    let look = crate::look::look(store, &req.seat, req.session.as_deref(), &names_vec, &found, catch_up && !more, now_s)
+                        .map_err(map_err)?;
+                    if !more { catch_up = false; }
+                    if look.why.is_some() {
+                        scan.set_aside(&look.aside);
+                    }
+                    if look.why.is_some() && !scan.rows.is_empty() {
+                        let rest_held: BTreeSet<String> = found.iter().filter(|f| look.aside.contains(&f.key())).map(|f| f.room.clone()).collect();
+                        return self.offer_ring(store, req, seat_lower, waiter_id, mark, &my_names, scan, &tok, scan_cutoff, look.offer, rest_held);
+                    }
+                    held_now = true;
+                    if scan.omitted == 0 { held_rooms.clear(); }
+                    held_rooms.extend(found.iter().map(|f| f.room.clone()));
+                    if let Ok(mut guard) = self.state.lock() { guard.set_held_rooms(held_key.clone(), held_rooms.clone()); }
+                    let floor = fleetd_infra::time::safe_duration_secs(settings.number("chat.wake_min_recheck_s").max(0.0));
+                    recheck_at = look.recheck.map(|r| Instant::now() + fleetd_infra::time::safe_duration_secs((r - now_s).max(0.0)).max(floor));
+                }
+                if let Some(digest) = scan.digest {
+                    // An unread window stays this seat's (:more walks every room again); held rooms persist on the plane
+                    // so carrying bare `tok` still rechecks them without flipping `catch_up`.
+                    let token = if scan.has_more { format!("{tok}:more") } else { tok };
+                    return Ok(WaitOutcome {
+                        ring: None, line: None, digest: Some(digest), token, instance_id: self.instance.clone(),
+                        superseded: false, moved: None, timed_out: false, rooms: Vec::new(), rows: Vec::new(), notes: Vec::new(),
+                    });
+                }
+                if !held_now && scan.has_more {
+                    if Instant::now() >= end && (fence.is_none() || final_guard.is_some()) {
+                        return Ok(WaitOutcome::empty(format!("{tok}:more"), self.instance.clone(), false, None, true));
+                    }
+                    continue;
+                }
+            }
+
+            base_token = Some(tok.clone());
+            let now = Instant::now();
+            if now >= end {
+                if fence.is_some() && final_guard.is_none() {
+                    continue;
+                }
+                if !final_pass {
+                    final_pass = true;
+                    if watch.is_none_or(|w| !w.watched()) {
+                        base_token = None;
+                        continue;
+                    }
+                    if let Some(w) = watch { w.drain(); }
+                    if self.token() != mine_gen {
+                        continue;
+                    }
+                }
+                if final_guard.is_some() && Instant::now() >= cutoff {
+                    return Err(session_busy());
+                }
+                return Ok(WaitOutcome::empty(tok, self.instance.clone(), false, None, true));
+            }
+            let guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
+            let park_until = recheck_at.map_or(end, |r| r.min(end));
+            let _ = self.cond.wait_timeout_while(guard, park_until.saturating_duration_since(now), |g| {
+                g.generation == mine_gen
+                    && g.is_current(seat_lower, &req.kind, mark)
+                    && !g.is_retired(waiter_id)
+                    && !g.is_reaped(seat_lower, &req.kind, req.pid, req.start)
+                    && g.moved_to(seat_lower, req.release.as_deref(), waiter_id).is_none()
+            }).map_err(|_| map_err(ChatError::UnknownStorage("wake plane condvar poisoned".into())))?;
+        }
+    }
+
+    /// Offer the ring a look said is due: the rows the scan found, at the exact positions `chat.rung` advances to, carrying
+    /// the doorbell's offer (`bell`) for `chat.rung` to confirm.
+    #[allow(clippy::too_many_arguments)]
+    fn offer_ring(
+        &self,
+        store: &ChatStore,
+        req: &WaitRequest,
+        seat_lower: &str,
+        waiter_id: u64,
+        mark: u64,
+        my_names: &BTreeSet<String>,
+        scan: UnreadScan,
+        tok: &str,
+        scan_cutoff: Option<Instant>,
+        bell: Option<String>,
+        remaining_held: BTreeSet<String>,
+    ) -> std::result::Result<WaitOutcome, Refusal> {
+        let ring_line = format_ring_line(store, &req.seat, my_names, &scan, req.follow);
+        let ring_id = crypto::hex_encode(&crypto::random_bytes::<12>().unwrap_or([0u8; 12]));
+        let pending = PendingRing { seat_lower: seat_lower.to_string(), session: req.session.clone(), positions: scan.positions, seq: 0, bell };
+        // Kept on disk before the answer leaves and outside the plane's lock, so a restart before chat.rung loses no ring.
+        crate::ringkeep::keep(store, seat_lower, &ring_id, serde_json::to_value(&pending).unwrap_or(Value::Null), req.rings_max);
+        let mut guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
+        let current = crate::cursor::check_cutoff(scan_cutoff).is_ok()
+            && !(guard.is_retired(waiter_id)
+                || guard.is_reaped(seat_lower, &req.kind, req.pid, req.start)
+                || !guard.is_current(seat_lower, &req.kind, mark));
+        if !current {
+            let late = crate::cursor::check_cutoff(scan_cutoff).is_err();
+            let gen = guard.generation;
+            drop(guard);
+            let _ = crate::ringkeep::take(store, seat_lower, &ring_id);
+            if late { return Err(session_busy()); }
+            return Ok(WaitOutcome::empty(format!("{}:{gen}", self.instance), self.instance.clone(), true, None, false));
+        }
+        guard.hold(ring_id.clone(), pending, req.rings_max);
+        guard.set_held_rooms((seat_lower.to_string(), req.session.clone(), req.ambient), remaining_held);
+        let out_tok = if scan.has_more || scan.partial || scan.omitted > 0 { format!("{tok}:more") } else { tok.to_string() };
+        Ok(WaitOutcome {
+            ring: Some(ring_id), line: Some(ring_line), digest: scan.digest, token: out_tok, instance_id: self.instance.clone(),
+            superseded: false, moved: None, timed_out: false, rooms: scan.rooms, rows: scan.rows, notes: Vec::new(),
+        })
+    }
+
+    pub fn token(&self) -> u64 {
+        self.state.lock().map(|g| g.generation).unwrap_or(0)
+    }
+
+    pub fn notify_room(&self, room: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.saturating_add(1);
+            let generation = guard.generation;
+            guard.written.push_back((generation, room.to_string()));
+            while guard.written.len() > WRITTEN_KEPT {
+                if let Some((gone, _)) = guard.written.pop_front() { guard.forgot = gone; }
+            }
+            self.cond.notify_all();
+        }
+    }
+
+    pub fn changed(&self, token: u64, timeout: Duration) -> bool {
+        let Ok(guard) = self.state.lock() else { return true };
+        if guard.generation != token { return true; }
+        match self.cond.wait_timeout_while(guard, timeout, |g| g.generation == token) {
+            Ok((g, _)) => g.generation != token,
+            Err(_) => true,
+        }
+    }
+
+    pub fn since(&self, token: u64) -> Option<BTreeSet<String>> {
+        let guard = self.state.lock().ok()?;
+        if guard.forgot > token { return None; }
+        Some(guard.written.iter().filter(|(g, _)| *g > token).map(|(_, r)| r.clone()).collect())
+    }
+
+    /// Seats with a pid-backed wait parked right now, sorted (gen3 `fleetd/chatread/wake.py:511` `Plane.parked_seats`).
+    pub(crate) fn parked_seats(&self) -> Vec<String> {
+        let Ok(guard) = self.state.lock() else { return Vec::new() };
+        let seats: BTreeSet<String> = guard
+            .waiters
+            .values()
+            .filter(|w| !w.retired && w.pid.is_some())
+            .map(|w| w.seat_lower.clone())
+            .collect();
+        seats.into_iter().collect()
+    }
+
+    /// End every parked wait of `seat` whose owning session is in `sessions` (its former sessions, no longer bound).
+    /// Gen3 `fleetd/chatread/wake.py:474` `Plane.reap_stale` (task/330): retires matching parked waiters without
+    /// signalling; a live process in the parked incarnation is marked reaped and returned so its hold immediately
+    /// answers `superseded`, while a gone or reused-pid process is dropped and not claimed as reaped.
+    pub(crate) fn reap_stale(
+        &self,
+        seat: &str,
+        sessions: &BTreeSet<String>,
+        proc_root: &Path,
+    ) -> Vec<(Option<String>, String, bool, u64)> {
+        let wanted: BTreeSet<&str> = sessions.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let seat_lower = seat.trim().to_lowercase();
+        let candidates: Vec<StaleCandidate> = {
+            let Ok(guard) = self.state.lock() else { return Vec::new() };
+            guard
+                .waiters
+                .iter()
+                .filter_map(|(&wid, w)| {
+                    if w.retired || w.seat_lower != seat_lower {
+                        return None;
+                    }
+                    let sess = w.session.as_deref()?;
+                    if !wanted.contains(sess) {
+                        return None;
+                    }
+                    let pid = w.pid?;
+                    Some(StaleCandidate {
+                        wid,
+                        kind: w.kind.clone(),
+                        room: w.room.clone(),
+                        ambient: w.ambient,
+                        pid,
+                        start: w.start,
+                    })
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let probed: Vec<(StaleCandidate, bool)> = candidates
+            .into_iter()
+            .map(|c| {
+                let alive = crate::beacons::starttime(c.pid, proc_root);
+                let matches_live = alive.is_some_and(|live| c.start.is_none_or(|s| s == live));
+                (c, matches_live)
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            for (c, matches_live) in probed {
+                let Some(w) = guard.waiters.get_mut(&c.wid) else { continue };
+                if w.retired || w.seat_lower != seat_lower || w.pid != Some(c.pid) || w.start != c.start {
+                    continue;
+                }
+                if !w.session.as_deref().is_some_and(|s| wanted.contains(s)) {
+                    continue;
+                }
+                w.retired = true;
+                changed = true;
+                if matches_live {
+                    guard.mark_reaped(seat_lower.clone(), c.kind.clone(), c.pid, c.start);
+                    out.push((c.kind, c.room, c.ambient, c.pid));
+                }
+            }
+            if changed {
+                guard.generation = guard.generation.saturating_add(1);
+                self.cond.notify_all();
+            }
+        }
+        out
+    }
+
+    /// `Plane.duplicate_waiter` (gen3 2fc00c5ce9e5): `(pid, live_start)` of the live waiter already parked on this
+    /// exact command, excluding `pid` itself, or `None`. Asks `beacons::proven_wake` and retires any parked entry that fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn duplicate_waiter(&self, seat: &str, kind: Option<&str>, room: &str, ambient: bool, pid: u64, proc_root: &Path, readings: &crate::beacons::Readings) -> Option<(u64, u64)> {
+        let seat_lower = seat.trim().to_lowercase();
+        let candidates: Vec<(u64, u64, Option<u64>)> = self.state.lock().ok()?.waiters.iter().filter_map(|(&wid, w)| {
+            let ok = !w.retired && w.seat_lower == seat_lower && w.kind.as_deref() == kind && w.room == room && w.ambient == ambient;
+            let other = w.pid.filter(|&o| ok && o != pid)?;
+            Some((wid, other, w.start))
+        }).collect();
+        for (wid, other, start) in candidates {
+            let row = json!({ "pid": other, "starttime": start });
+            if let Some(live_start) = crate::beacons::starttime(other, proc_root) {
+                if start.is_none_or(|s| s == live_start) && crate::beacons::proven_wake(&row, seat, proc_root, readings) {
+                    return Some((other, live_start));
+                }
+            }
+            if let Ok(mut guard) = self.state.lock() {
+                if let Some(w) = guard.waiters.get_mut(&wid) { w.retired = true; }
+                guard.generation = guard.generation.saturating_add(1);
+                self.cond.notify_all();
+            }
+        }
+        None
+    }
+
+    /// Arm-time admission check for `chat.wait` (gen3 9a2d6f7a4169, 2fc00c5ce9e5). `arm` is the seat's own beacon call
+    /// (`beaconcensus::own_arm`), read only when the refusal names it.
+    pub fn check_arm(&self, req: &WaitRequest, replace: bool, proc_root: &Path, readings: &crate::beacons::Readings, arm: &dyn Fn() -> String) -> std::result::Result<(), (&'static str, String)> {
+        let Some(pid) = req.pid else { return Ok(()); };
+        if let Some(why) = proc_unread(pid, req.follow, proc_root) { return Err(no_reader_refusal(&req.seat, &why, &arm())); }
+        if !replace {
+            if let Some((live_pid, live_start)) = self.duplicate_waiter(&req.seat, req.kind.as_deref(), &req.primary, req.ambient, pid, proc_root, readings) {
+                return Err(duplicate_refusal(&req.seat, live_pid, live_start, req.kind.as_deref(), &req.primary, req.ambient));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `waiters.TERMINAL_MAJORS`: terminal character-device majors (tty, ttyS, pty slaves).
+const TERMINAL_MAJORS: [u64; 10] = [4, 5, 136, 137, 138, 139, 140, 141, 142, 143];
+
+/// `waiters.unread(pid, follow)` (gen3 9a2d6f7a4169): why nothing reads what `pid` prints, when proved, else `None`.
+pub fn proc_unread(pid: u64, follow: bool, proc_root: &Path) -> Option<String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if pid < 1 { return None; }
+    let base = proc_root.join(pid.to_string());
+    if fs::metadata(&base).ok()?.uid() != fs::metadata("/proc/self").ok()?.uid() { return None; }
+    let got = crate::beacons::proc_life_sid(pid, proc_root)?;
+    let mode = match fs::metadata(base.join("fd").join("1")) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (base.join("fd").is_dir() && crate::beacons::proc_life_sid(pid, proc_root) == Some(got)).then(|| "its stdout is closed".to_string());
+        }
+        Err(_) => return None,
+    };
+    let ft = mode.file_type();
+    if ft.is_fifo() || ft.is_socket() { return None; }
+    if ft.is_char_device() {
+        let dev = mode.rdev();
+        let (major, minor) = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff), (dev & 0xff) | ((dev >> 12) & !0xff));
+        if TERMINAL_MAJORS.contains(&major) { return None; }
+        return Some(format!("its stdout is {}", if (major, minor) == (1, 3) { "/dev/null" } else { "a device nobody reads" }));
+    }
+    if !ft.is_file() { return Some("its stdout is neither a pipe, a socket, a terminal nor a file".to_string()); }
+    if follow { return Some("a --follow wait writes a file that is read only when it exits, which a follower never does".to_string()); }
+    let sid = got.1;
+    if sid == pid as i64 || (sid > 0 && proc_root.join(sid.to_string()).exists()) { return None; }
+    Some("its stdout is a file whose launching call has ended (a shell `&` job outlives the tool call that started it)".to_string())
+}
+
+/// `ops._no_reader(seat, why, follow)` (gen3 9a2d6f7a4169): Python's `no_reader` refusal words, naming `arm`, the seat's own
+/// beacon call (`beaconcensus::own_arm`: its `beacons.arm_recipes` recipe, a Monitor only where that recipe follows). Gen3
+/// named a Claude Code Monitor for any `--follow` and the one-shot otherwise, whatever the seat's harness; an agy or pi seat
+/// told the Monitor arms a follower that never wakes it (divergence arm-texts-render-the-seats-own-recipe).
+pub fn no_reader_refusal(seat: &str, why: &str, arm: &str) -> (&'static str, String) {
+    ("no_reader", format!("fleet chat wait for {seat}: nothing reads this wait's output ({why}), so a row it rang would reach no one. fleetd holds no wait for it and leaves every row unread. Arm it as a tool call's own background task, never a shell `&`, `nohup` or a redirect: {arm}"))
+}
+
+/// `ops._duplicate(seat, live, kind, room, ambient, start)` (gen3 9a2d6f7a4169): Python's exact `duplicate_beacon` refusal words.
+pub fn duplicate_refusal(seat: &str, live_pid: u64, live_start: u64, kind: Option<&str>, primary: &str, ambient: bool) -> (&'static str, String) {
+    let stop = format!("fleet chat wait --down --seat {seat} --waiter {live_pid}:{live_start}");
+    let what = format!("{} wait, room {primary}{}", kind.unwrap_or("one-shot"), if ambient { ", ambient" } else { "" });
+    ("duplicate_beacon", format!("fleet chat wait for {seat}: pid {live_pid} is ALREADY watching this seat on this exact command ({what}), so this arm is refused and nothing changed. A live beacon is the beacon: a persistent Monitor re-arms itself and a wake is proof it is working, so re-arming on every wake is the bug that ran one seat to 58 beacons. If pid {live_pid} is not yours, `{stop}` retires it and arms nothing."))
+}
+
+fn commit_offered_wake(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, pos: &OfferedPos) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let (dev, ino, off, ct, rid, anchor_opt, skip_opt) = match fs::metadata(store.room_path(room)) {
+        Ok(st) if (st.dev(), st.ino()) != (pos.dev, pos.ino) => {
+            let (cut, mapped) = crate::rotate::carried_forward(store, room, pos.dev, pos.ino, pos.off, (st.dev(), st.ino()));
+            let Some(new_off) = mapped.filter(|&o| cut && o <= st.size()) else { return Ok(()) };
+            let live_ct = st.ctime() * 1_000_000_000 + st.ctime_nsec();
+            (st.dev(), st.ino(), new_off, Some(live_ct), (new_off > 0).then(|| pos.rid.clone()).flatten(), None, None)
+        }
+        _ => (pos.dev, pos.ino, pos.off, pos.ct, pos.rid.clone(), pos.anchor.clone(), pos.skip.clone()),
+    };
+    let existing = crate::cursor::checked(store, room, seat, session, true).0.and_then(|v| v.as_object().cloned());
+    if let Some(ref cur) = existing {
+        if cur.get("dev").and_then(Value::as_u64) == Some(dev)
+            && cur.get("ino").and_then(Value::as_u64) == Some(ino)
+            && cur.get("off").and_then(Value::as_u64).is_some_and(|cur_off| cur_off >= off)
+        {
+            return Ok(());
+        }
+    }
+    let base = existing.as_ref()
+        .filter(|c| c.get("dev").and_then(Value::as_u64) == Some(dev) && c.get("ino").and_then(Value::as_u64) == Some(ino))
+        .and_then(|c| c.get("base").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let anchor = match anchor_opt.as_deref() {
+        Some(k) if !k.is_empty() => crate::cursor::Anchor::Key(k),
+        _ => crate::cursor::Anchor::Unknown,
+    };
+    let mut target = crate::cursor::state(dev, ino, off, rid.as_deref(), ct, true, base, anchor);
+    if let Some(ref s) = skip_opt { target.insert("skip".into(), json!(s)); }
+    if let Some(ref cur) = existing {
+        for key in ["held", "done"] {
+            if let Some(v) = cur.get(key).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                target.insert(key.into(), v.clone());
+            }
+        }
+    }
+    crate::cursor::commit(store, room, seat, session, None, Some(target))
+}
+
+/// Furthest clean cursor on the live room file across wake and delivery cursors (session and seat-wide),
+/// so rows already delivered by a hook or read count as seen and never re-wake `chat.wait`.
+fn furthest_seen_cursor(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    st: &fs::Metadata,
+) -> Option<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let (dev, ino, size) = (st.dev(), st.ino(), st.size());
+    let mut best: Option<(u64, Value)> = None;
+    let mut consider = |sess: Option<&str>, beacon: bool| {
+        let Some(cur) = crate::cursor::checked(store, room, seat, sess, beacon).0 else { return };
+        if cur.get("skip").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            || crate::cursor::replaced_in_place(st, &cur)
+            || cur.get("dev").and_then(Value::as_u64) != Some(dev)
+            || cur.get("ino").and_then(Value::as_u64) != Some(ino)
+        {
+            return;
+        }
+        let Some(off) = cur.get("off").and_then(Value::as_u64).filter(|&o| o <= size) else { return };
+        if best.as_ref().is_none_or(|(b, _)| off > *b) {
+            best = Some((off, cur));
+        }
+    };
+    if session.is_some() {
+        consider(session, true);
+        consider(session, false);
+    }
+    consider(None, true);
+    consider(None, false);
+    best.map(|(_, v)| v)
+}
+
+/// The offset `cur` stands at in the room's LIVE file, as `delivery::window` reads it: its own offset when it was written in
+/// this generation of the file and still fits it, else 0 (the window re-seeks a cursor of a replaced, rotated or shrunk file
+/// from the start by its anchor).
+fn live_offset(live: Option<&fs::Metadata>, cur: &Value) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let off = cur.get("off").and_then(Value::as_u64).unwrap_or(0);
+    let Some(st) = live else { return off };
+    let same = (cur.get("dev").and_then(Value::as_u64), cur.get("ino").and_then(Value::as_u64)) == (Some(st.dev()), Some(st.ino()));
+    if same && off <= st.size() && !crate::cursor::replaced_in_place(st, cur) { off } else { 0 }
+}
+
+/// How far `seat` has seen `room`'s live file: `(dev, ino, off)` of its furthest clean wake or delivery cursor there, None when
+/// it holds none on this generation of the file. A row ending at or before `off` has reached the seat (reach.rs).
+pub(crate) fn seen_through(store: &ChatStore, room: &str, seat: &str) -> Option<(u64, u64, u64)> {
+    let st = fs::metadata(store.room_path(room)).ok()?;
+    let cur = furthest_seen_cursor(store, room, seat, None, &st)?;
+    Some((cur.get("dev")?.as_u64()?, cur.get("ino")?.as_u64()?, cur.get("off")?.as_u64()?))
+}
+
+/// Free stat fast-path (gen3 faf5e6d54623 `wake::quiet`): skip without locking when seen cursor stands at live EOF.
+fn room_quiet(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(st) = fs::metadata(store.room_path(room)) else { return false };
+    furthest_seen_cursor(store, room, seat, session, &st)
+        .and_then(|c| c.get("off").and_then(Value::as_u64))
+        .is_some_and(|off| off >= st.size())
+}
+
+fn is_service_sender(settings: &crate::settings::Settings, row: &Map<String, Value>) -> bool {
+    let from = row.get("from").and_then(Value::as_str).unwrap_or("").trim();
+    if from.is_empty() {
+        return false;
+    }
+    if crate::store::is_machine(from) || row.get("closes").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    settings.words("chat.wait.service_senders").iter().any(|s| s.trim().eq_ignore_ascii_case(from))
+}
+
+fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> &'static str {
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let lead = crate::address::lead_tokens(text);
+    let origin = row.get("origin").and_then(Value::as_str).unwrap_or("");
+    let service = is_service_sender(settings, row);
+    if crate::needs_act::owner_rail(row, settings)
+        || crate::address::has_tag(&lead, "LOCK")
+        || (matches!(origin, "web" | "tui" | "telegram") && row.get("foreign").is_none_or(Value::is_null) && !service)
+    {
+        return "owner";
+    }
+    if crate::address::declared_act(text) {
+        return "act";
+    }
+    if crate::address::has_tag(&lead, "ASK")
+        || crate::needs_act::sealed_form(settings, row, names) == Some(crate::needs_act::RING)
+    {
+        return "ask";
+    }
+    // The one wake classifier's urgent law (needs_act.urgent_words, task/10026) outranks the quiet kinds: a machine row
+    // naming a failure or a deadline, and a poster's typed FYI naming one of needs_act.urgent_over_fyi_words, still wake.
+    // A peer's [FYI] DM is still addressed (FYI is tone, not broadcast), so DM precedes FYI after service (9f12299e).
+    let fyi = crate::address::declared_fyi(text);
+    if service {
+        let urgent = if fyi { crate::needs_act::urgent_over_fyi(settings, row) } else { crate::needs_act::urgent(settings, row) };
+        return if urgent { "act" } else { "service" };
+    }
+    if room.starts_with(DM_PREFIX) || crate::render::truthy(row.get("dm")) {
+        return if fyi && crate::needs_act::urgent_over_fyi(settings, row) { "act" } else { "dm" };
+    }
+    if fyi {
+        return if crate::needs_act::urgent_over_fyi(settings, row) { "act" } else { "fyi" };
+    }
+    if crate::needs_act::asks(settings, text) {
+        return "ask";
+    }
+    "mention"
+}
+
+fn wake_kind_allowed(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> bool {
+    let kinds = settings.words("chat.wait.wake_kinds");
+    if kinds.is_empty() || kinds.iter().any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "*" | "all")) {
+        return true;
+    }
+    let kind = classify_wake_kind(settings, room, row, names);
+    kinds.iter().any(|k| k.trim().eq_ignore_ascii_case(kind))
+}
+
+fn format_backlog_digest(seat: &str, by: &BTreeMap<String, usize>, partial: bool) -> String {
+    let total: usize = by.values().sum();
+    let mut ranked: Vec<(&str, usize)> = by.iter().map(|(k, &n)| (k.as_str(), n)).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut parts: Vec<String> = ranked.iter().take(12).map(|(w, n)| format!("{w} {n}")).collect();
+    if ranked.len() > 12 {
+        parts.push(format!("+{} others", ranked.len() - 12));
+    }
+    let at_least = if partial { "at least " } else { "" };
+    let word = if total == 1 { "row" } else { "rows" };
+    format!(
+        "[fleet chat] backlog for {seat}: {at_least}{total} unread {word} before arm ({}) \u{2014} fleet chat wait --seat {seat} --caught-up",
+        parts.join(", ")
+    )
+}
+
+#[derive(Default)]
+struct UnreadScan {
+    rooms: Vec<String>,
+    rows: Vec<ChatRow>,
+    room_rows: Vec<(String, Map<String, Value>)>,
+    /// `([dev, ino, end], start)` of each of `room_rows`, in step: where the doorbell holds it (`look::Found`).
+    found: Vec<([u64; 3], u64)>,
+    positions: BTreeMap<String, OfferedPos>,
+    has_more: bool,
+    omitted: usize,
+    partial: bool,
+    digest: Option<String>,
+    progress_updates: BTreeMap<String, Option<ScanProgress>>,
+    /// Each room this pass read, and whether it was BLIND: the window offered nothing, moved the scan nowhere, and the live
+    /// file holds bytes past where it stopped, so a row written there can never ring (`WakePlane::blind`).
+    blind: BTreeMap<String, bool>,
+    /// This pass looked at every room the seat reads (no write hint): a blind room it did not look at is gone.
+    full: bool,
+}
+
+impl UnreadScan {
+    /// Take the rows a rest set aside (`look::Look::aside`, keyed `room|dev|ino|end`) out of the ring, and the position of
+    /// every room that holds one: `chat.rung` advancing past it would step over a row the rest holds for later
+    /// (gen3 doorbell.py:216 `rest_aside` keeps it unrung until the rest ends).
+    fn set_aside(&mut self, aside: &BTreeSet<String>) {
+        if aside.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = self.room_rows.iter().zip(&self.found)
+            .map(|((room, _), (at, _))| format!("{room}|{}|{}|{}", at[0], at[1], at[2]))
+            .collect();
+        let held: Vec<bool> = keys.iter().map(|k| aside.contains(k)).collect();
+        let mut it = held.iter();
+        self.room_rows.retain(|_| !*it.next().unwrap_or(&false));
+        let mut it = held.iter();
+        self.rows.retain(|_| !*it.next().unwrap_or(&false));
+        let mut it = held.iter();
+        self.found.retain(|_| !*it.next().unwrap_or(&false));
+        for (key, _) in keys.iter().zip(&held).filter(|(_, h)| **h) {
+            if let Some(room) = key.rsplitn(4, '|').nth(3) {
+                self.positions.remove(room);
+            }
+        }
+        let live: BTreeSet<&str> = self.room_rows.iter().map(|(r, _)| r.as_str()).collect();
+        self.rooms.retain(|r| live.contains(r.as_str()));
+        self.positions.retain(|r, _| live.contains(r.as_str()));
+    }
+}
+
+/// The room tag a delivery line names (`` for main, ` dm` for a DM lane, ` #room` otherwise).
+fn where_tag(room: &str) -> String {
+    if room.starts_with(DM_PREFIX) { " dm".into() } else if room == "main" { String::new() } else { format!(" #{room}") }
+}
+
+fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, scan: &UnreadScan, follow: bool) -> String {
+    let settings = store.settings();
+    let pull_ids_cap = settings.usize("beacon_doorbell.pull_ids").max(1);
+    let room_rows = &scan.room_rows;
+    let (lead_room, _) = &room_rows[0];
+    let names_vec: Vec<String> = my_names.iter().cloned().collect();
+    let body = room_rows.iter().take(if follow { 1 } else { room_rows.len() }).map(|(room, row)| {
+        crate::wake::delivery_line(row, &where_tag(room), seat, &names_vec, &settings)
+    }).collect::<Vec<_>>().join("\n");
+    let ids: Vec<&str> = room_rows.iter().rev()
+        .filter_map(|(_, r)| r.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()))
+        .take(pull_ids_cap).collect();
+    let pulls = if !ids.is_empty() {
+        format!("fleet chat read --id {}", ids.join(","))
+    } else if lead_room.starts_with(DM_PREFIX) {
+        format!("fleet chat read --dm --seat {seat} --limit {}", room_rows.len())
+    } else {
+        format!("fleet chat read --room {lead_room} --limit {}", room_rows.len())
+    };
+    let total = room_rows.len() + scan.omitted;
+    let waiting = if follow { total - 1 } else { scan.omitted };
+    let (waiting, total) = if scan.partial {
+        (format!("at least {waiting} waiting; scan incomplete"), format!("at least {total} new"))
+    } else {
+        (format!("+{waiting} waiting"), format!("{total} new"))
+    };
+    format!("{body} ({waiting} \u{2014} {pulls} \u{00b7} {total}; all: fleet store get hook:doorbell)")
+}
+
+struct WakeCand {
+    /// Addressed to the seat, or an owner row: never folded into the arm digest.
+    keep: bool,
+    room: String,
+    row: Map<String, Value>,
+    chat_row: ChatRow,
+    pos: OfferedPos,
+    /// `([dev, ino, end], start)`: where the doorbell holds the row (`UnreadScan::found`).
+    at: ([u64; 3], u64),
+    sender: String,
+}
+
+impl UnreadScan {
+    /// Offer one wake candidate on the ring, or count it omitted past `max_rows` without moving its room's offer.
+    fn offer(&mut self, cand: WakeCand, max_rows: Option<usize>) {
+        if max_rows.is_some_and(|max| self.rows.len() >= max) {
+            self.omitted += 1;
+            return;
+        }
+        if !self.positions.contains_key(&cand.room) {
+            self.rooms.push(cand.room.clone());
+        }
+        self.positions.insert(cand.room.clone(), cand.pos);
+        self.room_rows.push((cand.room, cand.row));
+        self.found.push(cand.at);
+        self.rows.push(cand.chat_row);
+    }
+}
+
+struct RoomScan {
+    room: String,
+    cur_off: u64,
+    start_off: u64,
+    end_prog: ScanProgress,
+    truncated: bool,
+    had_non_wake: bool,
+    /// The live file's size when its window was read.
+    file_size: u64,
+    /// The window's park reached EOF without its anchor and reset to zero (`delivery::Window::reset`).
+    reset: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_unread_for_wait(
+    store: &ChatStore, seat: &str, session: Option<&str>, primary: &str,
+    my_names: &BTreeSet<String>, ambient: bool,
+    hint: Option<&BTreeSet<String>>, saved_progress: &BTreeMap<String, ScanProgress>, max_rows: Option<usize>,
+    cutoff: Option<Instant>, is_arm: bool,
+) -> Result<UnreadScan> {
+    crate::cursor::check_cutoff(cutoff)?;
+    let rooms: Vec<String> = {
+        let sc = crate::delivery::seat_scope(store, seat);
+        let hint_vec: Option<Vec<String>> = hint.map(|h| h.iter().cloned().collect());
+        let mut list = crate::wake::scan_rooms(store, primary, seat, sc.home.as_deref(), hint_vec.as_deref());
+        if hint.is_none() {
+            for r in crate::read::list_room_names(store, false)? {
+                if !list.contains(&r) { list.push(r); }
+            }
+        }
+        list
+    };
+    let settings = store.settings();
+    let names_vec: Vec<String> = my_names.iter().cloned().collect();
+    let mut backlog_by_sender: BTreeMap<String, usize> = BTreeMap::new();
+    let mut wake_cands: Vec<WakeCand> = Vec::new();
+    let mut room_metas: Vec<RoomScan> = Vec::new();
+    // A room this pass found nothing unread in (quiet, or a window with nothing past the cursor) is read to its end: any
+    // blind verdict an earlier pass left on it ends here (a read or a hook delivery caught the cursor up).
+    let mut caught_up: Vec<String> = Vec::new();
+    for r in rooms {
+        crate::cursor::check_cutoff(cutoff)?;
+        if room_quiet(store, &r, seat, session) {
+            caught_up.push(r);
+            continue;
+        }
+        // Share the room's cursor-transaction lock across stat, cursor read, and decision so a
+        // concurrent window cut finishes its remap before this pass reads the room (gen3 faf5e6d54623).
+        let _room_lock = crate::cursor::lock_room_until(store, &r, cutoff)?;
+        let live_meta = fs::metadata(store.room_path(&r)).ok();
+        let cur_val = live_meta
+            .as_ref()
+            .and_then(|st| furthest_seen_cursor(store, &r, seat, session, st))
+            .or_else(|| crate::cursor::checked(store, &r, seat, session, true).0)
+            .or_else(|| crate::cursor::checked(store, &r, seat, None, true).0)
+            .or_else(|| crate::cursor::checked(store, &r, seat, session, false).0)
+            .or_else(|| crate::cursor::checked(store, &r, seat, None, false).0)
+            .unwrap_or_else(|| Value::Object(crate::wake::baseline(store, &r, true, None).unwrap_or_default()));
+        let cur_dev = cur_val.get("dev").and_then(Value::as_u64);
+        let cur_ino = cur_val.get("ino").and_then(Value::as_u64);
+        // OFFSETS ARE MEASURED IN THE LIVE FILE (12-09): a cursor written in another generation of the room's file (a
+        // rotation, or the reboot that restored every room under a new inode while the cursors kept the old one) names
+        // offsets in a file that is gone. `delivery::window` re-seeks such a cursor from offset 0 by its anchor, so its
+        // offset is no measure of how far THIS file was read: compared as one, the first window's end (scan_cap_bytes in)
+        // never passed it, no progress was kept, and every pass re-read the same first window. A seat whose anchor stood
+        // past it was deaf in that room for good (fleet-rebuild-neon, 19 MB #fleet-rebuild, rows ef0cdb1c5218 and
+        // de327b031b11 never rang).
+        let live_gen = live_meta.as_ref().map(|st| { use std::os::unix::fs::MetadataExt; (st.dev(), st.ino()) });
+        let cur_off = live_offset(live_meta.as_ref(), &cur_val);
+        let scan_cur = match saved_progress.get(&r) {
+            Some(p) if ((cur_dev, cur_ino) == (Some(p.dev), Some(p.ino)) && p.off > cur_off)
+                || (live_gen == Some((p.dev, p.ino)) && (cur_dev, cur_ino) != (Some(p.dev), Some(p.ino)) && p.off > 0)
+                // The kept reset (a park that reached EOF without its anchor): replay this generation from its start.
+                || (live_gen == Some((p.dev, p.ino)) && p.off == 0 && p.skip.is_none() && p.rid.is_none())
+                || (cur_dev.is_none() && cur_ino.is_none() && p.off > 0) =>
+            {
+                let mut m = crate::cursor::state(p.dev, p.ino, p.off, p.rid.as_deref(), p.ct, true, 0, crate::cursor::Anchor::Unknown);
+                if let Some(ref s) = p.skip { m.insert("skip".into(), json!(s)); }
+                Value::Object(m)
+            }
+            _ => cur_val,
+        };
+        let start_off = live_offset(live_meta.as_ref(), &scan_cur);
+        let Some(win) = crate::delivery::window(store, &r, &scan_cur, None)? else { caught_up.push(r); continue; };
+        let file_size = win.file_size.unwrap_or(0);
+        let (Some(dev), Some(ino)) = (win.dev, win.ino) else { continue; };
+        let acked = crate::delivery::recorded(store, &r, seat, &crate::delivery::SessionKey::Every);
+        let next_off = win.entries.last().map(|(_, _, end)| *end).unwrap_or(win.base);
+        let mut had_non_wake = false;
+        for (maybe_row, start, end) in win.entries {
+            let Some(row) = maybe_row else { continue; };
+            if crate::render::truthy(row.get("ack")) { continue; }
+            let rid = row.get("id").and_then(Value::as_str).map(str::to_string);
+            if rid.as_deref().is_some_and(|id| acked.contains(id)) { continue; }
+            let from = row.get("from").and_then(Value::as_str).unwrap_or("");
+            if my_names.iter().any(|m| m.eq_ignore_ascii_case(from)) { continue; }
+            let addressed = is_addressed_to_row(store, &r, &row, my_names);
+            if !(ambient || addressed) { continue; }
+            let sender = if from.trim().is_empty() { "?".to_string() } else { from.trim().to_string() };
+            if !wake_kind_allowed(&settings, &r, &row, &names_vec) {
+                if is_arm {
+                    *backlog_by_sender.entry(sender).or_default() += 1;
+                    had_non_wake = true;
+                }
+                continue;
+            }
+            if let Ok(chat_row) = serde_json::from_value::<ChatRow>(Value::Object(row.clone())) {
+                let anchor = Some(crate::delivery::row_key(&row));
+                let pos = OfferedPos { dev, ino, off: end, ct: win.ct, rid, anchor, skip: win.skip.clone() };
+                let keep = addressed || (is_arm && classify_wake_kind(&settings, &r, &row, &names_vec) == "owner");
+                wake_cands.push(WakeCand { keep, room: r.clone(), row, chat_row, pos, at: ([dev, ino, end], start), sender });
+            }
+        }
+        let end_prog = ScanProgress { dev, ino, off: next_off, ct: win.ct, rid: win.ground.clone(), skip: win.skip.clone() };
+        room_metas.push(RoomScan { room: r, cur_off, start_off, end_prog, truncated: win.truncated, had_non_wake, file_size, reset: win.reset });
+    }
+
+    let mut scan = UnreadScan { full: hint.is_none(), ..UnreadScan::default() };
+    scan.blind.extend(caught_up.into_iter().map(|r| (r, false)));
+    let total_unread = backlog_by_sender.values().sum::<usize>() + wake_cands.len();
+    let min_rows = settings.usize("chat.wait.backlog_digest_min_rows");
+    // An arm over a backlog of chat.wait.backlog_digest_min_rows folds only the rows that reach this wait ambiently into
+    // the digest. A row addressed to the seat (an owner row, an ACT, an ask, a DM, an @, a reply, its standing-meld
+    // partner's turn) never folds: the inbox's fold law (inbox.rs: an ACT, an owner row or a DM-lane row never folds), and
+    // a folded address is a wait that stays quiet on a row its seat owes, the silent failure. It rings on arm, the digest
+    // beside it, and past chat.wait_max_rows it stays counted and unpassed (+N waiting).
+    let mut folded_rooms: BTreeSet<String> = BTreeSet::new();
+    if is_arm && min_rows > 0 && total_unread >= min_rows {
+        let (kept, folded): (Vec<WakeCand>, Vec<WakeCand>) = wake_cands.into_iter().partition(|c| c.keep);
+        for c in folded {
+            folded_rooms.insert(c.room);
+            *backlog_by_sender.entry(c.sender).or_default() += 1;
+        }
+        wake_cands = kept;
+    }
+    let mut matched_rooms: BTreeSet<String> = BTreeSet::new();
+    for cand in wake_cands {
+        matched_rooms.insert(cand.room.clone());
+        scan.offer(cand, max_rows);
+    }
+    // Scan progress passes only the window this pass read: a room's unread tail (a truncated window) is scanned on the next
+    // pass, never jumped to its end, so a row past the window is still looked at.
+    let mut digest_partial = false;
+    for rm in room_metas {
+        digest_partial |= rm.truncated && (rm.had_non_wake || folded_rooms.contains(&rm.room));
+        let matched = matched_rooms.contains(&rm.room);
+        if rm.reset && !matched {
+            // THE RESET IS KEPT (neon ec8e3b2f6da3 P1, 12-09): the park walked to EOF without its anchor and reset to zero. gen3
+            // commits that as the wake cursor (chatread/wake.py `commit`: off = base 0, no skip), so the next pass replays the
+            // room from its start; an end of 0 never passes where this pass began, so without this the reset was thrown
+            // away, the progress stayed on the anchor search, and no row of the room ever rang again.
+            scan.blind.insert(rm.room.clone(), false);
+            scan.progress_updates.insert(rm.room, Some(ScanProgress { off: 0, rid: None, skip: None, ..rm.end_prog }));
+            scan.has_more = true;
+            continue;
+        }
+        scan.blind.insert(rm.room.clone(), !matched && rm.start_off < rm.file_size && rm.end_prog.off <= rm.start_off && rm.end_prog.off < rm.file_size);
+        if matched {
+            scan.partial |= max_rows.is_some() && rm.truncated;
+            scan.has_more |= rm.truncated;
+            if rm.start_off <= rm.cur_off {
+                scan.progress_updates.insert(rm.room, None);
+            }
+        } else if rm.end_prog.off > rm.start_off {
+            scan.progress_updates.insert(rm.room, Some(rm.end_prog));
+            scan.has_more |= rm.truncated;
+        }
+    }
+    if is_arm && !backlog_by_sender.is_empty() {
+        scan.digest = Some(format_backlog_digest(seat, &backlog_by_sender, digest_partial));
+    }
+    Ok(scan)
+}
+
+fleetd_infra::heap_size!(ParkedWaiter; seat_lower, kind, room, carry_release);
+fleetd_infra::heap_size!(OfferedPos; rid, anchor, skip);
+fleetd_infra::heap_size!(PendingRing; seat_lower, session, positions);
+fleetd_infra::heap_size!(ScanProgress; rid, skip);
+fleetd_infra::heap_size!(CarriedEntry; release);
+
+impl WakePlane {
+    /// The wake plane's memory: parked waiters, offered rings (rings_max), scan progress (4096, cleared whole), the
+    /// written-rooms ring, and the per-seat arm marks, retired generations and carried releases (bounded to
+    /// `MAX_WAKE_SEAT_MAP` each with 24h idle TTL, active parked waiters never evicted).
+    pub(crate) fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        use fleetd_infra::heap::{bytes_of, peek, Reading};
+        let mut s = match peek(&self.state) {
+            Ok(s) => s,
+            Err(why) => return vec![Reading::new("chat.wake", "wait.rs:WakeState", "the wake plane").skipped(why)],
+        };
+        s.prune_seats(crate::readop::now_epoch_f64());
+        let seats = s.armed.len() + s.retired_gen.len() + s.carried.len();
+        vec![
+            Reading::new("chat.wake.waiters", "wait.rs:WakeState::waiters", "parked calls").of(s.waiters.len(), &s.waiters),
+            Reading::new("chat.wake.rings", "wait.rs:WakeState::rings", "rings_max")
+                .of(s.rings.len(), &s.rings)
+                .bound(s.rings_max),
+            Reading::new("chat.wake.scan_progress", "wait.rs:WakeState::scan_progress", "4096, cleared whole")
+                .of(s.scan_progress.len(), &s.scan_progress)
+                .bound(4096),
+            Reading::new("chat.wake.written", "wait.rs:WakeState::written", "written ring")
+                .entries(s.written.len() + s.evicted.len())
+                .bytes(bytes_of(&s.written) + bytes_of(&s.evicted)),
+            Reading::new(
+                "chat.wake.seats",
+                "wait.rs:WakeState::armed",
+                "MAX_WAKE_SEAT_MAP per map (armed/retired/carried) + 24h idle TTL",
+            )
+            .bound(MAX_WAKE_SEATS)
+            .entries(seats)
+            .bytes(
+                bytes_of(&s.armed)
+                    + bytes_of(&s.armed_at)
+                    + bytes_of(&s.retired_gen)
+                    + bytes_of(&s.carried),
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_ring_map_is_bounded_and_an_evicted_ring_is_reported() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-chat-rings-{}",
+            crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())
+        ));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        let plane = WakePlane::new();
+        {
+            let mut guard = plane.state.lock().unwrap();
+            for n in 0..5 {
+                let ring = PendingRing {
+                    seat_lower: "alice".into(),
+                    session: None,
+                    positions: BTreeMap::new(),
+                    seq: 0,
+                    bell: None,
+                };
+                guard.hold(format!("ring:{n}"), ring, 3);
+            }
+            assert_eq!(
+                guard.rings.len(),
+                3,
+                "the plane holds at most rings_max unrung rings"
+            );
+            assert!(
+                guard.rings.contains_key("ring:4") && !guard.rings.contains_key("ring:0"),
+                "the oldest go first"
+            );
+        }
+        let err = plane.rung(&store, "alice", "ring:0").unwrap_err();
+        assert!(
+            err.to_string().contains("evicted"),
+            "an evicted ring is reported: {err}"
+        );
+        assert!(
+            plane.rung(&store, "bob", "ring:0").is_ok_and(|n| n == 0),
+            "another seat learns nothing of it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOOTH 3 (POSITIVE CONTROL for a gate-like check): `caught_up`'s per-room skip is a gate, so prove it OPENS as well as
+    /// closes. On the first call the cursor is behind the file, so the room moves and one row is counted; on an identical
+    /// second call (nothing written) the skip closes it and the pass is empty. A gate that only ever closes would pass the
+    /// second assertion alone.
+    #[test]
+    fn tooth3_caught_up_gate_opens_then_closes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-chat-gate-{}",
+            crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())
+        ));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        let room = "ops";
+        let row = json!({"id": "abcd0001", "ts": "2026-12-03T01:00:00Z", "from": "alice", "text": "hello", "to": ["bob"]});
+        let mut body = serde_json::to_vec(&row).unwrap();
+        body.push(b'\n');
+        std::fs::write(store.room_path(room), &body).unwrap();
+
+        let first = caught_up(&store, "bob", None, Some(room)).unwrap();
+        let first_line = first.lines[0].as_str();
+        assert!(
+            first_line.contains("caught up bob in 1 room:"),
+            "the gate OPENED for a cursor behind the file: {:?}",
+            first.lines
+        );
+        assert!(
+            first_line.contains("passed over at least 0 rows"),
+            "an absent cursor counts no rows but is not complete: {:?}",
+            first.lines
+        );
+
+        // Now write the cursor at the file's end so the skip's own condition holds, then a repeat must skip.
+        {
+            let _held = crate::cursor::moving(&store, room, "bob", None).unwrap();
+            let end = crate::wake::baseline(&store, room, false, None).unwrap();
+            crate::cursor::commit(&store, room, "bob", None, Some(end.clone()), Some(end)).unwrap();
+        }
+        let second = caught_up(&store, "bob", None, Some(room)).unwrap();
+        assert_eq!(second.rc, 0);
+        assert!(
+            second.lines[0]
+                .as_str()
+                .contains("caught up bob in 1 room: passed over 0 rows"),
+            "the gate CLOSED on an unchanged room: {:?}",
+            second.lines
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reap_stale_retires_live_drops_dead_or_reused_and_bounds_marks() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-chat-reap-stale-{}",
+            crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())
+        ));
+        let proc_root = dir.join("proc");
+        let plant = |pid: u64, start: u64| {
+            let p = proc_root.join(pid.to_string());
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("stat"),
+                format!("{pid} (fleet) S 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0\n"),
+            )
+            .unwrap();
+        };
+        plant(51001, 9001); // live matching incarnation
+        plant(51002, 9999); // pid reused with a different start time
+        // 51003 absent -> dead process
+        plant(51004, 9004); // live current session
+
+        let plane = WakePlane::new();
+        {
+            let mut g = plane.state.lock().unwrap();
+            for (wid, seat, sess, kind, pid, start) in [
+                (1_u64, "alice", "s-old", Some("once"), 51001_u64, 9001_u64),
+                (2, "alice", "s-old", Some("follow"), 51002, 9002),
+                (3, "alice", "s-old", Some("once"), 51003, 9003),
+                (4, "alice", "s-cur", Some("once"), 51004, 9004),
+                (5, "bob", "s-old", Some("once"), 51005, 9005),
+            ] {
+                g.waiters.insert(
+                    wid,
+                    ParkedWaiter {
+                        seat_lower: seat.to_owned(),
+                        session: Some(sess.to_owned()),
+                        kind: kind.map(str::to_owned),
+                        room: "main".to_owned(),
+                        ambient: false,
+                        pid: Some(pid),
+                        start: Some(start),
+                        retired: false,
+                        once_mark: None,
+                        carry_release: None,
+                    },
+                );
+            }
+        }
+        assert_eq!(plane.parked_seats(), vec!["alice".to_owned(), "bob".to_owned()]);
+
+        let former = BTreeSet::from(["s-old".to_owned()]);
+        let reaped = plane.reap_stale("alice", &former, &proc_root);
+        assert_eq!(reaped, vec![(Some("once".to_owned()), "main".to_owned(), false, 51001)]);
+
+        {
+            let mut g = plane.state.lock().unwrap();
+            assert!(g.waiters[&1].retired, "live former waiter must be retired");
+            assert!(g.waiters[&2].retired, "reused-pid former waiter must be dropped");
+            assert!(g.waiters[&3].retired, "dead former waiter must be dropped");
+            assert!(!g.waiters[&4].retired, "current-session waiter must stand");
+            assert!(!g.waiters[&5].retired, "other seat's waiter must stand");
+
+            assert!(g.is_reaped("alice", &Some("once".to_owned()), Some(51001), Some(9001)));
+            assert!(!g.is_reaped("alice", &Some("once".to_owned()), Some(51001), Some(9002)));
+            assert!(!g.is_reaped("alice", &Some("follow".to_owned()), Some(51002), Some(9002)));
+            assert!(!g.is_reaped("alice", &Some("once".to_owned()), Some(51003), Some(9003)));
+
+            // A new incarnation wearing the reaped pid clears the stale mark.
+            g.clear_stale_reap_mark("alice", &Some("once".to_owned()), Some(51001), Some(9099));
+            assert!(!g.is_reaped("alice", &Some("once".to_owned()), Some(51001), Some(9001)));
+
+            // Reap mark table stays bounded at MAX_REAP_MARKS, evicting oldest first.
+            for i in 0..(MAX_REAP_MARKS as u64 + 16) {
+                g.mark_reaped("alice".to_owned(), Some("once".to_owned()), 60000 + i, Some(i));
+            }
+            assert_eq!(g.reaped.len(), MAX_REAP_MARKS);
+            assert!(!g.is_reaped("alice", &Some("once".to_owned()), Some(60000), Some(0)));
+            assert!(g.is_reaped("alice", &Some("once".to_owned()), Some(60000 + MAX_REAP_MARKS as u64 + 15), Some(MAX_REAP_MARKS as u64 + 15)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_seats_bounded_under_churn_preserves_active_waiters_and_census_reports_bound() {
+        let plane = WakePlane::new();
+        let now = crate::readop::now_epoch_f64();
+
+        // Park one active waiter for `active-seat` and record its arm + carry so we prove
+        // sustained churn past MAX_WAKE_SEAT_MAP NEVER evicts an active parked waiter.
+        {
+            let mut g = plane.state.lock().unwrap();
+            g.waiters.insert(
+                1,
+                ParkedWaiter {
+                    seat_lower: "active-seat".into(),
+                    session: Some("sess-active".into()),
+                    kind: Some("once".into()),
+                    room: "main".into(),
+                    ambient: false,
+                    pid: Some(4242),
+                    start: Some(100),
+                    retired: false,
+                    once_mark: None,
+                    carry_release: None,
+                },
+            );
+            g.arm_seq = 1;
+            g.record_arm("active-seat".into(), Some("once".into()), 1, now);
+            g.record_carried("active-seat".into(), "rel-live".into(), now);
+        }
+
+        // Churn MAX_WAKE_SEAT_MAP + 500 distinct inactive seats through armed, retired_gen, and carried.
+        let churn = MAX_WAKE_SEAT_MAP + 500;
+        {
+            let mut g = plane.state.lock().unwrap();
+            for i in 0..churn {
+                let seat = format!("ephemeral-{i:05}");
+                g.arm_seq = g.arm_seq.saturating_add(1);
+                let mark = g.arm_seq;
+                g.record_arm(seat.clone(), Some("once".into()), mark, now);
+                g.generation = g.generation.saturating_add(1);
+                let gen = g.generation;
+                g.record_retired(seat.clone(), gen, now);
+                g.record_carried(seat, format!("rel-{i:05}"), now);
+            }
+            assert_eq!(g.armed.len(), MAX_WAKE_SEAT_MAP);
+            assert_eq!(g.armed_at.len(), MAX_WAKE_SEAT_MAP);
+            assert_eq!(g.retired_gen.len(), MAX_WAKE_SEAT_MAP);
+            assert_eq!(g.carried.len(), MAX_WAKE_SEAT_MAP);
+
+            // Active parked waiter must survive intact despite having the oldest arm_seq / carry_seq!
+            assert!(g.is_current("active-seat", &Some("once".into()), 1));
+            assert_eq!(g.moved_to("active-seat", Some("rel-old"), 999), Some("rel-live".into()));
+            // Oldest inactive seats were evicted; newest survive.
+            assert!(!g.armed.contains_key(&("ephemeral-00000".into(), Some("once".into()))));
+            assert!(g.armed.contains_key(&(format!("ephemeral-{:05}", churn - 1), Some("once".into()))));
+            assert!(!g.retired_gen.contains_key("ephemeral-00000"));
+            assert!(g.retired_gen.contains_key(&format!("ephemeral-{:05}", churn - 1)));
+            assert!(!g.carried.contains_key("ephemeral-00000"));
+            assert!(g.carried.contains_key(&format!("ephemeral-{:05}", churn - 1)));
+        }
+
+        // Active seat's waiter_epoch and newest seat's waiter_epoch both resolve accurately.
+        assert!(plane.waiter_epoch("active-seat").is_some());
+        assert!(plane.waiter_epoch(&format!("ephemeral-{:05}", churn - 1)).is_some());
+        assert!(plane.waiter_epoch("ephemeral-00000").is_none());
+
+        // Census must report explicit bound and ZERO UNBOUNDED entries!
+        let readings = plane.census();
+        let wake_seats = readings
+            .iter()
+            .find(|r| r.owner == "chat.wake.seats")
+            .expect("chat.wake.seats reading");
+        assert_ne!(
+            wake_seats.bound_kind,
+            fleetd_infra::heap::UNBOUNDED,
+            "chat.wake.seats must not be UNBOUNDED: {wake_seats:?}"
+        );
+        assert_eq!(wake_seats.bound, Some(MAX_WAKE_SEATS));
+        assert!(
+            wake_seats.entries <= MAX_WAKE_SEATS,
+            "entries {} exceeded bound {MAX_WAKE_SEATS}",
+            wake_seats.entries
+        );
+        assert!(
+            readings.iter().all(|r| r.bound_kind != fleetd_infra::heap::UNBOUNDED),
+            "no WakePlane census reading may remain UNBOUNDED: {readings:?}"
+        );
+    }
+
+    #[test]
+    fn wake_seats_idle_ttl_reaps_stale_inactive_seats_during_census() {
+        let plane = WakePlane::new();
+        let now = crate::readop::now_epoch_f64();
+        let stale = now - WAKE_SEAT_IDLE_TTL_S - 60.0;
+
+        {
+            let mut g = plane.state.lock().unwrap();
+            // Stale inactive seat across all 3 maps -> must be reaped by census().
+            g.armed.insert(("stale-seat".into(), Some("once".into())), 1);
+            g.armed_at.insert(("stale-seat".into(), Some("once".into())), stale);
+            g.retired_gen.insert("stale-seat".into(), (1, stale));
+            g.carried.insert(
+                "stale-seat".into(),
+                CarriedEntry { release: "rel-old".into(), seq: 1, at: stale },
+            );
+
+            // Stale but actively parked waiter -> must NOT be reaped!
+            g.waiters.insert(
+                7,
+                ParkedWaiter {
+                    seat_lower: "parked-long".into(),
+                    session: None,
+                    kind: Some("once".into()),
+                    room: "main".into(),
+                    ambient: false,
+                    pid: None,
+                    start: None,
+                    retired: false,
+                    once_mark: None,
+                    carry_release: None,
+                },
+            );
+            g.armed.insert(("parked-long".into(), Some("once".into())), 2);
+            g.armed_at.insert(("parked-long".into(), Some("once".into())), stale);
+            g.carried.insert(
+                "parked-long".into(),
+                CarriedEntry { release: "rel-parked".into(), seq: 2, at: stale },
+            );
+
+            // Fresh inactive seat -> must remain intact (waiter_epoch / fresh_evidence preserved).
+            g.armed.insert(("fresh-seat".into(), Some("once".into())), 3);
+            g.armed_at.insert(("fresh-seat".into(), Some("once".into())), now);
+            g.retired_gen.insert("fresh-seat".into(), (3, now));
+            g.carried.insert(
+                "fresh-seat".into(),
+                CarriedEntry { release: "rel-fresh".into(), seq: 3, at: now },
+            );
+        }
+
+        let readings = plane.census();
+        let wake_seats = readings
+            .iter()
+            .find(|r| r.owner == "chat.wake.seats")
+            .expect("chat.wake.seats reading");
+        // Surviving entries: parked-long (armed + carried = 2) + fresh-seat (armed + retired + carried = 3) = 5.
+        assert_eq!(wake_seats.entries, 5, "stale-seat must be reaped, parked-long and fresh-seat kept: {wake_seats:?}");
+        assert!(plane.waiter_epoch("stale-seat").is_none());
+        assert!(plane.waiter_epoch("parked-long").is_some());
+        assert!(plane.waiter_epoch("fresh-seat").is_some());
+    }
+}

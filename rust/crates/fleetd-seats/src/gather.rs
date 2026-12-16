@@ -1,0 +1,3715 @@
+//! `gather` — the seat-facts GATHERER: gen3 `Seats.facts` (`fleetd/seats/state.py` 1698-1776 @ 4c3f308854) whole, over
+//! its instruments, so [`crate::state::Facts::classify`] judges what gen3 judges.
+//!
+//! [`crate::facts`] reads the file-shaped half (archive, rest, park, freeze, saved/settings, coordinator, hookless). This
+//! module reads the rest and owns the walk: `retired` (the adopted-sweep record keyed by `seat_key`, the roster row and
+//! `_ran_since` over the live sets), `expected` (the live sets and the roster's presence beat), and the live facts
+//! (`program`, `turn` and its `interrupted` detail, `answered`, `listener` and its `beaconless` detail, `line`) from the
+//! process census, the pane host, the seat's hook record, its transcript tail, the beacon registry, the proxy watch and the
+//! stated-usage ledger. A retired or archived seat reads no live fact, as in gen3 (state.py:1735).
+//!
+//! The instruments come in as values and traits ([`Instruments`]): the census a caller walked, a [`Panes`] host reader,
+//! the [`ChatReads`] a chat-owning crate supplies (fleetd-chat depends on this crate, so the roster arrives through
+//! the trait), a [`StatSource`] and the [`Boot`]. A fake of each is a test; the real ones are [`LivePanes`],
+//! [`crate::census::walk`] and [`crate::lifecycle::RealStat`].
+//!
+//! FAIL CLOSED. A source that does not read is `Unknown` beside its reason, never a guessed live word. Every bound is a
+//! setting, read through [`Settings`] by gen3's own key; a key that does not read leaves the fact it bounds `Unknown`.
+//!
+//! ## Not ported here (each named, each fails closed or keeps gen3's own "no reading" answer)
+//! - `vendor_failure` (agy's native warning over its composer, state.py:1091): an agy turn that ended on a provider error
+//!   reads its pane's answer (between) instead of `errored`.
+//! ## The one write a read makes
+//! The spinner-stall clock of `_jammed` (gen3 state.py `pane_progress`, 14914ec782): a driver seat's pane that keeps
+//! outputting with nothing new on it (only its spinner and timers redrawing) for `seats.turn_stall_s` reads its turn
+//! jammed, so the seat Stuck. The clock is `<global>/.state/pane-progress.json` (each seat's last progress digest, its
+//! pane and the instant the digest last changed), written only when the digest or the pane changes, and cleared at an
+//! observed between-turn boundary, as gen3 wrote it from every read. Unported until 12-10: no gen5 read wrote it (its
+//! last write was gen3's, 12-07 16:03 PT), so a vendor seat stalled under a redrawing spinner never read Stuck and
+//! seat-events (fleetd-seats seatevents.rs) had no stall to post.
+//! - a node seat's census and pane host (`nodecensus`): its program is `Unknown` naming the node, never `gone`.
+//! - a vendor process's own session proof (`harnesses.held_session`): a seatless process of the seat's CLI blocks a
+//!   proof of absence (`Unknown`), where gen3 can sometimes clear it.
+//! - an OpenCode pane wall's printed reset (`wallreset.pane_reset`): a wall still standing by position reads `Unknown`.
+//! - `harness` (harnessver) and `hooks` (seatpins): no rule reads them; they stay `Unknown` with that reason.
+//! - the rename resolver (`rest.former_names`): a caller passes a record, so a seat known only by a former name is its
+//!   caller's to resolve.
+
+use crate::pytext::{self, clip, one_line, py_repr};
+use crate::census::{Census, Row};
+use crate::facts::{self, Bounds, Inputs, Loadout, RecordInput, Source};
+use crate::host::{Pane, Settings};
+use crate::lifecycle::{self, Liveness, PaneView, ProcessRow, ProcessView, ProgramInputs, StatSource};
+use crate::recipe;
+use crate::state::{self, Facts, Verdict};
+use crate::{Fact, SeatRecord};
+// state.py `_age` (344), the seat readings' age word.
+use fleetd_infra::time::state_age as age;
+use serde_json::{Map, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+type Rows = Map<String, Value>;
+type Pair = (Fact, Option<String>);
+/// Each pane host's list, read once per walk (None: the host this box detects).
+type PaneLists = BTreeMap<Option<String>, Result<Vec<Pane>, String>>;
+/// Per-walk pane tail memo keyed by `(host, handle, lines)`, recording whether the cached read was fresh.
+type PaneTails = BTreeMap<(Option<String>, String, usize), (bool, Result<String, String>)>;
+/// Per-walk `.state/beacons` directory index grouped by lowercased seat name.
+pub(crate) type BeaconIndex = Result<BTreeMap<String, Vec<PathBuf>>, String>;
+
+/// state.py `LOST_TAIL_LINES`: how many of a pane's last non-empty lines hold its CLI's live status.
+const LOST_TAIL_LINES: usize = 12;
+/// The proxy watch's words (state.py `UPSTREAM_DARK` / `UPSTREAM_CLEAR`).
+pub const UPSTREAM_DARK: [&str; 15] = [
+    "UPSTREAM-OVERLOADED", "QUOTA-402", "QUOTA-WALL", "AUTH-401", "AUTH-UNAVAILABLE", "RATE-LIMITED", "PROXY-COOLDOWN",
+    "PROXY-LOCAL-403", "TIMEOUT-500", "UPSTREAM-4XX", "UPSTREAM-5XX", "EMPTY200", "MALFORMED200", "TURN-STARVED",
+    "MODEL-UNAVAILABLE",
+];
+pub const UPSTREAM_CLEAR: [&str; 3] = ["HEALTHY", "TURN-DEGRADED", "FAMILY-MIXED"];
+
+/// The setting keys this module reads, by gen3's own names (fleetd/defaults.d/seats.json, usagestated).
+pub mod keys {
+    pub const PANE_BUSY_S: &str = "seats.pane_busy_s";
+    pub const TURN_STALL_S: &str = "seats.turn_stall_s";
+    pub const IDLE_OWING_S: &str = "seats.idle_owing_s";
+    pub const HOOK_RECENT_S: &str = "seats.hook_recent_s";
+    pub const TRANSCRIPT_TAIL_BYTES: &str = "seats.transcript_tail_bytes";
+    /// silentdrop.py `scan` (201): how many lines after an empty completion the no-visible-output nudge may sit.
+    pub const DROP_LOOKAHEAD: &str = "seats.drop_lookahead";
+    pub const REARM_LISTENING_S: &str = "seats.rearm_listening_s";
+    pub const BEACONLESS_GRACE_S: &str = "seats.beaconless_grace_s";
+    pub const UPSTREAM_FRESH_S: &str = "seats.upstream_fresh_s";
+    pub const PANE_TAIL_LINES: &str = "seats.pane_tail_lines";
+    /// How old a screen the pane host holds may answer a look (crate::host::PaneHost::tail_held).
+    pub const PANE_TAIL_TTL_S: &str = "seats.pane_tail_ttl_s";
+    pub const WALL_REGEX_BY_HARNESS: &str = "seats.wall_regex_by_harness";
+    pub const VENDOR_LIMIT_REGEX: &str = "seats.vendor_cli_limit_regex";
+    pub const WALL_REGEX: &str = "seats.wall_regex";
+    pub const FREEZE_DIR: &str = "proxy.freeze_record_dir";
+    pub const STATED_WALL_PCT: &str = "usagestated.wall_pct";
+    pub const STATED_TTL_H: &str = "usagestated.wall_ttl_h";
+    /// How long a hookless pane may show no new bytes before its frame is not a turn (shipped default 600).
+    pub const FRAME_STALE_S: &str = "seats.frame_stale_s";
+    /// gen3 `scripts/move_seat.py` `CARRY_SETTING`: whether a move carries a seat's waits over in place
+    /// instead of ending them (`carry_waiters`); gen3's own default is true.
+    pub const MOVE_WAITER_CARRY: &str = "seats.move_waiter_carry";
+    /// gen3 `scripts/move_seat.py` `CARRY_GRACE_SETTING`: how long a carry waits for a wait fleetd answered
+    /// `moved` (`chat.wait_carry`) to become the new release's client before it names the wait NOT CARRIED and
+    /// ends it; gen3's own default is 10.
+    pub const MOVE_WAITER_CARRY_S: &str = "seats.move_waiter_carry_s";
+}
+
+// ---------------------------------------------------------------------------------------------
+// The instruments.
+// ---------------------------------------------------------------------------------------------
+
+/// The chat-owned reads (fleetd-chat depends on this crate, so they arrive as a trait).
+pub trait ChatReads {
+    /// roster.py `roster_checked`: the rows, or why the roster did not read.
+    fn roster(&self) -> Result<Rows, String>;
+    /// roster.py `last_seen(seat, row, strict=True)`: the newest presence beat, else the row's own stamp; Err when a beat
+    /// will not stat.
+    fn last_seen(&self, seat: &str, row: &Rows) -> Result<Option<f64>, String>;
+    /// owedindex.py `live_waiter(seat)`: the pid of a wait of this seat parked on THIS fleetd. Only the front holds the
+    /// plane; every other reader has none (gen3 asks it only when `self.plane` is bound).
+    fn parked_waiter(&self, _seat: &str) -> Option<i64> {
+        None
+    }
+}
+
+/// A pane host reader (gen3 `Hosts.panes` / `tail`). An unanswering host is an `Err`, never an empty list.
+pub trait Panes {
+    /// The host's pane rows: `host` is the record's `pane_host` (None: the host this box detects).
+    fn panes(&self, host: Option<&str>) -> Result<Vec<Pane>, String>;
+    /// The pane's last `lines` lines. `fresh` asks for the current text, never a held read; a read that is not fresh may
+    /// be answered from a held screen only when that screen is provably the pane's current one ([`LivePanes`]).
+    fn tail(&self, host: Option<&str>, handle: &str, lines: usize, fresh: bool) -> Result<String, String>;
+}
+
+/// This boot: its id (`/proc/sys/kernel/random/boot_id`) and its start (`/proc/stat` btime).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Boot {
+    pub id: Option<String>,
+    pub epoch: Result<f64, String>,
+}
+
+impl Boot {
+    /// Read both under `proc_root` (normally `/proc`). A btime that will not read is an error the facts carry.
+    pub fn read(proc_root: &Path) -> Boot {
+        let id = fleetd_infra::fs::read_regular(&proc_root.join("sys/kernel/random/boot_id"))
+            .ok() // fail-open-allow: gen3 `_boot_id` answers None for an unreadable id (state.py:2002)
+            .map(|raw| String::from_utf8_lossy(&raw).trim().to_owned())
+            .filter(|id| !id.is_empty());
+        let epoch = match fleetd_infra::fs::read_regular(&proc_root.join("stat")) {
+            Err(err) => Err(format!("/proc/stat would not read ({err})")),
+            Ok(raw) => Ok(String::from_utf8_lossy(&raw)
+                .lines()
+                .find_map(|line| line.strip_prefix("btime ").and_then(|v| v.trim().parse::<f64>().ok()))
+                .unwrap_or(0.0)),
+        };
+        Boot { id, epoch }
+    }
+}
+
+/// Everything one walk reads, passed in.
+pub struct Instruments<'a> {
+    /// `<fleet home>/_global` (gen3 `Home.global_dir`).
+    pub global_dir: &'a Path,
+    pub settings: &'a dyn Settings,
+    pub chat: &'a dyn ChatReads,
+    /// The process census, or why it did not read (then every live seat's program is Unknown).
+    pub census: Result<&'a Census, String>,
+    pub panes: &'a dyn Panes,
+    pub stat: &'a dyn StatSource,
+    pub boot: &'a Boot,
+    pub now: f64,
+}
+
+/// One walk over many seats: what every seat's facts share is read once (gen3 `Seats.walk`, state.py:718).
+pub struct Gatherer<'a> {
+    inst: Instruments<'a>,
+    roster: Result<Rows, String>,
+    claimed: BTreeSet<String>,
+    live: LiveSets,
+    beacons: RefCell<Option<BeaconIndex>>,
+    cache: LiveCache,
+}
+
+/// One seat's gathered read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gathered {
+    pub facts: Facts,
+    pub verdict: Verdict,
+}
+
+impl<'a> Gatherer<'a> {
+    /// Open a walk: the roster and the live sets are read here, once.
+    pub fn new(inst: Instruments<'a>) -> Self {
+        let roster = inst.chat.roster();
+        let claimed = roster
+            .as_ref()
+            .map(|rows| rows.values().filter_map(|row| row.get("session").and_then(Value::as_str)).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let bound = crate::wake::live_set::carry_bound(inst.settings.get(crate::wake::live_set::CARRY_KEY).ok().as_ref());
+        let live = LiveSets::read(inst.global_dir, inst.boot.id.as_deref(), inst.now, bound);
+        Self {
+            inst,
+            roster,
+            claimed,
+            live,
+            beacons: RefCell::new(None),
+            cache: LiveCache::default(),
+        }
+    }
+
+    /// The seat's facts and its verdict. `record` is the seat record's JSON: absent, read, or why it would not read.
+    pub fn gather(&self, seat: &str, record: &Result<Option<Value>, String>) -> Gathered {
+        let facts = self.facts(seat, record);
+        let verdict = facts.classify();
+        Gathered { facts, verdict }
+    }
+
+    /// gen3 `Seats.facts(seat)` (state.py:1698-1776).
+    pub fn facts(&self, seat: &str, record: &Result<Option<Value>, String>) -> Facts {
+        let now = self.inst.now;
+        let (raw, typed, record_error) = match record {
+            Ok(Some(Value::Object(map))) => (Some(map.clone()), SeatRecord::from_bytes(&serde_json::to_vec(map).unwrap_or_default()).ok(), None),
+            Ok(Some(_)) => (None, None, Some("its seat record is not a JSON object".to_owned())),
+            Ok(None) => (None, None, None),
+            Err(why) => (None, None, Some(why.clone())),
+        };
+        let record_error = record_error.or_else(|| (raw.is_some() && typed.is_none()).then(|| "its seat record does not decode".to_owned()));
+        let input = match (&typed, &record_error) {
+            (_, Some(why)) => RecordInput::Unread(why),
+            (Some(rec), None) => RecordInput::Read(rec),
+            (None, None) => RecordInput::Absent,
+        };
+        let row = self.row(seat);
+        let freeze_dir = self.inst.settings.text(keys::FREEZE_DIR).unwrap_or_else(|_| facts::FREEZE_RECORD_DIR.to_owned());
+        let loadout = Loadout { global_dir: self.inst.global_dir, freeze_dir: &freeze_dir, bounds: Bounds::default() };
+        let row_session = row.and_then(|r| r.get("session")).and_then(Value::as_str);
+        let reading = facts::read(&loadout, &Inputs { seat, record: input, row_session }, now);
+        let mut f = reading.facts;
+        let mut det = std::mem::take(&mut f.details);
+        let set = |name: &str, slot: &mut Fact, (value, why): Pair, det: &mut BTreeMap<String, String>| {
+            *slot = value;
+            match why.filter(|w| !w.is_empty()) {
+                Some(why) => {
+                    det.insert(name.to_owned(), why);
+                }
+                None => {
+                    det.remove(name);
+                }
+            }
+        };
+        let rec = raw.as_ref();
+        set("retired", &mut f.retired, self.retired(seat, row, rec), &mut det);
+        if !matches!(f.retired, Fact::Bool(true)) && !matches!(f.archived, Fact::Bool(true)) {
+            if let Some(why) = &record_error {
+                for (name, slot) in [("program", &mut f.program), ("turn", &mut f.turn), ("answered", &mut f.answered), ("listener", &mut f.listener), ("line", &mut f.line)] {
+                    *slot = Fact::Unknown;
+                    det.insert(name.to_owned(), format!("its seat record would not read: {why}"));
+                }
+            } else {
+                self.live_facts(seat, rec, typed.as_ref(), row, &mut f, &mut det);
+            }
+        }
+        set("expected", &mut f.expected, self.expected(seat, row), &mut det);
+        for name in ["harness", "hooks"] {
+            det.insert(name.to_owned(), "not read by the gatherer: no rule reads it".to_owned());
+        }
+        det.retain(|_, why| !why.is_empty());
+        f.details = det;
+        f
+    }
+
+    /// `rows.get(_seat_key(seat)) or rows.get(seat)` (state.py:1708): None when the roster did not read.
+    fn row(&self, seat: &str) -> Option<&Rows> {
+        let rows = self.roster.as_ref().ok()?;
+        let keyed = rows.get(&seat_key(seat)).filter(|v| pytext::py_truthy(Some(v)));
+        keyed.or_else(|| rows.get(seat)).and_then(Value::as_object)
+    }
+
+    fn setting_f64(&self, key: &str) -> Result<f64, String> {
+        self.inst.settings.number(key).map_err(|e| format!("setting {key} did not read ({e})"))
+    }
+
+    /// The hook and line readers over this walk's instruments and cache.
+    fn reads(&self) -> LiveReads<'_> {
+        LiveReads { global_dir: self.inst.global_dir, proc_root: Path::new("/proc"), settings: self.inst.settings, panes: self.inst.panes, now: self.inst.now, cache: &self.cache, chat: Some(self.inst.chat) }
+    }
+
+    // -- retired (state.py:1873-1895) --------------------------------------------------------
+
+    fn retired(&self, seat: &str, row: Option<&Rows>, record: Option<&Rows>) -> Pair {
+        let path = self.inst.global_dir.join(".state").join("adopted-sweep-retired").join(format!("{}.json", seat_key(seat)));
+        let doc = match facts::read_json(&path) {
+            Source::Absent => return (Fact::Bool(false), None),
+            Source::Unread(why) => return (Fact::Unknown, Some(why)),
+            Source::Read(doc) => doc,
+        };
+        let events = doc.as_object().and_then(|d| d.get("events"));
+        if !pytext::py_truthy(events) {
+            return (Fact::Bool(false), None);
+        }
+        let Some(last) = events.and_then(Value::as_array).and_then(|e| e.last()).and_then(Value::as_object) else {
+            return (Fact::Unknown, Some(format!("{} names events that are not a list of records", path.display())));
+        };
+        let stamp = last.get("retired_at");
+        let when = match stamp.and_then(facts::num_or_bool) {
+            Some(at) => format!("retired {}", pytext::epoch_ts(at)),
+            None => format!("retired {}", pytext::py_str(stamp)),
+        };
+        let Some(row) = row else {
+            let (ran, how) = self.ran_since(seat, record, stamp);
+            return match ran {
+                Fact::Unknown => (Fact::Unknown, Some(format!("{when}; no roster row, and whether it ran since does not read ({how})"))),
+                Fact::Bool(true) => (Fact::Bool(false), Some(format!("{when}, but {how}: the record is history (no roster row: the roster is not restored)"))),
+                _ => (Fact::Bool(true), Some(when)),
+            };
+        };
+        if py_eq(last.get("incarnation"), row.get("incarnation")) && py_eq(last.get("session"), row.get("session")) {
+            return (Fact::Bool(true), Some(format!("{when}; roster and incarnation preserved")));
+        }
+        (Fact::Bool(false), Some(format!("{when}, but the seat has run since (incarnation or session moved on): the record is history")))
+    }
+
+    /// state.py `_ran_since` (1897-1917).
+    fn ran_since(&self, seat: &str, record: Option<&Rows>, stamp: Option<&Value>) -> (Fact, String) {
+        let Some(stamp) = stamp.filter(|v| !v.is_boolean()).and_then(facts::num) else {
+            return (Fact::Bool(false), "its retirement is not dated".to_owned());
+        };
+        let seen = record.and_then(|r| r.get("session_seen")).and_then(Value::as_object).and_then(|s| s.get("at")).and_then(facts::num_or_bool);
+        if let Some(seen) = seen.filter(|at| *at > stamp) {
+            return (Fact::Bool(true), format!("its live process was read {}", pytext::epoch_ts(seen)));
+        }
+        if let Some(started) = started_epoch(record).filter(|at| *at > stamp) {
+            let ts = record.and_then(|r| r.get("ts"));
+            let at = if pytext::py_truthy(ts) { pytext::py_str(ts) } else { pytext::epoch_ts(started) };
+            return (Fact::Bool(true), format!("it was started ({}) {at}", pytext::py_str(record.and_then(|r| r.get("started_by")))));
+        }
+        if let Some(at) = self.live.seen.get(seat).filter(|at| **at > stamp) {
+            return (Fact::Bool(true), format!("a live set read it live {}", pytext::epoch_ts(*at)));
+        }
+        if self.live.seen_unread {
+            return (Fact::Unknown, "a live set does not read".to_owned());
+        }
+        (Fact::Bool(false), "nothing records a run since".to_owned())
+    }
+
+    // -- expected (state.py:1629-1642) -------------------------------------------------------
+
+    fn expected(&self, seat: &str, row: Option<&Rows>) -> Pair {
+        let named = "this boot or the last pre-boot live set names it";
+        if self.live.sets.iter().any(|set| set.contains(seat)) {
+            return (Fact::Bool(true), Some(named.to_owned()));
+        }
+        let mut unread = self.live.sets_unread;
+        let mut seen = None;
+        if let Some(row) = row {
+            match self.inst.chat.last_seen(seat, row) {
+                Ok(at) => seen = at,
+                Err(_) => unread = true,
+            }
+        }
+        if let Some(at) = seen {
+            match &self.inst.boot.epoch {
+                Ok(boot) if at >= *boot => return (Fact::Bool(true), Some(named.to_owned())),
+                Ok(_) => {}
+                Err(why) => return (Fact::Unknown, Some(format!("this boot's start did not read: {why}"))),
+            }
+        }
+        if unread {
+            (Fact::Unknown, Some("no live-set or presence evidence could be read".to_owned()))
+        } else if let Some(why) = self.live.stale.get(seat) {
+            (Fact::Bool(false), Some(why.clone()))
+        } else {
+            (Fact::Bool(false), Some("no live set or presence beat names it".to_owned()))
+        }
+    }
+
+    // -- the live block (state.py:1735-1750) -------------------------------------------------
+
+    fn live_facts(&self, seat: &str, rec: Option<&Rows>, typed: Option<&SeatRecord>, row: Option<&Rows>, f: &mut Facts, det: &mut BTreeMap<String, String>) {
+        let now = self.inst.now;
+        let empty = SeatRecord::default();
+        let record = typed.unwrap_or(&empty);
+        let census = self.local_census(rec);
+        let mine: Vec<&Row> = census.as_ref().map(|c| rows_of(c, seat)).unwrap_or_default();
+        let (pane, pane_error) = self.pane(seat, rec, record, &census, &mine);
+        let session = census.as_ref().ok().and_then(|_| session_of(seat, rec, row, self.roster.as_ref().ok(), &mine));
+        let program = self.program(seat, rec, record, &census, &mine, pane.as_ref(), pane_error.as_deref(), session.as_deref());
+        put(det, "program", &mut f.program, program);
+        let (turn, why) = self.reads().turn(rec, pane.as_ref(), session.as_deref(), turn_alive(self.inst.stat, rec, &f.program));
+        if let Some(text) = self.interrupted(rec, pane.as_ref(), &turn, why.as_deref().unwrap_or("")) {
+            det.insert("interrupted".to_owned(), text);
+        }
+        put(det, "turn", &mut f.turn, (turn, why));
+        // silentdrop.py `scan` (201) over this seat's own transcript tail: `seats.drop_lookahead` lines after an
+        // empty completion may carry the no-visible-output nudge before assistant text answers for it.
+        if let Some(found) = self.silent_drop(rec.and_then(|r| r.get("config_home")).and_then(Value::as_str), session.as_deref()) {
+            det.insert("drop".to_owned(), found);
+        }
+        put(det, "answered", &mut f.answered, self.reads().answered(session.as_deref()));
+        put(det, "listener", &mut f.listener, self.listener(seat, rec, typed, &census));
+        if is_word(&f.listener, state::LISTENER_NONE) && is_word(&f.program, state::RUNNING) && is_word(&f.turn, state::TURN_BETWEEN) {
+            if let Some(text) = self.beaconless(seat, rec, now) {
+                det.insert("beaconless".to_owned(), text);
+            }
+        }
+        put(det, "line", &mut f.line, self.reads().line(seat, rec, pane.as_ref(), session.as_deref()));
+    }
+
+    // -- the pane binding (state.py:780-835) -------------------------------------------------
+
+    /// gen3 `Seats.pane(seat, record)` outside a full facts walk (`fleet seat who`): the seat's bound pane over this walk's
+    /// census and pane host, or why it did not bind.
+    pub fn pane_of(&self, seat: &str, rec: Option<&Rows>) -> (Option<Pane>, Option<String>) {
+        let typed = rec.and_then(|map| SeatRecord::from_bytes(&serde_json::to_vec(map).unwrap_or_default()).ok()).unwrap_or_default();
+        let census = self.local_census(rec);
+        let mine: Vec<&Row> = census.as_ref().map(|c| rows_of(c, seat)).unwrap_or_default();
+        self.pane(seat, rec, &typed, &census, &mine)
+    }
+
+    /// The census this box can judge the seat by: a seat on another node is not read here (hub absence proves nothing
+    /// about that node), and a census that did not read says why.
+    fn local_census(&self, rec: Option<&Rows>) -> Result<&'a Census, String> {
+        match (&self.inst.census, remote_node(rec)) {
+            (_, Some(node)) => Err(format!("node {node}: the node census is not read here; hub absence proves nothing about this node")),
+            (Ok(census), None) => Ok(*census),
+            (Err(why), None) => Err(why.clone()),
+        }
+    }
+
+    fn pane_list(&self, host: Option<&str>) -> Result<Vec<Pane>, String> {
+        self.cache.pane_list(host, || self.inst.panes.panes(host))
+    }
+
+    fn pane(&self, seat: &str, rec: Option<&Rows>, record: &SeatRecord, census: &Result<&Census, String>, mine: &[&Row]) -> (Option<Pane>, Option<String>) {
+        let name = rec.and_then(|r| r.get("pane_host")).and_then(Value::as_str);
+        bind_pane(seat, rec, record, || self.pane_list(name), census.is_ok(), mine, self.inst.settings)
+    }
+
+    // -- program (state.py:896-977) ----------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn program(&self, seat: &str, rec: Option<&Rows>, record: &SeatRecord, census: &Result<&Census, String>, mine: &[&Row], pane: Option<&Pane>, pane_error: Option<&str>, session: Option<&str>) -> Pair {
+        // A hookless seat's pane keeps its spinner after the process is gone. The recorded
+        // process (pid and start time) decides before the pane is allowed to.
+        if let Some(answer) = self.hookless_process(rec, mine) {
+            return answer;
+        }
+        let census = match census {
+            Ok(census) => *census,
+            Err(why) => return (Fact::Unknown, Some(why.clone())),
+        };
+        let processes = ProcessView {
+            rows: mine.iter().map(|row| process_row(row)).collect(),
+            complete: census.complete(),
+            unreadable: census.unreadable().first().map(|(source, why)| format!("{source:?}: {why}")),
+        };
+        let everyone: Vec<ProcessRow> = census.rows.iter().map(process_row).collect();
+        let driver = rec
+            .and_then(|r| r.get("driver_state"))
+            .filter(|v| pytext::py_truthy(Some(v)))
+            .map(|_| match driver_read(rec) {
+                (Some(_), _) => Ok(()),
+                (None, why) => Err(why.unwrap_or_default()),
+            });
+        let pane_view = PaneView {
+            // A hookless seat's pane keeps its last frame after its CLI exits (task/13567), so its pane is a live program
+            // only when the host names an agent running in it (orca's `agentIdentity`: `antigravity`, `opencode2`).
+            live: pane.is_some_and(|p| (p.alive || p.orphaned) && (!hookless_seat(rec) || p.agent.as_deref().is_some_and(|a| !a.trim().is_empty()))),
+            handle: pane.map(|p| p.handle.clone()),
+            error: pane_error.map(str::to_owned),
+        };
+        let verdict = lifecycle::program(&ProgramInputs {
+            seat,
+            record,
+            processes: &processes,
+            everyone: &everyone,
+            session,
+            pane: &pane_view,
+            source: self.inst.stat,
+            driver,
+            claimed: self.roster.as_ref().ok().map(|_| &self.claimed),
+            vendor_names: rec.map(crate::census::vendor_names).unwrap_or_default(),
+        });
+        match verdict {
+            Liveness::Running { why } => (Fact::word(state::RUNNING), Some(why)),
+            Liveness::NotRunning { why } => (Fact::word(state::NOT_RUNNING), Some(why)),
+            Liveness::Unknown { why } => (Fact::Unknown, Some(why)),
+        }
+    }
+
+    /// silentdrop.py `scan` (192-215) and `finding` (121) over this seat's own transcript tail: the newest empty
+    /// completion — an assistant `end_turn` row with no tool_use, text or thinking block that still spent
+    /// `usage.output_tokens` (silentdrop.py `is_drop`, 19) — that a `no visible output` nudge follows within
+    /// `seats.drop_lookahead` lines and before any assistant text answers for it (silentdrop.py
+    /// `followed_by_nudge`, 40). The finding's stamp is the `drop` detail; no finding, no detail, and a tail or a
+    /// setting that will not read leaves the seat as gen3 leaves an unscanned one: no finding.
+    fn silent_drop(&self, config_home: Option<&str>, session: Option<&str>) -> Option<String> {
+        let home = config_home.filter(|h| !h.is_empty())?;
+        let session = session.filter(|s| !s.is_empty())?;
+        let path = newest_transcript(home, session)?;
+        let limit = self.setting_f64(keys::TRANSCRIPT_TAIL_BYTES).ok()? as u64;
+        let lines = tail_lines(&path, limit)?;
+        let lookahead = self.inst.settings.count(keys::DROP_LOOKAHEAD).ok()?;
+        if lookahead < 0 {
+            return None;
+        }
+        let ts = silent_drop_finding(&lines, lookahead as usize)?;
+        Some(format!(
+            "an empty completion at {ts} was followed by the no-visible-output nudge within {lookahead} lines ({})",
+            keys::DROP_LOOKAHEAD
+        ))
+    }
+
+    /// The recorded process of a hookless seat, before any pane frame is believed.
+    ///
+    /// `None` — the pid is alive and its start time is the one recorded, or no pid is recorded and the
+    /// census holds no main process of the seat's own, so the ordinary rule judges. No recorded pid with
+    /// the seat's own main process in the census is Running on that row. Anything else is the answer:
+    /// gone, a different process, or a stat that would not read.
+    fn hookless_process(&self, rec: Option<&Rows>, mine: &[&Row]) -> Option<Pair> {
+        // A node seat's pid lives on its node; this box's /proc proves nothing about it.
+        if !hookless_seat(rec) || remote_node(rec).is_some() {
+            return None;
+        }
+        let rec = rec?;
+        let pid = rec.get("session_pid").filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|p| *p > 0);
+        let Some(pid) = pid else {
+            // A start that wrote no session_pid (12-07: fleet-rebuild-devin-swe21, relaunched 12-06 5:10am PT, read
+            // Crashed for a day while its devin process 1773100 ran and posted): the census's own row is the process.
+            if let Some(row) = mine.iter().find(|row| !row.child && !row.headless) {
+                return Some((
+                    Fact::word(state::RUNNING),
+                    Some(format!("no session_pid is recorded, and the census holds this seat's own main process (pid {})", row.pid)),
+                ));
+            }
+            // Else the ordinary rule judges (its own window in the census, a session holder, the vendor proof), and its
+            // pane counts only when the host names an agent running in it (`program`), never its frame alone.
+            return None;
+        };
+        let ident = rec.get("session_pid_identity").and_then(Value::as_str).unwrap_or("");
+        match self.inst.stat.stat(pid) {
+            lifecycle::StatRead::Gone => Some((
+                Fact::word(state::NOT_RUNNING),
+                Some(format!("its recorded process {pid} is gone")),
+            )),
+            lifecycle::StatRead::Unread => Some((
+                Fact::Unknown,
+                Some(format!("its recorded process {pid}'s stat would not read, which proves nothing about it")),
+            )),
+            lifecycle::StatRead::Read(_) if ident.is_empty() => Some((
+                Fact::Unknown,
+                Some(format!("its recorded process {pid} is alive but its record names no start time, so the pid alone proves nothing")),
+            )),
+            lifecycle::StatRead::Read(birth) => {
+                let got = lifecycle::proc_identity(birth.starttime);
+                if ident == got {
+                    None
+                } else {
+                    Some((
+                        Fact::word(state::NOT_RUNNING),
+                        Some(format!("its recorded process {pid} is {got}, not {ident}, so this pid is a different process")),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// state.py `Seats.interrupted` (1186): the interrupt banner over the composer on a FRESH tail, else None. The
+    /// screen and the detail are [`state::interrupted_detail`]'s, the one reader `fleet seat state` shares; the two gen3
+    /// keys the shipped catalog does not carry yet read gen3's own defaults ([`state::INTERRUPTED_DEFAULT_PATTERNS`]).
+    fn interrupted(&self, rec: Option<&Rows>, pane: Option<&Pane>, turn: &Fact, why: &str) -> Option<String> {
+        let rec = rec?;
+        let pane = pane?;
+        if remote_node(Some(rec)).is_some() {
+            return None;
+        }
+        let harness = rec.get("harness").and_then(Value::as_str).filter(|h| !h.is_empty())?;
+        let patterns = match self.inst.settings.words(state::INTERRUPTED_KEY) {
+            Ok(words) => words,
+            Err(_) => state::INTERRUPTED_DEFAULT_PATTERNS.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let within = match self.inst.settings.count(state::INTERRUPTED_WITHIN_KEY) {
+            Ok(n) => n as usize,
+            Err(_) => state::INTERRUPTED_DEFAULT_WITHIN,
+        };
+        if !state::interrupted_needs_tail(harness, turn, &patterns, within) {
+            return None;
+        }
+        let lines = self.inst.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let tail = self.reads().pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, true).ok()?;
+        state::interrupted_detail(harness, turn, why, Some(&tail), &patterns, within)
+    }
+
+    // -- listener (state.py:1282-1339) -------------------------------------------------------
+
+    fn listener(&self, seat: &str, rec: Option<&Rows>, typed: Option<&SeatRecord>, census: &Result<&Census, String>) -> Pair {
+        if remote_node(rec).is_some() {
+            return (Fact::Unknown, Some("the node's waiter liveness is not measured here".to_owned()));
+        }
+        let census = match census {
+            Ok(c) => *c,
+            Err(why) => return (Fact::Unknown, Some(why.clone())),
+        };
+        let waits = census.waiters.get(seat).filter(|w| !w.is_empty());
+        if let Some(waits) = waits {
+            if census.by_seat.get(seat).is_some_and(|b| !b.is_empty()) {
+                return (Fact::word(state::LISTENER_ARMED), Some(format!("a waiter of this seat is running (pid {})", waits[0])));
+            }
+        }
+        if let Some(parked) = self.inst.chat.parked_waiter(seat) {
+            // gen3 `scripts/move_seat.py` `carry_waiters`: `seats.move_waiter_carry` on (its default true), a
+            // moved seat's waits carry over in place and ring on, so the seat is told nothing; off — the
+            // behaviour before 11-12 — every waiter is ended and told instead, and is re-armed by its seat.
+            // A parked wait that did not carry answers no armed, and the key's catalog default (true) is the
+            // answer a value that would not read leaves, as gen3's `setting()` does.
+            if self.inst.settings.flag(keys::MOVE_WAITER_CARRY).unwrap_or(true) {
+                // gen3's carry reads its proof grace (`CARRY_GRACE_SETTING`, catalog default 10) the same way and
+                // only while the carry is on: the carried wait rings on for that grace, and a wait whose client
+                // does not take over within it is named NOT CARRIED and ended. A value that will not read
+                // leaves the catalog default, as gen3's `setting()` answers.
+                let grace = self.inst.settings.number(keys::MOVE_WAITER_CARRY_S).unwrap_or(10.0);
+                return (
+                    Fact::word(state::LISTENER_ARMED),
+                    Some(format!(
+                        "a wait of this seat is parked on this fleetd (pid {parked}), carried in place for the grace seats.move_waiter_carry_s {grace} s"
+                    )),
+                );
+            }
+        }
+        let bound = match self.setting_f64(keys::REARM_LISTENING_S) {
+            Ok(b) => b,
+            Err(why) => return (Fact::Unknown, Some(why)),
+        };
+        match self.rearm_gap_cached(seat, bound) {
+            Err(why) => return (Fact::Unknown, Some(format!("the beacon registry could not be listed, so no absence is claimed: {why}"))),
+            Ok(Some(gap)) => return (Fact::word(state::LISTENER_ARMED), Some(format!("re-arms within {} s (its last wait ended {} s ago)", bound as i64, gap as i64))),
+            Ok(None) => {}
+        }
+        if rec.and_then(|r| r.get("driver_state")).is_some_and(|v| pytext::py_truthy(Some(v))) {
+            let (exited, why) = facts::coordinator(typed);
+            match exited {
+                Fact::Unknown => return (Fact::Unknown, why),
+                Fact::Bool(false) => return (Fact::word(state::LISTENER_ARMED), Some("its coordinator takes the next row from its queue".to_owned())),
+                _ => {}
+            }
+        }
+        if let Some((pid, why)) = census.waiters_unproven.get(seat).and_then(|w| w.first()) {
+            return (Fact::Unknown, Some(format!("a waiter of this seat (pid {pid}) could not be proven to wake it: {why}")));
+        }
+        let none = if waits.is_some() { "a waiter carries this seat's name, and no program of this seat is there for it to wake" } else { "no live waiter of this seat" };
+        (Fact::word(state::LISTENER_NONE), Some(none.to_owned()))
+    }
+
+    /// state.py `_beaconless` (1308).
+    fn beaconless(&self, seat: &str, rec: Option<&Rows>, now: f64) -> Option<String> {
+        let grace = self.inst.settings.number(keys::BEACONLESS_GRACE_S).ok()?;
+        let started = started_epoch(rec)?;
+        if grace <= 0.0 || now - started < grace {
+            return None;
+        }
+        Some(format!(
+            "BROKEN: no live waiter {} s after its launch (seats.beaconless_grace_s {}), so a DM wakes nothing. Type its first turn into its pane: fleet seat type {seat} --text \"<fleet_wake.spawn_first_turn_line>\"",
+            (now - started) as i64,
+            grace as i64
+        ))
+    }
+
+    fn rearm_gap_cached(&self, seat: &str, bound: f64) -> Result<Option<f64>, String> {
+        if bound <= 0.0 {
+            return Ok(None);
+        }
+        if self.beacons.borrow().is_none() {
+            let dir = self.inst.global_dir.join(".state").join("beacons");
+            *self.beacons.borrow_mut() = Some(index_beacons(&dir));
+        }
+        let guard = self.beacons.borrow();
+        let index = guard.as_ref().expect("beacons initialized").as_ref().map_err(String::clone)?;
+        let Some(paths) = index.get(&seat.to_lowercase()) else {
+            return Ok(None);
+        };
+        Ok(rearm_gap_paths(paths, self.inst.now, bound))
+    }
+}
+
+/// The pane lists, the pane tails, the proxy watch and the stated-usage ledger, each read once a walk: the cache under
+/// [`LiveReads`], which the walk ([`Gatherer`]) and duty 2's facts pass each hold.
+#[derive(Default)]
+pub struct LiveCache {
+    pane_lists: RefCell<PaneLists>,
+    pane_tails: RefCell<PaneTails>,
+    watched: RefCell<Option<Watched>>,
+    stated: RefCell<Option<Vec<Stated>>>,
+}
+
+impl LiveCache {
+    /// Host `host`'s pane list, read by `read` once a walk.
+    pub fn pane_list(&self, host: Option<&str>, read: impl FnOnce() -> Result<Vec<Pane>, String>) -> Result<Vec<Pane>, String> {
+        let key = host.map(str::to_owned);
+        if let Some(got) = self.pane_lists.borrow().get(&key) {
+            return got.clone();
+        }
+        let got = read();
+        self.pane_lists.borrow_mut().insert(key, got.clone());
+        got
+    }
+}
+
+/// What [`LiveReads::jammed`] found: an arrest (a lost agent, a held subagent, one open tool call), or the spinner-stall
+/// clock's stall, which the seat's other working signals overrule (crate::working::pane_in_flight).
+enum Jam {
+    Arrested(String),
+    Stalled(String),
+}
+
+/// The seat's own hook record and its line (gen3 `hook_turn`, `hook_answered`, `_line`): the readers the walk
+/// ([`Gatherer`]) and duty 2's facts pass (`duty.rs` facts_of_with_proc) share, so `fleet seat state`, the boards and the
+/// console read one port of each.
+pub struct LiveReads<'a> {
+    pub global_dir: &'a Path,
+    /// The process table a Devin turn's open tool call is read from (`/proc`; a test's fake tree).
+    pub proc_root: &'a Path,
+    pub settings: &'a dyn Settings,
+    pub panes: &'a dyn Panes,
+    pub now: f64,
+    pub cache: &'a LiveCache,
+    /// The seat's chat presence beat, asked when a pane-read seat's pane reads stalled (crate::working::pane_in_flight).
+    pub chat: Option<&'a dyn ChatReads>,
+}
+
+impl LiveReads<'_> {
+    // -- turn (state.py:1133-1184) -----------------------------------------------------------
+
+    /// state.py `_turn`: a driver seat's (a vendor CLI's), a node seat's or a record-less seat's turn is its coordinator's
+    /// row or its pane's output, else, as every other seat's, its own hook record's word. `pane` is the record's pane as its
+    /// host lists it; `alive` is [`harness_live`] (`None`: no process recorded, or its stat did not read). The walk
+    /// ([`Gatherer`]) and duty 2's facts pass read this one port, so a vendor seat's turn is never left unread by one of them.
+    pub fn turn(&self, rec: Option<&Rows>, pane: Option<&Pane>, session: Option<&str>, alive: Option<bool>) -> Pair {
+        let harness = rec.and_then(|r| r.get("harness")).and_then(Value::as_str);
+        if harness.is_some_and(|h| recipe::turn_source(h) == recipe::TURN_DRIVER) || rec.is_none() || remote_node(rec).is_some() {
+            let driver = rec
+                .and_then(|r| r.get("driver_state"))
+                .filter(|v| pytext::py_truthy(Some(v)))
+                .map(|_| driver_read(rec).0.unwrap_or_default());
+            // A node seat's process lives on its node. This box's stat saying the pid is gone is not that fact.
+            if let Some(node) = remote_node(rec) {
+                if alive == Some(false) {
+                    return (Fact::Unknown, Some(format!(
+                        "node {node}: this box's stat of its recorded process proves nothing about that node"
+                    )));
+                }
+            }
+            if alive == Some(false) {
+                return (Fact::word(state::TURN_BETWEEN), Some(format!(
+                    "its recorded process {} is gone, so a dispatched row is not a turn in flight",
+                    pytext::py_str(rec.and_then(|r| r.get("session_pid")))
+                )));
+            }
+            let dispatched = driver.as_ref().is_some_and(|d| pytext::py_truthy(d.get("dispatch")));
+            let quiet = pane.and_then(|p| p.last_output_s);
+            let busy = match self.setting_f64(keys::PANE_BUSY_S) {
+                Ok(v) => v,
+                Err(why) => return (Fact::Unknown, Some(why)),
+            };
+            // A pane at its CLI's empty prompt (crate::cliprompt, seats.vendor_cli_idle_marker) is between turns, whatever bytes
+            // it still writes (12-12: a Devin seat read Stuck 20 min on a redrawing idle screen). A held row is still a turn.
+            let idle = (!dispatched).then(|| self.idle_prompt(rec, pane)).flatten();
+            let moving = dispatched || (idle.is_none() && quiet.is_some_and(|q| q < busy));
+            // A quiet pane showing its CLI's own question (crate::cliprompt) is a turn that is not moving, named, never
+            // Unknown (12-12: a Devin seat read Unknown for 3h31m at "Resume this session from which directory?").
+            if let Some(blocked) = (!moving).then(|| self.blocked_at(rec, pane)).flatten() {
+                return (Fact::word(state::TURN_JAMMED), Some(blocked));
+            }
+            match self.jammed(rec, pane, moving) {
+                Some(Jam::Arrested(jam)) => return (Fact::word(state::TURN_JAMMED), Some(jam)),
+                // A pane that only redraws is no stall while the seat's other signals say it works (crate::working).
+                Some(Jam::Stalled(jam)) => match self.pane_working(rec, pane, true) {
+                    Some(working) => return (Fact::word(state::TURN_MID), Some(format!("{jam}, but {working}"))),
+                    None => return (Fact::word(state::TURN_JAMMED), Some(jam)),
+                },
+                None => {}
+            }
+            // An observed between-turn boundary ends the prior turn's progress clock (gen3 `clear_pane_progress`).
+            if let (false, Some(r), Some(p)) = (moving, rec, pane) {
+                if remote_node(rec).is_none() && (quiet.is_some() || driver.is_some()) {
+                    clear_pane_progress(self.global_dir, r.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&p.handle));
+                }
+            }
+            if dispatched {
+                let row = driver.as_ref().and_then(|d| d.get("row"));
+                let named = if pytext::py_truthy(row) { pytext::py_str(row) } else { "unnamed".to_owned() };
+                return (Fact::word(state::TURN_MID), Some(format!("its coordinator holds a row in flight: {named}")));
+            }
+            if let Some(idle) = idle {
+                return (Fact::word(state::TURN_BETWEEN), Some(idle));
+            }
+            if let Some(q) = quiet {
+                let mut quiet = format!("its pane has been quiet for {}", age(q));
+                if hookless_seat(rec) && alive == Some(true) {
+                    let stale = match self.setting_f64(keys::FRAME_STALE_S) {
+                        Ok(v) => v,
+                        Err(why) => return (Fact::Unknown, Some(why)),
+                    };
+                    // A full-screen CLI that waits for a person writes nothing either: an old frame is no proof of a turn
+                    // where the screen itself says none is under way.
+                    if q >= stale && !self.no_turn_on_screen(rec, pane) {
+                        return (Fact::Unknown, Some(format!(
+                            "its pane has shown nothing new for {} (seats.frame_stale_s {})",
+                            age(q),
+                            stale as i64
+                        )));
+                    }
+                    if q >= stale {
+                        quiet.push_str(", and its screen shows its CLI's input box with no turn under way");
+                    }
+                }
+                if moving {
+                    return (Fact::word(state::TURN_MID), Some(format!("its pane wrote output {} ago", age(q))));
+                }
+                // A quiet pane over a live tool call or a fresh model call is a turn (crate::working).
+                if let Some(working) = self.pane_working(rec, pane, false) {
+                    return (Fact::word(state::TURN_MID), Some(format!("{quiet}, but {working}")));
+                }
+                return (Fact::word(state::TURN_BETWEEN), Some(quiet));
+            }
+            if driver.is_some() {
+                return (Fact::word(state::TURN_BETWEEN), Some("its coordinator holds no row".to_owned()));
+            }
+        }
+        self.hooks_turn(rec, session, alive)
+    }
+
+
+    /// `_turn`'s hooks branch (state.py:1170-1184): its own hook record's word.
+    fn hooks_turn(&self, rec: Option<&Rows>, session: Option<&str>, alive: Option<bool>) -> Pair {
+        let (word, why) = match self.hook_turn(session, rec) {
+            Ok(read) => read,
+            Err(why) => return (Fact::Unknown, Some(why)),
+        };
+        match word {
+            Some("BUSY") if alive == Some(false) => (Fact::word(state::TURN_BETWEEN), Some(format!(
+                "hooks: {why}, but its recorded process {} is gone, so that turn never closed",
+                pytext::py_str(rec.and_then(|r| r.get("session_pid")))
+            ))),
+            Some("BUSY") => (Fact::word(state::TURN_MID), Some(format!("hooks: {why}"))),
+            Some("ERRORED") => (Fact::word(state::TURN_ERRORED), Some(why)),
+            Some("IDLE") => (Fact::word(state::TURN_BETWEEN), Some(format!("hooks: {why}"))),
+            // Its hooks dated the turn's end, but work of its session is still in flight (crate::working): a turn, for every closer.
+            Some(w) if w == crate::working::WORKING => (Fact::word(state::TURN_MID), Some(why)),
+            _ => (Fact::Unknown, Some(format!("no turn instrument answered (hooks: {why})"))),
+        }
+    }
+
+    /// state.py `_jammed` (1217): the lost-agent line, then a Devin turn held by one foreground subagent, then, while the
+    /// pane is outputting (`moving`), nothing new on it for `seats.turn_stall_s` (the spinner-stall clock, module doc).
+    /// A moving Devin pane whose turn has had exactly one open tool shell for `seats.turn_stall_s` reads arrested before the
+    /// stall clock (gen3 b1ee4b3ba7, state.py 1266-1279): that shell's output keeps the pane new, so the clock never sees it.
+    fn jammed(&self, rec: Option<&Rows>, pane: Option<&Pane>, moving: bool) -> Option<Jam> {
+        let rec = rec?;
+        let family = recipe::family_of(rec);
+        let lost = (rec.get("harness").and_then(Value::as_str) == Some(recipe::VENDOR_CLI)).then(|| family.and_then(|f| f.lost_regex)).flatten();
+        let devin = family.is_some_and(|f| f.name == "devin");
+        let pane = pane?;
+        if remote_node(Some(rec)).is_some() || !(lost.is_some() || moving || devin) {
+            return None;
+        }
+        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
+        if tail.trim().is_empty() {
+            return None;
+        }
+        let seat = rec.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&pane.handle);
+        if let Some(lost) = lost {
+            let kept: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
+            let live = kept[kept.len().saturating_sub(LOST_TAIL_LINES)..].join("\n");
+            if let Some(hit) = fleetd_infra::regex::python(lost).ok().and_then(|rx| rx.find(&live).map(|m| m.as_str().to_owned())) {
+                // Even a quiet lost pane needs one incident key per stall.
+                pane_progress(self.global_dir, seat, &pane.handle, &tail, self.now);
+                return Some(Jam::Arrested(format!(
+                    "its pane shows {}: its CLI's agent is gone and no turn ends by itself; `{}` restarts it",
+                    py_repr(&clip(&hit, 200)),
+                    crate::relaunchstop::at_once(seat, crate::relaunchstop::exit_text(rec, self.settings).as_deref())
+                )));
+            }
+        }
+        let bar = self.settings.number(keys::TURN_STALL_S).ok()?;
+        if bar > 0.0 && devin {
+            if let Some((held, said)) = held_subagent(&tail) {
+                if held as f64 >= bar {
+                    // The incident key is this held turn, not the timer under it: progress_text drops the elapsed span.
+                    let text = progress_text(&said);
+                    pane_progress(self.global_dir, seat, &pane.handle, if text.is_empty() { "foreground-subagent" } else { &text }, self.now);
+                    return Some(Jam::Arrested(format!(
+                        "one foreground subagent has held its turn for {} (its pane reads {}). Background it so its work survives: fleet seat key {seat} ctrl+b",
+                        age(held as f64),
+                        py_repr(&clip(&said, 200))
+                    )));
+                }
+            }
+        }
+        if !moving {
+            return None;
+        }
+        if bar > 0.0 && devin {
+            if let Some((pid, held, head)) = open_tool(self.proc_root, pane.leader, self.now, bar) {
+                // The incident key is this call, not the suite output streaming under it.
+                pane_progress(self.global_dir, seat, &pane.handle, &format!("open-tool {pid} {head}"), self.now);
+                return Some(Jam::Arrested(format!(
+                    "one open tool call for {} (pid {pid}: {head}). Esc cancels the Devin agent and leaves this call running (Devin CLI: Esc interrupts the turn; a long-running terminal command keeps going). Kill that call: kill {pid}",
+                    age(held)
+                )));
+            }
+        }
+        let (still, since) = pane_progress(self.global_dir, seat, &pane.handle, &tail, self.now);
+        if bar > 0.0 && still >= bar {
+            return Some(Jam::Stalled(format!(
+                "its pane has shown nothing new for {} (since {}): only its spinner and timer redraw (seats.turn_stall_s {})",
+                age(still),
+                epoch_iso(since),
+                bar as i64
+            )));
+        }
+        None
+    }
+
+    /// A pane-read seat's other working signals (crate::working::pane_in_flight): its chat beat only for a stall.
+    fn pane_working(&self, rec: Option<&Rows>, pane: Option<&Pane>, stalled: bool) -> Option<String> {
+        let rec = rec?;
+        let window = self.settings.number(crate::working::WORKING_WRITE_S).unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S);
+        let seat = rec.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let seen = if stalled { seat.zip(self.chat).and_then(|(s, chat)| chat.last_seen(s, &Rows::new()).ok().flatten()) } else { None };
+        crate::working::pane_in_flight(self.global_dir, self.proc_root, rec, pane.and_then(|p| p.leader), seen, self.now, window)
+    }
+
+    /// The words for a local pane whose bottom screen window shows a `seats.blocking_prompts` question (crate::cliprompt).
+    /// No table, no pane, or a node seat's pane: None, and no tail is read.
+    fn blocked_at(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> Option<String> {
+        let (rec, pane) = (rec?, pane?);
+        if remote_node(Some(rec)).is_some() {
+            return None;
+        }
+        let rows = crate::cliprompt::table(self.settings);
+        if rows.is_empty() {
+            return None;
+        }
+        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
+        crate::cliprompt::asking(&tail, &rows).map(crate::cliprompt::blocked)
+    }
+
+    /// The words for a local pane whose bottom rows show its CLI's empty prompt (crate::cliprompt `seats.vendor_cli_idle_marker`).
+    /// Its CLI is the record's `cli`, else the CLI its host names in the pane, else its family's. No word for that CLI, no
+    /// pane, or a node seat's pane: None, and no tail is read.
+    fn idle_prompt(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> Option<String> {
+        let (rec, pane) = (rec?, pane?);
+        if remote_node(Some(rec)).is_some() {
+            return None;
+        }
+        let cli = rec.get("cli").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .or(pane.agent.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| recipe::family_of(rec).map(|f| f.cli.unwrap_or(f.name)));
+        let markers = crate::cliprompt::idle_markers(self.settings, cli);
+        if markers.is_empty() {
+            return None;
+        }
+        let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
+        let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
+        crate::cliprompt::at_idle_prompt(&tail, &markers).map(|hit| crate::cliprompt::idle(&hit))
+    }
+
+    /// Whether a local pane's last rows show its CLI's input box with no turn under way (crate::recipe `Family::no_turn`).
+    /// A family that names no such screen, or a pane that did not read: no.
+    fn no_turn_on_screen(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> bool {
+        let (Some(rec), Some(pane)) = (rec, pane) else { return false };
+        let Some(word) = recipe::family_of(rec).and_then(|f| f.no_turn).filter(|_| remote_node(Some(rec)).is_none()) else { return false };
+        let Ok(lines) = self.settings.count(keys::PANE_TAIL_LINES) else { return false };
+        self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines as usize, false)
+            .is_ok_and(|tail| crate::cliprompt::at_idle_prompt(&tail, &[word.to_owned()]).is_some())
+    }
+
+    /// One pane tail a walk per (host, handle, lines); a fresh read is never served a stale one.
+    pub fn pane_tail(&self, host: Option<&str>, handle: &str, lines: usize, fresh: bool) -> Result<String, String> {
+        let key = (host.map(str::to_owned), handle.to_owned(), lines);
+        if let Some((was_fresh, got)) = self.cache.pane_tails.borrow().get(&key) {
+            if !fresh || *was_fresh {
+                return got.clone();
+            }
+        }
+        let got = self.panes.tail(host, handle, lines, fresh);
+        self.cache.pane_tails.borrow_mut().insert(key, (fresh, got.clone()));
+        got
+    }
+
+    fn setting_f64(&self, key: &str) -> Result<f64, String> {
+        self.settings.number(key).map_err(|e| format!("setting {key} did not read ({e})"))
+    }
+
+    // -- the hook record (state.py:371-591) --------------------------------------------------
+
+    fn hook_record(&self, session: Option<&str>) -> (Option<Rows>, String) {
+        hook_record(self.global_dir, session)
+    }
+
+    /// state.py `hook_turn` (551): (BUSY | IDLE | ERRORED | WORKING | None, why), through the one reader ([`hook_word`]).
+    /// `rec` is the seat's record: its config home, and its process and proxy for the work-in-flight signals.
+    pub fn hook_turn(&self, session: Option<&str>, rec: Option<&Rows>) -> Result<(Option<&'static str>, String), String> {
+        let empty = Rows::new();
+        let bar = |key: &str| {
+            if key == crate::working::WORKING_WRITE_S {
+                // A reader whose settings predate the key reads its shipped default; every other bar fails closed.
+                return Ok(self.settings.number(key).unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S));
+            }
+            self.setting_f64(key)
+        };
+        hook_word(self.global_dir, self.proc_root, session, self.now, rec.unwrap_or(&empty), &bar)
+    }
+
+    /// state.py `hook_answered` (512).
+    pub fn answered(&self, session: Option<&str>) -> Pair {
+        let now = self.now;
+        let (counters, why) = self.hook_record(session);
+        let Some(counters) = counters else { return (Fact::Unknown, Some(why)) };
+        let call = [edges(&counters, now).0, edge(counters.get("helper-call-at"), now)].into_iter().flatten().reduce(f64::max);
+        let bar = match self.setting_f64(keys::HOOK_RECENT_S) {
+            Ok(bar) => bar,
+            Err(why) => return (Fact::Unknown, Some(why)),
+        };
+        match call {
+            None => (Fact::Bool(false), Some("its own hooks record no call".to_owned())),
+            Some(c) if now - c > bar => (Fact::Bool(false), Some(format!("its own hooks saw its last call {} ago, past the {}s bar", age(now - c), bar as i64))),
+            Some(c) => (Fact::Bool(true), Some(format!("its own hooks saw a call {} ago", age(now - c)))),
+        }
+    }
+
+    // -- line (state.py:1357-1532) -----------------------------------------------------------
+
+    pub fn line(&self, seat: &str, rec: Option<&Rows>, pane: Option<&Pane>, session: Option<&str>) -> Pair {
+        // The seat's own statement that its engine holds its turn ([`engine_held`]) is read first: it costs no pane read and
+        // stands even when a recent hook call covers the pane.
+        if let Some(held) = rec.and_then(|r| engine_held(r, self.now)) {
+            return (Fact::word(state::LINE_REFUSING), Some(held));
+        }
+        match self.stated_wall(seat, rec, session) {
+            Err(why) => return (Fact::Unknown, Some(why)),
+            Ok(Some(said)) => return (Fact::word(state::LINE_REFUSING), Some(said)),
+            Ok(None) => {}
+        }
+        let mut unwatched = String::new();
+        if rec.and_then(|r| r.get("harness")).and_then(Value::as_str) == Some(recipe::CLAUDE_PROXY) {
+            let (word, why) = self.proxy_line(seat, rec);
+            if let Some(word) = word {
+                return (word, Some(why));
+            }
+            unwatched = format!("{why}; ");
+        }
+        let Some(pane) = pane else {
+            return (Fact::Unknown, Some(format!("{unwatched}no pane read: the only other line instrument")));
+        };
+        let pattern = match self.wall_pattern(rec) {
+            Err(why) => return (Fact::Unknown, Some(why)),
+            Ok(None) => {
+                return (Fact::word(state::LINE_CLEAR), Some(format!(
+                    "{unwatched}no pane wall is measured for this seat: its record names no limit_regex, {} names no pattern for harness {}, and seats.wall_regex is empty",
+                    keys::WALL_REGEX_BY_HARNESS,
+                    py_repr_opt(rec.and_then(|r| r.get("harness")).and_then(Value::as_str))
+                )))
+            }
+            Ok(Some(p)) => p,
+        };
+        let lines = match self.settings.count(keys::PANE_TAIL_LINES) {
+            Ok(n) => n as usize,
+            Err(e) => return (Fact::Unknown, Some(format!("setting {} did not read ({e})", keys::PANE_TAIL_LINES))),
+        };
+        let tail = match self.pane_tail(rec.and_then(|r| r.get("pane_host")).and_then(Value::as_str), &pane.handle, lines, false) {
+            Ok(t) => t,
+            Err(why) => return (Fact::Unknown, Some(format!("{unwatched}the pane did not read ({why})"))),
+        };
+        if let Err(why) = fleetd_infra::regex::python(&pattern) {
+            return (Fact::Unknown, Some(format!("{unwatched}the wall pattern does not compile here ({why})")));
+        }
+        // THE ONE PANE-WALL READ (crate::health::tail_wall_state): a CLI whose turns end on a line of their own (OpenCode)
+        // walls on its NEWEST turn's limit answer until the reset it prints has passed; one with none, only on a limit line
+        // no newer output followed (12-12 fleet-rebuild-neon read Cut off on an old agy banner while it worked).
+        let window = self.settings.count(crate::health::WALL_TAIL_LINES_KEY).map_or(crate::health::WALL_TAIL_LINES_DEFAULT, |n| n as usize);
+        let (word, why) = crate::health::tail_wall_state(&tail, &pattern, rec.and_then(recipe::turn_end), None, self.now, window);
+        let fact = if word == state::UNKNOWN { Fact::Unknown } else { Fact::word(word) };
+        (fact, Some(format!("{unwatched}{}", clip(&why, 220))))
+    }
+
+    /// `Seats.wall_pattern(record)` (1447): the record's limit_regex or its CLI's catalog row, else the harness row,
+    /// else `seats.wall_regex`; None is unmeasured.
+    fn wall_pattern(&self, rec: Option<&Rows>) -> Result<Option<String>, String> {
+        let settings = self.settings;
+        let words = |key: &str| settings.words(key).map_err(|e| format!("setting {key} did not read ({e})"));
+        let family = rec.and_then(recipe::family_of);
+        let cli = rec
+            .and_then(|r| r.get("cli"))
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .or_else(|| family.and_then(|f| f.cli).map(str::to_owned));
+        let own = rec.and_then(|r| r.get("limit_regex")).and_then(Value::as_str).filter(|o| !o.is_empty()).map(str::to_owned);
+        let catalog = match &cli {
+            Some(cli) => keyed(&words(keys::VENDOR_LIMIT_REGEX)?, cli),
+            None => None,
+        };
+        let found = match (own, catalog) {
+            (Some(own), Some(catalog)) if own != catalog => {
+                let both = format!("(?:{own})|(?:{catalog})");
+                Some(if fleetd_infra::regex::python(&both).is_ok() { both } else { own })
+            }
+            (own, catalog) => own.or(catalog),
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+        if let Some(h) = rec.and_then(|r| r.get("harness")).and_then(Value::as_str).filter(|h| !h.is_empty()) {
+            if let Some(p) = harness_row(h, &words(keys::WALL_REGEX_BY_HARNESS)?) {
+                return Ok(Some(p));
+            }
+        }
+        let fallback = settings.text(keys::WALL_REGEX).map_err(|e| format!("setting {} did not read ({e})", keys::WALL_REGEX))?;
+        Ok((!fallback.is_empty()).then_some(fallback))
+    }
+
+    fn watched(&self) -> Watched {
+        if let Some(w) = self.cache.watched.borrow().as_ref() {
+            return w.clone();
+        }
+        let w = Watched::read(&self.global_dir.join(".state").join("proxywatch.json"));
+        *self.cache.watched.borrow_mut() = Some(w.clone());
+        w
+    }
+
+    /// state.py `_proxy_line` (1357): (word or None, why).
+    fn proxy_line(&self, seat: &str, rec: Option<&Rows>) -> (Option<Fact>, String) {
+        let now = self.now;
+        let w = self.watched();
+        let doc = match &w.doc {
+            Err(why) => return (Some(Fact::Unknown), why.clone()),
+            Ok(doc) => doc,
+        };
+        if !pytext::py_truthy(doc.get("upstream")) {
+            return (Some(Fact::Unknown), "proxywatch has recorded no upstream verdict yet".to_owned());
+        }
+        let Some(written) = doc.get("ts").filter(|v| !v.is_boolean()).and_then(facts::num) else {
+            return (Some(Fact::Unknown), "proxywatch state carries no readable timestamp".to_owned());
+        };
+        let bar = match self.setting_f64(keys::UPSTREAM_FRESH_S) {
+            Ok(b) => b,
+            Err(why) => return (Some(Fact::Unknown), why),
+        };
+        let Some(routes) = w.seats.get(seat).filter(|r| !r.is_empty()) else {
+            if now - written > bar {
+                return (Some(Fact::Unknown), format!("proxywatch state is {} old, bar {}s", age(now - written), bar as i64));
+            }
+            return (None, "proxywatch watches no route of this seat".to_owned());
+        };
+        let family = rec.and_then(|r| r.get("family")).and_then(Value::as_str);
+        let (route, entry) = routes.iter().find(|(r, _)| Some(r.as_str()) == family).unwrap_or(&routes[0]);
+        let state_word = entry.get("state").and_then(Value::as_str);
+        let started = started_epoch(rec);
+        let measured = [entry.get("measured_at"), doc.get("proofs_at"), doc.get("ts")].into_iter().flatten().filter(|v| !v.is_boolean()).find_map(facts::num);
+        let dark = entry.get("dark") == Some(&Value::Bool(true));
+        if matches!(state_word, Some("UNKNOWN" | "DOWN")) && !dark {
+            if let (Some(started), Some(m)) = (started, measured) {
+                if m < started {
+                    let fam_doc = doc.get("upstream").and_then(|u| u.get(route)).and_then(Value::as_object);
+                    let mut fam_at = written;
+                    if let Some(items) = fam_doc.and_then(|f| f.get("seats")).and_then(Value::as_object) {
+                        for other in items.values() {
+                            if let Some(at) = other.get("measured_at").filter(|v| !v.is_boolean()).and_then(facts::num) {
+                                fam_at = fam_at.max(at);
+                            }
+                        }
+                    }
+                    if now - fam_at > bar {
+                        return (Some(Fact::Unknown), format!("proxywatch state is {} old, bar {}s", age(now - fam_at), bar as i64));
+                    }
+                    let fam = fam_doc.and_then(|f| f.get("state"));
+                    let why = format!(
+                        "its own proxy is not read since its start {} (the pass before read {}); family {route} upstream {}",
+                        pytext::py_str(rec.and_then(|r| r.get("ts"))),
+                        pytext::py_str(entry.get("state")),
+                        pytext::py_str(fam)
+                    );
+                    let fam_word = fam.and_then(Value::as_str);
+                    if fam_word.is_some_and(|f| UPSTREAM_DARK.contains(&f)) {
+                        let since = fam_doc.and_then(|f| f.get("since"));
+                        let since = if pytext::py_truthy(since) { pytext::py_str(since) } else { "?".to_owned() };
+                        return (Some(Fact::word(state::LINE_REFUSING)), format!("{why} since {since}"));
+                    }
+                    let word = if fam_word.is_some_and(|f| UPSTREAM_CLEAR.contains(&f)) { Fact::word(state::LINE_CLEAR) } else { Fact::Unknown };
+                    return (Some(word), why);
+                }
+            }
+        }
+        // A verdict past seats.upstream_fresh_s is no reading, dark or clear: gen3 tested age only after the dark words, so
+        // when its writer stopped (gen3's proxywatch, which nothing in gen5 runs) a wall stood on the console for good
+        // (12-07: fleet-codex read "Cut off" on a QUOTA-WALL measured 18 h before, while it posted; row 2fdf60b8).
+        if measured.is_none_or(|m| now - m > bar) {
+            let a = now - measured.unwrap_or(written);
+            return (Some(Fact::Unknown), format!("proxywatch state is {} old, bar {}s", age(a), bar as i64));
+        }
+        let in_dark = state_word.is_some_and(|s| UPSTREAM_DARK.contains(&s));
+        if in_dark || state_word == Some("DOWN") || dark {
+            let label = if dark && !in_dark { entry.get("last_dark_state") } else { entry.get("state") };
+            let label = if pytext::py_truthy(label) { pytext::py_str(label) } else { pytext::py_str(entry.get("state")) };
+            let since = entry.get("since");
+            let since = if pytext::py_truthy(since) { pytext::py_str(since) } else { "?".to_owned() };
+            return (Some(Fact::word(state::LINE_REFUSING)), format!("upstream {label} since {since}"));
+        }
+        let word = if state_word.is_some_and(|s| UPSTREAM_CLEAR.contains(&s)) { Fact::word(state::LINE_CLEAR) } else { Fact::Unknown };
+        (Some(word), format!("proxywatch upstream {}", pytext::py_str(entry.get("state"))))
+    }
+
+    /// state.py `stated_wall` (1453) as the line's text (`usagestated.wall_text`), or None.
+    fn stated_wall(&self, seat: &str, rec: Option<&Rows>, session: Option<&str>) -> Result<Option<String>, String> {
+        let rows = {
+            if self.cache.stated.borrow().is_none() {
+                let read = stated_rows(&self.global_dir.join(".state").join("usage-stated.jsonl"));
+                *self.cache.stated.borrow_mut() = Some(read);
+            }
+            self.cache.stated.borrow().clone().unwrap_or_default()
+        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let now = self.now;
+        let wall_pct = self.setting_f64(keys::STATED_WALL_PCT)?;
+        let ttl = self.setting_f64(keys::STATED_TTL_H)? * 3600.0;
+        let Some(wall) = seat_wall(&rows, seat, now, wall_pct, ttl, None) else { return Ok(None) };
+        let w = self.watched();
+        let mut clear: Vec<f64> = Vec::new();
+        if w.doc.is_ok() {
+            for (_, entry) in w.seats.get(seat).map(Vec::as_slice).unwrap_or(&[]) {
+                if entry.get("state").and_then(Value::as_str).is_some_and(|s| UPSTREAM_CLEAR.contains(&s)) {
+                    if let Some(at) = entry.get("measured_at").filter(|v| !v.is_boolean()).and_then(facts::num) {
+                        clear.push(at);
+                    }
+                }
+            }
+        }
+        let session = session.or_else(|| rec.and_then(|r| r.get("session")).and_then(Value::as_str));
+        if let (Some(c), _) = hook_record(self.global_dir, session) {
+            clear.extend([edges(&c, now).0, edge(c.get("helper-call-at"), now)].into_iter().flatten());
+        }
+        let wall = match clear.into_iter().reduce(f64::max) {
+            Some(at) => seat_wall(&rows, seat, now, wall_pct, ttl, Some(at)),
+            None => Some(wall),
+        };
+        let Some(w) = wall else { return Ok(None) };
+        let resets = w.resets_at.unwrap_or(now);
+        // The proxy wall's row says why in its note (THE HOLD: the provider's words and its reset), so the line carries it.
+        let why = w.note.as_deref().filter(|_| w.by == PROXYWALL_BY).map_or_else(String::new, |n| format!(": {n}"));
+        Ok(Some(format!(
+            "stated: {} {} {} {}% used until {} (in {}; {} by {}, read {} ago){why}",
+            w.family_said,
+            w.account,
+            w.window,
+            py_g(w.used_pct),
+            pytext::epoch_ts(resets),
+            fleetd_infra::time::age_dh(resets - now),
+            w.source,
+            w.by,
+            fleetd_infra::time::age_dh(now - w.read_at)
+        )))
+    }
+}
+
+fn put(det: &mut BTreeMap<String, String>, name: &str, slot: &mut Fact, (value, why): Pair) {
+    *slot = value;
+    match why.filter(|w| !w.is_empty()) {
+        Some(why) => {
+            det.insert(name.to_owned(), why);
+        }
+        None => {
+            det.remove(name);
+        }
+    }
+}
+
+fn is_word(fact: &Fact, word: &str) -> bool {
+    matches!(fact, Fact::Word(w) if w == word)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys, records and small reads.
+// ---------------------------------------------------------------------------------------------
+
+/// chatread/names.py `_seat_key` (128): `<slug(seat)>-<blake2b(casefold(seat), 4 bytes)>`. The seat grammar is ASCII,
+/// where casefold is ASCII lowercase.
+pub fn seat_key(seat: &str) -> String {
+    let hash = fleetd_infra::crypto::blake2b_hex(seat.to_lowercase().as_bytes(), 4);
+    format!("{}-{hash}", slug(seat))
+}
+
+/// pk.py `slug`: every character outside `[A-Za-z0-9_-]` a dash, trimmed of dashes, lowercased, 60 at most, else
+/// "default".
+fn slug(raw: &str) -> String {
+    let out: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
+    let out: String = out.trim_matches('-').to_lowercase().chars().take(60).collect();
+    if out.is_empty() { "default".to_owned() } else { out }
+}
+
+/// procs.py `remote_node`: the node a record's process lives on; hub/local are aliases, not remote.
+fn remote_node(rec: Option<&Rows>) -> Option<String> {
+    match rec?.get("node")? {
+        Value::Null => None,
+        Value::String(node) => (!matches!(node.as_str(), "" | "hub" | "local")).then(|| node.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// state.py `_started_epoch` (349): when a fleet verb started the record (`started_by`), keeping sub-second precision.
+/// `pk.timestamp_scalar`'s other clock shapes are not read: an unparsed `ts` is no start.
+pub fn started_epoch(rec: Option<&Rows>) -> Option<f64> {
+    let rec = rec?;
+    if !pytext::py_truthy(rec.get("started_by")) {
+        return None;
+    }
+    let numeric = rec.get("started_at").filter(|v| !v.is_boolean()).and_then(facts::num);
+    let ts = rec.get("ts").and_then(Value::as_str);
+    let parsed = ts.and_then(fleetd_infra::time::parse_ts_epoch);
+    if let Some(n) = numeric {
+        if parsed.is_none_or(|p| n.trunc() == p.trunc()) {
+            return Some(n);
+        }
+    }
+    if let (Some(p), Some(ts)) = (parsed, ts) {
+        if !ts.contains('.') {
+            if let Some(u) = rec.get("updated").filter(|v| !v.is_boolean()).and_then(facts::num) {
+                if u.trunc() == p.trunc() {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    parsed
+}
+
+/// Python `==` over two JSON values a dict `.get` returned (absent is None).
+fn py_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let a = a.unwrap_or(&Value::Null);
+    let b = b.unwrap_or(&Value::Null);
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Bool(x), Value::Number(y)) | (Value::Number(y), Value::Bool(x)) => y.as_f64() == Some(f64::from(u8::from(*x))),
+        _ => a == b,
+    }
+}
+
+/// A hookless seat is woken only by a pane line (`recipe::hookless`).
+fn hookless_seat(rec: Option<&Rows>) -> bool {
+    let Some(rec) = rec else { return false };
+    recipe::hookless(rec.get("harness").and_then(Value::as_str).unwrap_or(""), Some(rec))
+}
+
+/// state.py `harness_live` (428): is the recorded harness process still this process? `None`: no process recorded, no
+/// start time recorded, or a stat that would not read.
+pub fn harness_live(stat: &dyn StatSource, rec: Option<&Rows>) -> Option<bool> {
+    let pid = rec.and_then(|r| r.get("session_pid")).filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|p| *p > 0)?;
+    lifecycle::alive(stat, pid, rec.and_then(|r| r.get("session_pid_identity")).and_then(Value::as_str))
+}
+
+/// The `alive` a seat's turn is judged by ([`LiveReads::turn`]): its recorded process ([`harness_live`]), except that a
+/// recorded pid that is gone proves nothing while the census proves the seat's program RUNNING: the record is stale (a
+/// relaunch or restart its record did not follow), not the seat. 12-09 20:16Z: a seat, mid-turn in a 14-minute fab
+/// call with its own hooks seeing a call 122 s before, read turn=between ("its recorded process 133062 is gone, so that
+/// turn never closed"), and the beacon pass paged it DEAF instead of BUSY.
+pub fn turn_alive(stat: &dyn StatSource, rec: Option<&Rows>, program: &Fact) -> Option<bool> {
+    match harness_live(stat, rec) {
+        Some(false) if *program == Fact::word(state::RUNNING) => None,
+        other => other,
+    }
+}
+
+/// state.py `Seats.driver_read` (995): (state or None, why it did not read).
+fn driver_read(rec: Option<&Rows>) -> (Option<Rows>, Option<String>) {
+    let Some(dir) = rec.and_then(|r| r.get("driver_state")).and_then(Value::as_str).filter(|d| !d.is_empty()) else {
+        return (None, Some("its record names no driver state".to_owned()));
+    };
+    let dir = Path::new(dir);
+    if !dir.is_dir() {
+        return (None, Some(format!("its coordinator's state folder {} is not there", dir.display())));
+    }
+    match facts::read_json(&dir.join("state.json")) {
+        Source::Absent => (Some(Rows::new()), None),
+        Source::Unread(why) => (None, Some(format!("its coordinator's {why}"))),
+        Source::Read(Value::Object(state)) => (Some(state), None),
+        Source::Read(_) => (None, Some("its coordinator's state.json is not an object".to_owned())),
+    }
+}
+
+/// The census rows filed under `seat` (gen3 `census["by_seat"][seat]`).
+/// gen3 `Seats.pane(seat, record)` (state.py 780-835): the seat's bound pane, or why it did not bind. The recorded handle
+/// while its pane lives (unless the seat's own live process sits in exactly one other live pane), else its coordinator's
+/// pane, else the pane its live process holds, else the dead recorded pane, else its title, else the pane carrying its
+/// name. The one binder: the walk ([`Gatherer`]) and duty 2's facts pass both read it, so a dead or missing recorded
+/// handle is rebound the same way on every surface. `rows` is the host's list, read only for a seat on this box;
+/// `census_read` says whether `mine` (this seat's census rows) can prove a holding.
+pub(crate) fn bind_pane(
+    seat: &str,
+    rec: Option<&Rows>,
+    record: &SeatRecord,
+    rows: impl FnOnce() -> Result<Vec<Pane>, String>,
+    census_read: bool,
+    mine: &[&Row],
+    settings: &dyn Settings,
+) -> (Option<Pane>, Option<String>) {
+    let name = rec.and_then(|r| r.get("pane_host")).and_then(Value::as_str);
+    if let Some(node) = remote_node(rec) {
+        let on_node = name.and_then(|n| n.split_once('@')).map(|(_, n)| n.to_owned());
+        if on_node.as_deref() == Some(node.as_str()) {
+            return (None, Some(format!("the pane host on {node} is not read here")));
+        }
+        return (None, Some(format!(
+            "the node's pane host is not bound here (its record names pane host {}, not one on {node}: `fleet seat set {seat} --pane-host tmux@{node}`)",
+            py_repr_opt(name)
+        )));
+    }
+    let rows = match rows() {
+        Ok(rows) => rows,
+        Err(why) => return (None, Some(why)),
+    };
+    let handle = rec.and_then(|r| r.get("handle")).and_then(Value::as_str).filter(|h| !h.is_empty());
+    let by_handle = handle.and_then(|h| rows.iter().find(|p| p.handle == h));
+    if let Some(p) = by_handle.filter(|p| p.alive) {
+        // A LIVE PANE IS NOT PROOF THE SEAT RUNS IN IT (12-08, fleet-rebuild-neon: its record kept an orca handle whose
+        // agent had exited while the seat's live process ran in another pane, and `fleet seat where`/`state` named the
+        // stale one). The seat's own live process, read from the census (FLEET_CHAT_NAME in its environ, its recorded
+        // session or pid), decides when it sits in exactly one other live pane; gen3 state.py `pane` trusted the handle.
+        if census_read {
+            if let Some(held) = held_pane(record, mine, &rows, false).filter(|held| held.handle != p.handle) {
+                return (Some(held), None);
+            }
+        }
+        return (Some(p.clone()), None);
+    }
+    if rec.and_then(|r| r.get("driver_state")).is_some_and(|v| pytext::py_truthy(Some(v))) {
+        if let (Some(state), None) = driver_read(rec) {
+            if let Some(driven) = state.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()) {
+                if let Some(p) = rows.iter().find(|p| p.handle == driven && p.alive) {
+                    return (Some(p.clone()), None);
+                }
+            }
+        }
+    }
+    if census_read {
+        if let Some(p) = held_pane(record, mine, &rows, false) {
+            return (Some(p), None);
+        }
+    }
+    if let Some(p) = by_handle {
+        return (Some(p.clone()), None);
+    }
+    let mut titles = vec![seat.to_owned()];
+    if rec.and_then(|r| r.get("harness")).and_then(Value::as_str) == Some(recipe::VENDOR_CLI) {
+        titles.push(format!("{seat}-coordinator"));
+    }
+    let titled = |t: &Option<String>| t.as_deref().is_some_and(|t| titles.iter().any(|w| w == t));
+    if let Some(p) = rows.iter().find(|p| p.alive && (titled(&p.title) || titled(&p.tab_title))) {
+        return (Some(p.clone()), None);
+    }
+    let mut doc = rec.cloned().unwrap_or_default();
+    doc.entry("seat".to_owned()).or_insert_with(|| Value::String(seat.to_owned()));
+    let named = crate::identity::pane_name(&Value::Object(doc), Some(&IdentityLookup(settings)));
+    let carrying: Vec<&Pane> = rows.iter().filter(|p| p.alive && p.tab_title.as_deref() == Some(named.as_str())).collect();
+    if carrying.len() == 1 {
+        return (Some(carrying[0].clone()), None);
+    }
+    if census_read {
+        if let Some(p) = held_pane(record, mine, &rows, true) {
+            return (Some(p), None);
+        }
+    }
+    (None, None)
+}
+
+pub(crate) fn rows_of<'c>(census: &'c Census, seat: &str) -> Vec<&'c Row> {
+    let Some(pids) = census.by_seat.get(seat) else { return Vec::new() };
+    census.rows.iter().filter(|row| pids.contains(&row.pid)).collect()
+}
+
+pub(crate) fn process_row(row: &Row) -> ProcessRow {
+    ProcessRow {
+        pid: i64::from(row.pid),
+        session: row.session.clone(),
+        pane: row.pane.clone(),
+        child: row.child,
+        headless: row.headless,
+        cli: row.cli,
+        seat: row.seat.clone(),
+        home: row.home.clone(),
+        comm: Some(row.comm.clone()),
+    }
+}
+
+/// state.py `_session` (1847): the one session the seat's live process holds and no other roster row names, else the
+/// record's own among several windows, else the roster row's, else a record-sourced record's own.
+fn session_of(seat: &str, rec: Option<&Rows>, row: Option<&Rows>, rows: Option<&Rows>, mine: &[&Row]) -> Option<String> {
+    let live: Vec<&&Row> = mine.iter().filter(|p| !p.child).collect();
+    let mut held: Vec<&str> = Vec::new();
+    for p in &live {
+        if let Some(s) = p.session.as_deref().filter(|s| !s.is_empty()) {
+            if !held.contains(&s) {
+                held.push(s);
+            }
+        }
+    }
+    if held.len() == 1 {
+        let session = held[0];
+        let own = [seat_key(seat), seat.to_owned()];
+        let other_holds = rows.is_some_and(|rows| {
+            rows.iter().any(|(name, other)| !own.contains(name) && other.get("session").and_then(Value::as_str) == Some(session))
+        });
+        if !other_holds {
+            return Some(session.to_owned());
+        }
+    }
+    let recorded = rec.and_then(|r| r.get("session")).and_then(Value::as_str).filter(|s| !s.is_empty());
+    if recorded.is_some() && held.len() > 1 {
+        return recorded.map(str::to_owned);
+    }
+    if let Some(s) = row.and_then(|r| r.get("session")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    if rec.and_then(|r| r.get("source")).and_then(Value::as_str) == Some("record") {
+        if let Some(r) = recorded {
+            return Some(r.to_owned());
+        }
+    }
+    // `session_candidates` is not carried by this census (census.rs: the identity/sessions modules'), so the newest-transcript
+    // agreement reads as none: a recorded session is not taken on it.
+    None
+}
+
+/// The one pane the seat's own live window sits in (state.py `_pane_by_pid` / `_orphan_by_pid`, hosts `pane_of` /
+/// `orphan_of`): its terminal's session leader, else the handle its environ carries; two handles bind none.
+fn held_pane(record: &SeatRecord, mine: &[&Row], rows: &[Pane], orphans: bool) -> Option<Pane> {
+    let view: Vec<ProcessRow> = mine.iter().map(|row| process_row(row)).collect();
+    let own = lifecycle::own_window(record, &view).ok()?;
+    let mut held: BTreeMap<String, Pane> = BTreeMap::new();
+    for proc in mine.iter().filter(|p| own.contains(&i64::from(p.pid))) {
+        let fits = |p: &&Pane| if orphans { p.orphaned } else { p.alive };
+        let by_leader = proc.leader.and_then(|leader| rows.iter().filter(fits).find(|p| p.leader == Some(i64::from(leader))));
+        let by_env = proc.pane.as_deref().and_then(|h| rows.iter().filter(fits).find(|p| p.handle == h));
+        if let Some(p) = by_leader.or(by_env) {
+            held.insert(p.handle.clone(), p.clone());
+        }
+    }
+    (held.len() == 1).then(|| held.into_values().next()).flatten()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live sets (state.py:1644-1662 `_live_sets`, 1919-1947 `_live_seen`).
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct LiveSets {
+    /// This boot's set and the last pre-boot one, each the seat names it holds that still count.
+    sets: Vec<BTreeSet<String>>,
+    /// Members carried past `seats.live_set_carry_s`, which no longer count, each with why (wake::live_set::carried_past).
+    stale: BTreeMap<String, String>,
+    sets_unread: bool,
+    /// Each seat's newest epoch a live set read it live.
+    seen: BTreeMap<String, f64>,
+    seen_unread: bool,
+}
+
+impl LiveSets {
+    fn read(global_dir: &Path, boot: Option<&str>, now: f64, bound: f64) -> LiveSets {
+        let dir = global_dir.join(".state").join("resume-live-set");
+        let mut out = LiveSets::default();
+        let names: Vec<String> = match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut names = Vec::new();
+                for entry in entries {
+                    match entry {
+                        Ok(e) => names.push(e.file_name().to_string_lossy().into_owned()),
+                        Err(_) => {
+                            out.sets_unread = true;
+                            out.seen_unread = true;
+                        }
+                    }
+                }
+                names
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => {
+                out.sets_unread = true;
+                out.seen_unread = true;
+                return out;
+            }
+        };
+        let mut records: Vec<(f64, String)> = Vec::new();
+        for name in names.into_iter().filter(|n| n.ends_with(".json")) {
+            match std::fs::metadata(dir.join(&name)).and_then(|m| m.modified()) {
+                Ok(t) => records.push((t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0), name)),
+                Err(_) => {
+                    out.sets_unread = true;
+                    out.seen_unread = true;
+                    return out;
+                }
+            }
+        }
+        records.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.1.cmp(&a.1)));
+        let stem = |n: &str| n[..n.len() - 5].to_owned();
+        let before = records.iter().find(|(_, n)| Some(stem(n).as_str()) != boot).cloned();
+        let mine = records.iter().find(|(_, n)| Some(stem(n).as_str()) == boot).cloned();
+        // _live_sets reads "<boot>.json" by name, present or not; _live_seen reads the listed one.
+        let mut wanted: Vec<String> = Vec::new();
+        if let Some(b) = boot {
+            wanted.push(format!("{b}.json"));
+        }
+        if let Some((_, n)) = &before {
+            wanted.push(n.clone());
+        }
+        for name in wanted {
+            match facts::read_json(&dir.join(&name)) {
+                Source::Unread(_) => out.sets_unread = true,
+                Source::Absent => {}
+                Source::Read(doc) => {
+                    if pytext::py_truthy(Some(&doc)) {
+                        out.sets.push(set_names(&doc, now, bound, &mut out.stale));
+                    }
+                }
+            }
+        }
+        for (written, name) in [mine, before].into_iter().flatten() {
+            let doc = match facts::read_json(&dir.join(&name)) {
+                Source::Read(doc) => doc,
+                Source::Absent => continue,
+                Source::Unread(_) => {
+                    out.seen_unread = true;
+                    continue;
+                }
+            };
+            let seats = set_of(&doc);
+            let entries: Vec<(String, Option<&Value>)> = match seats {
+                Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(|s| (s.to_owned(), None)).collect(),
+                Some(Value::Object(items)) => items.iter().map(|(k, v)| (k.clone(), Some(v))).collect(),
+                _ => Vec::new(),
+            };
+            for (seat, entry) in entries {
+                let at = entry
+                    .and_then(|e| e.get("last_live"))
+                    .and_then(Value::as_str)
+                    .and_then(fleetd_infra::time::parse_ts_epoch)
+                    .unwrap_or(written);
+                let slot = out.seen.entry(seat).or_insert(at);
+                *slot = slot.max(at);
+            }
+        }
+        out
+    }
+}
+
+/// state.py `_set_of` (1996): the seats a live set names (a list, or a dict's keys), else none.
+fn set_of(doc: &Value) -> Option<&Value> {
+    let seats = match doc {
+        Value::Object(map) => map.get("seats")?,
+        other => other,
+    };
+    matches!(seats, Value::Array(_) | Value::Object(_)).then_some(seats)
+}
+
+/// The seats a live set names that still count; a member carried past `bound` goes to `stale` with why instead.
+fn set_names(doc: &Value, now: f64, bound: f64, stale: &mut BTreeMap<String, String>) -> BTreeSet<String> {
+    match set_of(doc) {
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        Some(Value::Object(items)) => items
+            .iter()
+            .filter(|(seat, entry)| match crate::wake::live_set::carried_past(entry, now, bound) {
+                Some(why) => { stale.entry((*seat).clone()).or_insert(why); false }
+                None => true,
+            })
+            .map(|(seat, _)| seat.clone())
+            .collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The hook record and the transcript tail.
+// ---------------------------------------------------------------------------------------------
+
+/// state.py `_hook_record` (396): (counters or None, why), through the runtime-session link when one names another session.
+pub(crate) fn hook_record(global: &Path, session: Option<&str>) -> (Option<Rows>, String) {
+    let Some(session) = session.filter(|s| !s.is_empty()) else {
+        return (None, "the record names no session".to_owned());
+    };
+    let path = counters_path(global, session);
+    if let Source::Read(Value::Object(runtime)) = facts::read_json(&path.with_file_name("runtime-session.json")) {
+        if let Some(linked) = runtime.get("session_id").and_then(Value::as_str).filter(|l| !l.is_empty() && *l != session) {
+            if let (Some(counters), why) = counters_at(&counters_path(global, linked), linked) {
+                return (Some(counters), why);
+            }
+        }
+    }
+    counters_at(&path, session)
+}
+
+/// state.py `_hook_edges` (456): the seat's own hook record's (call, opened, ended), each a time or None; `None` when the
+/// record names no session or does not read. The chat wait's `turn_running` reads it (gen3 chatread/wake.py:1535).
+pub fn hook_edges(global: &Path, session: &str, now: f64) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+    hook_record(global, Some(session)).0.map(|counters| edges(&counters, now))
+}
+
+/// state.py `last_turn` (447): (the newest edge of the seat's own hook record, why). A call, a turn start or a turn end;
+/// None when the record does not read or dates no edge at all, which is UNKNOWN, never "no turn ever".
+pub(crate) fn last_edge(global: &Path, session: &str, now: f64) -> (Option<f64>, String) {
+    let (counters, why) = hook_record(global, Some(session));
+    let Some(counters) = counters else { return (None, why) };
+    let (call, opened, ended) = edges(&counters, now);
+    let newest = [call, opened, ended].into_iter().flatten().reduce(f64::max);
+    match newest {
+        None => (None, "its hook record dates no call, no turn start and no turn end".to_owned()),
+        Some(newest) => (Some(newest), format!("its own hooks last saw it turn {} ago", age(now - newest))),
+    }
+}
+
+/// The one reader of a session's hook turn (state.py `hook_turn`, 551): (BUSY | IDLE | ERRORED | WORKING | None, why).
+/// Its hook record's edges, else its transcript's API-error ending; a turn end the record dates after its last call is
+/// IDLE only when no work of its session is still in flight ([`crate::working::in_flight`]), else WORKING naming the
+/// signal. `bar` reads each bound by its setting key when the read needs it; `Err` is a bound that did not read.
+pub(crate) fn hook_word(
+    global: &Path,
+    proc_root: &Path,
+    session: Option<&str>,
+    now: f64,
+    record: &Rows,
+    bar: &dyn Fn(&str) -> Result<f64, String>,
+) -> Result<(Option<&'static str>, String), String> {
+    let config_home = record.get("config_home").and_then(Value::as_str);
+    let transcript_end = |active: Option<f64>| -> Result<Option<(Option<&'static str>, String)>, String> {
+        transcript_ending(config_home, session, active, bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64, now)
+    };
+    let (counters, why) = hook_record(global, session);
+    let Some(counters) = counters else {
+        return Ok(transcript_end(None)?.unwrap_or((None, why)));
+    };
+    let (call, opened, ended) = edges(&counters, now);
+    let active = [call, opened].into_iter().flatten().reduce(f64::max);
+    if active.is_none() && ended.is_none() {
+        return Ok(transcript_end(None)?.unwrap_or((None, "the hook record dates no call, no turn start and no turn end".to_owned())));
+    }
+    if let Some(e) = ended {
+        if active.is_none_or(|a| e >= a) {
+            if let Some((at, text)) = recorded_failure(&counters, now) {
+                return Ok(errored(at, &text, now));
+            }
+            if let Some(session) = session.filter(|s| !s.is_empty()) {
+                let bars = crate::working::Bars { write_s: bar(crate::working::WORKING_WRITE_S)?, tail_bytes: bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64 };
+                if let Some(signal) = crate::working::in_flight_with_counters(global, proc_root, record, session, e, now, bars, Some(&counters)) {
+                    return Ok((Some(crate::working::WORKING), format!("{} {} ago, but {signal}", crate::working::LEAD, age((now - e).max(0.0)))));
+                }
+            }
+            return Ok((Some("IDLE"), format!("its turn ended {} ago and its own conversation has run nothing since", age(now - e))));
+        }
+    }
+    if let Some(found) = transcript_end(active)? {
+        return Ok(found);
+    }
+    let quiet = now - active.unwrap_or(now);
+    let provisional = opened.is_some() && call.is_none_or(|c| Some(c) < opened);
+    if provisional && quiet > bar(keys::IDLE_OWING_S)? {
+        return Ok((None, format!("turn start was {} ago without a call in this turn", age(quiet))));
+    }
+    if !provisional && quiet > bar(keys::HOOK_RECENT_S)? {
+        if ended.is_none() {
+            return Ok((None, format!("no turn end is recorded and its last call was {} ago", age(quiet))));
+        }
+        return Ok((None, format!("its turn opened after its last turn end and nothing has run in it for {} (seats.hook_recent_s)", age(quiet))));
+    }
+    Ok((Some("BUSY"), format!("its last call or turn start was {} ago, after its last turn end", age(quiet))))
+}
+
+/// state.py `_transcript_ending` (533): the newest main-chain record is an API error at or after `active`.
+fn transcript_ending(config_home: Option<&str>, session: Option<&str>, active: Option<f64>, limit: u64, now: f64) -> Result<Option<(Option<&'static str>, String)>, String> {
+    let (Some(home), Some(session)) = (config_home.filter(|h| !h.is_empty()), session.filter(|s| !s.is_empty())) else {
+        return Ok(None);
+    };
+    if hooked_failures(home) {
+        return Ok(None);
+    }
+    let Some(path) = newest_transcript(home, session) else { return Ok(None) };
+    let Some(lines) = tail_lines(&path, limit) else { return Ok(None) };
+    let Some((at, text)) = turn_ending(&lines) else { return Ok(None) };
+    if active.is_some_and(|a| at < a) {
+        return Ok(None);
+    }
+    Ok(Some(errored(at, &text, now)))
+}
+
+/// state.py `hook_turn` (551) for one live session outside a full `Gather` walk (the rest door, goal-rearm, the owner
+/// pause's freeze, relaunch's resume, the model switch): [`hook_word`] over `/proc`, its bounds given.
+#[allow(clippy::too_many_arguments)]
+pub fn session_hook_turn(
+    global: &Path,
+    session: &str,
+    now: f64,
+    record: &Map<String, Value>,
+    idle_owing_s: f64,
+    hook_recent_s: f64,
+    transcript_tail_bytes: u64,
+    working_write_s: f64,
+) -> (Option<&'static str>, String) {
+    let bar = |key: &str| -> Result<f64, String> {
+        Ok(match key {
+            keys::IDLE_OWING_S => idle_owing_s,
+            keys::HOOK_RECENT_S => hook_recent_s,
+            keys::TRANSCRIPT_TAIL_BYTES => transcript_tail_bytes as f64,
+            crate::working::WORKING_WRITE_S => working_write_s,
+            other => return Err(format!("no bound {other} is given to this read")),
+        })
+    };
+    hook_word(global, Path::new("/proc"), Some(session), now, record, &bar).unwrap_or_else(|why| (None, why))
+}
+
+/// state.py `counters_path` (371).
+pub fn counters_path(global: &Path, session: &str) -> PathBuf {
+    let key: String = session.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(80).collect();
+    global.join(".state").join("reflex-state").join(key).join("counters.json")
+}
+
+/// state.py `_counters_at` (383).
+fn counters_at(path: &Path, session: &str) -> (Option<Rows>, String) {
+    match facts::read_json(path) {
+        Source::Unread(why) => (None, why),
+        Source::Read(Value::Object(c)) => (Some(c), String::new()),
+        _ => (None, format!("no hook record for session {}", clip(session, 8))),
+    }
+}
+
+/// state.py `_epoch` (376): a hook edge as a time, or None when it is not one or is implausibly ahead of the clock.
+fn edge(v: Option<&Value>, now: f64) -> Option<f64> {
+    v.filter(|v| !v.is_boolean()).and_then(facts::num).filter(|at| *at <= now + 60.0)
+}
+
+/// state.py `_edges` (411): (call, opened, ended).
+fn edges(c: &Rows, now: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let (mut call, opened, ended) = (edge(c.get("call-at"), now), edge(c.get("turn-opened-at"), now), edge(c.get("turn-ended-at"), now));
+    if let (Some(cl), Some(e)) = (call, ended) {
+        if cl > e && opened.is_none_or(|o| o <= e) {
+            call = None;
+        }
+    }
+    (call, opened, ended)
+}
+
+/// state.py `_recorded_failure` (458): (at, text) of the API-error turn end the record carries.
+fn recorded_failure(c: &Rows, now: f64) -> Option<(f64, String)> {
+    if !pytext::py_truthy(c.get("turn-ended-error")) {
+        return None;
+    }
+    let (call, opened, ended) = edges(c, now);
+    let ended = ended?;
+    if [call, opened].iter().flatten().any(|e| *e > ended) {
+        return None;
+    }
+    let text = if pytext::py_truthy(c.get("turn-ended-text")) { c.get("turn-ended-text") } else { c.get("turn-ended-error") };
+    Some((ended, clip(&pytext::py_str(text), 160)))
+}
+
+fn errored(at: f64, text: &str, now: f64) -> (Option<&'static str>, String) {
+    (Some("ERRORED"), format!("\"{text}\" {} ago, and nothing has run in its session since", age((now - at).max(0.0))))
+}
+
+const SIDECAR_RACY_NS: i64 = 2_000_000_000;
+const BEACON_CACHE_CAP: usize = 4096;
+const WATCHED_CACHE_CAP: usize = 16;
+const STATED_CACHE_CAP: usize = 16;
+const HOOKED_FAILURES_CACHE_CAP: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+fn file_stamp(path: &Path) -> Option<(FileStamp, bool)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    let now_ns = fleetd_infra::time::unix_now_ns()
+        .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64);
+    let settled = now_ns.saturating_sub(mtime_ns) >= SIDECAR_RACY_NS
+        && now_ns.saturating_sub(ctime_ns) >= SIDECAR_RACY_NS;
+    Some((FileStamp { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ns, ctime_ns }, settled))
+}
+
+type SidecarCache<V> = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (FileStamp, V)>>>;
+
+static BEACON_CACHE: SidecarCache<Option<(f64, bool)>> = std::sync::OnceLock::new();
+static WATCHED_CACHE: SidecarCache<Watched> = std::sync::OnceLock::new();
+static STATED_CACHE: SidecarCache<Vec<Stated>> = std::sync::OnceLock::new();
+static HOOKED_FAILURES_CACHE: SidecarCache<bool> = std::sync::OnceLock::new();
+
+/// Non-blocking heap census readings for `gather.rs` stat-stamped sidecar caches.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::Reading;
+    let mut out = Vec::with_capacity(5);
+    let b = Reading::new("seats.gather.beacon_cache", "gather.rs:BEACON_CACHE", "beacon stat cache")
+        .bound(BEACON_CACHE_CAP)
+        .bound_bytes((BEACON_CACHE_CAP as u64) * 192);
+    out.push(match BEACON_CACHE.get() {
+        Some(m) => b.read(m, |r, c| r.entries(c.len()).bytes((c.len() as u64) * 160).estimate()),
+        None => b.entries(0).bytes(0),
+    });
+    let w = Reading::new("seats.gather.watched_cache", "gather.rs:WATCHED_CACHE", "proxywatch stat cache")
+        .bound(WATCHED_CACHE_CAP)
+        .bound_bytes(4 << 20);
+    out.push(match WATCHED_CACHE.get() {
+        Some(m) => w.read(m, |r, c| {
+            let bytes: u64 = c.values().map(|(st, _)| st.size.saturating_mul(2).saturating_add(256)).sum();
+            r.entries(c.len()).bytes(bytes).estimate()
+        }),
+        None => w.entries(0).bytes(0),
+    });
+    let s = Reading::new("seats.gather.stated_cache", "gather.rs:STATED_CACHE", "usage-stated stat cache")
+        .bound(STATED_CACHE_CAP)
+        .bound_bytes(2 << 20);
+    out.push(match STATED_CACHE.get() {
+        Some(m) => s.read(m, |r, c| {
+            let bytes: u64 = c.values().map(|(_, rows)| (rows.len() as u64) * 256 + 128).sum();
+            r.entries(c.len()).bytes(bytes).estimate()
+        }),
+        None => s.entries(0).bytes(0),
+    });
+    let h = Reading::new("seats.gather.hooked_failures_cache", "gather.rs:HOOKED_FAILURES_CACHE", "settings StopFailure stat cache")
+        .bound(HOOKED_FAILURES_CACHE_CAP)
+        .bound_bytes((HOOKED_FAILURES_CACHE_CAP as u64) * 192);
+    out.push(match HOOKED_FAILURES_CACHE.get() {
+        Some(m) => h.read(m, |r, c| r.entries(c.len()).bytes((c.len() as u64) * 128).estimate()),
+        None => h.entries(0).bytes(0),
+    });
+    let t = Reading::new("seats.gather.transcript_tail_cache", "gather.rs:TAIL_CACHE", "transcript tail growth cache")
+        .bound(TAIL_CACHE_MAX_PATHS)
+        .bound_bytes(TAIL_CACHE_MAX_BYTES + (TAIL_CACHE_MAX_PATHS as u64) * 192);
+    out.push(match TAIL_CACHE.get() {
+        Some(m) => t.read(m, |r, c| {
+            let bytes: u64 = c.entries.values().map(|e| e.window.len() as u64 + 160).sum();
+            r.entries(c.entries.len()).bytes(bytes)
+        }),
+        None => t.entries(0).bytes(0),
+    });
+    out
+}
+
+/// seathooks.py `runs(config_home, "StopFailure")`: the seat's settings run a fleet command on StopFailure. A settings file
+/// that does not read answers False, as gen3's `runs` does.
+fn hooked_failures(home: &str) -> bool {
+    let path = Path::new(home).join("settings.json");
+    let stamp = file_stamp(&path);
+    if let Some((ref key, true)) = stamp {
+        if let Ok(guard) = HOOKED_FAILURES_CACHE.get_or_init(Default::default).lock() {
+            if let Some((held, ans)) = guard.get(&path) {
+                if held == key {
+                    return *ans;
+                }
+            }
+        }
+    }
+    let ans = match facts::read_json(&path) {
+        Source::Read(doc) => doc
+            .get("hooks")
+            .and_then(|h| h.get("StopFailure"))
+            .and_then(Value::as_array)
+            .is_some_and(|groups| {
+                groups.iter().any(|g| {
+                    g.get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hooks| hooks.iter().any(|h| h.get("command").and_then(Value::as_str).is_some_and(is_fleet_command)))
+                })
+            }),
+        _ => false,
+    };
+    if let Some((key, true)) = stamp {
+        if let Ok(mut guard) = HOOKED_FAILURES_CACHE.get_or_init(Default::default).lock() {
+            if guard.len() >= HOOKED_FAILURES_CACHE_CAP && !guard.contains_key(&path) {
+                guard.clear();
+            }
+            guard.insert(path, (key, ans));
+        }
+    }
+    ans
+}
+
+/// seathooks.py `is_fleet`'s command test.
+fn is_fleet_command(text: &str) -> bool {
+    if text.starts_with(": fleet move_seat front-seats;") {
+        return true;
+    }
+    let wrapper = r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*(?:'[^']*/bin/fleet-seat-hook'|[^\s']*/bin/fleet-seat-hook)(?:\s|$)";
+    let command = r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+ )*exec \S+/bin/(?:fleet-hook|fleetc) ";
+    if [wrapper, command].iter().any(|p| fleetd_infra::regex::python(p).is_ok_and(|rx| rx.is_match(text))) {
+        return true;
+    }
+    let needle = "/bin/fleet-hook";
+    text.match_indices(needle)
+        .any(|(at, _)| text[at + needle.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-')))
+}
+
+/// transcripts.py `newest_transcript`: the newest regular `projects/*/<session>.jsonl`.
+use crate::facts::newest_transcript;
+
+/// transcripts.py `tail_lines`: the whole lines in the last `limit` bytes.
+pub(crate) fn tail_lines(path: &Path, limit: u64) -> Option<Vec<String>> {
+    let (raw, cut) = tail_window(path, limit)?; // fail-open-allow: transcripts.py's tail answers no lines for a file that will not read
+    let text = String::from_utf8_lossy(&raw);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if cut && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if !raw.ends_with(b"\n") {
+        lines.pop();
+    }
+    Some(lines)
+}
+
+/// The tail window one transcript path holds between [`tail_lines`] calls, and the offset it ends at. A transcript
+/// only appends, so the next call verifies a small seam at the held offset (reservepark.rs's `MODES_VERIFY_BYTES`
+/// convention) and reads only the appended bytes — plus the missing prefix when a larger `limit` reaches back
+/// before the held window — never the whole `limit` window again. Payload reads per call stay within `limit`,
+/// exactly what the uncached read took. The held window itself is sized by the largest `limit` any call has asked
+/// on the path ([`TailEntry::limit_cap`]), capped at `TAIL_WINDOW_CAP`, never by how much the file has grown.
+const TAIL_WINDOW_CAP: u64 = 4 << 20;
+const TAIL_VERIFY_BYTES: u64 = 4096;
+const TAIL_CACHE_MAX_PATHS: usize = 512;
+const TAIL_CACHE_MAX_BYTES: u64 = 16 << 20;
+
+#[derive(Clone)]
+struct TailEntry {
+    dev: u64,
+    ino: u64,
+    /// File offset one past the last byte `window` holds.
+    end: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    /// The largest `limit` any call has asked for on this path: the window keeps at most this much tail (never past
+    /// `TAIL_WINDOW_CAP`), so a seat polling at `seats.transcript_tail_bytes` does not let every busy transcript
+    /// climb to the cap. A later larger `limit` grows the window then, re-reading the needed prefix once.
+    limit_cap: u64,
+    /// The bytes `[end - window.len(), end)` of the transcript, shared so a cache hit clones a pointer, not the bytes.
+    window: Arc<[u8]>,
+    /// Store order, for coldest-first eviction.
+    seq: u64,
+}
+
+#[derive(Default)]
+struct TailCache {
+    seq: u64,
+    bytes: u64,
+    entries: BTreeMap<PathBuf, TailEntry>,
+}
+
+static TAIL_CACHE: OnceLock<Mutex<TailCache>> = OnceLock::new();
+
+fn tail_cache() -> &'static Mutex<TailCache> {
+    TAIL_CACHE.get_or_init(Default::default)
+}
+
+/// Exactly `len` bytes from `start`, or None when the file gave fewer (it shrank mid-read) or would not read.
+fn tail_read_span(file: &mut std::fs::File, start: u64, len: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(len.min(1 << 20) as usize);
+    file.by_ref().take(len).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 == len).then_some(buf)
+}
+
+/// The seam proof: the last `TAIL_VERIFY_BYTES` (or the whole window, when smaller) held ending at `end` must
+/// still be what the file holds there. A same-inode rewrite — copytruncate's regrow past the old end — fails it.
+fn tail_seam_holds(file: &mut std::fs::File, entry: &TailEntry) -> bool {
+    let wlen = entry.window.len() as u64;
+    if wlen == 0 {
+        return entry.end == 0;
+    }
+    let plen = TAIL_VERIFY_BYTES.min(wlen);
+    let Some(seam) = tail_read_span(file, entry.end - plen, plen) else { return false };
+    seam.as_slice() == &entry.window[(wlen - plen) as usize..]
+}
+
+/// Store `entry` under `path`, evicting the coldest entries once the byte bound over all seats or the path bound
+/// would be crossed (gather.rs's `census` names both).
+fn store_tail_entry(path: &Path, mut entry: TailEntry) {
+    let mut cache = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
+    cache.seq = cache.seq.wrapping_add(1);
+    entry.seq = cache.seq;
+    let new_bytes = entry.window.len() as u64;
+    if let Some(old) = cache.entries.remove(path) {
+        cache.bytes = cache.bytes.saturating_sub(old.window.len() as u64);
+    }
+    while cache.bytes + new_bytes > TAIL_CACHE_MAX_BYTES || cache.entries.len() >= TAIL_CACHE_MAX_PATHS {
+        let Some(oldest) = cache.entries.iter().min_by_key(|(_, e)| e.seq).map(|(p, _)| p.clone()) else { break };
+        if let Some(gone) = cache.entries.remove(&oldest) {
+            cache.bytes = cache.bytes.saturating_sub(gone.window.len() as u64);
+        }
+    }
+    cache.bytes += new_bytes;
+    cache.entries.insert(path.to_path_buf(), entry);
+}
+
+/// The file's last `limit` bytes (the whole file when smaller) and whether it was cut, as
+/// [`fleetd_infra::fs::read_no_follow`]'s tail read answers them — served from [`TAIL_CACHE`] when the transcript
+/// only grew since the held read.
+fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt as _;
+    // fail-open-allow: transcripts.py's tail answers no lines for a file that will not read, as the read_no_follow call this replaces did
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    let cut = file_len > limit;
+    let needed_start = file_len.saturating_sub(limit);
+    let want = file_len - needed_start;
+
+    let prior = {
+        let mut cache = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
+        cache.seq = cache.seq.wrapping_add(1);
+        let seq = cache.seq;
+        match cache.entries.get_mut(path) {
+            Some(e) if e.dev == meta.dev() && e.ino == meta.ino() && file_len >= e.end => {
+                e.seq = seq;
+                Some(e.clone())
+            }
+            // A different file at the path, or one cut short of what is held: the entry is dead.
+            _ => {
+                if let Some(gone) = cache.entries.remove(path) {
+                    cache.bytes = cache.bytes.saturating_sub(gone.window.len() as u64);
+                }
+                None
+            }
+        }
+    };
+
+    if let Some(entry) = prior {
+        let delta = file_len - entry.end;
+        // Untouched since the held read (same size, same stamps: no byte is re-read), or grown within `limit`
+        // with its seam intact — a bigger jump takes the bounded cold read below, never a read past `limit`.
+        // A same-size rewrite fails the stamp check; a regrown rewrite fails the seam.
+        let trusted = delta <= limit
+            && if delta == 0 {
+                mtime_ns == entry.mtime_ns && ctime_ns == entry.ctime_ns
+            } else {
+                tail_seam_holds(&mut file, &entry)
+            };
+        if trusted {
+            let wlen = entry.window.len() as u64;
+            let win_start = entry.end - wlen;
+            let mut held = Vec::with_capacity(want.saturating_add(wlen).min(8 << 20) as usize);
+            // The missing prefix, only when this call's `limit` reaches back before the held window; then the
+            // appended suffix. Together they never exceed `limit` payload bytes.
+            let mut whole = true;
+            if needed_start < win_start {
+                match tail_read_span(&mut file, needed_start, win_start - needed_start) {
+                    Some(prefix) => held.extend_from_slice(&prefix),
+                    None => whole = false,
+                }
+            }
+            held.extend_from_slice(&entry.window);
+            if delta > 0 {
+                match tail_read_span(&mut file, entry.end, delta) {
+                    Some(tail) => held.extend_from_slice(&tail),
+                    None => whole = false,
+                }
+            }
+            if whole && held.len() as u64 >= want {
+                // Keep enough window for the largest `limit` anybody has asked on this path (this call's included),
+                // never more: a 256 KiB poller does not let the window creep toward TAIL_WINDOW_CAP as the file grows.
+                let limit_cap = entry.limit_cap.max(limit).min(TAIL_WINDOW_CAP);
+                let keep = held.len().min(limit_cap as usize);
+                let window = Arc::from(&held[held.len() - keep..]);
+                let skip = held.len() - want as usize;
+                let raw = held[skip..].to_vec();
+                store_tail_entry(path, TailEntry { dev: meta.dev(), ino: meta.ino(), end: file_len, mtime_ns, ctime_ns, limit_cap, window, seq: 0 });
+                return Some((raw, cut));
+            }
+        }
+    }
+
+    // Cold read: no entry, a dead one, an unproven seam or a file that shrank mid-read — the bounded tail read
+    // every call took before the cache, on the same open file, re-stated so a shrink since the first stat reads
+    // as `read_no_follow`'s own stat would have: `limit` bytes from `limit` before the end (the whole file when
+    // it fits), one byte past the bound refused as `read_no_follow` refuses it.
+    let meta = file.metadata().ok()?;
+    let file_len = meta.len();
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    let cut = file_len > limit;
+    let read_start = if cut { file_len - limit } else { 0 };
+    file.seek(SeekFrom::Start(read_start)).ok()?;
+    let mut raw = Vec::with_capacity((limit.min(1 << 20) + 1) as usize);
+    file.by_ref().take(limit.saturating_add(1)).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > limit {
+        return None;
+    }
+    let end = read_start.saturating_add(raw.len() as u64);
+    let limit_cap = limit.min(TAIL_WINDOW_CAP);
+    let keep = (raw.len() as u64).min(limit_cap) as usize;
+    let window = Arc::from(&raw[raw.len() - keep..]);
+    store_tail_entry(path, TailEntry { dev: meta.dev(), ino: meta.ino(), end, mtime_ns, ctime_ns, limit_cap, window, seq: 0 });
+    Some((raw, cut))
+}
+
+/// silentdrop.py `is_drop` (19): an assistant `end_turn` row with no tool_use, text or thinking block — and output
+/// tokens spent, so the completion is empty rather than merely quiet. A `usage.output_tokens` that does not read as
+/// a number is not a drop (`int()`'s `TypeError`/`ValueError` is caught as `False`).
+pub(crate) fn is_drop(record: &Map<String, Value>) -> bool {
+    if record.get("type").and_then(Value::as_str) != Some("assistant") || pytext::py_truthy(record.get("isSidechain")) {
+        return false;
+    }
+    let Some(msg) = record.get("message").filter(|m| m.is_object()) else { return false };
+    if msg.get("stop_reason").and_then(Value::as_str) != Some("end_turn") {
+        return false;
+    }
+    for block in msg.get("content").and_then(Value::as_array).into_iter().flatten() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => return false,
+            Some("text") if !block.get("text").and_then(Value::as_str).unwrap_or("").trim().is_empty() => return false,
+            Some("thinking") if !block.get("thinking").and_then(Value::as_str).unwrap_or("").trim().is_empty() => return false,
+            _ => {}
+        }
+    }
+    match msg.get("usage").and_then(|u| u.get("output_tokens")).unwrap_or(&Value::Null) {
+        Value::Bool(true) => true,
+        Value::Number(n) => n.as_f64().is_some_and(|t| t.trunc() > 0.0),
+        _ => false,
+    }
+}
+
+/// silentdrop.py `followed_by_nudge` (40): within the `lookahead` lines after `index`, the no-visible-output nudge,
+/// before any assistant text answers for the drop. A line that does not read as JSON is skipped, as a `json.loads`
+/// failure is; a tail shorter than the window simply ends it.
+pub(crate) fn followed_by_nudge(lines: &[String], index: usize, lookahead: usize) -> bool {
+    let start = index.saturating_add(1);
+    let end = start.saturating_add(lookahead).min(lines.len());
+    for line in lines.get(start..end).unwrap_or(&[]) {
+        if line.contains("no visible output") {
+            return true;
+        }
+        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { continue };
+        let answered = row.get("type").and_then(Value::as_str) == Some("assistant")
+            && row.get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        b.get("type").and_then(Value::as_str) == Some("text")
+                            && !b.get("text").and_then(Value::as_str).unwrap_or("").trim().is_empty()
+                    })
+                });
+        if answered {
+            return false;
+        }
+    }
+    false
+}
+
+/// silentdrop.py `finding` (121) over the whole tail (`scan` passes an unbounded `recent`): the stamp of the newest
+/// empty completion a nudge follows, or `None` when the tail holds none.
+fn silent_drop_finding(lines: &[String], lookahead: usize) -> Option<String> {
+    let mut newest: Option<String> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { continue };
+        if is_drop(&row) && followed_by_nudge(lines, index, lookahead) {
+            newest = Some(pytext::py_str(row.get("timestamp")));
+        }
+    }
+    newest
+}
+
+/// transcripts.py `turn_ending`: (at, text) when the newest main-chain record is an API error.
+fn turn_ending(lines: &[String]) -> Option<(f64, String)> {
+    for line in lines.iter().rev() {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else { continue };
+        let kind = record.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("assistant" | "user")) || pytext::py_truthy(record.get("isSidechain")) {
+            continue;
+        }
+        if kind != Some("assistant") || !pytext::py_truthy(record.get("isApiErrorMessage")) {
+            return None;
+        }
+        let content = record.get("message").and_then(|m| m.get("content"));
+        let text = match content {
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .filter(|b| b.is_object())
+                .map(|b| if pytext::py_truthy(b.get("text")) { pytext::py_str(b.get("text")) } else { String::new() })
+                .collect::<Vec<_>>()
+                .join(" "),
+            other if pytext::py_truthy(other) => pytext::py_str(other),
+            _ => String::new(),
+        };
+        let at = record
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339)
+            .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)?;
+        return Some((at, clip(&one_line(&text), 160)));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pane's own text.
+// ---------------------------------------------------------------------------------------------
+
+/// The `<harness>=<pattern>` text for `harness` (`Seats._wall_pattern`'s map row), first match.
+fn harness_row(harness: &str, words: &[String]) -> Option<String> {
+    words.iter().find_map(|w| w.split_once('=').filter(|(n, p)| n.trim() == harness && !p.is_empty()).map(|(_, p)| p.to_owned()))
+}
+
+/// harnesses.py `keyed(home, key, word)` (221-228): the value of `word`'s non-empty `word=value` entry, the last winning.
+fn keyed(words: &[String], word: &str) -> Option<String> {
+    words.iter().rev().find_map(|w| w.split_once('=').filter(|(n, v)| n.trim() == word && !v.trim().is_empty()).map(|(_, v)| v.trim().to_owned()))
+}
+
+/// gen3 proctree `TREE_HOPS`: how deep a pane's process tree is walked.
+const TREE_HOPS: usize = 64;
+
+/// One process's (ppid, starttime ticks) from `<proc>/<pid>/stat`, or None once it is gone.
+fn proc_stat(proc_root: &Path, pid: i64) -> Option<(i64, u64)> {
+    // fail-open-allow: gen3 devinsessions._ppid/_born: a /proc entry that will not read is a process gone, no arrest
+    let raw = std::fs::read(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let raw = String::from_utf8_lossy(&raw);
+    let fields: Vec<&str> = raw.get(raw.rfind(')')? + 2..)?.split_whitespace().collect();
+    Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+}
+
+fn proc_cmdline(proc_root: &Path, pid: i64) -> String {
+    // fail-open-allow: gen3 devinsessions._cmdline: an unread cmdline is no tool shell, so no arrest
+    std::fs::read(proc_root.join(pid.to_string()).join("cmdline"))
+        .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " ").split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+/// The end of a hub-cost wrapper in `command`: `call_<hex>.sh` (gen3 `_CALL_SH`) or `repl_<uuid>.sh`. One helper,
+/// shared with `wake::waiters::words`, so a wrapped waiter and a wrapped tool shell unwrap the same way.
+fn call_sh_end(command: &str) -> Option<usize> {
+    crate::wake::waiters::wrapper_end(command)
+}
+
+/// gen3 devinsessions `_GATE_JOIN` (`(?:^|\s)fab gate --join\b`).
+fn gate_join(command: &str) -> bool {
+    const WORDS: &str = "fab gate --join";
+    command.match_indices(WORDS).any(|(at, _)| {
+        let before = command[..at].chars().next_back().is_none_or(char::is_whitespace);
+        let after = command[at + WORDS.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        before && after
+    })
+}
+
+/// ({ppid: [pid]}, {pid: ppid}): one pass over a process table.
+type ProcTable = (BTreeMap<i64, Vec<i64>>, BTreeMap<i64, i64>);
+
+/// gen3 proctree.py `children_map` (:55-68): ({ppid: [pid]}, {pid: ppid}) from one pass over `proc_root`, or None when the
+/// table does not list. A pid whose stat does not read is a process gone (gen3 `_stat` :38-52).
+fn children_map(proc_root: &Path) -> Option<ProcTable> {
+    let (mut children, mut ppids): ProcTable = (BTreeMap::new(), BTreeMap::new());
+    for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
+        if let Some((ppid, _)) = proc_stat(proc_root, pid) {
+            children.entry(ppid).or_default().push(pid);
+            ppids.insert(pid, ppid);
+        }
+    }
+    Some((children, ppids))
+}
+
+/// gen3 proctree.py `pane_tree` (:71-85): `leader` and every descendant of it, walked at most `TREE_HOPS` deep.
+fn pane_tree(children: &BTreeMap<i64, Vec<i64>>, leader: i64) -> BTreeSet<i64> {
+    let (mut tree, mut todo) = (BTreeSet::from([leader]), vec![(leader, 0)]);
+    while let Some((pid, depth)) = todo.pop() {
+        if depth < TREE_HOPS {
+            for child in children.get(&pid).into_iter().flatten() {
+                if tree.insert(*child) {
+                    todo.push((*child, depth + 1));
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// gen3 proctree.py `CALL_HEAD` (:32): how much of a call's command a reader is shown.
+const CALL_HEAD: usize = 120;
+
+/// gen3 waiters.py `prove` (:249-267) over `proc_root`: whether `pid` is a proven seat waiter (by its argv, and its
+/// environment when no `--seat` names one, between two start-time reads that agree). An unread fact proves no waiter.
+fn proven_waiter(proc_root: &Path, pid: i64) -> bool {
+    use crate::census::ProcFs;
+    use crate::wake::waiters;
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    let proc = crate::census::RealProc { root: proc_root.to_path_buf() };
+    let life = || proc.stat(pid).ok().flatten().map(|s| s.starttime);
+    let owned = proc.owned(pid).map_err(|e| e.to_string());
+    let before = life();
+    let argv = proc.file(pid, "cmdline").map(|raw| waiters::argv_of(&raw)).map_err(|e| e.to_string());
+    let env = || proc.file(pid, "environ").map(|raw| waiters::env_of(&raw)).map_err(|e| e.to_string());
+    matches!(waiters::prove(owned, before, life(), argv, env), waiters::Proven::Waiter { .. })
+}
+
+/// gen3 proctree.py `open_calls` (:97-129): [(pid, command)] of the tool calls process `pid` still runs, in pid order;
+/// None when the process table does not list (an unread answer, never none). A call is a hub-cost wrapper
+/// ([`call_sh_end`], gen3 `CALL_SH` :30) in `pid`'s tree that no other wrapper holds, shown as the command its first
+/// child runs (else its own), cut at `CALL_HEAD`. A call with a proven waiter anywhere under it is the seat's waiter and
+/// no work, so it is left out; everything else the process holds that is no wrapper (a language server, an MCP server) is
+/// no call either.
+pub fn open_calls(proc_root: &Path, pid: i64) -> Option<Vec<(i64, String)>> {
+    let (children, parent) = children_map(proc_root)?;
+    let lines: BTreeMap<i64, String> = pane_tree(&children, pid).into_iter().filter(|m| *m != pid)
+        .map(|m| (m, proc_cmdline(proc_root, m))).collect();
+    let wrapped: BTreeSet<i64> = lines.iter().filter(|(_, line)| call_sh_end(line).is_some()).map(|(m, _)| *m).collect();
+    let mut out = Vec::new();
+    for &call in &wrapped {
+        let (mut above, mut hops) = (parent.get(&call).copied(), 0);
+        while let Some(a) = above.filter(|a| *a != pid && !wrapped.contains(a) && hops <= TREE_HOPS) {
+            (above, hops) = (parent.get(&a).copied(), hops + 1);
+        }
+        if above.is_some_and(|a| wrapped.contains(&a)) {
+            continue; // a wrapper under a wrapper is the same call
+        }
+        if pane_tree(&children, call).into_iter().any(|m| proven_waiter(proc_root, m)) {
+            continue;
+        }
+        let first = children.get(&call).into_iter().flatten().copied()
+            .filter(|m| lines.get(m).is_some_and(|l| !l.is_empty())).min();
+        let line = first.and_then(|m| lines.get(&m)).or_else(|| lines.get(&call)).cloned().unwrap_or_default();
+        out.push((call, line.chars().take(CALL_HEAD).collect()));
+    }
+    Some(out)
+}
+
+/// gen3 devinsessions `open_tool` (b1ee4b3ba7): (pid, age s, head) when `leader`'s process tree holds exactly one tool
+/// shell (the outermost process whose command is a hub-cost `call_*.sh` wrapper or `fab gate --join`) open for at least
+/// `bar` seconds, else None. Zero shells, two, a younger one, or a process table that will not read is no arrest.
+pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> Option<(i64, f64, String)> {
+    let leader = leader.filter(|l| *l > 0)?;
+    if bar.is_nan() || bar <= 0.0 {
+        return None;
+    }
+    let (children, ppids) = children_map(proc_root)?;
+    let matched: BTreeSet<i64> = pane_tree(&children, leader).into_iter().filter(|pid| {
+        let command = proc_cmdline(proc_root, *pid);
+        call_sh_end(&command).is_some() || gate_join(&command)
+    }).collect();
+    let outer: Vec<i64> = matched.iter().copied().filter(|pid| !ppids.get(pid).is_some_and(|p| matched.contains(p))).collect();
+    let [pid] = outer[..] else { return None };
+    let (_, ticks) = proc_stat(proc_root, pid)?;
+    // fail-open-allow: gen3 devinsessions._born: an unread btime leaves the call's age unknown, so no arrest
+    let held = now - crate::census::started_at(proc_root, ticks)?;
+    if held < bar {
+        return None;
+    }
+    let command = proc_cmdline(proc_root, pid);
+    let head = call_sh_end(&command).map_or(command.as_str(), |end| command[end..].trim());
+    let head = if head.is_empty() { "shell" } else { head };
+    Some((pid, held, head.chars().take(160).collect()))
+}
+
+/// state.py `progress_text` (293): a pane tail with its spinner glyphs (`_SPINNER`) dropped, each counted span
+/// (`_COUNTED`: `12s`, `3.5k`, `40%`, `250 ms`, not followed by a letter) read as `#` and each run of `#`s (`_RUN`) as
+/// one, blank lines left out: two reads of a pane that only redrew are equal. A hand-written scanner of gen3's three
+/// fixed patterns (fleetd-infra regex.rs: fixed patterns stay scanners; `_COUNTED`'s lookahead is not in regex-lite).
+pub fn progress_text(tail: &str) -> String {
+    let spinner = |c: char| ('\u{2800}'..='\u{28ff}').contains(&c) || "\u{b7}\u{2722}\u{2733}\u{2736}\u{273b}\u{273d}".contains(c);
+    // Nd only (Python `str.isdecimal`): `char::is_numeric` also takes fractions and Roman numerals, which `\d` does not.
+    let digit = |c: char| c.is_ascii_digit() || (c.is_numeric() && !c.is_ascii() && unicode_decimal(c));
+    let mut out: Vec<String> = Vec::new();
+    for line in tail.lines() {
+        let chars: Vec<char> = line.chars().filter(|c| !spinner(*c)).collect();
+        // _COUNTED
+        let mut counted: Vec<char> = Vec::with_capacity(chars.len());
+        let mut i = 0;
+        while i < chars.len() {
+            // Python's `\d` is any Unicode decimal digit: a CLI that draws its timer in full-width digits redraws too.
+            if digit(chars[i]) {
+                let mut j = i;
+                while j < chars.len() && digit(chars[j]) {
+                    j += 1;
+                }
+                if j + 1 < chars.len() && matches!(chars[j], '.' | ',') && digit(chars[j + 1]) {
+                    j += 1;
+                    while j < chars.len() && digit(chars[j]) {
+                        j += 1;
+                    }
+                }
+                let mut k = j;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                let unit_end = if chars.get(k) == Some(&'m') && chars.get(k + 1) == Some(&'s') {
+                    Some(k + 2)
+                } else if chars.get(k).is_some_and(|c| "hmsk%".contains(*c)) {
+                    Some(k + 1)
+                } else {
+                    None
+                };
+                if let Some(end) = unit_end.filter(|end| !chars.get(*end).is_some_and(char::is_ascii_alphabetic)) {
+                    counted.push('#');
+                    i = end;
+                    continue;
+                }
+            }
+            counted.push(chars[i]);
+            i += 1;
+        }
+        // _RUN
+        let mut ran = String::with_capacity(counted.len());
+        let mut i = 0;
+        while i < counted.len() {
+            if counted[i] == '#' {
+                let mut last = i;
+                let mut k = i + 1;
+                loop {
+                    while k < counted.len() && counted[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if counted.get(k) == Some(&'#') {
+                        last = k;
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                ran.push('#');
+                i = last + 1;
+                continue;
+            }
+            ran.push(counted[i]);
+            i += 1;
+        }
+        let kept = ran.trim_end();
+        if !kept.trim().is_empty() {
+            out.push(kept.to_owned());
+        }
+    }
+    out.join("\n")
+}
+
+/// A non-ASCII Unicode decimal digit (general category Nd) in the scripts a terminal draws timers in: full-width, Arabic-Indic,
+/// Extended Arabic-Indic, Devanagari, Bengali, Thai and mathematical digits. Each block is ten code points from its zero.
+fn unicode_decimal(c: char) -> bool {
+    const ZEROS: [u32; 9] = [0xFF10, 0x0660, 0x06F0, 0x0966, 0x09E6, 0x0E50, 0x1D7CE, 0x1D7D8, 0x1D7E2];
+    let code = c as u32;
+    ZEROS.iter().any(|zero| (*zero..zero + 10).contains(&code)) || (0x1D7EC..0x1D800).contains(&code)
+}
+
+/// state.py `progress_path`: the spinner-stall clock's one file.
+pub fn progress_path(global: &Path) -> PathBuf {
+    global.join(".state").join("pane-progress.json")
+}
+
+fn epoch_iso(at: f64) -> String {
+    fleetd_infra::time::UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map_or_else(|| "?".into(), |t| t.format_utc_seconds())
+}
+
+/// Run `f` over the clock's document under its file lock, writing it back when `f` says it changed. A lock or a write
+/// that fails is no write: the clock under-reads a stall, never over-reads it.
+fn with_progress(global: &Path, f: impl FnOnce(&mut Map<String, Value>) -> bool) -> Map<String, Value> {
+    let path = progress_path(global);
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let guard = path.parent().and_then(|dir| std::fs::create_dir_all(dir).ok())
+        .and_then(|()| fleetd_infra::fs::LockGuard::exclusive_until(Path::new(&lock), deadline, std::time::Duration::from_millis(10)).ok());
+    // fail-open-allow: gen3 _read_progress_doc: a missing, unreadable or foreign document is an empty one
+    let mut doc = fleetd_infra::fs::read_regular(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    if f(&mut doc) && guard.is_some() {
+        if let Ok(bytes) = serde_json::to_vec(&Value::Object(doc.clone())) {
+            let _ = fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+        }
+    }
+    doc
+}
+
+/// state.py `pane_progress` (309): (seconds, since) this seat's pane has shown nothing new (`progress_text` unchanged)
+/// and the instant it last did. The first read of a seat or of a new pane starts the clock at that read, so a stall is
+/// read across reads, never guessed from one.
+pub fn pane_progress(global: &Path, seat: &str, handle: &str, tail: &str, now: f64) -> (f64, f64) {
+    let digest = fleetd_infra::crypto::sha256_hex(progress_text(tail).as_bytes())[..24].to_owned();
+    let mut held_since = None;
+    with_progress(global, |doc| {
+        let held = doc.get(seat).and_then(Value::as_object);
+        let since = held.and_then(|h| h.get("since")).filter(|v| !v.is_boolean()).and_then(Value::as_f64);
+        let same = held.is_some_and(|h| h.get("handle").and_then(Value::as_str) == Some(handle) && h.get("digest").and_then(Value::as_str) == Some(digest.as_str()));
+        if let (true, Some(at)) = (same, since.filter(|at| *at <= now)) {
+            held_since = Some(at);
+            return false;
+        }
+        doc.insert(seat.to_owned(), serde_json::json!({"handle": handle, "digest": digest, "since": now}));
+        true
+    });
+    held_since.map_or((0.0, now), |at| (now - at, at))
+}
+
+/// state.py `clear_pane_progress` (329): an observed between-turn boundary ends the prior turn's progress clock.
+pub fn clear_pane_progress(global: &Path, seat: &str) {
+    with_progress(global, |doc| doc.remove(seat).is_some());
+}
+
+/// state.py `held_subagent` (262): (age s, the line) when a Devin pane says one foreground subagent holds its turn.
+pub fn held_subagent(tail: &str) -> Option<(i64, String)> {
+    let kept: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
+    let live = kept[kept.len().saturating_sub(LOST_TAIL_LINES)..].join("\n");
+    let head = "Subagent running";
+    let mut from = 0;
+    while let Some(at) = live[from..].find(head) {
+        let start = from + at;
+        let mut rest = &live[start + head.len()..];
+        let mut ok = true;
+        for part in ["\u{b7}", "Ctrl+B to run in background", "\u{b7}"] {
+            rest = rest.trim_start();
+            match rest.strip_prefix(part) {
+                Some(r) => rest = r,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            rest = rest.trim_start();
+            let (mut span, mut seen) = (0i64, false);
+            for (unit, factor) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if !digits.is_empty() && rest[digits.len()..].starts_with(unit) {
+                    span += digits.parse::<i64>().unwrap_or(0) * factor;
+                    seen = true;
+                    rest = &rest[digits.len() + 1..];
+                    if unit != 's' {
+                        rest = rest.trim_start();
+                    }
+                }
+            }
+            if !seen {
+                return None;
+            }
+            let end = live[start..].find('\n').map_or(live.len(), |e| start + e);
+            return Some((span, live[start..end].split_whitespace().collect::<Vec<_>>().join(" ")));
+        }
+        from = start + 1;
+    }
+    None
+}
+
+pub(crate) fn index_beacons(dir: &Path) -> BeaconIndex {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{} would not list ({e})", dir.display())),
+    };
+    let mut index: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((seat_prefix, pid)) = name.strip_suffix(".json").and_then(|s| s.rsplit_once('.')) {
+            if !seat_prefix.is_empty() && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                index.entry(seat_prefix.to_owned()).or_default().push(entry.path());
+            }
+        }
+    }
+    Ok(index)
+}
+
+pub(crate) fn rearm_gap_paths(paths: &[PathBuf], now: f64, bound: f64) -> Option<f64> {
+    let mut newest: Option<(f64, bool)> = None;
+    for path in paths {
+        let stamp = file_stamp(path);
+        let parsed = if let Some((ref key, true)) = stamp {
+            let cached = BEACON_CACHE.get_or_init(Default::default).lock().ok().and_then(|g| {
+                g.get(path).filter(|(held, _)| held == key).map(|(_, v)| *v)
+            });
+            match cached {
+                Some(hit) => hit,
+                None => {
+                    let v = match facts::read_json(path) {
+                        Source::Read(row) => {
+                            let once = matches!(row.get("ended_how").and_then(Value::as_str), Some("once" | "warm-expiry"));
+                            row.get("ended").filter(|v| !v.is_boolean()).and_then(facts::num).map(|ended| (ended, once))
+                        }
+                        _ => None,
+                    };
+                    if let Ok(mut guard) = BEACON_CACHE.get_or_init(Default::default).lock() {
+                        if guard.len() >= BEACON_CACHE_CAP && !guard.contains_key(path) {
+                            guard.clear();
+                        }
+                        guard.insert(path.clone(), (key.clone(), v));
+                    }
+                    v
+                }
+            }
+        } else {
+            match facts::read_json(path) {
+                Source::Read(row) => {
+                    let once = matches!(row.get("ended_how").and_then(Value::as_str), Some("once" | "warm-expiry"));
+                    row.get("ended").filter(|v| !v.is_boolean()).and_then(facts::num).map(|ended| (ended, once))
+                }
+                _ => None,
+            }
+        };
+        if let Some((ended, once)) = parsed {
+            let end = (now - ended, once);
+            if newest.is_none_or(|n| end.0 < n.0 || (end.0 == n.0 && !end.1 && n.1)) {
+                newest = Some(end);
+            }
+        }
+    }
+    newest.filter(|(a, once)| *once && *a <= bound).map(|(a, _)| a.max(0.0))
+}
+
+/// state.py `_rearm_gap` (1324) over the beacon registry rows `<seat>.<pid>.json`: the age of the seat's NEWEST wait end
+/// when it is a `once`/`warm-expiry` no older than `bound` (a newer or equal-age other end vetoes it). Err when the registry will
+/// not list (an absent one is empty).
+pub fn rearm_gap(dir: &Path, seat: &str, now: f64, bound: f64) -> Result<Option<f64>, String> {
+    if bound <= 0.0 {
+        return Ok(None);
+    }
+    let index = index_beacons(dir)?;
+    let Some(paths) = index.get(&seat.to_lowercase()) else {
+        return Ok(None);
+    };
+    Ok(rearm_gap_paths(paths, now, bound))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The proxy watch and the stated-usage ledger.
+// ---------------------------------------------------------------------------------------------
+
+/// state.py `_watched` (1341): the watch's doc and each seat it watches by route.
+#[derive(Debug, Clone)]
+pub struct Watched {
+    pub doc: Result<Rows, String>,
+    pub seats: BTreeMap<String, Vec<(String, Rows)>>,
+}
+
+impl Watched {
+    pub fn read(path: &Path) -> Watched {
+        let stamp = file_stamp(path);
+        if let Some((ref key, true)) = stamp {
+            if let Ok(guard) = WATCHED_CACHE.get_or_init(Default::default).lock() {
+                if let Some((held, cached)) = guard.get(path) {
+                    if held == key {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+        let doc = match facts::read_json(path) {
+            Source::Unread(why) => return Watched { doc: Err(why), seats: BTreeMap::new() },
+            Source::Read(Value::Object(doc)) => doc,
+            _ => Rows::new(),
+        };
+        let mut seats: BTreeMap<String, Vec<(String, Rows)>> = BTreeMap::new();
+        if let Some(upstream) = doc.get("upstream").and_then(Value::as_object) {
+            for (route, family) in upstream {
+                if let Some(members) = family.get("seats").and_then(Value::as_object) {
+                    for (name, entry) in members {
+                        if let Some(entry) = entry.as_object() {
+                            seats.entry(name.clone()).or_default().push((route.clone(), entry.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let watched = Watched { doc: Ok(doc), seats };
+        if let Some((key, true)) = stamp {
+            if let Ok(mut guard) = WATCHED_CACHE.get_or_init(Default::default).lock() {
+                if guard.len() >= WATCHED_CACHE_CAP && !guard.contains_key(path) {
+                    guard.clear();
+                }
+                guard.insert(path.to_path_buf(), (key, watched.clone()));
+            }
+        }
+        watched
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Stated {
+    family: String,
+    family_said: String,
+    account: String,
+    window: String,
+    used_pct: f64,
+    resets_at: Option<f64>,
+    read_at: f64,
+    source: String,
+    by: String,
+    seats: Vec<String>,
+    /// The row's own note: the proxy wall's words (the provider's answer and its reset) ride here.
+    note: Option<String>,
+}
+
+/// usagestated.py `load`: the ledger's clean rows. A ledger that will not read walls nothing (gen3: `fleet capacity
+/// stated` says why).
+/// The seat record's field a seat (or the engine gate its harness runs) writes while its model engine holds its turn:
+/// `{because, at, until, by}`, through `fleet seat set <seat> --engine-held TEXT [--until T]` and cleared by
+/// `--engine-held none` (crate::seatset).
+pub const ENGINE_HELD: &str = "engine_held";
+
+/// The line's text while `record` states its engine holds its turn, or None (no statement, a cleared one, or one whose
+/// `until` has passed). THE CLASS (owner 12-12 18:46Z: "smart enough to tell the difference between walled upstream and
+/// other types of stuck"): a seat whose local engine is down keeps its program and its turn, held by its own gate, and its
+/// redrawing pane read Stuck and paged the owner. A held engine is a wall, so the seat reads Cut off naming it, and
+/// seat-events (which pages only Stuck and deaf seats) is silent; nothing is stopped, frozen or typed.
+pub fn engine_held(record: &Rows, now: f64) -> Option<String> {
+    let held = record.get(ENGINE_HELD)?.as_object()?;
+    let because = held.get("because").and_then(Value::as_str).map(str::trim).filter(|b| !b.is_empty())?;
+    let until = held.get("until").filter(|v| !v.is_boolean()).and_then(facts::num);
+    if until.is_some_and(|u| u <= now) {
+        return None;
+    }
+    let since = held.get("at").filter(|v| !v.is_boolean()).and_then(facts::num).map(|at| format!(" since {}", epoch_iso(at))).unwrap_or_default();
+    let until = until.map(|u| format!(", until {}", epoch_iso(u))).unwrap_or_default();
+    let by = held.get("by").and_then(Value::as_str).filter(|b| !b.is_empty()).map(|b| format!("; stated by {b}")).unwrap_or_default();
+    Some(format!("its engine holds its turn{since}{until}: {}{by}", clip(because, 200)))
+}
+
+fn stated_rows(path: &Path) -> Vec<Stated> {
+    let stamp = file_stamp(path);
+    if let Some((ref key, true)) = stamp {
+        if let Ok(guard) = STATED_CACHE.get_or_init(Default::default).lock() {
+            if let Some((held, cached)) = guard.get(path) {
+                if held == key {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let Ok(raw) = fleetd_infra::fs::read_regular(path) else { return Vec::new() }; // fail-open-allow: usagestated.load answers no rows for a ledger that will not read
+    let rows: Vec<Stated> = String::from_utf8_lossy(&raw)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter_map(|v| stated_clean(&v))
+        .collect();
+    if let Some((key, true)) = stamp {
+        if let Ok(mut guard) = STATED_CACHE.get_or_init(Default::default).lock() {
+            if guard.len() >= STATED_CACHE_CAP && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (key, rows.clone()));
+        }
+    }
+    rows
+}
+
+fn stated_epoch(v: Option<&Value>) -> Option<f64> {
+    if let Some(n) = v.filter(|v| !v.is_boolean()).and_then(facts::num) {
+        return Some(n);
+    }
+    v.and_then(Value::as_str).filter(|t| !t.trim().is_empty()).and_then(|t| fleetd_infra::time::parse_ts_epoch(t.trim()))
+}
+
+/// usagestated.py `_clean`.
+fn stated_clean(row: &Value) -> Option<Stated> {
+    let row = row.as_object()?;
+    let window = row.get("window").and_then(Value::as_str)?.trim().to_lowercase().replace(' ', "");
+    let window = match window.as_str() {
+        "5h" | "5-hour" | "5hour" | "rolling" | "session" => "5h",
+        "daily" | "day" | "1d" | "24h" => "daily",
+        "weekly" | "week" | "7d" => "weekly",
+        "monthly" | "month" | "30d" => "monthly",
+        _ => return None,
+    };
+    let used = row.get("used_pct").filter(|v| !v.is_boolean()).and_then(facts::num)?;
+    let read_at = stated_epoch(row.get("read_at"))?;
+    let said = pytext::py_str(row.get("family"));
+    let word = if pytext::py_truthy(row.get("family")) { said.trim().to_lowercase() } else { String::new() };
+    let family = if word == "claude" { "anthropic".to_owned() } else { word };
+    let account = if pytext::py_truthy(row.get("account")) { pytext::py_str(row.get("account")).trim().to_owned() } else { String::new() };
+    if family.is_empty() || account.is_empty() {
+        return None;
+    }
+    let seats = row.get("seats").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+    Some(Stated {
+        family,
+        family_said: said,
+        account,
+        window: window.to_owned(),
+        used_pct: used,
+        resets_at: stated_epoch(row.get("resets_at")),
+        read_at,
+        source: if pytext::py_truthy(row.get("source")) { pytext::py_str(row.get("source")) } else { "owner".to_owned() },
+        by: if pytext::py_truthy(row.get("by")) { pytext::py_str(row.get("by")) } else { "?".to_owned() },
+        seats,
+        note: row.get("note").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned),
+    })
+}
+
+/// The proxy wall's writer tag (fleetd-planner proxywall `BY`), whose note a stated line carries.
+const PROXYWALL_BY: &str = "proxywall";
+
+/// usagestated.py `seat_wall`.
+fn seat_wall(rows: &[Stated], seat: &str, now: f64, wall_pct: f64, ttl: f64, clear_at: Option<f64>) -> Option<Stated> {
+    let mut newest: BTreeMap<(String, String, String), Stated> = BTreeMap::new();
+    let mut members: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for r in rows {
+        let key = (r.family.clone(), r.account.clone(), r.window.clone());
+        if newest.get(&key).is_none_or(|n| r.read_at >= n.read_at) {
+            newest.insert(key, r.clone());
+        }
+        members.entry((r.family.clone(), r.account.clone())).or_default().extend(r.seats.iter().cloned());
+    }
+    newest
+        .into_iter()
+        .filter(|((fam, acct, _), r)| {
+            r.used_pct >= wall_pct
+                && r.resets_at.is_some_and(|at| at > now)
+                && now - r.read_at <= ttl
+                && members.get(&(fam.clone(), acct.clone())).is_some_and(|m| m.iter().any(|x| x == seat))
+                && clear_at.is_none_or(|c| r.read_at >= c)
+        })
+        .map(|(_, r)| r)
+        .max_by(|a, b| (a.resets_at.unwrap_or(0.0), a.read_at).partial_cmp(&(b.resets_at.unwrap_or(0.0), b.read_at)).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// Python `"%g" % value` for a percent.
+fn py_g(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    if v == v.trunc() && v.abs() < 1e6 {
+        return format!("{}", v as i64);
+    }
+    let int_digits = if v.abs() >= 1.0 { (v.abs().log10().floor() as usize).saturating_add(1) } else { 1 };
+    let decimals = 6usize.saturating_sub(int_digits);
+    let shown = format!("{v:.decimals$}");
+    if shown.contains('.') { shown.trim_end_matches('0').trim_end_matches('.').to_owned() } else { shown }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text helpers.
+// ---------------------------------------------------------------------------------------------
+
+fn py_repr_opt(text: Option<&str>) -> String {
+    text.map_or_else(|| "None".to_owned(), py_repr)
+}
+
+/// [`crate::identity`]'s settings lookup over this walk's [`Settings`]: a key that does not read is absent there, as its
+/// contract asks.
+struct IdentityLookup<'a>(&'a dyn Settings);
+
+impl crate::identity::Settings for IdentityLookup<'_> {
+    fn read(&self, key: &str) -> crate::identity::SettingRead {
+        match self.0.get(key) {
+            Ok(value) => crate::identity::SettingRead::Value(value),
+            Err(_) => crate::identity::SettingRead::Absent,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live pane host reader.
+// ---------------------------------------------------------------------------------------------
+
+type FlightSlot<T> = Arc<(Mutex<Option<Option<T>>>, Condvar)>;
+type FlightMap<K, T> = Mutex<BTreeMap<K, (bool, FlightSlot<T>)>>;
+
+/// A leader that unwinds before it answers: its slot leaves the map (so a waiter that wakes leads a fresh read rather
+/// than re-finding the dead slot forever) and the slot says "no answer" to every waiter.
+struct AbortSlot<'m, K: Ord, T>(&'m FlightMap<K, T>, K, Option<FlightSlot<T>>);
+impl<K: Ord, T> Drop for AbortSlot<'_, K, T> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.2.take() {
+            let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            if m.get(&self.1).is_some_and(|(_, s)| Arc::ptr_eq(s, &slot)) { m.remove(&self.1); }
+            drop(m);
+            let mut st = slot.0.lock().unwrap_or_else(|p| p.into_inner());
+            if st.is_none() { *st = Some(None); slot.1.notify_all(); }
+        }
+    }
+}
+
+fn pane_flight<K: Ord + Clone, T: Clone>(map: &FlightMap<K, T>, key: K, fresh: bool, work: impl FnOnce() -> T) -> T {
+    loop {
+        let (slot, leader) = {
+            let mut m = map.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((was_fresh, existing)) = m.get(&key) {
+                if !fresh || *was_fresh {
+                    (Arc::clone(existing), false)
+                } else {
+                    let s = Arc::new((Mutex::new(None), Condvar::new()));
+                    m.insert(key.clone(), (true, Arc::clone(&s)));
+                    (s, true)
+                }
+            } else {
+                let s = Arc::new((Mutex::new(None), Condvar::new()));
+                m.insert(key.clone(), (fresh, Arc::clone(&s)));
+                (s, true)
+            }
+        };
+        if !leader {
+            let mut st = slot.0.lock().unwrap_or_else(|p| p.into_inner());
+            while st.is_none() { st = slot.1.wait(st).unwrap_or_else(|p| p.into_inner()); }
+            if let Some(Some(v)) = st.as_ref() { return v.clone(); }
+            continue;
+        }
+        let mut guard = AbortSlot(map, key.clone(), Some(Arc::clone(&slot)));
+        let res = work();
+        *slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Some(res.clone()));
+        slot.1.notify_all();
+        guard.2 = None;
+        return res;
+    }
+}
+
+/// [`Panes`] over this box's real hosts (`crate::host::host_of`; `None` is the host `detect` finds).
+/// Thread-safe per-walk cache: canonicalizes `None` to the detected host name so `None` and `Some("orca")`
+/// share one `list()` call, deduplicates in-flight reads, and lets distinct `tail()` calls run in parallel.
+pub struct LivePanes<'a> {
+    settings: &'a (dyn Settings + Sync),
+    default_host: OnceLock<Result<String, String>>,
+    lists: FlightMap<String, Result<Vec<Pane>, String>>,
+    tails: FlightMap<(String, String, usize), Result<String, String>>,
+}
+
+impl<'a> LivePanes<'a> {
+    pub fn new(settings: &'a (dyn Settings + Sync)) -> Self {
+        Self { settings, default_host: OnceLock::new(), lists: Mutex::new(BTreeMap::new()), tails: Mutex::new(BTreeMap::new()) }
+    }
+
+    fn resolve_host(&self, name: Option<&str>) -> Result<String, String> {
+        if let Some(name) = name.filter(|n| !n.is_empty()) { return Ok(name.to_owned()); }
+        self.default_host
+            .get_or_init(|| match crate::host::detect(self.settings) {
+                Ok(Some((name, _))) => Ok(name),
+                Ok(None) => Err("no pane host is present on this box".to_owned()),
+                Err(e) => Err(e.to_string()),
+            })
+            .clone()
+    }
+}
+
+impl Panes for LivePanes<'_> {
+    fn panes(&self, host: Option<&str>) -> Result<Vec<Pane>, String> {
+        let canon = self.resolve_host(host)?;
+        pane_flight(&self.lists, canon.clone(), false, || {
+            crate::host::host_of(self.settings, &canon).and_then(|h| h.list(None)).map_err(|e| e.to_string())
+        })
+    }
+
+    fn tail(&self, host: Option<&str>, handle: &str, lines: usize, fresh: bool) -> Result<String, String> {
+        let canon = self.resolve_host(host)?;
+        let held = !fresh && self.quiet_past_ttl(host, handle);
+        pane_flight(&self.tails, (canon.clone(), handle.to_owned(), lines), !held, || {
+            crate::host::host_of(self.settings, &canon)
+                .and_then(|h| if held { h.tail_held(handle, lines) } else { h.tail(handle, lines) })
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+impl LivePanes<'_> {
+    /// A look may take a held screen (PaneHost::tail_held: Orca's process screen cache, younger than
+    /// `seats.pane_tail_ttl_s`) only when this walk's list shows the pane quiet for at least that long: every screen the
+    /// cache can hold was then read after the pane's last output, so it is the pane now. A pane that wrote inside the TTL,
+    /// one whose host names no last output, a list that did not read or a TTL that did not read is read now: an unknown
+    /// output is never "did not write" (12-08: the held look answered a lost-agent line or a wall from a screen up to
+    /// 60 s older than the pane's output).
+    fn quiet_past_ttl(&self, host: Option<&str>, handle: &str) -> bool {
+        let Ok(ttl) = self.settings.number(keys::PANE_TAIL_TTL_S) else { return false };
+        let Ok(panes) = self.panes(host) else { return false };
+        panes.iter().find(|p| p.handle == handle).and_then(|p| p.last_output_s).is_some_and(|quiet| quiet >= ttl)
+    }
+}
+
+#[cfg(test)]
+mod flight_teeth {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A leader whose host read unwinds must not strand its followers: they wake and lead a fresh read. Before the
+    /// cure the dead slot stayed in the map and every follower re-found it and spun forever (a walk worker at 100 % CPU
+    /// and a thread::scope that never joins, so /team and /seats hang behind the coalesced walk).
+    #[test]
+    fn a_panicking_leader_never_strands_its_followers() {
+        let map: Arc<FlightMap<u8, u32>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let m = Arc::clone(&map);
+        let leader = std::thread::spawn(move || {
+            pane_flight(&m, 1, false, move || -> u32 {
+                let _ = entered.send(());
+                let _ = release_rx.recv();
+                panic!("the host read unwound")
+            })
+        });
+        entered_rx.recv().expect("the leader starts its read");
+        let (done, done_rx) = mpsc::channel();
+        let m = Arc::clone(&map);
+        std::thread::spawn(move || {
+            let _ = done.send(pane_flight(&m, 1, false, || 7));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release.send(());
+        assert!(leader.join().is_err(), "the leader unwound");
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(7), "the follower leads a fresh read once the leader unwinds");
+    }
+
+    /// gen3 state.py `progress_text`: a pane that only redrew (spinner glyph, elapsed timers, token counters) reads the
+    /// same; a new word on it does not.
+    #[test]
+    fn progress_text_drops_the_spinner_and_counters_but_keeps_new_words() {
+        let a = "\u{280b} Thinking\u{2026} (12s \u{b7} 3.4k tokens \u{b7} esc to interrupt)\n\n> prompt";
+        let b = "\u{2819} Thinking\u{2026} (13s \u{b7} 3.5k tokens \u{b7} esc to interrupt)\n> prompt";
+        assert_eq!(progress_text(a), progress_text(b));
+        assert_eq!(super::progress_text("took 5 min, 40 %"), "took 5 min, #", "a counted span followed by a letter is a word");
+        assert_eq!(super::progress_text("1m 30s  2h"), "#");
+        assert_eq!(progress_text("Working (\u{ff11}\u{ff12}s)"), progress_text("Working (\u{ff11}\u{ff13}s)"), "a full-width timer is a redraw");
+        assert_ne!(progress_text(a), progress_text("\u{280b} Writing file x.rs (14s)\n> prompt"));
+    }
+
+    /// gen3 state.py `pane_progress` + `clear_pane_progress` (14914ec782's clock): the first read starts the clock, a
+    /// redraw keeps it, a new word or a new pane restarts it, and a between-turn boundary clears it.
+    #[test]
+    fn the_spinner_stall_clock_holds_across_redraws_and_restarts_on_progress() {
+        let global = std::env::temp_dir().join(format!("pane-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        assert_eq!(pane_progress(&global, "s", "h1", "\u{280b} Working (1s)", 1000.0), (0.0, 1000.0));
+        assert_eq!(pane_progress(&global, "s", "h1", "\u{2819} Working (9m 59s)", 1600.0), (600.0, 1000.0));
+        assert_eq!(pane_progress(&global, "s", "h1", "Working: wrote a.rs", 1700.0), (0.0, 1700.0));
+        assert_eq!(pane_progress(&global, "s", "h2", "Working: wrote a.rs", 1800.0), (0.0, 1800.0), "a new pane restarts it");
+        let doc: Value = serde_json::from_slice(&std::fs::read(progress_path(&global)).unwrap()).unwrap();
+        assert_eq!(doc["s"]["since"].as_f64(), Some(1800.0), "the front's seat-events seam reads this instant");
+        clear_pane_progress(&global, "s");
+        assert_eq!(pane_progress(&global, "s", "h2", "Working: wrote a.rs", 1900.0), (0.0, 1900.0), "cleared at a turn end");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    /// A fake process table: `btime`, then (pid, ppid, comm, argv, start ticks) rows.
+    fn fake_proc(tag: &str, rows: &[(i64, i64, &str, &[&str], u64)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("open-tool-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("stat"), "cpu 0 0 0\nbtime 1000\n").unwrap();
+        for (pid, ppid, comm, argv, start) in rows {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("stat"), format!("{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0 0\n")).unwrap();
+            std::fs::write(dir.join("cmdline"), argv.iter().map(|w| format!("{w}\0")).collect::<String>()).unwrap();
+        }
+        root
+    }
+
+    const CALL: &[&str] = &["/bin/bash", "/g/.state/hooks/.state/hub-cost/scripts/call_9f3a01.sh", "fab", "gate", "--join", "job_1"];
+    const JOIN: &[&str] = &["fab", "gate", "--join", "job_1"];
+
+    /// gen3 devinsessions.open_tool (b1ee4b3ba7): one outermost tool shell under the pane's leader, older than the bar,
+    /// is the arrest; its descendants are the same call; two shells or a young one are none.
+    #[test]
+    fn open_tool_names_the_one_old_tool_shell_under_the_pane_leader() {
+        let proc = fake_proc("one", &[(100, 1, "devin", &["devin"], 0), (200, 100, "bash", CALL, 0), (300, 200, "fab", JOIN, 10), (400, 300, "cargo", &["cargo", "test"], 20)]);
+        assert_eq!(open_tool(&proc, Some(100), 4600.0, 1200.0), Some((200, 3600.0, "fab gate --join job_1".to_owned())));
+        assert_eq!(open_tool(&proc, Some(100), 1500.0, 1200.0), None, "younger than the bar");
+        assert_eq!(open_tool(&proc, None, 4600.0, 1200.0), None, "a pane with no leader is no reading");
+        let two = fake_proc("two", &[(100, 1, "devin", &["devin"], 0), (200, 100, "bash", CALL, 0), (210, 100, "bash", CALL, 0)]);
+        assert_eq!(open_tool(&two, Some(100), 4600.0, 1200.0), None, "two shells are not one arrest");
+        let _ = std::fs::remove_dir_all(&proc);
+        let _ = std::fs::remove_dir_all(&two);
+    }
+
+    /// Read-after cure on e0b99aa38 (`9e4700efe2`): `TREE_HOPS` bounds process-tree depth, not total visited
+    /// descendants. With >64 shallow sibling descendants in one branch, counting popped nodes exhausted `hops`
+    /// before the sibling branch was visited (missing a single open tool shell or misreading two shells as one).
+    #[test]
+    fn open_tool_walks_wide_shallow_trees_and_bounds_depth_at_tree_hops() {
+        let mut rows: Vec<(i64, i64, &str, &[&str], u64)> = vec![
+            (100, 1, "devin", &["devin"], 0),
+            (200, 100, "worker", &["worker"], 0),
+            (300, 100, "worker", &["worker"], 0),
+        ];
+        for pid in 201..=266 {
+            rows.push((pid, 200, "sleep", &["sleep"], 0));
+        }
+        for pid in 301..=366 {
+            rows.push((pid, 300, "sleep", &["sleep"], 0));
+        }
+        let proc = fake_proc("wide", &rows);
+        let set_cmd = |pid: i64, argv: &[&str]| {
+            std::fs::write(
+                proc.join(pid.to_string()).join("cmdline"),
+                argv.iter().map(|w| format!("{w}\0")).collect::<String>(),
+            )
+            .unwrap();
+        };
+        set_cmd(201, CALL);
+        assert_eq!(
+            open_tool(&proc, Some(100), 4600.0, 1200.0),
+            Some((201, 3600.0, "fab gate --join job_1".to_owned())),
+            "tool shell under branch 200 must be found past >64 shallow descendants"
+        );
+        set_cmd(201, &["sleep"]);
+        set_cmd(301, CALL);
+        assert_eq!(
+            open_tool(&proc, Some(100), 4600.0, 1200.0),
+            Some((301, 3600.0, "fab gate --join job_1".to_owned())),
+            "tool shell under branch 300 must be found past >64 shallow descendants"
+        );
+        set_cmd(201, CALL);
+        assert_eq!(
+            open_tool(&proc, Some(100), 4600.0, 1200.0),
+            None,
+            "two tool shells across wide branches must not arrest as one"
+        );
+        let _ = std::fs::remove_dir_all(&proc);
+
+        let depth = i64::try_from(TREE_HOPS).unwrap();
+        let mut chain: Vec<(i64, i64, &str, &[&str], u64)> = vec![(100, 1, "devin", &["devin"], 0)];
+        for hop in 1..=depth {
+            let argv: &[&str] = if hop == depth { CALL } else { &["sh"] };
+            chain.push((100 + hop, 99 + hop, "sh", argv, 0));
+        }
+        let at_limit = fake_proc("depth-limit", &chain);
+        assert_eq!(
+            open_tool(&at_limit, Some(100), 4600.0, 1200.0),
+            Some((100 + depth, 3600.0, "fab gate --join job_1".to_owned())),
+            "a tool shell at exactly TREE_HOPS depth is reached"
+        );
+        let _ = std::fs::remove_dir_all(&at_limit);
+
+        let mut deeper: Vec<(i64, i64, &str, &[&str], u64)> = vec![(100, 1, "devin", &["devin"], 0)];
+        for hop in 1..=depth + 1 {
+            let argv: &[&str] = if hop == depth + 1 { CALL } else { &["sh"] };
+            deeper.push((100 + hop, 99 + hop, "sh", argv, 0));
+        }
+        let past_limit = fake_proc("depth-past", &deeper);
+        assert_eq!(
+            open_tool(&past_limit, Some(100), 4600.0, 1200.0),
+            None,
+            "a tool shell past TREE_HOPS depth is not reached"
+        );
+        let _ = std::fs::remove_dir_all(&past_limit);
+    }
+
+    struct StreamKeys;
+    impl crate::host::Settings for StreamKeys {
+        fn get(&self, key: &str) -> Result<Value, String> {
+            match key {
+                "seats.pane_busy_s" => Ok(serde_json::json!(10)),
+                "seats.frame_stale_s" => Ok(serde_json::json!(600)),
+                "seats.turn_stall_s" => Ok(serde_json::json!(1200)),
+                "seats.pane_tail_lines" => Ok(serde_json::json!(40)),
+                _ => Err(format!("{key} is not set")),
+            }
+        }
+    }
+
+    /// A pane whose suite output is new on every read: the spinner-stall clock never fires.
+    struct Streaming(std::cell::Cell<u32>);
+    impl Panes for Streaming {
+        fn panes(&self, _host: Option<&str>) -> Result<Vec<Pane>, String> {
+            Ok(Vec::new())
+        }
+        fn tail(&self, _host: Option<&str>, _handle: &str, _lines: usize, _fresh: bool) -> Result<String, String> {
+            self.0.set(self.0.get() + 1);
+            Ok(format!("Running fab gate --join job_1\ntest suite::case_{} ... ok\n", self.0.get()))
+        }
+    }
+
+    /// Codex 520d6d31 on f475b3f87: a Devin turn held by one foreground `fab gate --join` streams new suite lines onto its
+    /// pane, so only the open-tool arm sees it; gen5 had only the subagent and unchanged-digest arms. Through the walk's
+    /// own turn read: the seat reads its turn jammed on the open call, and seat-events' ARRESTED row names it.
+    #[test]
+    fn a_devin_turn_held_by_one_streaming_tool_call_reads_jammed() {
+        let proc = fake_proc("stream", &[(100, 1, "devin", &["devin"], 0), (200, 100, "bash", CALL, 0), (300, 200, "fab", JOIN, 10)]);
+        let global = std::env::temp_dir().join(format!("open-tool-global-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        let cache = LiveCache::default();
+        let panes = Streaming(std::cell::Cell::new(0));
+        let reads = LiveReads { global_dir: &global, proc_root: &proc, settings: &StreamKeys, panes: &panes, now: 4600.0, cache: &cache, chat: None };
+        let rec = serde_json::json!({"seat": "dv", "harness": "vendor-cli", "family": "devin", "pane_host": "orca", "handle": "h1"});
+        let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(1.0), leader: Some(100), ..Pane::default() };
+        let (turn, why) = reads.turn(rec.as_object(), Some(&pane), None, None);
+        assert_eq!(turn, Fact::word(state::TURN_JAMMED), "{why:?}");
+        let why = why.unwrap_or_default();
+        assert!(why.starts_with("one open tool call for ") && why.contains(" (pid 200: fab gate --join job_1). "), "{why}");
+        assert_eq!(crate::seatevents::open_tool(&why), Some(why.as_str()), "seat-events reads it as an arrest");
+        let _ = std::fs::remove_dir_all(&proc);
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    struct PromptKeys(Value);
+    impl crate::host::Settings for PromptKeys {
+        fn get(&self, key: &str) -> Result<Value, String> {
+            match key {
+                "seats.blocking_prompts" => Ok(self.0.clone()),
+                other => StreamKeys.get(other),
+            }
+        }
+    }
+
+    /// A pane that redraws the same screen on every read.
+    struct Still(&'static str);
+    impl Panes for Still {
+        fn panes(&self, _host: Option<&str>) -> Result<Vec<Pane>, String> {
+            Ok(Vec::new())
+        }
+        fn tail(&self, _host: Option<&str>, _handle: &str, _lines: usize, _fresh: bool) -> Result<String, String> {
+            Ok(self.0.to_owned())
+        }
+    }
+
+    const DEVIN_RESUME: &str = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n     ~/dev/akapug/fleet-rebuild-wt/seats/dv\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
+
+    /// TOOTH (12-12, fleet-rebuild-devin-swe21: 3h31m at Devin's resume-directory question, read Unknown "its pane has
+    /// shown nothing new for 5h10m"): a quiet hookless pane showing a `seats.blocking_prompts` question reads its turn
+    /// jammed, naming the question; with no table the same pane reads as before (the stale frame's Unknown).
+    #[test]
+    fn a_quiet_pane_at_a_cli_prompt_reads_blocked_naming_it() {
+        let global = std::env::temp_dir().join(format!("cli-prompt-global-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        let proc = global.join("proc");
+        std::fs::create_dir_all(&proc).unwrap();
+        let rec = serde_json::json!({"seat": "dv", "harness": "vendor-cli", "family": "devin", "pane_host": "orca", "handle": "h1"});
+        let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(18_600.0), ..Pane::default() };
+        let panes = Still(DEVIN_RESUME);
+        for (table, blocked) in [(serde_json::json!(["Resume this session from which directory? => 3 enter"]), true), (serde_json::json!([]), false)] {
+            let cache = LiveCache::default();
+            let keys = PromptKeys(table);
+            let reads = LiveReads { global_dir: &global, proc_root: &proc, settings: &keys, panes: &panes, now: 20_000.0, cache: &cache, chat: None };
+            let (turn, why) = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            let why = why.unwrap_or_default();
+            if blocked {
+                assert_eq!(turn, Fact::word(state::TURN_JAMMED), "{why}");
+                assert!(why.starts_with("blocked at a CLI prompt: \"Resume this session from which directory?\"") && why.contains("`3 enter`"), "{why}");
+            } else {
+                assert_eq!(turn, Fact::Unknown, "with no table the stale frame reads as before: {why}");
+                assert!(why.contains("has shown nothing new"), "{why}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    struct IdleKeys(Value);
+    impl crate::host::Settings for IdleKeys {
+        fn get(&self, key: &str) -> Result<Value, String> {
+            match key {
+                "seats.vendor_cli_idle_marker" => Ok(self.0.clone()),
+                other => StreamKeys.get(other),
+            }
+        }
+    }
+
+    /// fleet-rebuild-devin-swe21's screen at 11:23Z, its bottom 14 rows (orca terminal read --screen): the turn ended at
+    /// 10:56Z on Devin's empty composer.
+    const DEVIN_IDLE: &str = " \u{2502} task/13661 keybind             \u{2502} closed \u{2014} already cured on main         \u{2502}\n\
+         \u{251c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}\n\
+         \u{2502} task/13665 fold-parity         \u{2502} tip  5edcbf59  in LAND_PREFLIGHT       \u{2502}\n\
+         \u{251c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}\n\
+         \u{2502} task/13667 legacy task rows    \u{2502} tip  42b446ac  queued, preflight green \u{2502}\n\
+         \u{2514}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2534}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2518}\n\
+         Tasks 13665/13667 stay open until their shas reach trunk (close requires commit-on-main proof) \u{2014}\n\
+         I'll close them when the land RESULTs arrive. Report posted in-room ( d3e1308c345c ), beacon\n\
+         alive. Standing by for land results.\n\
+         \u{25cf} ~/dev/akapug/fleet-gen5-wt/seats/fleet-rebuild-devin-swe21\n\
+        \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} Read brief and DMs, then start task 130\u{2026} \u{2500}\n\
+        \u{276d} Ask Devin to build features, fix bugs, or work on your code\n\
+        \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
+        SWE-2.1 Medium \u{b7} bypass \u{b7} 411 subagents \u{2193}                        Context: 68k / 262k tokens (26%)\n";
+
+    /// TOOTH (12-12 10:57Z-11:23Z, fleet-rebuild-devin-swe21; seat-events 23dbf7d0, meta 36a0764b): a pane at its CLI's
+    /// empty prompt that still writes bytes read Stuck ("only its spinner and timer redraw") after seats.turn_stall_s, and
+    /// a quiet one read Unknown after seats.frame_stale_s. With `seats.vendor_cli_idle_marker` naming Devin's prompt both
+    /// read between turns; a mid-turn screen ("Guide Devin while it works") and an empty table read as before.
+    #[test]
+    fn a_pane_at_its_clis_empty_prompt_reads_between_turns_not_stuck() {
+        let mid = DEVIN_IDLE.replace("\u{276d} Ask Devin to build features, fix bugs, or work on your code", "\u{2827} Thinking\u{2026} (3m 12s)\n\u{276d} Guide Devin while it works");
+        let devin = serde_json::json!(["devin=\u{276d} Ask Devin"]);
+        let rec = serde_json::json!({"seat": "dv", "harness": "vendor-cli", "family": "devin", "pane_host": "orca", "handle": "h1"});
+        let cases = [
+            ("idle-moving", DEVIN_IDLE.to_owned(), devin.clone(), 1.0, Fact::word(state::TURN_BETWEEN), "between turns: its screen shows its CLI's empty prompt \"\u{276d} Ask Devin\""),
+            ("idle-quiet", DEVIN_IDLE.to_owned(), devin.clone(), 18_600.0, Fact::word(state::TURN_BETWEEN), "between turns: its screen shows its CLI's empty prompt"),
+            ("mid-moving", mid, devin.clone(), 1.0, Fact::word(state::TURN_JAMMED), "only its spinner and timer redraw"),
+            ("off-moving", DEVIN_IDLE.to_owned(), serde_json::json!([]), 1.0, Fact::word(state::TURN_JAMMED), "only its spinner and timer redraw"),
+            ("off-quiet", DEVIN_IDLE.to_owned(), serde_json::json!([]), 18_600.0, Fact::Unknown, "has shown nothing new"),
+            ("other-cli", DEVIN_IDLE.to_owned(), serde_json::json!(["grok=\u{276d} Ask Devin"]), 1.0, Fact::word(state::TURN_JAMMED), "only its spinner and timer redraw"),
+        ];
+        for (tag, screen, table, quiet, want, said) in cases {
+            let global = std::env::temp_dir().join(format!("idle-prompt-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&global);
+            std::fs::create_dir_all(global.join("proc")).unwrap();
+            let screen: &'static str = Box::leak(screen.into_boxed_str());
+            let (panes, keys) = (Still(screen), IdleKeys(table));
+            let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(quiet), ..Pane::default() };
+            let mut last = (Fact::Unknown, None);
+            // The stall clock starts on the first read and fires once the same screen has held seats.turn_stall_s.
+            for now in [10_000.0, 11_300.0] {
+                let cache = LiveCache::default();
+                let reads = LiveReads { global_dir: &global, proc_root: &global.join("proc"), settings: &keys, panes: &panes, now, cache: &cache, chat: None };
+                last = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            }
+            let why = last.1.unwrap_or_default();
+            assert_eq!(last.0, want, "{tag}: {why}");
+            assert!(why.contains(said), "{tag}: {why}");
+            let _ = std::fs::remove_dir_all(&global);
+        }
+    }
+
+    /// Grok's composer and footer. They read the same idle and mid-turn: only the row above them tells the two apart.
+    const GROK_BOX: &str = "\
+         \x20╭───────────────────────────────────────────────────────────────────────────────────╮\n\
+         \x20│ ❯                                                                                 │\n\
+         \x20╰──────────────────────────────────────────────── Grok 4.7 (high) · always-approve ─╯\n\
+         \x20Ctrl+x:shortcuts                                                            [unified]\n";
+
+    /// TOOTH (12-15 10:30Z-10:47Z): a Grok seat whose turn had ended sat at its empty prompt while four rows waited,
+    /// because the idle table named no word for its CLI, so a quiet pane read Unknown after seats.frame_stale_s and no
+    /// wake was typed. The screens are captured ones. A finished turn over an empty composer is between turns however old
+    /// the frame is; a frozen turn, a retrying one, a half-typed line and a start page stay what they were.
+    #[test]
+    fn a_grok_pane_at_its_finished_turn_reads_between_turns_however_old_the_frame() {
+        let rec = serde_json::json!({"seat": "gk", "harness": "vendor-cli", "cli": "grok", "pane_host": "orca", "handle": "h1"});
+        let work = "    already carries the prewarm tip. The other new rows are not\n    for this seat.\n";
+        let done = format!("{work}    Worked for 1m30s\n");
+        let tasks = "  ▾ Tasks 1\n  : Run Re-arm the chat waiter                                    12h14m\n";
+        let footer = "Ctrl+x:shortcuts     ";
+        let cases = [
+            ("finished", format!("{done}{GROK_BOX}"), true),
+            ("finished-with-a-task", format!("{done}{tasks}{}", GROK_BOX.replace(footer, "Shift+Tab:mode  │  Ctrl+x:shortcuts     ")), true),
+            ("frozen-turn", format!("{work}  ⠸ Waiting for response… 1.2s                                        18s ⇣125k [stop]\n{GROK_BOX}"), false),
+            ("frozen-after-an-old-turn", format!("{done}    Read the two rows below.\n  ⠙ Thinking… 18s                                53s ⇣136k [stop]\n{GROK_BOX}"), false),
+            ("retrying", format!("{done}  ⠧ Connection failed | Retrying (attempt 1)… 7.2s\n  ▾ Watchers 1\n  ⁙ Poll Inbox waiter wake\n{GROK_BOX}"), false),
+            ("half-typed", format!("{done}{}", GROK_BOX.replace("❯         ", "❯ look at ")), false),
+            ("start-page", format!("    Hooks loaded with 10 errors. See /hooks or grok inspect.\n{GROK_BOX}"), false),
+            ("quoted-higher", format!("{done}{GROK_BOX}{}", "work line\n".repeat(2)), false),
+        ];
+        for (tag, screen, idle) in cases {
+            let global = std::env::temp_dir().join(format!("grok-idle-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&global);
+            std::fs::create_dir_all(global.join("proc")).unwrap();
+            let screen: &'static str = Box::leak(screen.into_boxed_str());
+            let (panes, keys, cache) = (Still(screen), IdleKeys(crate::duty::shipped_defaults()["seats.vendor_cli_idle_marker"].clone()), LiveCache::default());
+            let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(1_020.0), ..Pane::default() };
+            let reads = LiveReads { global_dir: &global, proc_root: &global.join("proc"), settings: &keys, panes: &panes, now: 10_000.0, cache: &cache, chat: None };
+            let (fact, why) = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            let why = why.unwrap_or_default();
+            let want = if idle { (Fact::word(state::TURN_BETWEEN), "empty prompt \"Worked for 1m30s\"") } else { (Fact::Unknown, "has shown nothing new") };
+            assert_eq!(fact, want.0, "{tag}: {why}");
+            assert!(why.contains(want.1), "{tag}: {why}");
+            let _ = std::fs::remove_dir_all(&global);
+        }
+    }
+
+    /// TOOTH (12-15): an OpenCode seat at its provider's limit, a line fleet typed still in its box, read "its turn has not
+    /// ended" for 36 minutes and held its queued relaunch. A still screen that draws OpenCode's input box over a status row
+    /// with no turn mark is between turns, whatever the box holds; a frozen turn, a screen without that box, and the same
+    /// screen of a CLI that does not say are Unknown as before. Text in the box is never the empty prompt.
+    #[test]
+    fn a_still_opencode_pane_with_text_in_its_box_reads_between_turns_and_a_frozen_turn_does_not() {
+        use crate::cliprompt::tests as shown;
+        let limit = "     You've used today's free messages. They\n     reset at 4:41 PM.\n     Build \u{b7} Example Model Free \u{b7} 324ms\n";
+        let retrying = shown::OPENCODE_TYPED_WIDE.replace("   /home/op ", "   Free usage exceeded [retrying in 2h attempt #3]  esc interrupt ");
+        let children = shown::OPENCODE_TYPED_WIDE.replace("130.5K (3%)", "\u{2193} 2 subagents \u{b7} 130.5K (3%)");
+        let dialog = "   Free limit reached                   esc\n   You've used today's free messages.\n     dismiss\n     subscribe                  52.8K (26%)  ctrl+p commands\n";
+        let cases = [
+            ("typed", "opencode", shown::OPENCODE_TYPED.to_owned(), true),
+            ("typed-wide", "opencode", shown::OPENCODE_TYPED_WIDE.to_owned(), true),
+            ("typed-two-rows", "opencode", shown::OPENCODE_TYPED_TWO_ROWS.to_owned(), true),
+            ("at-its-limit", "opencode", format!("{limit}{}", shown::OPENCODE_TYPED_TWO_ROWS), true),
+            ("narrow", "opencode", shown::OPENCODE_FRESH_SEAT_48.to_owned(), true),
+            ("frozen-turn", "opencode", shown::OPENCODE_TURN.to_owned(), false),
+            ("frozen-turn-wide", "opencode", shown::OPENCODE_TURN_WIDE.to_owned(), false),
+            ("frozen-turn-narrow", "opencode", shown::OPENCODE_TURN_SEAT.to_owned(), false),
+            ("retrying", "opencode", retrying, false),
+            ("its-subagents-run", "opencode", children, false),
+            ("a-dialog", "opencode", format!("{limit}{dialog}"), false),
+            ("no-box", "opencode", format!("{limit}   /home/op      130.5K (3%)  ctrl+p commands\n"), false),
+            ("quoted-higher", "opencode", format!("{}\nwork line\n", shown::OPENCODE_TYPED_WIDE), false),
+            ("another-cli", "cursor", shown::OPENCODE_TYPED_WIDE.to_owned(), false),
+            ("devin-typed", "devin", "\u{2500}\u{2500}\u{2500}\n\u{276d} look at\n\u{2500}\u{2500}\u{2500}\nSWE-2.1 Medium\n".to_owned(), false),
+        ];
+        let mut wrong = Vec::new();
+        for (tag, cli, screen, ended) in cases {
+            let rec = serde_json::json!({"seat": "oc", "harness": "vendor-cli", "cli": cli, "family": cli, "pane_host": "orca", "handle": "h1"});
+            let global = std::env::temp_dir().join(format!("oc-still-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&global);
+            std::fs::create_dir_all(global.join("proc")).unwrap();
+            let screen: &'static str = Box::leak(screen.into_boxed_str());
+            let (panes, keys, cache) = (Still(screen), IdleKeys(crate::duty::shipped_defaults()["seats.vendor_cli_idle_marker"].clone()), LiveCache::default());
+            let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(2_160.0), ..Pane::default() };
+            let reads = LiveReads { global_dir: &global, proc_root: &global.join("proc"), settings: &keys, panes: &panes, now: 10_000.0, cache: &cache, chat: None };
+            let (fact, why) = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            let why = why.unwrap_or_default();
+            let want = if ended { Fact::word(state::TURN_BETWEEN) } else { Fact::Unknown };
+            if fact != want || why.contains("empty prompt") && tag.starts_with("typed") { wrong.push(format!("{tag}: {fact:?} {why}")); }
+            let _ = std::fs::remove_dir_all(&global);
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod hardening_w2_tests {
+    use super::*;
+
+    #[test]
+    fn py_g_handles_non_finite_floats_without_overflow_panic() {
+        assert!(!py_g(f64::INFINITY).is_empty());
+        assert!(!py_g(f64::NEG_INFINITY).is_empty());
+        assert!(!py_g(f64::NAN).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tail_growth {
+    use super::*;
+    use std::io::Write;
+
+    /// The uncached answer: the file's last `limit` bytes sliced as `tail_lines` slices them.
+    fn oracle(path: &Path, limit: u64) -> Option<Vec<String>> {
+        let raw = std::fs::read(path).ok()?;
+        let cut = raw.len() as u64 > limit;
+        let start = if cut { raw.len().saturating_sub(limit as usize) } else { 0 };
+        let raw = &raw[start..];
+        let text = String::from_utf8_lossy(raw);
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if cut && !lines.is_empty() {
+            lines.remove(0);
+        }
+        if !raw.ends_with(b"\n") {
+            lines.pop();
+        }
+        Some(lines)
+    }
+
+    fn scratch(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tail-growth-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), dir.join("session.jsonl"))
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    /// This thread's read bytes (`/proc/thread-self/io` `rchar`, the fleetd-seats read-rate tests' measure): only
+    /// what `tail_lines` itself reads counts, never a sibling test's.
+    fn thread_rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("rchar:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap()
+    }
+
+    #[test]
+    fn tail_lines_growth_serves_the_same_lines_as_the_full_read() {
+        let (dir, path) = scratch("same");
+        let mut body = String::new();
+        for i in 0..40 {
+            body.push_str(&format!("row-{i:04} pad={}\n", "x".repeat(60)));
+        }
+        std::fs::write(&path, &body).unwrap();
+        let limit = 1024u64;
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "first read");
+
+        // A growing file: appends between calls.
+        for round in 0..3 {
+            append(&path, format!("appended-{round}\n").as_bytes());
+            assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "after append {round}");
+        }
+
+        // A half-written last row: the partial line is dropped until its newline lands.
+        append(&path, b"partial-no-newline");
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "half-written row");
+        append(&path, b"-rest\nwhole-row\n");
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "completed row");
+
+        // Unchanged: the stamps prove it, the same answer comes back.
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "unchanged");
+
+        // A file cut short: truncate keeps the inode, the size falls under the held end.
+        std::fs::write(&path, "short\n").unwrap();
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "truncated");
+
+        // Regrown past the held end: the seam still matches, only the delta is read.
+        for i in 0..30 {
+            append(&path, format!("regrow-{i}\n").as_bytes());
+        }
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "regrown");
+
+        // A same-size rewrite: same length, different bytes, new stamps — never the held window.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let size = std::fs::metadata(&path).unwrap().len() as usize;
+        std::fs::write(&path, "z".repeat(size)).unwrap();
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "same-size rewrite");
+
+        // A same-inode regrow past the old end with different bytes (copytruncate's shape): the seam fails.
+        let grown = std::fs::metadata(&path).unwrap().len() as usize;
+        std::fs::write(&path, "w".repeat(grown + 500)).unwrap();
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "seam-broken regrow");
+
+        // A rotate: a new file renamed over the path is a new inode.
+        let rotated = dir.join("rotated.jsonl");
+        std::fs::write(&rotated, format!("rotated-row pad={}\n", "r".repeat(3000))).unwrap();
+        std::fs::rename(&rotated, &path).unwrap();
+        assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "rotated");
+
+        // A new session is simply another path with its own entry.
+        let other = dir.join("other.jsonl");
+        std::fs::write(&other, "other-row\n").unwrap();
+        assert_eq!(tail_lines(&other, limit), oracle(&other, limit), "new session");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_lines_second_call_reads_only_the_growth() {
+        let (dir, path) = scratch("rchar");
+        let line = format!("assistant-row pad={}\n", "y".repeat(200));
+        let mut f = std::fs::File::create(&path).unwrap();
+        let mut written = 0usize;
+        while written < 2 << 20 {
+            f.write_all(line.as_bytes()).unwrap();
+            written += line.len();
+        }
+        drop(f);
+        let limit = 256 * 1024u64;
+
+        // The first call takes the bounded tail read every call took before the cache.
+        let _ = tail_lines(&path, limit);
+
+        // 1 KiB appended: the second call reads the seam proof and the delta, under 8 KiB.
+        append(&path, format!("appended-pad={}\n", "z".repeat(1000)).as_bytes());
+        let before = thread_rchar();
+        let got = tail_lines(&path, limit).unwrap();
+        let read = thread_rchar().saturating_sub(before);
+        assert!(read < 8 * 1024, "second tail_lines call read {read} bytes, bound 8 KiB");
+        assert_eq!(got, oracle(&path, limit).unwrap(), "the growth read answers the full read's lines");
+
+        // Nothing appended: the stamps answer it, under the same bound.
+        let before = thread_rchar();
+        let _ = tail_lines(&path, limit);
+        let read = thread_rchar().saturating_sub(before);
+        assert!(read < 8 * 1024, "unchanged tail_lines call read {read} bytes, bound 8 KiB");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tail_creep {
+    use super::*;
+    use std::io::Write;
+
+    /// The window a path holds, read straight from the cache (this path's own entry; sibling tests' paths are theirs).
+    fn held_window(path: &Path) -> usize {
+        let cache = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
+        cache.entries.get(path).map(|e| e.window.len()).unwrap_or(0)
+    }
+
+    /// Meta's creep check (room row b16687cd42c6): a transcript growing 2 MiB in 1 KiB steps at a 256 KiB limit must
+    /// hold ~256 KiB of window, not climb toward TAIL_WINDOW_CAP the way keep-whatever-the-file-grew-to did.
+    #[test]
+    fn held_window_stays_at_the_largest_limit_asked() {
+        let dir = std::env::temp_dir().join(format!("tail-creep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, b"seed\n").unwrap();
+        let limit = 256 * 1024u64;
+
+        let chunk = vec![b'x'; 1024];
+        let mut held = 0usize;
+        for step in 0..2048 {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&chunk).unwrap();
+            drop(f);
+            let _ = tail_window(&path, limit);
+            held = held_window(&path);
+            // Once the file is past the limit the held window must equal it — never more, however far it grows.
+            if (step as u64) * 1024 > limit {
+                assert!(held <= limit as usize, "step {step}: held {held} bytes at limit {limit}");
+            }
+        }
+        assert_eq!(held, limit as usize, "window settled at the largest limit asked");
+
+        // A later larger ask grows the window then (bounded by TAIL_WINDOW_CAP), and smaller asks after it do not
+        // shrink it back: the cap is the largest limit anybody has asked for on the path.
+        let bigger = 512 * 1024u64;
+        let _ = tail_window(&path, bigger);
+        assert_eq!(held_window(&path), bigger as usize, "a bigger limit grows the window once");
+        append_growth(&path, &chunk);
+        let _ = tail_window(&path, limit);
+        assert_eq!(held_window(&path), bigger as usize, "a smaller limit does not shrink below the max seen");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn append_growth(path: &Path, bytes: &[u8]) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+}

@@ -1,0 +1,19 @@
+`fleet launch` and `fleet seat launch` exec the seat in the caller's shell, and their answer's notes (the folder-trust
+warning a start prints, fleetd-seats duty/start.rs start_trust_warning) were dropped: cliFinishEnd execs before it prints
+anything. A note is said on stderr before the exec, so the warning is read while the seat is still starting; a trusted
+home's answer carries no note and prints nothing.
+
+diff --git a/cmd/fleet/seat.go b/cmd/fleet/seat.go
+--- a/cmd/fleet/seat.go
++++ b/cmd/fleet/seat.go
+@@ -250,4 +250,10 @@
+ 	if answer.Exec != nil {
++		// A note (a start's folder-trust warning) is said before the exec: exec replaces this
++		// process, so anything printed after it would never be.
++		for _, note := range answer.Notes {
++			fmt.Fprintln(os.Stderr, note)
++		}
++		answer.Notes = nil
+ 		cliExec(answer)
+ 	}
+ 	for _, line := range answer.Lines {

@@ -1,0 +1,231 @@
+//! END TO END over duty 2's wall pass (`SeatsDuty::wall_turns`): a Devin pane at its wall PARKS the seat on the reset
+//! (`wall_park` phase parked, `reset_at` the reset), an ordinary typed wake is held meanwhile (the beacons' reach and chat's
+//! typed wake see a walled seat, not an idle one), and at the reset the wall-wake types its continue line ONCE. Fixtures:
+//! the two Devin panes 12-13 21:27Z (tests/devin_wall_read.rs).
+
+use super::*;
+use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
+use crate::lifecycle::PARK_FIELD;
+use crate::wallturn::Waker;
+use crate::wake::rebind::PaneInfo;
+use std::cell::RefCell;
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const SEAT: &str = "devin-fixture";
+const SWE21: &str = include_str!("../../tests/fixtures/devin-wall-swe21.txt");
+const DSFLASH: &str = include_str!("../../tests/fixtures/devin-wall-dsflash.txt");
+const DEVIN_WORD: &str = "devin=(?i:reached free model rate limit|reached request rate limit|your (?:daily|weekly|monthly) usage quota has been exhausted)";
+const T0: f64 = 1_797_197_040.0; // 2026-12-13T21:24:00Z, when the swe21 pane drew its newest banner
+
+/// The swe21 pane redrawn NOW: the park's guard and every typer's gate read the seat's line on the real clock (as they
+/// must live), so the card's 22:01 UTC clock is moved to the minute 37 minutes ahead of this run. -> (pane, now, reset).
+fn swe21_now() -> (String, f64, f64) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let reset = ((now + 37.0 * 60.0) / 60.0).floor() * 60.0;
+    let clock = crate::health::clock_hm(reset).trim_end_matches('Z').to_owned();
+    (SWE21.replace("22:01 UTC", &format!("{clock} UTC")), now, reset)
+}
+const DAILY_0800: f64 = 1_797_235_200.0; // 2026-12-14T08:00:00Z
+
+struct TypingHost { sends: RefCell<Vec<String>> }
+impl PaneHost for TypingHost {
+    fn name(&self) -> &str { "headless" }
+    fn present(&self) -> bool { true }
+    fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(vec![]) }
+    fn start(&self, _: &Start) -> Result<String, HostError> { panic!("a live walled seat is typed its turn, never relaunched") }
+    fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { Ok(String::new()) }
+    fn stop(&self, _: &str) -> Result<(), HostError> { panic!("no stop") }
+    fn draft(&self, _: &str) -> Option<Draft> { Some(Ok((String::new(), DraftState::String))) }
+    fn send(&self, _: &str, text: &str, _: bool) -> Result<(), HostError> {
+        self.sends.borrow_mut().push(text.to_owned());
+        Ok(())
+    }
+}
+
+/// This test process's pid and kernel start time (`/proc/self/stat` field 22).
+fn me() -> (i64, u64) {
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let after = &stat[stat.rfind(')').unwrap() + 2..];
+    (i64::from(std::process::id()), after.split_whitespace().nth(19).unwrap().parse().unwrap())
+}
+
+struct World { root: PathBuf, duty: SeatsDuty }
+impl World {
+    /// A live Devin seat on a headless pane whose screen is `pane`, its data home the shared devin-shared credential's,
+    /// and `money` (when given) the money readers' snapshot.
+    fn new(pane: &str, money: Option<Value>) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!("gen5-devin-wall-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state = global.join("front");
+        let chat = global.join("chat");
+        // The pane's process is this test's own: the headless host proves a pane alive against the real /proc.
+        let (pid, start) = me();
+        for dir in [state.join("panes"), chat.clone(), global.join("seats/devin-shared/devin-cli"), global.join(".state"), root.join(format!("proc/{pid}")), root.join("tree")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(global.join("settings.json"), json!({
+            "seats.wall_park_enabled": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
+            "seats.vendor_cli_limit_regex": [DEVIN_WORD], "seats.pane_tail_lines": 40, "seats.wall_regex": "",
+            "seats.wall_regex_by_harness": [], "seats.hook_recent_s": 300, "seats.pane_list_max_age_s": 0,
+        }).to_string()).unwrap();
+        if let Some(money) = money { fs::write(global.join(".state/money-readers.json"), money.to_string()).unwrap(); }
+        let log = state.join("panes/pane_1.log");
+        fs::write(&log, pane).unwrap();
+        fs::write(state.join("panes/pane_1.json"), json!({"handle": "pane_1", "pid": pid, "start": start, "log": log}).to_string()).unwrap();
+        fs::write(root.join(format!("proc/{pid}/stat")), format!("{pid} (devin) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0")).unwrap();
+        let mut census = crate::census::Census::default();
+        census.by_seat.insert(SEAT.into(), vec![pid as _]);
+        census.rows.push(crate::census::Row {
+            pid: pid as _, ppid: 1, starttime: start as _, comm: "devin".into(), kind: crate::census::Kind::Vendor, cli: "vendor",
+            seat: Some(SEAT.into()), home: None, session: None, session_via: None, attribution: "env",
+            family_env: None, session_shared: false, harness_pid: None, cwd: None, pane: Some("pane_1".into()), leader: None,
+            parent_pid: None, headless: false, child: false,
+        });
+        let pane_row = PaneInfo { handle: "pane_1".into(), alive: true, leader: Some(100), title: None };
+        let duty = SeatsDuty::new(&global, &state, Some(chat))
+            .with_runtime(root.join("proc"), Arc::new(move |_| census.clone()), Arc::new(move || Ok(vec![pane_row.clone()])));
+        let home = global.join("seats/devin-shared/devin-cli");
+        let mut record = json!({"seat": SEAT, "harness": "vendor-cli", "cli": "devin", "family": "devin",
+            "agent_cmd": format!("env XDG_DATA_HOME={} devin --model swe-2-1-medium --permission-mode dangerous", home.display()),
+            "worktree": root.join("tree"), "pane_host": "headless", "handle": "pane_1"});
+        record::put_map(&duty.register(), SEAT, record.as_object_mut().unwrap()).unwrap();
+        World { root, duty }
+    }
+    /// The seat's facts as the park's guard reads them, for a failure message.
+    fn facts(&self) -> String { format!("{:?}", self.duty.verdict_with(SEAT, &self.duty.walk_census(), &self.duty.proc_root)) }
+    fn park(&self) -> Value { self.duty.register().get_map(SEAT).unwrap().unwrap().get(PARK_FIELD).cloned().unwrap_or(Value::Null) }
+    fn pass(&self, now: f64) -> Vec<String> {
+        let free = || Some(false);
+        self.duty.wall_turns(now, None, Some(&free))
+    }
+    /// The wall-park actuator's due pass with `host` as its pane waker (wall_turns' `wall_park_due`).
+    fn wake(&self, host: &TypingHost, now: f64) -> Option<String> {
+        let register = self.duty.register();
+        let settings = DutyRecipeSettings { global: &self.duty.global_dir };
+        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None };
+        let free = || Some(false);
+        let seams = ParkSeams::new(&self.duty, &register, Some(&free), Some(waker), None, now);
+        self.duty.wall_park_due(&seams, SEAT, &register.get_map(SEAT).unwrap().unwrap(), now)
+    }
+    /// The typed-line wall gate at `now` (hold_episode's own read takes the real clock).
+    fn gate(&self, now: f64) -> Option<(String, String)> {
+        let register = self.duty.register();
+        let holds = DutyHolds { duty: &self.duty, register: &register, waking: None };
+        holds.pane_wall_hold(SEAT, &register.get_map(SEAT).unwrap().unwrap(), now)
+    }
+    fn ordinary(&self, host: &TypingHost, now: f64) -> String {
+        let register = self.duty.register();
+        let settings = DutyRecipeSettings { global: &self.duty.global_dir };
+        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None };
+        waker.resume(SEAT, "[from beacons] [reach] a row", "ordinary").unwrap().map(|(s, _)| s).unwrap_or_default()
+    }
+}
+impl Drop for World {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+}
+
+fn money(families: &[&str], reset: f64) -> Value {
+    json!({"v": 1, "ts": "2026-12-13T21:13:45Z", "readings": [{"reader": "devin-user-status", "account": "81f91c4d", "status": "ok",
+        "families": families, "windows": [{"label": "1d", "reset_at": reset, "seconds": 86400, "source": "measured", "used_percent": 100.0},
+        {"label": "7d", "reset_at": 1_797_753_600.0, "seconds": 604_800, "source": "measured", "used_percent": 50.0}]}]})
+}
+
+/// (3a) The free rate-limit wall parks the seat until its UTC clock, holds every other typed line (the beacons' reach),
+/// and at the clock the wall-wake types exactly ONE line (neon 2d49321f point 4: each hold is read at the instant it
+/// claims, never through a clock the fixture does not set).
+#[test]
+fn a_devin_rate_limit_wall_parks_until_its_utc_clock_and_wakes_once() {
+    let (pane, now, reset) = swe21_now();
+    let world = World::new(&pane, None);
+    // Before any wall pass states its reset, the read wall alone holds every typer (the beacons' reach line among them).
+    let early = TypingHost { sends: RefCell::new(Vec::new()) };
+    assert_eq!(world.ordinary(&early, now), "held-seat", "a pane at its wall takes no typed line before its reset");
+    assert!(early.sends.borrow().is_empty());
+    let gate = world.gate(now).expect("the read wall holds, with nothing told");
+    assert!(gate.1.starts_with("pane-wall:"), "{gate:?}");
+    let lines = world.pass(now);
+    let at = crate::health::clock_hm(reset);
+    assert!(lines.iter().any(|l| l.contains(&format!("a stated wall owes its turn at {at}"))), "{lines:?}");
+    let park = world.park();
+    assert_eq!(park["phase"], json!("parked"), "{lines:?} {park} {}", world.facts());
+    assert_eq!(park["reset_at"], json!(reset), "{park}");
+    assert_eq!(park["hold"], json!("watch"), "a Devin seat with no resumable session is watched, never stopped onto a fresh conversation: {park}");
+    let host = TypingHost { sends: RefCell::new(Vec::new()) };
+    assert!(world.gate(reset - 5.0).is_some(), "the read wall still holds just before its reset");
+    assert!(world.wake(&host, reset - 5.0).is_none(), "nothing wakes before the reset");
+    assert!(host.sends.borrow().is_empty(), "no line before the reset");
+    let woke = world.wake(&host, reset + 40.0).expect("the reset wakes the park");
+    assert!(woke.contains("-> woken (sent:"), "{woke}");
+    let sends = host.sends.borrow().clone();
+    assert_eq!(sends.len(), 1, "exactly one line after the reset: {sends:?}");
+    assert!(sends[0].starts_with(&format!("[fleet wall-wake] your wall reset at {at}")), "{sends:?}");
+    assert!(world.wake(&host, reset + 400.0).is_none(), "a woken park types nothing again");
+    assert_eq!(host.sends.borrow().len(), 1);
+    assert_eq!(world.gate(reset + 60.0), None, "past its reset the read wall holds nothing, the card still drawn");
+}
+
+/// A Devin record names its session once its lock proves one (crate::devinstore::locked_session). Its wall wake still reads
+/// the turn off its screen: a hook record gone quiet behind a wall says nothing, and the continue turn would never be typed.
+#[test]
+fn a_devin_seat_whose_record_names_its_session_is_still_woken_off_its_screen() {
+    let (pane, now, reset) = swe21_now();
+    let world = World::new(&pane, None);
+    world.duty.register().update_map(SEAT, |r| { r.insert("session".into(), json!("mossy-lantern")); true }).unwrap();
+    let lines = world.pass(now);
+    assert_eq!(world.park()["phase"], json!("parked"), "{lines:?} {}", world.facts());
+    let host = TypingHost { sends: RefCell::new(Vec::new()) };
+    let woke = world.wake(&host, reset + 40.0).expect("the reset wakes the park");
+    assert!(woke.contains("-> woken (sent:"), "{woke}");
+    assert_eq!(host.sends.borrow().len(), 1, "exactly one line after the reset");
+}
+
+/// Meta's ruling on neon's HOLD point 1: a Claude seat showing its own limit dialog is never held by the read wall (the
+/// autoswitch dismisses that dialog and types its resume through this same gate; 12-13 morning, 6 h lost to this class).
+#[test]
+fn a_claude_seat_at_its_limit_dialog_is_never_held_by_the_read_wall() {
+    let world = World::new("You've hit your 5-hour limit · resets 1:10am (America/Los_Angeles)\n", None);
+    let mut settings: Map<String, Value> = serde_json::from_slice(&fs::read(world.duty.global_dir.join("settings.json")).unwrap()).unwrap();
+    settings.insert("seats.wall_regex_by_harness".into(), json!(["claude-proxy=(?i)you(?:'|\u{2019})?ve hit your [\\w-]+ limit\\b"]));
+    fs::write(world.duty.global_dir.join("settings.json"), Value::Object(settings).to_string()).unwrap();
+    let register = world.duty.register();
+    let mut record = register.get_map(SEAT).unwrap().unwrap();
+    record.insert("harness".into(), json!("claude-proxy"));
+    for key in ["cli", "family", "agent_cmd"] { record.remove(key); }
+    record::put_map(&register, SEAT, &mut record).unwrap();
+    // Control: this seat's own wall pattern reads the dialog as a wall, so the gate's silence below is its scope, not a miss.
+    let dialog = "You've hit your 5-hour limit · resets 1:10am (America/Los_Angeles)\n";
+    let line = crate::health::pane_line_state(&record, &DutyRecipeSettings { global: &world.duty.global_dir }, dialog, T0);
+    assert_eq!(line.0, crate::state::LINE_REFUSING, "{line:?}");
+    let holds = DutyHolds { duty: &world.duty, register: &register, waking: None };
+    assert_eq!(holds.pane_wall_hold(SEAT, &record, T0), None);
+    match crate::host::Holds::hold_episode(&holds, SEAT) {
+        Ok((None, None)) => {}
+        other => panic!("the autoswitch's dismissal must stay typeable: {other:?}"),
+    }
+}
+
+/// (3b) The timeless daily quota wall parks on the meter's reset, and only on it.
+#[test]
+fn a_devin_quota_wall_parks_on_the_meter_reset_and_never_on_a_guess() {
+    let world = World::new(DSFLASH, Some(money(&["devin-other-swe2f", "devin-shared"], DAILY_0800)));
+    let lines = world.pass(T0);
+    assert!(lines.iter().any(|l| l.contains("a stated wall owes its turn at 08:00Z")), "{lines:?}");
+    assert_eq!(world.park()["phase"], json!("parked"), "{lines:?} {}", world.facts());
+    assert_eq!(world.park()["reset_at"], json!(DAILY_0800));
+    let host = TypingHost { sends: RefCell::new(Vec::new()) };
+    let woke = world.wake(&host, DAILY_0800 + 40.0).expect("the meter's reset wakes the park");
+    assert!(woke.contains("-> woken (sent:"), "{woke}");
+    assert_eq!(host.sends.borrow().len(), 1);
+
+    // UNKNOWN: no snapshot, or a reading for another account's credential: no park, no date.
+    for money in [None, Some(money(&["someone-else"], DAILY_0800))] {
+        let blind = World::new(DSFLASH, money);
+        let lines = blind.pass(T0);
+        assert!(!lines.iter().any(|l| l.contains("owes its turn")), "{lines:?}");
+        assert_eq!(blind.park(), Value::Null, "{lines:?}");
+    }
+}

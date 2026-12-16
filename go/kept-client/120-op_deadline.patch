@@ -1,0 +1,976 @@
+Every op's read deadline is its client.op_deadline_ms catalog entry (duty: the Go client chooses per op,
+floored at the handler deadline), not the flat --timeout default that cut `chat pending --withdraw` at ~2.6 s.
+
+diff --git a/cmd/fleet/chatjoin.go b/cmd/fleet/chatjoin.go
+index 94f5d02..f1ac5f0 100644
+--- a/cmd/fleet/chatjoin.go
++++ b/cmd/fleet/chatjoin.go
+@@ -101,7 +101,7 @@ func runChatSeat(args []string) {
+ 		fmt.Fprintln(os.Stderr, "fleet chat seat: unsupported native identity operation\n"+chatSeatUsage)
+ 		os.Exit(2)
+ 	}
+-	data := chatCall(t.sock, t.keyFile, t.timeoutMs, "chat."+verb, fields)
++	data := chatCall(t.sock, t.keyFile, int(t.callTimeout(t.sock, "chat."+verb).Milliseconds()), "chat."+verb, fields)
+ 	chatPrint(data)
+ 	os.Exit(data.RC)
+ }
+diff --git a/cmd/fleet/chatmeld.go b/cmd/fleet/chatmeld.go
+index 2a63f9e..2ddb969 100644
+--- a/cmd/fleet/chatmeld.go
++++ b/cmd/fleet/chatmeld.go
+@@ -40,7 +40,7 @@ type chatBlock struct {
+ }
+ 
+ // chatCommitRow signs one row fleetd built and commits it. It exits on anything but a written row: rows after it would read out of order.
+-func chatCommitRow(t chatTransport, timeout time.Duration, row chatRow, patch ...json.RawMessage) {
++func chatCommitRow(t chatTransport, row chatRow, patch ...json.RawMessage) {
+ 	key, err := seatkey.Load(chatKeyPath(t.keyFile))
+ 	if err != nil {
+ 		chatNotStored(err.Error(), 2)
+@@ -54,7 +54,7 @@ func chatCommitRow(t chatTransport, timeout time.Duration, row chatRow, patch ..
+ 		chatNotStored(err.Error(), 2)
+ 	}
+ 	commit := map[string]any{"row": row.Row, "room": row.Room, "sig": sig, "meld": true}
+-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.post", Fields: commit})
++	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.post"), chatPatience, proto.Request{Op: "chat.post", Fields: commit})
+ 	if err != nil {
+ 		fmt.Fprintf(os.Stderr, "fleetc: row %v: outcome UNKNOWN (not posted, not rejected): %v — read back before retrying\n", row.Row["id"], err)
+ 		os.Exit(2)
+@@ -75,7 +75,7 @@ func chatCommitRow(t chatTransport, timeout time.Duration, row chatRow, patch ..
+ 		os.Exit(data.RC)
+ 	}
+ 	if row.Block == nil { // a fleetd that names no block before the post: say it after, as before
+-		if !chatForwardBlock(t, timeout, data.Block, patch...) && len(patch) != 0 {
++		if !chatForwardBlock(t, data.Block, patch...) && len(patch) != 0 {
+ 			os.Exit(2)
+ 		}
+ 	}
+@@ -108,7 +108,7 @@ func chatFabTarget() (project, repo string) {
+ 
+ // chatForwardBlock tells fleetd's agreement record what an already posted row said, for a fleetd that names no block before the post.
+ // A block that doesn't reach fleetd is named on stderr, and the land door refuses for want of the record.
+-func chatForwardBlock(t chatTransport, timeout time.Duration, block *chatBlock, patch ...json.RawMessage) bool {
++func chatForwardBlock(t chatTransport, block *chatBlock, patch ...json.RawMessage) bool {
+ 	if block == nil {
+ 		if len(patch) != 0 {
+ 			fmt.Fprintln(os.Stderr, "fleet chat: explicit patch consent needs an outcome block on a commit")
+@@ -116,7 +116,7 @@ func chatForwardBlock(t chatTransport, timeout time.Duration, block *chatBlock,
+ 		}
+ 		return true
+ 	}
+-	if err := chatHearBlock(t, timeout, block, patch...); err != nil {
++	if err := chatHearBlock(t, block, patch...); err != nil {
+ 		fmt.Fprintln(os.Stderr, "fleet chat:", err)
+ 		return false
+ 	}
+@@ -125,7 +125,7 @@ func chatForwardBlock(t chatTransport, timeout time.Duration, block *chatBlock,
+ 
+ // chatHearBlock has fleetd's agreement record hear one block, carrying only the caller's explicit patch consent.
+ // It runs before the block's row posts when fleetd supplies that block: a refusal closes nothing.
+-func chatHearBlock(t chatTransport, timeout time.Duration, block *chatBlock, patch ...json.RawMessage) error {
++func chatHearBlock(t chatTransport, block *chatBlock, patch ...json.RawMessage) error {
+ 	project, repo := chatFabTarget()
+ 	tree, err := chatTipTree(block.Tip, project, repo)
+ 	if err != nil {
+@@ -135,7 +135,7 @@ func chatHearBlock(t chatTransport, timeout time.Duration, block *chatBlock, pat
+ 	if err != nil {
+ 		return err
+ 	}
+-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "meld.block", Fields: fields})
++	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "meld.block"), chatPatience, proto.Request{Op: "meld.block", Fields: fields})
+ 	if err != nil {
+ 		return fmt.Errorf("the block did not reach fleetd: %v", err)
+ 	}
+@@ -193,12 +193,12 @@ func chatBlockFields(block *chatBlock, tree, project, repo string, patch ...json
+ 
+ // chatHearFirst has fleetd hear every block a meld line owes before any of its rows post. On a failure nothing posts, the seat's side
+ // stays open to run again, and the line exits 2 naming the one recipe (naive r5 task 12: it closed the side and exited 0).
+-func chatHearFirst(t chatTransport, timeout time.Duration, rows []chatRow, patch ...json.RawMessage) int {
++func chatHearFirst(t chatTransport, rows []chatRow, patch ...json.RawMessage) int {
+ 	for _, row := range rows {
+ 		if row.Block == nil {
+ 			continue
+ 		}
+-		if err := chatHearBlock(t, timeout, row.Block, patch...); err != nil {
++		if err := chatHearBlock(t, row.Block, patch...); err != nil {
+ 			if row.Block.Unheard != "" {
+ 				fmt.Fprintf(os.Stderr, "fleet chat: %v\n%s\n", err, row.Block.Unheard)
+ 				return 2
+@@ -313,7 +313,6 @@ func runChatMeld(args []string) {
+ 		os.Exit(2)
+ 	}
+ 	chatMeldTakeBody(&t)
+-	timeout := time.Duration(t.timeoutMs) * time.Millisecond
+ 	fields := map[string]any{"via": "meld", "args": t.rest, "client": chatClientFacts()}
+ 	if session := chatSession(); session != "" {
+ 		fields["session"] = session
+@@ -336,15 +335,15 @@ func runChatMeld(args []string) {
+ 	chatMeasureShas(fields, t.rest)
+ 	chatMeasureStale(fields, t.rest)
+ 	if patch != nil {
+-		os.Exit(chatMeldCall(t, timeout, fields, patch))
++		os.Exit(chatMeldCall(t, fields, patch))
+ 	}
+-	os.Exit(chatMeldCall(t, timeout, fields))
++	os.Exit(chatMeldCall(t, fields))
+ }
+ 
+-func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any, patch ...json.RawMessage) int {
++func chatMeldCall(t chatTransport, fields map[string]any, patch ...json.RawMessage) int {
+ 	words, _ := fields["args"].([]string)
+ 	says := len(words) > 0 && (words[0] == "say" || chatMeldStandingSays(words))
+-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.meld", Fields: fields})
++	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.meld"), chatPatience, proto.Request{Op: "chat.meld", Fields: fields})
+ 	if err != nil {
+ 		if says {
+ 			chatNotStored("nothing was sent: "+err.Error(), 2)
+@@ -386,7 +385,7 @@ func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any,
+ 		chatPrint(data.chatAnswer)
+ 		chatNotStored(chatRefusedNote(data.Notes), data.RC)
+ 	}
+-	if rc := chatHearFirst(t, timeout, data.Posts, patch...); rc != 0 {
++	if rc := chatHearFirst(t, data.Posts, patch...); rc != 0 {
+ 		return rc
+ 	}
+ 	postPatch := patch
+@@ -399,7 +398,7 @@ func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any,
+ 		}
+ 	}
+ 	for _, row := range data.Posts {
+-		chatCommitRow(t, timeout, row, postPatch...)
++		chatCommitRow(t, row, postPatch...)
+ 	}
+ 	// Asked before the first line prints, while a `head` is still there to be seen, and only when a row was shown.
+ 	cut := ""
+@@ -414,7 +413,7 @@ func chatMeldCall(t chatTransport, timeout time.Duration, fields map[string]any,
+ 	}
+ 	if data.RC == 0 && data.RecvAfter != nil {
+ 		fields["args"], fields["body"] = []string{"recv", data.RecvAfter.Room}, nil
+-		return chatMeldCall(t, timeout, fields)
++		return chatMeldCall(t, fields)
+ 	}
+ 	return data.RC
+ }
+diff --git a/cmd/fleet/chatmeld_test.go b/cmd/fleet/chatmeld_test.go
+index 0cf87b3..e6b3ebd 100644
+--- a/cmd/fleet/chatmeld_test.go
++++ b/cmd/fleet/chatmeld_test.go
+@@ -83,10 +83,10 @@ func TestPatchBlockNeverUpgradesDefaultConsent(t *testing.T) {
+ 			t.Fatalf("accepted implicit scope: %v", scope)
+ 		}
+ 	}
+-	if chatForwardBlock(chatTransport{}, time.Second, nil, patch) {
++	if chatForwardBlock(chatTransport{}, nil, patch) {
+ 		t.Fatal("explicit patch consent without an outcome block succeeded")
+ 	}
+-	if !chatForwardBlock(chatTransport{}, time.Second, nil) {
++	if !chatForwardBlock(chatTransport{}, nil) {
+ 		t.Fatal("ordinary row without block changed behavior")
+ 	}
+ }
+diff --git a/cmd/fleet/chatmeldcontest_test.go b/cmd/fleet/chatmeldcontest_test.go
+index eb8789a..1c35308 100644
+--- a/cmd/fleet/chatmeldcontest_test.go
++++ b/cmd/fleet/chatmeldcontest_test.go
+@@ -6,7 +6,6 @@ import (
+ 	"os"
+ 	"strings"
+ 	"testing"
+-	"time"
+ )
+ 
+ func TestContestsJSONPreservesFullEchoAndUnknown(t *testing.T) {
+@@ -25,7 +24,7 @@ func TestContestsJSONPreservesFullEchoAndUnknown(t *testing.T) {
+ 	}
+ 	old := os.Stdout
+ 	os.Stdout = write
+-	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second,
++	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000},
+ 		map[string]any{"via": "meld", "args": []string{"contests", "meld-3", "--json"}})
+ 	os.Stdout = old
+ 	if err := write.Close(); err != nil {
+diff --git a/cmd/fleet/chatmeldheard_test.go b/cmd/fleet/chatmeldheard_test.go
+index 8b57a29..70bdfaa 100644
+--- a/cmd/fleet/chatmeldheard_test.go
++++ b/cmd/fleet/chatmeldheard_test.go
+@@ -13,7 +13,6 @@ import (
+ 	"strings"
+ 	"sync"
+ 	"testing"
+-	"time"
+ 
+ 	"github.com/akapug/fleet/client/internal/fabdtest"
+ 	"github.com/akapug/fleet/client/internal/proto"
+@@ -120,7 +119,7 @@ func TestAMeldCloseFleetdCannotHearPostsNothingAndExits2(t *testing.T) {
+ 	t.Setenv("FABD_CLIENT_ROOT", "")
+ 	sock, ops := meldFake(t, state, strings.Repeat("f", 40))
+ 	inDir(t, t.TempDir())
+-	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second, map[string]any{"via": "meld", "args": []string{"agree"}})
++	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, map[string]any{"via": "meld", "args": []string{"agree"}})
+ 	if rc != 2 {
+ 		t.Fatalf("rc %d, want 2", rc)
+ 	}
+@@ -145,7 +144,7 @@ func TestAMeldCloseIsHeardBeforeItsRowPosts(t *testing.T) {
+ 	tip := gitIn(t, repo, "rev-parse", "HEAD")
+ 	sock, ops := meldFake(t, state, tip)
+ 	inDir(t, repo)
+-	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second, map[string]any{"via": "meld", "args": []string{"agree"}})
++	rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, map[string]any{"via": "meld", "args": []string{"agree"}})
+ 	if rc != 0 {
+ 		t.Fatalf("rc %d, want 0", rc)
+ 	}
+@@ -187,7 +186,7 @@ func TestAnAgreeOutsideTheCheckoutIsHeardFromFabdsCopy(t *testing.T) {
+ 				heard = req["tree"]
+ 			}
+ 		})
+-		rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, 2*time.Second, map[string]any{"via": "meld", "args": []string{"agree"}})
++		rc := chatMeldCall(chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}, map[string]any{"via": "meld", "args": []string{"agree"}})
+ 		if rc != tc.rc || strings.Join(ops(), ",") != tc.ops {
+ 			t.Fatalf("held=%v: rc %d ops %q, want %d %q", tc.held, rc, strings.Join(ops(), ","), tc.rc, tc.ops)
+ 		}
+diff --git a/cmd/fleet/gen5_opdeadline_test.go b/cmd/fleet/gen5_opdeadline_test.go
+new file mode 100644
+index 0000000..bfe18ec
+--- /dev/null
++++ b/cmd/fleet/gen5_opdeadline_test.go
+@@ -0,0 +1,92 @@
++package main
++
++// gen5_opdeadline_test.go — gen5: the kept client's per-op read deadline (lane/gen5-d19-abandoned-withdraw-1205).
++// gen3 gave every direct op the --timeout default (2000 ms) unless the verb hard-coded more, so `chat pending
++// --withdraw` read i/o timeout at ~2.6 s while its handler could still run to fleetd.handler_timeout_s (30 s).
++// The deadline is now client.op_deadline_ms (internal/sock catalog) and an explicit --timeout always wins.
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// opDeadlineSock gives a socket path whose state root is dir (fleetd's <state_root>/run/fleetd.sock layout).
++func opDeadlineSock(t *testing.T, dir string) string {
++	t.Helper()
++	sockPath := filepath.Join(dir, "run", "fleetd.sock")
++	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	return sockPath
++}
++
++func TestOpTimeoutMsExplicitAlwaysWins(t *testing.T) {
++	sockPath := opDeadlineSock(t, t.TempDir())
++	for _, op := range []string{"chat.read", "chat.post", "work.peek", "no.such.op"} {
++		if got := opTimeoutMs(sockPath, op, 1234); got != 1234 {
++			t.Errorf("opTimeoutMs(%q, 1234) = %d, want the explicit 1234", op, got)
++		}
++	}
++	// 0 is an explicit bound too (the no-deadline the owner verbs' special cases carry).
++	if got := opTimeoutMs(sockPath, "owner.run", 0); got != 0 {
++		t.Errorf("opTimeoutMs(owner.run, 0) = %d, want 0", got)
++	}
++}
++
++func TestOpTimeoutMsAutoIsTheCatalog(t *testing.T) {
++	sockPath := opDeadlineSock(t, t.TempDir())
++	for op, want := range map[string]int{
++		"chat.read":    2000,
++		"chat.post":    30000,
++		"chat.pending": 30000,
++		"chat.meld":    30000,
++		"settings.set": 30000,
++		"land.admit":   30000,
++		"work.peek":    120000,
++		"owner.run":    30000,
++	} {
++		if got := opTimeoutMs(sockPath, op, -1); got != want {
++			t.Errorf("opTimeoutMs(%q, -1) = %d, want %d", op, got, want)
++		}
++	}
++}
++
++func TestOpTimeoutMsReadsTheSettingsFiles(t *testing.T) {
++	dir := t.TempDir()
++	sockPath := opDeadlineSock(t, dir)
++	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
++		[]byte(`{"client.op_deadline_ms":{"chat.post":45000},"fleetd.handler_timeout_s":45}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	// The override answers, and the write op's floor is the raised handler deadline (45 s).
++	if got := opTimeoutMs(sockPath, "chat.post", -1); got != 45000 {
++		t.Errorf("chat.post = %d, want 45000", got)
++	}
++	if got := opTimeoutMs(sockPath, "chat.pending", -1); got != 45000 {
++		t.Errorf("chat.pending = %d, want the handler floor 45000", got)
++	}
++}
++
++func TestChatTransportCallTimeout(t *testing.T) {
++	sockPath := opDeadlineSock(t, t.TempDir())
++	// Untimed: the op's setting, never under the 2000 ms the scan carries.
++	plain := chatTransport{sock: sockPath, timeoutMs: 2000}
++	if got := plain.callTimeout(sockPath, "chat.post"); got != 30*time.Second {
++		t.Errorf("chat.post untimed = %v, want 30s", got)
++	}
++	if got := plain.callTimeout(sockPath, "chat.read"); got != 2*time.Second {
++		t.Errorf("chat.read untimed = %v, want 2s", got)
++	}
++	// A verb's own floor rides above the catalog (the break-glass ack's 150 s).
++	wide := chatTransport{sock: sockPath, timeoutMs: breakGlassAckMs}
++	if got := wide.callTimeout(sockPath, "chat.ack"); got != 150*time.Second {
++		t.Errorf("chat.ack untimed with the ack floor = %v, want 150s", got)
++	}
++	// An explicit --timeout always wins, floor or not.
++	timed := chatTransport{sock: sockPath, timeoutMs: 500, timed: true}
++	if got := timed.callTimeout(sockPath, "chat.post"); got != 500*time.Millisecond {
++		t.Errorf("chat.post timed = %v, want 500ms", got)
++	}
++}
+diff --git a/cmd/fleet/landcustody.go b/cmd/fleet/landcustody.go
+index 1a21949..8d2a79e 100644
+--- a/cmd/fleet/landcustody.go
++++ b/cmd/fleet/landcustody.go
+@@ -60,7 +60,7 @@ func runLandCustody(verb string, args []string) {
+ 	fs := flag.NewFlagSet(verb, flag.ExitOnError)
+ 	socket := fs.String("sock", "", "fleetd socket")
+ 	keyFile := fs.String("key-file", "", "own seat key")
+-	timeout := fs.Int("timeout", 20000, "deadline milliseconds")
++	timeout := fs.Int("timeout", -1, "deadline milliseconds (default: the op's client.op_deadline_ms, never under 20000)")
+ 	fs.Parse(args)
+ 	fail := func(err error) { fmt.Fprintln(os.Stderr, "fleetc: land custody:", err); os.Exit(2) }
+ 	if fs.NArg() != 0 {
+@@ -86,7 +86,14 @@ func runLandCustody(verb string, args []string) {
+ 	default:
+ 		fail(errors.New("unsupported land custody operation"))
+ 	}
+-	response, err := callOp(*socket, chatKeyPath(*keyFile), time.Duration(*timeout)*time.Millisecond, req)
++	timeoutMs := *timeout
++	if timeoutMs < 0 {
++		timeoutMs = opTimeoutMs(*socket, req.Op, timeoutMs)
++		if timeoutMs < 20000 {
++			timeoutMs = 20000 // the floor this verb always carried
++		}
++	}
++	response, err := callOp(*socket, chatKeyPath(*keyFile), time.Duration(timeoutMs)*time.Millisecond, req)
+ 	if err != nil {
+ 		fail(err)
+ 	}
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index 574a626..19428f3 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -154,7 +154,7 @@ func main() {
+ 	}
+ 	fs := flag.NewFlagSet(verb, flag.ExitOnError)
+ 	sockPath := fs.String("sock", "", "fleetd socket path (default: resolve)")
+-	timeoutMs := fs.Int("timeout", 2000, "per-call deadline ms")
++	timeoutMs := fs.Int("timeout", -1, "per-call deadline ms (default: the op's client.op_deadline_ms)")
+ 	helloMs := fs.Int("hello", 0, "hook: connect and hello deadline ms (default: --timeout)")
+ 	event := fs.String("event", "", "hook event name override")
+ 	fs.Parse(os.Args[2:])
+@@ -163,14 +163,13 @@ func main() {
+ 	if path == "" {
+ 		path = sock.Resolve()
+ 	}
+-	timeout := time.Duration(*timeoutMs) * time.Millisecond
+-
+ 	switch verb {
+ 	case "version":
+ 		fmt.Println(version)
+ 	case "source-tree":
+ 		fmt.Println(sourceTree)
+ 	case "ping":
++		timeout := time.Duration(opTimeoutMs(path, "ping", *timeoutMs)) * time.Millisecond
+ 		c, err := sock.Dial(path, timeout)
+ 		if err != nil {
+ 			fmt.Fprintln(os.Stderr, "fleetc:", err)
+@@ -184,6 +183,7 @@ func main() {
+ 		}
+ 		fmt.Printf("%s server=%s\n", version, c.ServerVersion())
+ 	case "hook":
++		timeout := time.Duration(opTimeoutMs(path, "hook", *timeoutMs)) * time.Millisecond
+ 		hello := timeout
+ 		if *helloMs > 0 {
+ 			hello = time.Duration(*helloMs) * time.Millisecond
+@@ -886,7 +886,7 @@ func runDomain(verb string, args []string) {
+ // stays denied.
+ func domainFlags(fs *flag.FlagSet) (sockPath *string, timeoutMs *int, keyFile *string) {
+ 	sockPath = fs.String("sock", "", "fleetd socket path (default: resolve)")
+-	timeoutMs = fs.Int("timeout", 2000, "per-call deadline ms")
++	timeoutMs = fs.Int("timeout", -1, "per-call deadline ms (default: the op's client.op_deadline_ms)")
+ 	keyFile = fs.String("key-file", "",
+ 		"the caller's own <seat>.json (default: $FLEETD_KEY_FILE)")
+ 	return sockPath, timeoutMs, keyFile
+@@ -986,6 +986,7 @@ func callTarget(sockPath, keyFile string) (string, *seatkey.Key, error) {
+ // stdout — so a refused call is indistinguishable from a dead daemon,
+ // which is the fail-closed shape the ops were designed under.
+ func callAndPrint(sockPath, keyFile string, timeoutMs int, req proto.Request) {
++	timeoutMs = opTimeoutMs(sockPath, req.Op, timeoutMs)
+ 	timeout := time.Duration(timeoutMs) * time.Millisecond
+ 	resp, err := callOp(sockPath, keyFile, timeout, req)
+ 	if err != nil {
+@@ -1159,9 +1160,6 @@ func runSettingsSet(args []string) {
+ 		fields["expected_version"] = *expectedVersion
+ 	}
+ 	dutyFields(seen, fields, *heldBy, *acceptLoss)
+-	if !seen["timeout"] {
+-		*timeoutMs = sock.WriteDeadlineMs
+-	}
+ 	callAndPrint(*sockPath, *keyFile, *timeoutMs,
+ 		proto.Request{Op: "settings.set", Fields: fields})
+ }
+@@ -1201,9 +1199,6 @@ func runSettingsRevert(args []string) {
+ 		fields["expected_version"] = *expectedVersion
+ 	}
+ 	dutyFields(seen, fields, *heldBy, *acceptLoss)
+-	if !seen["timeout"] {
+-		*timeoutMs = sock.WriteDeadlineMs
+-	}
+ 	callAndPrint(*sockPath, *keyFile, *timeoutMs,
+ 		proto.Request{Op: "settings.revert", Fields: fields})
+ }
+@@ -1370,6 +1365,7 @@ func chatSession() string {
+ }
+ 
+ func chatCall(sockPath, keyFile string, timeoutMs int, op string, fields map[string]any) chatAnswer {
++	timeoutMs = opTimeoutMs(sockPath, op, timeoutMs)
+ 	resp, err := callOp(sockPath, keyFile, time.Duration(timeoutMs)*time.Millisecond, proto.Request{Op: op, Fields: fields})
+ 	if err != nil {
+ 		fmt.Fprintln(os.Stderr, "fleetc:", err)
+@@ -1491,7 +1487,7 @@ func procStat(pid int) (int, int, error) {
+ // parseChatReadArgs accepts flags before or after the seat name (`read --dm X --last 3`), and `--dm X`/`--dm=X` as the seat.
+ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeoutMs int, keyFile string, deliver bool, errMsg string) {
+ 	fields = map[string]any{"client": chatClientFacts()}
+-	timeoutMs = 2000
++	timeoutMs = -1 // auto: the op's client.op_deadline_ms; an explicit --timeout is >= 0
+ 	valued := map[string]bool{"room": true, "seat": true, "last": true, "limit": true, "since": true, "after": true, "recent": true, "id": true, "offset": true, "artifact": true, "reviewed-tip": true, "output": true, "sock": true, "key-file": true, "timeout": true}
+ 	var positional []string
+ 	dmSeen := false
+@@ -1549,7 +1545,7 @@ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeo
+ 			keyFile = value
+ 		case "timeout":
+ 			ms, err := strconv.Atoi(value)
+-			if err != nil {
++			if err != nil || ms < 0 {
+ 				return nil, "", 0, "", false, fmt.Sprintf("fleetc: chat read: --timeout wants milliseconds, got %q", value)
+ 			}
+ 			timeoutMs = ms
+@@ -1658,6 +1654,7 @@ func runChatRead(args []string) {
+ }
+ 
+ func chatDelivered(sockPath, keyFile string, timeoutMs int, fields map[string]any) []string {
++	timeoutMs = opTimeoutMs(sockPath, "chat.delivered", timeoutMs)
+ 	resp, err := callOp(sockPath, keyFile, time.Duration(timeoutMs)*time.Millisecond, proto.Request{Op: "chat.delivered", Fields: fields})
+ 	if err != nil {
+ 		return []string{"[fleet chat] the rows this read printed stay owed (" + err.Error() + ")"}
+@@ -1723,6 +1720,7 @@ const chatUsage = "usage: fleet chat <verb> [args]\n  read [--room R|--dm [SEAT]
+ type chatTransport struct {
+ 	sock, keyFile, bodyFile, note string
+ 	timeoutMs                     int
++	timed                         bool // --timeout was given: it always wins over the op's setting
+ 	stdin                         bool
+ 	rest                          []string
+ }
+@@ -1763,6 +1761,7 @@ func chatScan(args []string, valued map[string]bool, noteEats bool) chatTranspor
+ 						os.Exit(2)
+ 					}
+ 					out.timeoutMs = ms
++					out.timed = true
+ 				}
+ 				continue
+ 			case "--stdin":
+@@ -1944,7 +1943,6 @@ func runChatPost(verb string, args []string) {
+ 		fmt.Fprintln(os.Stderr, keyErr)
+ 		os.Exit(2)
+ 	}
+-	timeout := time.Duration(t.timeoutMs) * time.Millisecond
+ 	fields := map[string]any{"verb": verb, "args": t.rest, "client": chatClientFacts()}
+ 	if operationKey != "" {
+ 		fields["key"] = operationKey
+@@ -1987,7 +1985,7 @@ func runChatPost(verb string, args []string) {
+ 		fields["id"] = hex.EncodeToString(idBytes)
+ 	}
+ 	chatMeasureShas(fields, t.rest)
+-	resp, err := chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.post_prepare", Fields: fields})
++	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.post_prepare"), chatPatience, proto.Request{Op: "chat.post_prepare", Fields: fields})
+ 	if err != nil {
+ 		chatNotStored("nothing was sent: "+err.Error(), 2)
+ 	}
+@@ -2036,13 +2034,13 @@ func runChatPost(verb string, args []string) {
+ 		chatNotStored(err.Error(), 2)
+ 	}
+ 	for _, row := range prepared.Before {
+-		chatCommitRow(t, timeout, row)
++		chatCommitRow(t, row)
+ 	}
+ 	commit := map[string]any{"row": prepared.Row, "room": prepared.Room, "sig": sig, "typed": prepared.Typed}
+ 	if prepared.To != nil {
+ 		commit["to"] = *prepared.To
+ 	}
+-	resp, err = chatRetry(t.sock, t.keyFile, timeout, chatPatience, proto.Request{Op: "chat.post", Fields: commit})
++	resp, err = chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.post"), chatPatience, proto.Request{Op: "chat.post", Fields: commit})
+ 	if err != nil {
+ 		fmt.Fprintf(os.Stderr, "fleetc: row %s: outcome UNKNOWN (not posted, not rejected): %v — rerun the same command: it keeps row id %s, so it is stored at most once\n", fields["id"], err, fields["id"])
+ 		os.Exit(2)
+@@ -2063,7 +2061,7 @@ func runChatPost(verb string, args []string) {
+ 	if intent.rerun && data.Wrote != nil && !*data.Wrote {
+ 		fmt.Fprintf(os.Stderr, "fleet chat: note: row %s was already stored by an earlier run of this post; nothing new was written\n", fields["id"])
+ 	}
+-	chatForwardBlock(t, timeout, data.Block)
++	chatForwardBlock(t, data.Block)
+ 	os.Exit(data.RC)
+ }
+ 
+@@ -2178,7 +2176,7 @@ func runChatAck(args []string) {
+ 	if session := chatSession(); session != "" {
+ 		fields["session"] = session
+ 	}
+-	resp, err := chatRetry(t.sock, t.keyFile, time.Duration(t.timeoutMs)*time.Millisecond, chatPatience,
++	resp, err := chatRetry(t.sock, t.keyFile, t.callTimeout(t.sock, "chat.ack"), chatPatience,
+ 		proto.Request{Op: "chat.ack", Fields: fields})
+ 	if err != nil {
+ 		fmt.Fprintln(os.Stderr, "fleetc:", err)
+@@ -2206,8 +2204,8 @@ func runChatRedact(args []string) {
+ 		return
+ 	}
+ 	t := chatScan(args, map[string]bool{"--because": true}, false)
+-	timeout := time.Duration(t.timeoutMs) * time.Millisecond
+-	if t.timeoutMs == 2000 && !chatHas(args, "--timeout") {
++	timeout := t.callTimeout(t.sock, "chat.redact")
++	if !t.timed && timeout < chatRedactTimeout {
+ 		timeout = chatRedactTimeout
+ 	}
+ 	fields := map[string]any{"args": t.rest}
+diff --git a/cmd/fleet/opdeadline.go b/cmd/fleet/opdeadline.go
+new file mode 100644
+index 0000000..210d83c
+--- /dev/null
++++ b/cmd/fleet/opdeadline.go
+@@ -0,0 +1,35 @@
++package main
++
++// opdeadline.go — gen5: the kept client's per-op read deadline, resolved through internal/sock's catalog
++// (client.op_deadline_ms over the compiled route-ledger default, floored at the handler deadline the settings
++// files name). An explicit --timeout always wins; the auto sentinel the flag defaults carry (-1) takes the op's
++// setting. See internal/sock/opdeadline.go for the catalog itself.
++
++import (
++	"time"
++
++	"github.com/akapug/fleet/client/internal/sock"
++)
++
++// opTimeoutMs resolves the read budget one op's call gets: an explicit --timeout (timeoutMs >= 0) always wins;
++// the auto sentinel the flag defaults carry (-1) takes the op's setting.
++func opTimeoutMs(sockPath, op string, timeoutMs int) int {
++	if timeoutMs >= 0 {
++		return timeoutMs
++	}
++	return sock.OpDeadlineMs(sockPath, op)
++}
++
++// callTimeout is a chatScan verb's bound: an explicit --timeout (timed) always wins; otherwise the op's
++// setting, never under the ms the scan carries (its 2000 default, or a verb's own floor like the break-glass
++// ack's 150 s).
++func (t chatTransport) callTimeout(sockPath, op string) time.Duration {
++	if t.timed {
++		return time.Duration(t.timeoutMs) * time.Millisecond
++	}
++	ms := sock.OpDeadlineMs(sockPath, op)
++	if ms < t.timeoutMs {
++		ms = t.timeoutMs
++	}
++	return time.Duration(ms) * time.Millisecond
++}
+diff --git a/cmd/fleet/owner.go b/cmd/fleet/owner.go
+index d2899af..e3fa26e 100644
+--- a/cmd/fleet/owner.go
++++ b/cmd/fleet/owner.go
+@@ -15,8 +15,6 @@ import (
+ 	"github.com/akapug/fleet/client/internal/sock"
+ )
+ 
+-const ownerTimeoutMs = 30000
+-
+ // ownerBodyVerbs always read stdin for their body.
+ var ownerBodyVerbs = map[string]bool{"fleet decide file": true, "fleet decide revise": true, "fleet asks add": true}
+ 
+@@ -96,7 +94,7 @@ func ownerVerb(verb string) func(args []string) {
+ }
+ 
+ func runOwner(verb string, args []string) {
+-	sockPath, keyFile, timeoutMs := "", "", ownerTimeoutMs
++	sockPath, keyFile, timeoutMs := "", "", -1 // auto: owner.run's client.op_deadline_ms (30000, floored at the handler deadline)
+ 	if verb == "fab preread" {
+ 		// Each configured provider leg has its own timeout. The caller may still
+ 		// give --timeout, but a whole council is not capped by the queue default.
+@@ -145,6 +143,7 @@ parsed:
+ 	}
+ 	// A listing past one page (fab dispatch list, fab owed) prints page by page as it arrives (fleetd/pager.py); resp is then
+ 	// the rest of it, its lines already printed.
++	timeoutMs = opTimeoutMs(sockPath, "owner.run", timeoutMs)
+ 	resp, err := callOpTo(sockPath, chatKeyPath(keyFile), time.Duration(timeoutMs)*time.Millisecond, proto.Request{Op: "owner.run", Fields: fields}, os.Stdout)
+ 	if err != nil {
+ 		fmt.Fprintf(os.Stderr, "%s: %v\n", verb, err)
+diff --git a/cmd/fleet/projectstate.go b/cmd/fleet/projectstate.go
+index 64ee317..bfc4e7c 100644
+--- a/cmd/fleet/projectstate.go
++++ b/cmd/fleet/projectstate.go
+@@ -24,7 +24,7 @@ func projectState(verb string, args []string, out, errOut io.Writer) int {
+ 	fs.SetOutput(errOut)
+ 	path := fs.String("sock", "", "explicit fleetd socket")
+ 	keyPath := fs.String("key-file", "", "explicit caller key")
+-	timeoutMS := fs.Int("timeout", 2000, "per-call deadline milliseconds")
++	timeoutMS := fs.Int("timeout", -1, "per-call deadline milliseconds (default: the op's client.op_deadline_ms)")
+ 	if fs.Parse(args) != nil {
+ 		return 2
+ 	}
+@@ -49,7 +49,7 @@ func projectState(verb string, args []string, out, errOut io.Writer) int {
+ 		fields["key"] = tail[1]
+ 		fields["rel"] = tail[2]
+ 	}
+-	if op == "" || !filepath.IsAbs(*path) || !filepath.IsAbs(*keyPath) || *timeoutMS <= 0 {
++	if op == "" || !filepath.IsAbs(*path) || !filepath.IsAbs(*keyPath) || *timeoutMS < -1 || *timeoutMS == 0 {
+ 		fmt.Fprintln(errOut, "basic read only: team KEY | roots plan KEY | roots path KEY REL; explicit --sock ABS --key-file ABS required; migration/copy/rollback/team mutation/roster/allocation unavailable")
+ 		return 2
+ 	}
+@@ -58,7 +58,7 @@ func projectState(verb string, args []string, out, errOut io.Writer) int {
+ 		fmt.Fprintln(errOut, "UNKNOWN: identity binding unavailable")
+ 		return 1
+ 	}
+-	timeout := time.Duration(*timeoutMS) * time.Millisecond
++	timeout := time.Duration(opTimeoutMs(*path, op, *timeoutMS)) * time.Millisecond
+ 	client, err := sock.DialKeyForOp(*path, op, timeout, key)
+ 	if err != nil {
+ 		fmt.Fprintln(errOut, "UNKNOWN: project service unavailable")
+diff --git a/internal/sock/opdeadline.go b/internal/sock/opdeadline.go
+new file mode 100644
+index 0000000..0628d5a
+--- /dev/null
++++ b/internal/sock/opdeadline.go
+@@ -0,0 +1,167 @@
++package sock
++
++// opdeadline.go — gen5: the per-op read deadline the client gives each call.
++//
++// gen3 gave every direct op the --timeout default (2000 ms) unless the verb hard-coded more, so a write whose
++// handler may run to fleetd.handler_timeout_s (30 s) read i/o timeout at ~2.6 s with the write still running
++// (`chat pending --withdraw` over a 10k-row ledger, 12-05; lane/gen5-d19-abandoned-withdraw-1205). The deadline
++// is now the catalog setting client.op_deadline_ms (ranks: op -> whole ms, "*" the rest; shipped_fleet.json),
++// read from the same <state_root>/settings.json and settings-overrides.json hookcount reads, over the compiled
++// default below — the catalog's own default, kept in step by the same patch. An explicit --timeout always wins.
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++)
++
++// OpDeadlineReadDefaultMs is the read budget "*" names: the --timeout default every read op always had.
++const OpDeadlineReadDefaultMs = 2000
++
++// OpDeadlineWriteMs is the budget a write verb gets over the handler deadline default (fleetd.handler_timeout_s,
++// 30 s): the front answers handler_deadline at the deadline, so the client must still be listening to read it.
++const OpDeadlineWriteMs = 30000
++
++// OpDeadlineWorkMs covers the work.* verbs whose route deadline_s is 100 s (ledger/routes-duty1.jsonl): the
++// client floor those verbs already carry elsewhere is workLeaseTimeout (120 s); the same bound here.
++const OpDeadlineWorkMs = 120000
++
++// DefaultOpDeadlines is the catalog client.op_deadline_ms default, op -> whole ms ("*" the rest): every route the
++// ledger marks mutating or writes_by_request at its handler deadline, "*" at the read default. The catalog side is
++// held to the route ledger by rust/crates/fleetd-front/tests/client_op_deadline.rs; an op the ledger gains is
++// added here by the same patch.
++var DefaultOpDeadlines = map[string]int{
++	"*":                    OpDeadlineReadDefaultMs,
++	"chat.ack":             OpDeadlineWriteMs,
++	"chat.disown":          OpDeadlineWriteMs,
++	"chat.join":            OpDeadlineWriteMs,
++	"chat.log_flush":       OpDeadlineWriteMs,
++	"chat.meld":            OpDeadlineWriteMs,
++	"chat.pending":         OpDeadlineWriteMs,
++	"chat.post":            OpDeadlineWriteMs,
++	"chat.post_prepare":    OpDeadlineWriteMs,
++	"chat.redact":          OpDeadlineWriteMs,
++	"chat.rename":          OpDeadlineWriteMs,
++	"chat.restore_journal": OpDeadlineWriteMs,
++	"chat.rung":            OpDeadlineWriteMs,
++	"chat.wait_carry":      OpDeadlineWriteMs,
++	"chat.wait_down":       OpDeadlineWriteMs,
++	"cli.run":              OpDeadlineWriteMs,
++	"events.append":        OpDeadlineWriteMs,
++	"identity.add":         OpDeadlineWriteMs,
++	"identity.grant":       OpDeadlineWriteMs,
++	"identity.reconcile":   OpDeadlineWriteMs,
++	"identity.revoke":      OpDeadlineWriteMs,
++	"land.admit":           OpDeadlineWriteMs,
++	"machine.key.rotate":   OpDeadlineWriteMs,
++	"meld.block":           OpDeadlineWriteMs,
++	"owner.run":            OpDeadlineWriteMs,
++	"pause.cmd":            OpDeadlineWriteMs,
++	"room.relay":           OpDeadlineWriteMs,
++	"session.open":         OpDeadlineWriteMs,
++	"settings.cli_write":   OpDeadlineWriteMs,
++	"settings.revert":      OpDeadlineWriteMs,
++	"settings.set":         OpDeadlineWriteMs,
++	"store.command":        OpDeadlineWriteMs,
++	"task.add":             OpDeadlineWriteMs,
++	"task.claim":           OpDeadlineWriteMs,
++	"task.close":           OpDeadlineWriteMs,
++	"task.comment":         OpDeadlineWriteMs,
++	"task.handoff":         OpDeadlineWriteMs,
++	"task.observed":        OpDeadlineWriteMs,
++	"task.place":           OpDeadlineWriteMs,
++	"task.report":          OpDeadlineWriteMs,
++	"task.update":          OpDeadlineWriteMs,
++	"work.claim":           OpDeadlineWorkMs,
++	"work.gc":              OpDeadlineWorkMs,
++	"work.peek":            OpDeadlineWorkMs,
++	"work.reap":            OpDeadlineWorkMs,
++	"work.release":         OpDeadlineWorkMs,
++	"work.stash":           OpDeadlineWorkMs,
++}
++
++// OpDeadlineMs is the op's read deadline in ms: the catalog setting client.op_deadline_ms over the compiled
++// default. A named op — one the merged map carries past the "*" rest — is then floored at the handler deadline
++// the same settings files name (fleetd.handler_deadlines_s[op], else fleetd.handler_timeout_s), so a raised
++// handler deadline is never cut by the client's own budget. A route's own deadline_s is no setting; the compiled
++// work.* entry covers the ledger's only write routes that carry one.
++func OpDeadlineMs(sockPath, op string) int {
++	settings := opSettings(sockPath)
++	deadlines := make(map[string]int, len(DefaultOpDeadlines)+8)
++	for op, ms := range DefaultOpDeadlines {
++		deadlines[op] = ms
++	}
++	if raw, ok := settings["client.op_deadline_ms"]; ok {
++		var over map[string]int
++		if json.Unmarshal(raw, &over) == nil {
++			for op, ms := range over {
++				if ms > 0 {
++					deadlines[op] = ms
++				}
++			}
++		}
++	}
++	ms, named := deadlines[op]
++	if !named {
++		ms = deadlines["*"]
++	}
++	if named {
++		if floor := handlerDeadlineMs(settings, op); floor > ms {
++			ms = floor
++		}
++	}
++	return ms
++}
++
++// handlerDeadlineMs is the handler deadline the settings files name for op, in ms: its
++// fleetd.handler_deadlines_s entry, else fleetd.handler_timeout_s; 0 when neither parses.
++func handlerDeadlineMs(settings map[string]json.RawMessage, op string) int {
++	if raw, ok := settings["fleetd.handler_deadlines_s"]; ok {
++		var byOp map[string]float64
++		if json.Unmarshal(raw, &byOp) == nil {
++			if s, ok := byOp[op]; ok && s > 0 {
++				return int(s*1000 + 0.5)
++			}
++		}
++	}
++	if raw, ok := settings["fleetd.handler_timeout_s"]; ok {
++		var s float64
++		if json.Unmarshal(raw, &s) == nil && s > 0 {
++			return int(s*1000 + 0.5)
++		}
++	}
++	return 0
++}
++
++// opSettings reads the fleet settings the way hookcount does: the folded overrides envelope
++// (<state_root>/settings-overrides.json {"version": N, "values": {...}}) wins over the flat
++// <state_root>/settings.json {key: value}; a layer that is absent or does not parse falls through.
++func opSettings(sockPath string) map[string]json.RawMessage {
++	if sockPath == "" {
++		return nil // no socket, no state root: the compiled defaults answer
++	}
++	root := StateRoot(sockPath)
++	out := map[string]json.RawMessage{}
++	for _, name := range []string{"settings.json", "settings-overrides.json"} {
++		raw, err := os.ReadFile(filepath.Join(root, name))
++		if err != nil {
++			continue
++		}
++		var doc map[string]json.RawMessage
++		if name == "settings-overrides.json" {
++			var folded struct {
++				Values map[string]json.RawMessage `json:"values"`
++			}
++			if json.Unmarshal(raw, &folded) != nil {
++				continue
++			}
++			doc = folded.Values
++		} else if json.Unmarshal(raw, &doc) != nil {
++			continue
++		}
++		for k, v := range doc {
++			out[k] = v
++		}
++	}
++	return out
++}
+diff --git a/internal/sock/opdeadline_test.go b/internal/sock/opdeadline_test.go
+new file mode 100644
+index 0000000..df1abc2
+--- /dev/null
++++ b/internal/sock/opdeadline_test.go
+@@ -0,0 +1,108 @@
++package sock
++
++// opdeadline_test.go — gen5: the per-op read deadline's catalog resolution (lane/gen5-d19-abandoned-withdraw-1205).
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// deadlineSock gives a socket path whose state root (its grandparent) is dir, where the settings files land.
++func deadlineSock(t *testing.T, dir string) string {
++	t.Helper()
++	sockPath := filepath.Join(dir, "run", "fleetd.sock")
++	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	return sockPath
++}
++
++func writeSettings(t *testing.T, dir, name, body string) {
++	t.Helper()
++	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestOpDeadlineMsDefaults(t *testing.T) {
++	sockPath := deadlineSock(t, t.TempDir())
++	for op, want := range map[string]int{
++		"chat.read":      OpDeadlineReadDefaultMs,
++		"ping":           OpDeadlineReadDefaultMs,
++		"chat.post":      OpDeadlineWriteMs,
++		"chat.pending":   OpDeadlineWriteMs,
++		"settings.set":   OpDeadlineWriteMs,
++		"land.admit":     OpDeadlineWriteMs,
++		"work.peek":      OpDeadlineWorkMs,
++		"work.release":   OpDeadlineWorkMs,
++		"chat.delivered": OpDeadlineReadDefaultMs,
++	} {
++		if got := OpDeadlineMs(sockPath, op); got != want {
++			t.Errorf("OpDeadlineMs(%q) = %d, want %d", op, got, want)
++		}
++	}
++	// An op the catalog never names takes the "*" rest.
++	if got := OpDeadlineMs(sockPath, "no.such.op"); got != OpDeadlineReadDefaultMs {
++		t.Errorf("OpDeadlineMs(no.such.op) = %d, want %d", got, OpDeadlineReadDefaultMs)
++	}
++}
++
++func TestOpDeadlineMsSettingsOverride(t *testing.T) {
++	dir := t.TempDir()
++	sockPath := deadlineSock(t, dir)
++	writeSettings(t, dir, "settings.json",
++		`{"client.op_deadline_ms":{"chat.post":45000,"work.peek":90000},"fleetd.handler_timeout_s":45}`)
++	// The catalog's own value wins over the compiled default.
++	if got := OpDeadlineMs(sockPath, "chat.post"); got != 45000 {
++		t.Errorf("chat.post = %d, want the override 45000", got)
++	}
++	// A named op is floored at the handler deadline the settings name: 45 s > the 30 s default.
++	if got := OpDeadlineMs(sockPath, "chat.pending"); got != 45000 {
++		t.Errorf("chat.pending = %d, want the handler floor 45000", got)
++	}
++	if got := OpDeadlineMs(sockPath, "work.peek"); got != 90000 {
++		t.Errorf("work.peek = %d, want the override 90000 (its 120 s floor is the compiled entry, not the handler's)", got)
++	}
++	// The "*" rest is an override too.
++	writeSettings(t, dir, "settings.json",
++		`{"client.op_deadline_ms":{"*":700}}`)
++	if got := OpDeadlineMs(sockPath, "chat.read"); got != 700 {
++		t.Errorf("chat.read = %d, want the \"*\" override 700", got)
++	}
++}
++
++func TestOpDeadlineMsOverridesEnvelopeWins(t *testing.T) {
++	dir := t.TempDir()
++	sockPath := deadlineSock(t, dir)
++	writeSettings(t, dir, "settings.json", `{"client.op_deadline_ms":{"chat.post":11111}}`)
++	writeSettings(t, dir, "settings-overrides.json",
++		`{"version":3,"values":{"client.op_deadline_ms":{"chat.post":22222}}}`)
++	if got := OpDeadlineMs(sockPath, "chat.post"); got != 22222 {
++		t.Errorf("chat.post = %d, want the overrides envelope's 22222", got)
++	}
++}
++
++func TestOpDeadlineMsHandlerDeadlinesPerOp(t *testing.T) {
++	dir := t.TempDir()
++	sockPath := deadlineSock(t, dir)
++	writeSettings(t, dir, "settings.json",
++		`{"fleetd.handler_deadlines_s":{"chat.post":90},"fleetd.handler_timeout_s":30}`)
++	if got := OpDeadlineMs(sockPath, "chat.post"); got != 90000 {
++		t.Errorf("chat.post = %d, want its handler_deadlines_s entry 90000", got)
++	}
++	if got := OpDeadlineMs(sockPath, "chat.pending"); got != 30000 {
++		t.Errorf("chat.pending = %d, want the handler_timeout_s floor 30000", got)
++	}
++	// A read op is never floored: the handler deadline bounds writes, not reads.
++	if got := OpDeadlineMs(sockPath, "chat.read"); got != OpDeadlineReadDefaultMs {
++		t.Errorf("chat.read = %d, want the read default", got)
++	}
++}
++
++func TestOpDeadlineMsNoSocketNoSettings(t *testing.T) {
++	// No socket path resolves no state root: the compiled defaults answer.
++	if got := OpDeadlineMs("", "chat.post"); got != OpDeadlineWriteMs {
++		t.Errorf("OpDeadlineMs(\"\", chat.post) = %d, want %d", got, OpDeadlineWriteMs)
++	}
++}
+diff --git a/internal/sock/sock.go b/internal/sock/sock.go
+index 317cc7f..a44e8ac 100644
+--- a/internal/sock/sock.go
++++ b/internal/sock/sock.go
+@@ -263,24 +263,18 @@ func SplitClientFlags(args []string) (sockPath *string, timeoutMs *int, keyFile
+ 	return sockPath, timeoutMs, keyFile, argv
+ }
+ 
+-// WriteDeadlineMs bounds a settings write given no --timeout: fleetd's own handler deadline (fleetd/server.py
+-// Limits.handler_timeout, 30 s), past which the front itself answers that the outcome is unknown. A write is not
+-// cancelled when its client stops waiting, so a shorter bound reports a write that lands as a failed one: 11-30 the
+-// Python front, starved for its first minutes after each restart, took 5.4-7.4 s per settings write; `fab settings set
+-// release.lag_page_seat` read `i/o timeout` at the read deadline of 2 s and its ledger row says it landed.
+-const WriteDeadlineMs = 30000
+-
+ // SettingsTail is SplitClientFlags for a `fleet settings` / `fab settings` tail, with the op the tail rides and its
+-// deadline: set and revert take settings.cli_write and, with no --timeout, WriteDeadlineMs; every other tail (none
+-// included: a bare `settings` lists every key) is a settings.cli_read at the read deadline.
++// deadline: set and revert take settings.cli_write; every other tail (none included: a bare `settings` lists every
++// key) is a settings.cli_read. With no --timeout the op's client.op_deadline_ms answers (OpDeadlineMs), so a write
++// keeps the handler-deadline budget it always had and a raised handler deadline is never cut by the client.
+ func SettingsTail(args []string) (sockPath, keyFile, op string, timeout time.Duration, argv []string) {
+ 	sockPathP, timeoutMs, keyFileP, argv, timed := splitClientFlags(args)
+ 	op = "settings.cli_read"
+ 	if len(argv) > 0 && (argv[0] == "set" || argv[0] == "revert") {
+ 		op = "settings.cli_write"
+-		if !timed {
+-			*timeoutMs = WriteDeadlineMs
+-		}
++	}
++	if !timed && *timeoutMs < 0 {
++		*timeoutMs = OpDeadlineMs(*sockPathP, op)
+ 	}
+ 	return *sockPathP, *keyFileP, op, time.Duration(*timeoutMs) * time.Millisecond, argv
+ }
+@@ -289,7 +283,7 @@ func SettingsTail(args []string) (sockPath, keyFile, op string, timeout time.Dur
+ func splitClientFlags(args []string) (sockPath *string, timeoutMs *int, keyFile *string, argv []string, timed bool) {
+ 	sockPath = new(string)
+ 	timeoutMs = new(int)
+-	*timeoutMs = 2000
++	*timeoutMs = -1 // auto: the op's client.op_deadline_ms (opdeadline.go); an explicit --timeout is >= 0
+ 	keyFile = new(string)
+ 	argv = make([]string, 0, len(args))
+ 	for i := 0; i < len(args); i++ {

@@ -1,0 +1,1431 @@
+//! Native multi-listener wall-hold HTTP relay (`fleet-wallfront`), ported from gen3
+//! `fleetd/seats/wallhold.py`, `fleetd/seats/wallfront.py`, and `fleetd/seats/wallreset.py`.
+//!
+//! One Rust process serves N `front.route.owner.json` loopback listeners (`127.0.0.1:<port>` ->
+//! `127.0.0.1:<upstream_port>`), holding dated quota walls across restarts via `<route>.hold.json`,
+//! coordinating freeze custody under `<global>/.state/<freeze_record_dir>/<seat>.json`, serving
+//! lock-free `GET /_fleet/wallhold` telemetry, and reloading specs dynamically without disturbing
+//! unrelated listeners.
+
+use crate::clock::SharedClock;
+use crate::lifecycle::{read_freeze, FreezeRecord, FREEZE_RECORD_DIR};
+use crate::record::enter_custody;
+use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::json::{decode, encode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const MAX_HEADER_BYTES: usize = 65_536;
+const MAX_DURATION_S: f64 = 86_400.0 * 365.0;
+
+fn safe_duration_secs(secs: f64, lo: f64, hi: f64) -> Duration {
+    fleetd_infra::time::safe_duration_secs(if secs.is_finite() { secs.clamp(lo, hi) } else { lo })
+}
+const SPEC_FILENAME: &str = "front.route.owner.json";
+const UNREADABLE_HOLD: &str = "wall-hold deadline is unreadable; the gate cannot be reopened on a guess";
+const VENDOR_DAILY_WALL_RE: &str =
+    r"(?i)free (?:usage )?limit reached|FreeUsageLimitError|you(?:'|\u{2019})?ve used today(?:'|\u{2019})?s free messages|quota exhausted";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontSpec {
+    pub seat: String,
+    pub upstream_port: u16,
+    pub port: u16,
+    pub route: PathBuf,
+    pub fleet_home: PathBuf,
+    pub state_root: PathBuf,
+    pub chat_dir: PathBuf,
+    #[serde(default)]
+    pub settings: BTreeMap<String, Value>,
+}
+
+impl FrontSpec {
+    pub fn global_dir(&self) -> PathBuf { self.fleet_home.join("_global") }
+    fn s_str(&self, k: &str, d: &str) -> String { self.settings.get(k).and_then(Value::as_str).unwrap_or(d).to_owned() }
+    fn s_f64(&self, k: &str, d: f64) -> f64 { self.settings.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d) }
+    fn s_usize(&self, k: &str, d: usize) -> usize { self.settings.get(k).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()).unwrap_or(d) }
+    fn health_path(&self) -> String { self.s_str("proxy.freeze_front_health_path", "/_fleet/wallhold") }
+    fn upstream_timeout_s(&self) -> f64 { self.s_f64("proxy.freeze_upstream_timeout_s", 900.0).clamp(0.5, MAX_DURATION_S) }
+    fn max_wait_s(&self) -> f64 { self.s_f64("proxy.freeze_max_seconds", 3900.0).max(0.0) }
+    fn request_max_bytes(&self) -> usize { self.s_usize("proxy.freeze_request_max_bytes", 67_108_864) }
+    fn reprobe_s(&self) -> f64 { self.s_f64("proxy.freeze_reprobe_s", 300.0).max(0.0) }
+    /// gen3 `wallhold.settled` floats `proxy.freeze_front_follow_settle_s` on every follow check
+    /// (wallhold.py:91-94, reached through `wallfront.py` `follow_due`): the seconds the live link
+    /// (`<seats.artifact_root>/front`) must be quiet after it last changed before this front re-execs
+    /// onto it, each front then waiting its own stable share of `proxy.freeze_front_follow_spread_s`.
+    /// A value that is no number kills that read, so it reads as `Err` instead of a guess.
+    fn follow_settle_s(&self) -> Result<f64, String> {
+        match self.settings.get("proxy.freeze_front_follow_settle_s") {
+            None => Ok(600.0), // the catalog ships 600
+            Some(v) => v.as_f64().ok_or_else(|| "proxy.freeze_front_follow_settle_s is no number of seconds".to_owned()),
+        }
+    }
+    pub fn freeze_record_dir(&self) -> String { self.s_str("proxy.freeze_record_dir", FREEZE_RECORD_DIR) }
+    /// The freezer's settings: the spec's own map over `settings.json` and gen3's defaults.
+    pub fn knobs(&self) -> crate::freezer::Knobs {
+        let file = crate::duty::read_settings_map(&self.global_dir()).unwrap_or_default();
+        crate::freezer::Knobs::of(&self.global_dir(), &|k| self.settings.get(k).or_else(|| file.get(k)).cloned())
+    }
+    fn seat_record(&self) -> Option<Map<String, Value>> {
+        crate::record::record_read(&self.state_root, &self.seat).ok().flatten()
+            .or_else(|| (self.global_dir() != self.state_root).then(|| crate::record::record_read(&self.global_dir(), &self.seat).ok().flatten()).flatten())
+    }
+    fn vendor_zone(&self) -> Option<String> {
+        let words: Vec<String> = match crate::recipe::Settings::setting(&FrontSettings(self), "seats.vendor_reset_zone") {
+            crate::recipe::Lookup::Value(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            _ => return None,
+        };
+        let rec = self.seat_record()?;
+        ["cli", "provider", "family"].iter()
+            .filter_map(|k| rec.get(*k).and_then(Value::as_str))
+            .find_map(|p| crate::health::vendor_zone(p, &words))
+    }
+}
+
+struct FrontSettings<'a>(&'a FrontSpec);
+
+impl crate::recipe::Settings for FrontSettings<'_> {
+    fn setting(&self, key: &str) -> crate::recipe::Lookup {
+        if let Some(v) = self.0.settings.get(key) { return crate::recipe::Lookup::Value(v.clone()); }
+        match read_regular(&self.0.global_dir().join("settings.json")) {
+            Ok(bytes) => match decode::<Map<String, Value>>(&bytes) {
+                // Through the key's `--until` deadline, as `fleet settings get` reads it (an expired dose is its prior).
+                Ok(map) => fleetd_infra::settings_until::over(&map, key, fleetd_infra::time::UtcTimestamp::now().map_or(f64::NAN, fleetd_infra::time::UtcTimestamp::as_unix_f64))
+                    .cloned().map_or(crate::recipe::Lookup::Absent, crate::recipe::Lookup::Value),
+                Err(e) => crate::recipe::Lookup::Unreadable(e.to_string()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::recipe::Lookup::Absent,
+            Err(e) => crate::recipe::Lookup::Unreadable(e.to_string()),
+        }
+    }
+}
+
+/// Resolve the seat's lead (`record["lead"]`, else `seats.integrator_seat`).
+pub fn default_lead_for(spec: &FrontSpec, record: &Map<String, Value>) -> Option<String> {
+    if let Some(lead) = record.get("lead").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(lead.to_owned());
+    }
+    match crate::recipe::Settings::setting(&FrontSettings(spec), "seats.integrator_seat") {
+        crate::recipe::Lookup::Value(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldRecord {
+    pub until: f64,
+    pub frozen: bool,
+    pub seat: String,
+    pub freeze_token: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedWall {
+    pub at: f64,
+    pub pool_at: Option<f64>,
+    pub vendor_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateMetrics {
+    pub passed: u64,
+    pub wait_total_s: f64,
+    pub wait_max_s: f64,
+    pub wait_last_s: Option<f64>,
+    pub held: u64,
+    pub held_total_s: f64,
+    pub awaiting_status: u64,
+    pub awaiting_status_max: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthDoc {
+    pub front: String,
+    pub seat: String,
+    pub upstream_port: u16,
+    pub follows: bool,
+    pub pid: u32,
+    pub closed: bool,
+    pub until: Option<f64>,
+    pub reprobe_at: Option<f64>,
+    pub gate: GateMetrics,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReloadReport {
+    pub added: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+    pub updated: Vec<PathBuf>,
+    pub errors: Vec<(PathBuf, String)>,
+}
+
+/// Persisted hold file path alongside `route` (`<route>.hold.json`).
+pub fn hold_path_for(route: &Path) -> PathBuf { PathBuf::from(format!("{}.hold.json", route.display())) }
+
+/// Read `<route>.hold.json` with gen3 `wallhold.saved_hold` fail-closed validation.
+pub fn saved_hold(path: &Path) -> Result<Option<HoldRecord>, String> {
+    let bytes = match read_regular(path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNREADABLE_HOLD.into()),
+    };
+    let val: Value = decode(&bytes).map_err(|_| UNREADABLE_HOLD.to_owned())?;
+    let obj = val.as_object().ok_or_else(|| UNREADABLE_HOLD.to_owned())?;
+    let until = obj.get("until").and_then(|v| match v {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && *x > 0.0),
+        _ => None,
+    }).ok_or_else(|| UNREADABLE_HOLD.to_owned())?;
+    let frozen = obj.get("frozen").and_then(Value::as_bool).ok_or_else(|| UNREADABLE_HOLD.to_owned())?;
+    let seat = obj.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
+    let freeze_token = obj.get("freeze_token").filter(|v| !v.is_null()).cloned();
+    let since = obj.get("since").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
+    Ok(Some(HoldRecord { until, frozen, seat, freeze_token, since }))
+}
+
+/// Atomically persist `<route>.hold.json` with mode `0600` and trailing newline.
+pub fn save_hold(path: &Path, hold: &HoldRecord) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_dirs(parent).map_err(|e| format!("hold dir: {e}"))?;
+    }
+    let mut bytes = encode(hold).map_err(|e| format!("hold encode: {e}"))?;
+    bytes.push(b'\n');
+    replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("hold write: {e}"))
+}
+
+// -------------------------------------------------------------------------------------------------
+// Quota wall parser — gen3 `fleetd/seats/wallreset.py` `wall_of` + `health::dated_wait` fallback.
+// -------------------------------------------------------------------------------------------------
+
+fn parse_duration_s(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() { return None; }
+    let b = s.as_bytes();
+    let (mut i, mut total, mut matched, mut stage) = (0usize, 0u64, false, 0u8);
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+        if i >= b.len() { break; }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+        if i == start || i >= b.len() { return None; }
+        let n: u64 = s[start..i].parse().ok()?;
+        let (u_stage, mult) = match b[i].to_ascii_lowercase() {
+            b'd' => (1, 86_400), b'h' => (2, 3_600), b'm' => (3, 60), b's' => (4, 1), _ => return None,
+        };
+        if u_stage <= stage { return None; }
+        stage = u_stage;
+        total = total.checked_add(n.checked_mul(mult)?)?;
+        matched = true;
+        i += 1;
+    }
+    matched.then_some(total as f64)
+}
+
+fn has_window_word(low: &str) -> bool {
+    if ["daily", "weekly", "monthly", "billing cycle"].iter().any(|w| low.contains(w)) { return true; }
+    ["-hour", "-day", "-week", "-month"].iter().any(|sfx| {
+        let mut from = 0;
+        while let Some(pos) = low[from..].find(sfx) {
+            let idx = from + pos;
+            if idx > 0 && low.as_bytes()[idx - 1].is_ascii_digit() { return true; }
+            from = idx + sfx.len();
+        }
+        false
+    })
+}
+
+fn parse_conductor_cooldown(low: &str, observed_at: f64) -> Option<ParsedWall> {
+    let tail = &low[low.find("are in cooldown:")? + "are in cooldown:".len()..];
+    let r_rest = &tail[tail.find("reason=")? + "reason=".len()..];
+    let r_end = r_rest.find(|c: char| !c.is_ascii_alphabetic() && c != '_').unwrap_or(r_rest.len());
+    if &r_rest[..r_end] != "quota" { return None; }
+    let after = &r_rest[r_end..];
+    let rem_rest = &after[after.find("remaining=")? + "remaining=".len()..];
+    let rem_end = rem_rest.find(|c: char| !matches!(c, '0'..='9' | 'd' | 'h' | 'm' | 's')).unwrap_or(rem_rest.len());
+    let at = observed_at + parse_duration_s(&rem_rest[..rem_end])?;
+    Some(ParsedWall { at, pool_at: Some(at), vendor_at: None })
+}
+
+fn find_vendor_reset_s(said: &str) -> Option<f64> {
+    let low = said.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(pos) = low[from..].find("reset") {
+        let mut idx = from + pos + 5;
+        if low.as_bytes().get(idx) == Some(&b's') { idx += 1; }
+        if let Some(after_in) = low[idx..].trim_start().strip_prefix("in") {
+            if after_in.starts_with(char::is_whitespace) {
+                let d = after_in.trim_start();
+                let end = d.find(|c: char| !matches!(c, '0'..='9' | 'd' | 'h' | 'm' | 's')).unwrap_or(d.len());
+                if let Some(secs) = parse_duration_s(&d[..end]) { return Some(secs); }
+            }
+        }
+        from += pos + 5;
+    }
+    None
+}
+
+/// Port of gen3 `wallreset.wall_of(text, observed_at)` with key-gate `dated_wait` and vendor daily-wall fallback.
+pub fn wall_of(text: &str, observed_at: f64) -> Option<ParsedWall> { wall_of_in_zone(text, observed_at, None) }
+
+fn wall_of_in_zone(text: &str, observed_at: f64, zone: Option<&str>) -> Option<ParsedWall> {
+    if !observed_at.is_finite() { return None; }
+    let low = text.to_ascii_lowercase();
+    if let Some(cond) = parse_conductor_cooldown(&low, observed_at) { return Some(cond); }
+    if low.contains("local refusal") || low.contains("nothing sent upstream") {
+        let needle = "cooling down (reset in ";
+        let after = &low[low.find(needle)? + needle.len()..];
+        let close = after.find(')')?;
+        let pool_s = parse_duration_s(&after[..close])?;
+        let is_rate = low.contains("rate limit") || low.contains("per minute") || low.contains("too many requests");
+        let is_balance = low.contains("insufficient balance") || low.contains("insufficient credit") || low.contains("out of credits");
+        if (is_rate && !has_window_word(&low)) || is_balance { return None; }
+        let pool_at = observed_at + pool_s;
+        let mut vendor_at = None;
+        if let Some(le_pos) = after[close + 1..].find("(last error:") {
+            let mut said = after[close + 1 + le_pos + "(last error:".len()..].trim_start();
+            let mut age_s = Some(0.0);
+            if let Some(ac) = said.strip_prefix("cached ") {
+                if let Some(ago) = ac.find(" ago:") {
+                    age_s = parse_duration_s(&ac[..ago]);
+                    said = ac[ago + 5..].trim_start();
+                }
+            }
+            if let Some(age) = age_s {
+                if let Some(vs) = find_vendor_reset_s(said) { vendor_at = Some(observed_at - age + vs); }
+            }
+        }
+        let at = vendor_at.map_or(pool_at, |v| pool_at.max(v));
+        return Some(ParsedWall { at, pool_at: Some(pool_at), vendor_at });
+    }
+    match crate::health::dated_wait(text, observed_at, zone) {
+        (Some(at), None) if at.is_finite() && at > observed_at => {
+            return Some(ParsedWall { at, pool_at: None, vendor_at: Some(at) });
+        }
+        (None, Some(_)) => return None,
+        _ => {}
+    }
+    let reset = crate::health::pane_reset(text, observed_at, Some(VENDOR_DAILY_WALL_RE), zone, None);
+    if let Some(at) = reset.at.filter(|at| !reset.passed && at.is_finite() && *at > observed_at) {
+        return Some(ParsedWall { at, pool_at: None, vendor_at: Some(at) });
+    }
+    None
+}
+
+// -------------------------------------------------------------------------------------------------
+// Freeze custody backend (cgroup v2 + `<global>/.state/<freeze_record_dir>/<seat>.json`).
+// -------------------------------------------------------------------------------------------------
+
+pub trait Freezer: Send + Sync {
+    fn read(&self, global_dir: &Path, freeze_dir: &str, seat: &str) -> Result<Option<FreezeRecord>, String>;
+    fn freeze(&self, spec: &FrontSpec, until: f64, reason: &str, now: f64) -> Result<Option<FreezeRecord>, String>;
+    fn thaw(&self, spec: &FrontSpec, now: f64) -> Result<bool, String>;
+}
+
+/// The wall front's note to the seat it froze (gen3 wallhold.py:233-238).
+const WALL_NOTE: crate::notes::Ask<'static> = crate::notes::Ask {
+    by: "fleet's wall-hold front",
+    asked: "to hold you at the dated quota wall a request of yours met",
+    carry_on: "The request that met the wall is sent again once the wall resets; carry on with the work you had in hand.",
+    session: None,
+    freeze_until: None,
+};
+
+/// The native freezer: [`crate::freezer`]'s one writer, with the front's own deadman word (`pid:<pid>:wallfront`).
+pub struct NativeFreezer;
+
+impl Freezer for NativeFreezer {
+    fn read(&self, global_dir: &Path, freeze_dir: &str, seat: &str) -> Result<Option<FreezeRecord>, String> {
+        match read_freeze(global_dir, freeze_dir, seat) { (rec, None) => Ok(rec), (_, Some(why)) => Err(why) }
+    }
+
+    fn freeze(&self, spec: &FrontSpec, until: f64, reason: &str, now: f64) -> Result<Option<FreezeRecord>, String> {
+        let deadman = format!("pid:{}:wallfront", std::process::id());
+        match crate::freezer::freeze_noted(&spec.knobs(), &spec.seat, until, reason, None, &deadman, &crate::freezer::Target::Slice, &WALL_NOTE, false, now)? {
+            crate::freezer::Froze::Froze(rec) => Ok(Some(rec)),
+            crate::freezer::Froze::NoTarget(_) => Ok(None),
+        }
+    }
+
+    fn thaw(&self, spec: &FrontSpec, now: f64) -> Result<bool, String> {
+        Ok(!matches!(crate::freezer::thaw(&spec.knobs(), &spec.seat, None, now)?, crate::freezer::Thawed::Unproven(_)))
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Quota headroom meter probe (`<global>/.state/even-pace.json`, fail-closed).
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadroomStatus { Available, Walled, Unknown }
+
+pub trait HeadroomProbe: Send + Sync {
+    fn check(&self, spec: &FrontSpec, hold_since: f64, now: f64) -> HeadroomStatus;
+}
+
+/// Fail-closed reader over `<global>/.state/even-pace.json`: returns `Available` only on a fresh
+/// snapshot observed strictly after `hold_since` with positive headroom or a lifted wall.
+pub struct MeterHeadroom;
+
+const DEFAULT_PROVIDER_FAMILIES: &[&str] = &[
+    "anthropic=claude", "codex=codex", "openai=codex", "devin=devin", "gemini-agy=antigravity",
+];
+
+fn seat_family_candidates(get: &dyn Fn(&str) -> Option<Value>, rec: &Map<String, Value>) -> (Vec<String>, Option<String>) {
+    let mut out: Vec<String> = ["provider", "family"].iter()
+        .filter_map(|k| rec.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)).collect();
+    let words: Vec<String> = get("capacity.provider_families").as_ref().and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_else(|| DEFAULT_PROVIDER_FAMILIES.iter().map(|s| (*s).to_owned()).collect());
+    for (p, f) in words.iter().filter_map(|w| w.split_once('=').map(|(a, b)| (a.trim(), b.trim()))) {
+        if out.iter().any(|x| x == f) && !out.iter().any(|x| x == p) { out.push(p.to_owned()); }
+        if out.iter().any(|x| x == p) && !out.iter().any(|x| x == f) { out.push(f.to_owned()); }
+    }
+    (out, rec.get("antigravity_group").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
+fn finite_f64(v: Option<&Value>) -> Option<f64> { v.and_then(Value::as_f64).filter(|x| x.is_finite()) }
+
+impl HeadroomProbe for MeterHeadroom {
+    fn check(&self, spec: &FrontSpec, hold_since: f64, now: f64) -> HeadroomStatus {
+        pool_headroom(&spec.global_dir(), &spec.state_root, &spec.seat, &|k| spec.settings.get(k).cloned(), hold_since, now)
+    }
+}
+
+/// The meter's answer for one seat's pool: `Available` only on a fresh `<global>/.state/even-pace.json` whose reading of the
+/// seat's one pool was taken strictly after `hold_since` and shows headroom (or a lifted wall); fail-closed otherwise.
+/// The wall front's probe and [`crate::freezer::sweep`] read the same function.
+pub fn pool_headroom(global: &Path, state_root: &Path, seat: &str, get: &dyn Fn(&str) -> Option<Value>, hold_since: f64, now: f64) -> HeadroomStatus {
+    let Ok(bytes) = (if now.is_finite() { read_regular(&global.join(".state/even-pace.json")) } else { return HeadroomStatus::Unknown }) else { return HeadroomStatus::Unknown };
+    let Ok(doc) = decode::<Value>(&bytes) else { return HeadroomStatus::Unknown };
+    let (Some(ts), Some(fresh)) = (finite_f64(doc.get("ts")), finite_f64(doc.get("fresh_until"))) else { return HeadroomStatus::Unknown };
+    if now > fresh { return HeadroomStatus::Unknown; }
+    if hold_since.is_finite() && ts <= hold_since { return HeadroomStatus::Walled; }
+    let rec = match crate::record::record_read(state_root, seat) {
+        Ok(Some(m)) => m,
+        Ok(None) if global != state_root => match crate::record::record_read(global, seat) { Ok(Some(m)) => m, _ => return HeadroomStatus::Unknown },
+        _ => return HeadroomStatus::Unknown,
+    };
+    let (fams, agy) = seat_family_candidates(get, &rec);
+    let Some(pools) = doc.get("pools").and_then(Value::as_array).filter(|_| !fams.is_empty()) else { return HeadroomStatus::Unknown };
+    let matched: Vec<&Value> = pools.iter().filter(|p| {
+        let qg = p.get("quota_group").and_then(Value::as_str).filter(|s| !s.is_empty());
+        p.get("family").and_then(Value::as_str).is_some_and(|pf| fams.iter().any(|f| f == pf))
+            && agy.as_deref().map_or_else(|| qg.is_none() && p.get("scope").and_then(Value::as_str).unwrap_or("shared") == "shared", |w| qg == Some(w))
+    }).collect();
+    if matched.len() != 1 { return HeadroomStatus::Unknown; }
+    let p = matched[0];
+    if p.get("valid_until").or_else(|| p.get("fresh_until")).and_then(Value::as_f64).is_some_and(|u| !u.is_finite() || now > u) { return HeadroomStatus::Unknown; }
+    let p_ts = finite_f64(p.get("fold").and_then(|f| f.get("readings_at"))).or_else(|| finite_f64(p.get("ts"))).unwrap_or(ts);
+    if hold_since.is_finite() && p_ts <= hold_since { return HeadroomStatus::Walled; }
+    let (state, act) = (p.get("state").and_then(Value::as_str).unwrap_or(""), p.get("act").and_then(Value::as_str).unwrap_or(""));
+    if state == "SPENT" || act == "spent" { return HeadroomStatus::Walled; }
+    if p.get("lifted_only") == Some(&Value::Bool(true)) || p.get("lifted").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { return HeadroomStatus::Available; }
+    if state == "UNKNOWN" || p.get("quota_known") == Some(&Value::Bool(false)) { return HeadroomStatus::Unknown; }
+    let Some(left) = finite_f64(p.get("left_pct").or_else(|| p.get("remaining_pct")).or_else(|| p.get("remaining"))) else { return HeadroomStatus::Unknown };
+    let floor = get("custody.headroom_floor_pct").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(5.0).max(0.0);
+    if left > 0.0 && left >= floor { HeadroomStatus::Available } else { HeadroomStatus::Walled }
+}
+
+// -------------------------------------------------------------------------------------------------
+// HTTP/1.x proxy primitives (buffered requests, streaming / SSE / chunked responses).
+// -------------------------------------------------------------------------------------------------
+
+type Headers = Vec<(String, String)>;
+#[derive(Debug, Clone)]
+struct HttpRequest { method: String, target: String, headers: Headers, body: Vec<u8> }
+
+enum UpstreamAnswer {
+    Buffered { status: u16, reason: String, headers: Vec<(String, String)>, body: Vec<u8> },
+    Stream { status: u16, reason: String, headers: Vec<(String, String)>, is_chunked: bool, content_length: Option<u64>, reader: BufReader<TcpStream> },
+}
+
+fn is_hop_header(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(),
+        "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "host" | "content-length")
+}
+
+fn read_line_bounded(reader: &mut BufReader<TcpStream>, max_len: usize) -> io::Result<String> {
+    let (mut buf, mut total) = (Vec::new(), 0usize);
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() { break; }
+        let (take, done) = avail.iter().position(|&b| b == b'\n').map_or((avail.len(), false), |nl| (nl + 1, true));
+        total += take;
+        if total > max_len { return Err(io::Error::new(io::ErrorKind::InvalidData, "header line exceeds limit")); }
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if done { break; }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_headers(reader: &mut BufReader<TcpStream>, start_len: usize, strict_cl: bool) -> io::Result<(Headers, Option<u64>, bool)> {
+    let (mut headers, mut total, mut cl, mut chunked) = (Vec::new(), start_len, None, false);
+    loop {
+        let line = read_line_bounded(reader, MAX_HEADER_BYTES)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" { break; }
+        total += line.len();
+        if strict_cl && total > MAX_HEADER_BYTES { return Err(io::Error::new(io::ErrorKind::InvalidData, "headers exceed limit")); }
+        if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
+            let (key, val) = (k.trim().to_owned(), v.trim().to_owned());
+            if key.eq_ignore_ascii_case("content-length") {
+                cl = match (val.parse::<u64>(), strict_cl) {
+                    (Ok(n), _) => Some(n),
+                    (Err(_), true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")),
+                    (Err(_), false) => None,
+                };
+            } else if key.eq_ignore_ascii_case("transfer-encoding") && val.to_ascii_lowercase().contains("chunked") { chunked = true; }
+            headers.push((key, val));
+        }
+    }
+    Ok((headers, cl, chunked))
+}
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn parse_chunk_size(line: &str, msg: &str) -> io::Result<usize> {
+    usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, msg))
+}
+
+fn read_chunked_into_vec(reader: &mut BufReader<TcpStream>, limit: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line = read_line_bounded(reader, MAX_HEADER_BYTES)?;
+        if line.is_empty() { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete chunk header")); }
+        let size = parse_chunk_size(&line, "invalid chunk size")?;
+        if size == 0 {
+            loop {
+                let t = read_line_bounded(reader, MAX_HEADER_BYTES)?;
+                if t == "\r\n" || t == "\n" { return Ok(out); }
+                if t.is_empty() { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete chunk trailers")); }
+            }
+        }
+        if out.len().saturating_add(size) > limit { return Err(io::Error::new(io::ErrorKind::InvalidData, "wall-hold request body exceeds its bound")); }
+        let prev = out.len();
+        out.resize(prev + size, 0);
+        reader.read_exact(&mut out[prev..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" { return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete chunk")); }
+    }
+}
+
+fn read_client_request(reader: &mut BufReader<TcpStream>, max_body: usize) -> io::Result<HttpRequest> {
+    let req_line = read_line_bounded(reader, MAX_HEADER_BYTES)?;
+    let mut parts = req_line.trim_end_matches(['\r', '\n']).splitn(3, ' ');
+    let method = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad request line"))?.to_owned();
+    let target = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad request target"))?.to_owned();
+    let (headers, cl, chunked) = read_headers(reader, req_line.len(), true)?;
+    let body = if let Some(len) = cl {
+        let len = usize::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wall-hold request body exceeds its bound"))?;
+        if len > max_body { return Err(io::Error::new(io::ErrorKind::InvalidData, "wall-hold request body exceeds its bound")); }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else if chunked { read_chunked_into_vec(reader, max_body)? } else { Vec::new() };
+    Ok(HttpRequest { method, target, headers, body })
+}
+
+fn forward_upstream(upstream_port: u16, timeout_s: f64, req: &HttpRequest) -> io::Result<UpstreamAnswer> {
+    let timeout = safe_duration_secs(timeout_s, 0.001, MAX_DURATION_S);
+    let mut stream = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], upstream_port)), timeout.min(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n", req.method, req.target);
+    for (k, v) in &req.headers { if !is_hop_header(k) { head.push_str(&format!("{k}: {v}\r\n")); } }
+    if !req.body.is_empty() || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") { head.push_str(&format!("Content-Length: {}\r\n", req.body.len())); }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !req.body.is_empty() { stream.write_all(&req.body)?; }
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let status_line = read_line_bounded(&mut reader, MAX_HEADER_BYTES)?;
+    let mut parts = status_line.trim_end_matches(['\r', '\n']).splitn(3, ' ');
+    let status = parts.nth(1).and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed upstream status"))?;
+    let reason = parts.next().unwrap_or("").to_owned();
+    let (headers, content_length, is_chunked) = read_headers(&mut reader, status_line.len(), false)?;
+    Ok(UpstreamAnswer::Stream { status, reason, headers, is_chunked, content_length, reader })
+}
+
+fn read_upstream_body(reader: &mut BufReader<TcpStream>, is_chunked: bool, content_length: Option<u64>, limit: usize) -> io::Result<Vec<u8>> {
+    if is_chunked { return read_chunked_into_vec(reader, limit); }
+    if let Some(len) = content_length {
+        let mut buf = vec![0u8; (len as usize).min(limit)];
+        reader.read_exact(&mut buf)?;
+        return Ok(buf);
+    }
+    let mut buf = Vec::new();
+    reader.take(limit as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn stream_chunked_to_client(reader: &mut BufReader<TcpStream>, client: &mut TcpStream) -> io::Result<()> {
+    let mut scratch = vec![0u8; 16_384];
+    loop {
+        let line = read_line_bounded(reader, MAX_HEADER_BYTES)?;
+        if line.is_empty() { break; }
+        let mut rem = parse_chunk_size(&line, "invalid upstream chunk size")?;
+        if rem == 0 { break; }
+        while rem > 0 {
+            let cap = scratch.len();
+            let n = reader.read(&mut scratch[..rem.min(cap)])?;
+            if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated upstream chunk")); }
+            client.write_all(&scratch[..n])?;
+            client.flush()?;
+            rem -= n;
+        }
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+    }
+    Ok(())
+}
+
+fn write_upstream_answer(client: &mut TcpStream, method: &str, answer: UpstreamAnswer) -> io::Result<()> {
+    let build_head = |status: u16, reason: &str, headers: &[(String, String)], clen: Option<u64>| -> String {
+        let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+        for (k, v) in headers { if !is_hop_header(k) { head.push_str(&format!("{k}: {v}\r\n")); } }
+        head.push_str("Connection: close\r\n");
+        if let Some(n) = clen { head.push_str(&format!("Content-Length: {n}\r\n")); }
+        head.push_str("\r\n");
+        head
+    };
+    match answer {
+        UpstreamAnswer::Buffered { status, reason, headers, body } => {
+            client.write_all(build_head(status, &reason, &headers, Some(body.len() as u64)).as_bytes())?;
+            if method != "HEAD" && !body.is_empty() { client.write_all(&body)?; }
+            client.flush()
+        }
+        UpstreamAnswer::Stream { status, reason, headers, is_chunked, content_length, mut reader } => {
+            let clen = (!is_chunked).then_some(content_length).flatten();
+            client.write_all(build_head(status, &reason, &headers, clen).as_bytes())?;
+            client.flush()?;
+            if method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304 { return Ok(()); }
+            if is_chunked { return stream_chunked_to_client(&mut reader, client); }
+            let (mut buf, mut remaining) = (vec![0u8; 16_384], content_length);
+            loop {
+                let want = remaining.map_or(buf.len(), |r| (r as usize).min(buf.len()));
+                if want == 0 { break; }
+                let n = reader.read(&mut buf[..want])?;
+                if n == 0 { break; }
+                client.write_all(&buf[..n])?;
+                client.flush()?;
+                if let Some(ref mut r) = remaining { *r = r.saturating_sub(n as u64); }
+            }
+            Ok(())
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Guarded continue-on-reset seams (gen3 `wallhold.py:880-928` + `wallpark.py` `type_continue` / lead page).
+// -------------------------------------------------------------------------------------------------
+
+pub trait ContinueWaker: Send + Sync {
+    fn resume(&self, spec: &FrontSpec, line: &str, key: &str, now: f64) -> Result<Option<(String, String)>, String>;
+    fn typed_rows(&self, spec: &FrontSpec) -> BTreeMap<String, Value>;
+}
+
+pub trait LeadPager: Send + Sync {
+    fn lead(&self, spec: &FrontSpec, record: &Map<String, Value>) -> Option<String>;
+    fn deliver(&self, spec: &FrontSpec, to: &str, text: &str, key: &str) -> Result<(), String>;
+}
+
+pub struct CallbackPager<F>(pub F);
+
+impl<F: Fn(&FrontSpec, &str, &str, &str) -> Result<(), String> + Send + Sync> LeadPager for CallbackPager<F> {
+    fn lead(&self, spec: &FrontSpec, record: &Map<String, Value>) -> Option<String> { default_lead_for(spec, record) }
+    fn deliver(&self, spec: &FrontSpec, to: &str, text: &str, key: &str) -> Result<(), String> { (self.0)(spec, to, text, key) }
+}
+
+/// Native Gen5 pane waker backed by `SeatsDuty` (`panewake::continue_pane` + per-seat typed-row ledger).
+pub struct NativeContinueWaker;
+
+impl ContinueWaker for NativeContinueWaker {
+    fn resume(&self, spec: &FrontSpec, line: &str, key: &str, now: f64) -> Result<Option<(String, String)>, String> {
+        crate::SeatsDuty::new(&spec.global_dir(), &spec.state_root, Some(spec.chat_dir.clone()))
+            .resume_wall_turn(&spec.seat, line, key, now)
+    }
+
+    fn typed_rows(&self, spec: &FrontSpec) -> BTreeMap<String, Value> {
+        crate::SeatsDuty::new(&spec.global_dir(), &spec.state_root, Some(spec.chat_dir.clone()))
+            .wall_turn_typed_rows(&spec.seat)
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Single Front Gate — holds quota walls, freeze custody, re-probe & non-blocking health telemetry.
+// -------------------------------------------------------------------------------------------------
+
+struct GateState {
+    until: Option<f64>,
+    hold_since: Option<f64>,
+    frozen: bool,
+    freeze_seat: String,
+    freeze_token: Option<Value>,
+    next_probe: Option<f64>,
+    probing: bool,
+    orphan: Option<HttpRequest>,
+    metrics: GateMetrics,
+}
+
+impl GateState {
+    fn schedule_probe(&mut self, now: f64, reprobe_s: f64) { self.next_probe = (reprobe_s > 0.0).then_some(now + reprobe_s); }
+    fn probe_due(&self, now: f64) -> bool { !self.probing && self.next_probe.is_some_and(|at| now >= at) }
+}
+
+fn round4(v: f64) -> f64 { (v * 10_000.0).round() / 10_000.0 }
+
+struct Front {
+    spec: FrontSpec,
+    hold_path: PathBuf,
+    clock: SharedClock,
+    freezer: Arc<dyn Freezer>,
+    headroom: Arc<dyn HeadroomProbe>,
+    waker: Option<Arc<dyn ContinueWaker>>,
+    pager: Option<Arc<dyn LeadPager>>,
+    gate: (Mutex<GateState>, Condvar),
+    custody: Mutex<()>,
+    owing: Mutex<crate::wallturn::Owing>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Front {
+    fn new(
+        spec: FrontSpec, clock: SharedClock, freezer: Arc<dyn Freezer>, headroom: Arc<dyn HeadroomProbe>,
+        waker: Option<Arc<dyn ContinueWaker>>, pager: Option<Arc<dyn LeadPager>>, stop: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let hold_path = hold_path_for(&spec.route);
+        let held = saved_hold(&hold_path)?;
+        let now = clock.now();
+        let mut state = GateState {
+            until: None, hold_since: None, frozen: false, freeze_seat: spec.seat.clone(), freeze_token: None,
+            next_probe: None, probing: false, orphan: None, metrics: GateMetrics::default(),
+        };
+        let mut owing = crate::wallturn::Owing::default();
+        if let Some(h) = held {
+            state.until = Some(h.until);
+            state.frozen = h.frozen;
+            state.freeze_seat = if h.seat.is_empty() { spec.seat.clone() } else { h.seat };
+            state.freeze_token = h.freeze_token;
+            state.hold_since = h.since
+                .or_else(|| h.frozen.then(|| freezer.read(&spec.global_dir(), &spec.freeze_record_dir(), &state.freeze_seat).ok().flatten().and_then(|r| r.frozen_at)).flatten())
+                .or(Some(now));
+            state.schedule_probe(now, spec.reprobe_s());
+            if h.until.is_finite() && now.is_finite() && h.until > now {
+                let knobs = crate::wallturn::Knobs::read(&FrontSettings(&spec));
+                owing.owe(&spec.seat, &format!("wallfront|{}", h.until.trunc() as i64), h.until, knobs.tolerance_s, now, &knobs);
+            }
+        }
+        Ok(Self { spec, hold_path, clock, freezer, headroom, waker, pager, gate: (Mutex::new(state), Condvar::new()), custody: Mutex::new(()), owing: Mutex::new(owing), stop })
+    }
+
+    fn owe_wall(&self, reset_at: f64, now: f64) {
+        if !reset_at.is_finite() || !now.is_finite() || reset_at <= now { return; }
+        let knobs = crate::wallturn::Knobs::read(&FrontSettings(&self.spec));
+        lock_unpoison(&self.owing).owe(&self.spec.seat, &format!("wallfront|{}", reset_at.trunc() as i64), reset_at, knobs.tolerance_s, now, &knobs);
+    }
+
+    fn continue_owed(&self) {
+        if self.is_closed() { return; }
+        let now = self.clock.now();
+        if !now.is_finite() { return; }
+        let mut owing = lock_unpoison(&self.owing);
+        if !owing.owed.get(&self.spec.seat).is_some_and(|o| !o.done && now >= o.next_at) { return; }
+        let knobs = crate::wallturn::Knobs::read(&FrontSettings(&self.spec));
+        let record = self.spec.seat_record().unwrap_or_else(|| {
+            let mut m = Map::new();
+            m.insert("seat".into(), Value::String(self.spec.seat.clone()));
+            m
+        });
+        struct SpecWaker<'a>(&'a dyn ContinueWaker, &'a FrontSpec, f64);
+        impl crate::wallturn::Waker for SpecWaker<'_> {
+            fn resume(&self, _seat: &str, line: &str, key: &str) -> Result<Option<(String, String)>, String> { self.0.resume(self.1, line, key, self.2) }
+            fn typed_rows(&self, _seat: &str) -> BTreeMap<String, Value> { self.0.typed_rows(self.1) }
+        }
+        let waker_box = self.waker.as_deref().map(|w| SpecWaker(w, &self.spec, now));
+        let waker_ref = waker_box.as_ref().map(|w| w as &dyn crate::wallturn::Waker);
+        let lead_fn = |rec: &Map<String, Value>| self.pager.as_deref().and_then(|p| p.lead(&self.spec, rec));
+        let deliver_fn = |to: &str, text: &str, key: &str| self.pager.as_deref().ok_or_else(|| "no pager bound".to_owned()).and_then(|p| p.deliver(&self.spec, to, text, key));
+        let pager_box = self.pager.as_ref().map(|_| crate::wallturn::Pager { lead: &lead_fn, deliver: &deliver_fn });
+        let _ = owing.continue_owed(&self.spec.seat, &record, now, &knobs, waker_ref, pager_box.as_ref());
+    }
+
+    fn is_closed(&self) -> bool { lock_unpoison(&self.gate.0).until.is_some() }
+
+    fn finish_probe(&self, reschedule: bool) {
+        let mut g = lock_unpoison(&self.gate.0);
+        g.probing = false;
+        if reschedule && g.until.is_some() { g.schedule_probe(self.clock.now(), self.spec.reprobe_s()); }
+        self.gate.1.notify_all();
+    }
+
+    fn health(&self) -> HealthDoc {
+        let s = lock_unpoison(&self.gate.0);
+        let mut m = s.metrics.clone();
+        (m.wait_total_s, m.wait_max_s, m.wait_last_s, m.held_total_s) = (round4(m.wait_total_s), round4(m.wait_max_s), m.wait_last_s.map(round4), round4(m.held_total_s));
+        HealthDoc {
+            front: "wallhold".into(), seat: self.spec.seat.clone(), upstream_port: self.spec.upstream_port,
+            follows: true, pid: std::process::id(), closed: s.until.is_some(), until: s.until,
+            reprobe_at: s.until.and(s.next_probe), gate: m,
+        }
+    }
+
+    fn thaw_under_custody(&self, freeze_seat: &str, freeze_token: &Option<Value>) -> Result<(), String> {
+        let _fence = enter_custody(&self.spec.chat_dir, freeze_seat).map_err(|e| format!("wall-hold custody refused: {e}"))?;
+        if let Some(expected_tok) = freeze_token {
+            let current = self.freezer.read(&self.spec.global_dir(), &self.spec.freeze_record_dir(), freeze_seat)
+                .map_err(|_| "wall-hold freeze custody is unreadable".to_owned())?;
+            let Some(rec) = current else { return Ok(()); };
+            if &json!([rec.generation, rec.rest.get("deadman").cloned().unwrap_or(Value::Null)]) != expected_tok { return Ok(()); }
+        }
+        let mut thaw_spec = self.spec.clone();
+        thaw_spec.seat = freeze_seat.to_owned();
+        if !self.freezer.thaw(&thaw_spec, self.clock.now()).map_err(|w| format!("wall-hold thaw is unproven: {w}"))? {
+            return Err("wall-hold thaw is unproven".into());
+        }
+        Ok(())
+    }
+
+    fn release_with_custody(&self) -> Result<(), String> {
+        let early_lift = {
+            let _custody = lock_unpoison(&self.custody);
+            let (until, frozen, freeze_seat, freeze_token) = {
+                let s = lock_unpoison(&self.gate.0);
+                (s.until, s.frozen, s.freeze_seat.clone(), s.freeze_token.clone())
+            };
+            if until.is_none() { return Ok(()); }
+            if frozen { self.thaw_under_custody(&freeze_seat, &freeze_token)?; }
+            match fs::remove_file(&self.hold_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("wall-hold file would not unlink: {e}")),
+            }
+            let mut s = lock_unpoison(&self.gate.0);
+            (s.until, s.hold_since, s.frozen, s.freeze_token, s.next_probe, s.orphan) = (None, None, false, None, None, None);
+            self.gate.1.notify_all();
+            until.is_some_and(|u| self.clock.now() < u)
+        };
+        if early_lift {
+            let now = self.clock.now();
+            if let Some(o) = lock_unpoison(&self.owing).owed.get_mut(&self.spec.seat) {
+                if !o.done && now.is_finite() { o.next_at = o.next_at.min(now); }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_if_due(&self) -> Result<(), String> {
+        let now = self.clock.now();
+        if lock_unpoison(&self.gate.0).until.is_some_and(|u| now >= u) { self.release_with_custody() } else { Ok(()) }
+    }
+
+    fn hold(&self, wall_at: f64) {
+        let now = self.clock.now();
+        if !wall_at.is_finite() || !now.is_finite() || wall_at <= now { return; }
+        {
+            let _custody = lock_unpoison(&self.custody);
+            let (until, already_frozen, freeze_seat, freeze_token) = {
+                let mut s = lock_unpoison(&self.gate.0);
+                if s.until.is_none() { s.schedule_probe(now, self.spec.reprobe_s()); }
+                s.hold_since = Some(now);
+                let next_until = s.until.map_or(wall_at, |cur| cur.max(wall_at));
+                s.until = Some(next_until);
+                (next_until, s.frozen, s.freeze_seat.clone(), s.freeze_token.clone())
+            };
+            let _ = save_hold(&self.hold_path, &HoldRecord { until, frozen: already_frozen, seat: freeze_seat, freeze_token, since: Some(now) });
+            if !already_frozen {
+                if let Ok(_fence) = enter_custody(&self.spec.chat_dir, &self.spec.seat) {
+                    if matches!(self.freezer.read(&self.spec.global_dir(), &self.spec.freeze_record_dir(), &self.spec.seat), Ok(None)) {
+                        if let Ok(Some(rec)) = self.freezer.freeze(&self.spec, until, "wall-front dated quota hold", now) {
+                            let tok = rec.generation.zip(rec.rest.get("deadman").cloned()).map(|(g, d)| json!([g, d]));
+                            let mut s = lock_unpoison(&self.gate.0);
+                            (s.frozen, s.freeze_seat, s.freeze_token) = (true, self.spec.seat.clone(), tok.clone());
+                            let _ = save_hold(&self.hold_path, &HoldRecord { until, frozen: true, seat: self.spec.seat.clone(), freeze_token: tok, since: Some(now) });
+                        }
+                    }
+                }
+            }
+        }
+        self.owe_wall(wall_at, now);
+    }
+
+    fn request(&self, req: &HttpRequest, preclaimed_probe: bool) -> Result<Option<UpstreamAnswer>, String> {
+        let deadline = self.clock.now() + self.spec.max_wait_s();
+        loop {
+            let (arrived, mut is_probe, mut held_s) = (Instant::now(), preclaimed_probe, 0.0);
+            {
+                let mut guard = lock_unpoison(&self.gate.0);
+                let (mut counting, mut began) = (false, Instant::now());
+                while !is_probe && guard.until.is_some() {
+                    if self.stop.load(Ordering::Acquire) {
+                        if counting { guard.metrics.held = guard.metrics.held.saturating_sub(1); }
+                        return Err("wall-hold listener stopped".into());
+                    }
+                    if !counting { guard.metrics.held += 1; counting = true; began = Instant::now(); }
+                    let now = self.clock.now();
+                    let until = guard.until.unwrap_or(0.0);
+                    if now >= until {
+                        drop(guard);
+                        if let Err(err) = self.release_if_due() {
+                            let mut g2 = lock_unpoison(&self.gate.0);
+                            g2.metrics.held = g2.metrics.held.saturating_sub(1);
+                            return Err(err);
+                        }
+                        guard = lock_unpoison(&self.gate.0);
+                        continue;
+                    }
+                    if guard.probe_due(now) {
+                        guard.probing = true;
+                        let since = guard.hold_since.unwrap_or(0.0);
+                        drop(guard);
+                        if self.headroom.check(&self.spec, since, now) == HeadroomStatus::Available {
+                            let released = self.release_with_custody();
+                            guard = lock_unpoison(&self.gate.0);
+                            guard.probing = false;
+                            if let Err(err) = released {
+                                if guard.until.is_some() { guard.schedule_probe(self.clock.now(), self.spec.reprobe_s()); }
+                                guard.metrics.held = guard.metrics.held.saturating_sub(1);
+                                self.gate.1.notify_all();
+                                return Err(err);
+                            }
+                            continue;
+                        }
+                        guard = lock_unpoison(&self.gate.0);
+                        if guard.until.is_none() { guard.probing = false; continue; }
+                        is_probe = true; break;
+                    }
+                    if now >= deadline {
+                        if guard.next_probe.is_some() { guard.orphan = Some(req.clone()); }
+                        guard.metrics.held = guard.metrics.held.saturating_sub(1);
+                        guard.metrics.held_total_s += began.elapsed().as_secs_f64();
+                        return Err("wall-hold request wait expired; the dated gate remains closed".into());
+                    }
+                    let mut end = until.min(deadline);
+                    if let Some(np) = guard.next_probe { if !guard.probing { end = end.min(np); } }
+                    guard = self.gate.1.wait_timeout(guard, safe_duration_secs(end - now, 0.005, 0.05)).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                if counting {
+                    guard.metrics.held = guard.metrics.held.saturating_sub(1);
+                    held_s = began.elapsed().as_secs_f64();
+                }
+                if preclaimed_probe && guard.until.is_none() { guard.probing = false; return Ok(None); }
+                let gate_s = (arrived.elapsed().as_secs_f64() - held_s).max(0.0);
+                let m = &mut guard.metrics;
+                (m.passed, m.wait_total_s, m.wait_max_s, m.wait_last_s, m.held_total_s) = (m.passed + 1, m.wait_total_s + gate_s, m.wait_max_s.max(gate_s), Some(gate_s), m.held_total_s + held_s);
+                m.awaiting_status += 1;
+                m.awaiting_status_max = m.awaiting_status_max.max(m.awaiting_status);
+            }
+
+            let forwarded = forward_upstream(self.spec.upstream_port, self.spec.upstream_timeout_s(), req);
+            {
+                let mut g = lock_unpoison(&self.gate.0);
+                g.metrics.awaiting_status = g.metrics.awaiting_status.saturating_sub(1);
+            }
+            let done_probe = || if is_probe { self.finish_probe(true); };
+            let answer = match forwarded {
+                Ok(ans) => ans,
+                Err(err) => { done_probe(); return Err(format!("upstream error: {err}")); }
+            };
+            let (status, reason, headers, is_chunked, content_length, mut reader) = match answer {
+                UpstreamAnswer::Stream { status, reason, headers, is_chunked, content_length, reader } =>
+                    (status, reason, headers, is_chunked, content_length, reader),
+                other @ UpstreamAnswer::Buffered { .. } => { done_probe(); return Ok(Some(other)); }
+            };
+            if status != 429 && status != 503 {
+                if is_probe {
+                    let reopened = self.release_with_custody();
+                    done_probe();
+                    if let Err(err) = reopened { drop(reader); return Err(err); }
+                }
+                return Ok(Some(UpstreamAnswer::Stream { status, reason, headers, is_chunked, content_length, reader }));
+            }
+            let body = match read_upstream_body(&mut reader, is_chunked, content_length, self.spec.request_max_bytes()) {
+                Ok(b) => b,
+                Err(err) => { done_probe(); return Err(format!("upstream body read: {err}")); }
+            };
+            drop(reader);
+            let now = self.clock.now();
+            let text = String::from_utf8_lossy(&body);
+            let parsed = match self.spec.vendor_zone() {
+                Some(z) => wall_of_in_zone(&text, now, Some(&z)),
+                None => wall_of(&text, now),
+            };
+            if let Some(wall) = parsed {
+                if now < wall.at && wall.at.is_finite() {
+                    self.hold(wall.at);
+                    done_probe();
+                    if preclaimed_probe { return Ok(None); }
+                    continue;
+                }
+            }
+            done_probe();
+            return Ok(Some(UpstreamAnswer::Buffered { status, reason, headers, body }));
+        }
+    }
+
+    fn handle_connection(self: &Arc<Self>, mut stream: TcpStream) {
+        let timeout = safe_duration_secs(self.spec.upstream_timeout_s(), 0.5, MAX_DURATION_S);
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let Ok(cloned) = stream.try_clone() else { return };
+        let Ok(req) = read_client_request(&mut BufReader::new(cloned), self.spec.request_max_bytes()) else { return };
+        if matches!(req.method.as_str(), "GET" | "HEAD") && req.target == self.spec.health_path() {
+            if let Ok(mut body) = encode(&self.health()) {
+                body.push(b'\n');
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                if req.method != "HEAD" { let _ = stream.write_all(&body); }
+                let _ = stream.flush();
+            }
+            return;
+        }
+        if let Ok(Some(answer)) = self.request(&req, false) {
+            let _ = write_upstream_answer(&mut stream, &req.method, answer);
+        }
+    }
+
+    fn tick(self: &Arc<Self>) {
+        let _ = self.release_if_due();
+        let now = self.clock.now();
+        let due = {
+            let mut g = lock_unpoison(&self.gate.0);
+            (g.until.is_some() && g.probe_due(now)).then(|| { g.probing = true; (g.hold_since.unwrap_or(0.0), g.metrics.held, g.orphan.clone()) })
+        };
+        if let Some((since, held, orphan)) = due {
+            if self.headroom.check(&self.spec, since, now) == HeadroomStatus::Available {
+                let res = self.release_with_custody();
+                self.finish_probe(res.is_err());
+            } else if held == 0 {
+                if let Some(req) = orphan {
+                    let front = Arc::clone(self);
+                    thread::spawn(move || { let _ = front.request(&req, true); });
+                    return;
+                }
+                self.finish_probe(true);
+            } else {
+                self.finish_probe(false);
+            }
+        }
+        self.continue_owed();
+        self.gate.1.notify_all();
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Multi-listener WallfrontManager — ONE process serving N `front.route.owner.json` specs.
+// -------------------------------------------------------------------------------------------------
+
+struct ListenerEntry {
+    spec: FrontSpec,
+    port: u16,
+    front: Arc<Front>,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl ListenerEntry {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.front.gate.1.notify_all();
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.accept_thread.take() { let _ = h.join(); }
+    }
+}
+
+pub struct WallfrontManager {
+    clock: SharedClock,
+    freezer: Arc<dyn Freezer>,
+    headroom: Arc<dyn HeadroomProbe>,
+    waker: Option<Arc<dyn ContinueWaker>>,
+    pager: Option<Arc<dyn LeadPager>>,
+    listeners: Arc<Mutex<BTreeMap<PathBuf, ListenerEntry>>>,
+    stop_all: Arc<AtomicBool>,
+    maint_thread: Mutex<Option<JoinHandle<()>>>,
+    sweep_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WallfrontManager {
+    pub fn new(clock: SharedClock, freezer: Arc<dyn Freezer>) -> Self { Self::with_headroom(clock, freezer, Arc::new(MeterHeadroom)) }
+
+    pub fn with_headroom(clock: SharedClock, freezer: Arc<dyn Freezer>, headroom: Arc<dyn HeadroomProbe>) -> Self {
+        let (listeners, stop_all) = (Arc::new(Mutex::new(BTreeMap::<PathBuf, ListenerEntry>::new())), Arc::new(AtomicBool::new(false)));
+        let (l_bg, s_bg) = (Arc::clone(&listeners), Arc::clone(&stop_all));
+        let maint = thread::spawn(move || while !s_bg.load(Ordering::Acquire) {
+            let fronts: Vec<Arc<Front>> = lock_unpoison(&l_bg).values().map(|e| Arc::clone(&e.front)).collect();
+            let closed = fronts.iter().fold(false, |acc, f| { f.tick(); acc || f.is_closed() });
+            thread::sleep(Duration::from_millis(if closed { 10 } else { 50 }));
+        });
+        // The sweep has its own thread: a thaw the kernel is slow to settle waits up to proxy.freeze_verify_s, and the
+        // fronts' gates must keep ticking meanwhile.
+        let (l_sw, s_sw, c_sw, h_sw) = (Arc::clone(&listeners), Arc::clone(&stop_all), Arc::clone(&clock), Arc::clone(&headroom));
+        let sweeper = thread::spawn(move || {
+            let mut swept = Instant::now();
+            while !s_sw.load(Ordering::Acquire) {
+                if swept.elapsed() >= Duration::from_secs_f64(SWEEP_EVERY_S) { // duration-secs-f64-allow: compile-time constant SWEEP_EVERY_S
+                    swept = Instant::now();
+                    sweep_log(&sweep_listeners(&l_sw, &c_sw, &h_sw));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Self { clock, freezer, headroom, waker: None, pager: None, listeners, stop_all, maint_thread: Mutex::new(Some(maint)), sweep_thread: Mutex::new(Some(sweeper)) }
+    }
+
+    pub fn with_continue(mut self, waker: Option<Arc<dyn ContinueWaker>>, pager: Option<Arc<dyn LeadPager>>) -> Self {
+        self.waker = waker;
+        self.pager = pager;
+        self
+    }
+
+    pub fn native(pager: Option<Arc<dyn LeadPager>>) -> Self {
+        Self::new(crate::clock::system(), Arc::new(NativeFreezer))
+            .with_continue(Some(Arc::new(NativeContinueWaker)), pager)
+    }
+
+    pub fn add_spec(&self, spec: FrontSpec) -> Result<u16, String> {
+        let key = spec.route.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let front = Arc::new(Front::new(spec.clone(), Arc::clone(&self.clock), Arc::clone(&self.freezer), Arc::clone(&self.headroom), self.waker.clone(), self.pager.clone(), Arc::clone(&stop))?);
+        let listener = TcpListener::bind(("127.0.0.1", spec.port)).map_err(|e| format!("bind 127.0.0.1:{} for {}: {e}", spec.port, spec.seat))?;
+        let bound_port = listener.local_addr().map_err(|e| format!("local_addr: {e}"))?.port();
+        listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
+        let (front_bg, stop_bg) = (Arc::clone(&front), Arc::clone(&stop));
+        let accept_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let f = Arc::clone(&front_bg);
+                        thread::spawn(move || f.handle_connection(stream));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+            drop(listener);
+        });
+        let mut guard = lock_unpoison(&self.listeners);
+        if let Some(mut old) = guard.remove(&key) { old.stop_and_join(); }
+        guard.insert(key, ListenerEntry { spec, port: bound_port, front, stop, accept_thread: Some(accept_thread) });
+        Ok(bound_port)
+    }
+
+    pub fn remove_route(&self, route: &Path) -> bool {
+        let removed = lock_unpoison(&self.listeners).remove(route);
+        if let Some(mut entry) = removed { entry.stop_and_join(); true } else { false }
+    }
+
+    /// Reconcile active listeners against `spec_paths` without restarting unchanged listeners.
+    pub fn reload_specs(&self, spec_paths: &[PathBuf]) -> ReloadReport {
+        let mut report = ReloadReport::default();
+        let mut desired: BTreeMap<PathBuf, (PathBuf, FrontSpec)> = BTreeMap::new();
+        for path in spec_paths {
+            match read_spec_file(path) {
+                Ok(spec) => { desired.insert(spec.route.clone(), (path.clone(), spec)); }
+                Err(err) => report.errors.push((path.clone(), err)),
+            }
+        }
+        let existing: Vec<(PathBuf, FrontSpec)> = lock_unpoison(&self.listeners).iter().map(|(k, v)| (k.clone(), v.spec.clone())).collect();
+        for (route, _) in &existing {
+            if !desired.contains_key(route) && self.remove_route(route) { report.removed.push(route.clone()); }
+        }
+        for (route, (path, spec)) in desired {
+            let prev = existing.iter().find(|(r, _)| r == &route).map(|(_, s)| s);
+            if prev == Some(&spec) { continue; }
+            let was_present = prev.is_some();
+            if was_present { self.remove_route(&route); }
+            match self.add_spec(spec) {
+                Ok(_) => if was_present { report.updated.push(path); } else { report.added.push(path); },
+                Err(err) => report.errors.push((path, err)),
+            }
+        }
+        report
+    }
+
+    /// One [`crate::freezer::sweep`] over the fleet homes this manager's specs name (see [`sweep_listeners`]).
+    pub fn sweep_freezes(&self) -> crate::freezer::Swept { sweep_listeners(&self.listeners, &self.clock, &self.headroom) }
+
+    pub fn tick_all(&self) {
+        let fronts: Vec<Arc<Front>> = lock_unpoison(&self.listeners).values().map(|e| Arc::clone(&e.front)).collect();
+        for f in fronts { f.tick(); }
+    }
+
+    pub fn health_all(&self) -> Vec<HealthDoc> {
+        lock_unpoison(&self.listeners).values().map(|e| e.front.health()).collect()
+    }
+
+    pub fn shutdown(&self) {
+        self.stop_all.store(true, Ordering::Release);
+        for slot in [&self.maint_thread, &self.sweep_thread] {
+            if let Some(h) = lock_unpoison(slot).take() { let _ = h.join(); }
+        }
+        let entries: Vec<ListenerEntry> = std::mem::take(&mut *lock_unpoison(&self.listeners)).into_values().collect();
+        for mut entry in entries { entry.stop_and_join(); }
+    }
+}
+
+impl Drop for WallfrontManager {
+    fn drop(&mut self) { self.shutdown(); }
+}
+
+/// How often the manager sweeps the freeze records (seconds). The pool's re-probe inside a sweep still follows each
+/// spec's `proxy.freeze_reprobe_s` (0 turns it off, leaving the horizon).
+const SWEEP_EVERY_S: f64 = 60.0;
+
+/// The freeze records of every fleet home the listeners' specs name, released through [`crate::freezer::sweep`] even when
+/// no front here holds the seat (its front died, moved, or never existed): a record past its horizon, or a dated hold
+/// whose pool reads headroom on a reading after the freeze (this manager's own probe, over the seat's record). A seat
+/// whose front here holds its gate closed is left to that front, whose probe and dated reset release gate and freeze
+/// together.
+fn sweep_listeners(listeners: &Mutex<BTreeMap<PathBuf, ListenerEntry>>, clock: &SharedClock, headroom: &Arc<dyn HeadroomProbe>) -> crate::freezer::Swept {
+    let (homes, by_seat, held) = {
+        let g = lock_unpoison(listeners);
+        let mut homes: BTreeMap<PathBuf, (PathBuf, PathBuf, PathBuf)> = BTreeMap::new();
+        let mut by_seat: BTreeMap<(PathBuf, String), FrontSpec> = BTreeMap::new();
+        for e in g.values() {
+            let global = e.spec.global_dir();
+            homes.entry(global.clone()).or_insert_with(|| (e.spec.fleet_home.clone(), e.spec.state_root.clone(), e.spec.chat_dir.clone()));
+            by_seat.entry((global, e.spec.seat.clone())).or_insert_with(|| e.spec.clone());
+        }
+        let held: BTreeSet<String> = g.values().filter(|e| e.front.is_closed()).map(|e| e.spec.seat.clone()).collect();
+        (homes, by_seat, held)
+    };
+    let now = clock.now();
+    let mut all = crate::freezer::Swept::default();
+    for (global, (fleet_home, state_root, chat_dir)) in homes {
+        let home_settings: BTreeMap<String, Value> = crate::duty::read_settings_map(&global).unwrap_or_default().into_iter().collect();
+        let knobs = crate::freezer::Knobs::of(&global, &|k| home_settings.get(k).cloned());
+        let probe = |seat: &str, since: f64| {
+            let mut one = match by_seat.get(&(global.clone(), seat.to_owned())) {
+                Some(own) => {
+                    let mut s = own.clone();
+                    let mut merged = home_settings.clone();
+                    merged.extend(s.settings);
+                    s.settings = merged;
+                    s
+                }
+                None => FrontSpec { seat: seat.to_owned(), upstream_port: 0, port: 0, route: PathBuf::new(), fleet_home: fleet_home.clone(), state_root: state_root.clone(), chat_dir: chat_dir.clone(), settings: home_settings.clone() },
+            };
+            one.seat = seat.to_owned();
+            if one.reprobe_s() <= 0.0 { return HeadroomStatus::Unknown; }
+            headroom.check(&one, since, now)
+        };
+        let got = crate::freezer::sweep(&knobs, &chat_dir, now, &held, &probe);
+        all.thawed.extend(got.thawed.into_iter().map(|l| format!("{}: {l}", global.display())));
+        all.failed.extend(got.failed.into_iter().map(|l| format!("{}: {l}", global.display())));
+    }
+    all
+}
+
+fn sweep_log(swept: &crate::freezer::Swept) {
+    for line in &swept.thawed { eprintln!("wallfront: freeze sweep: {line}"); }
+    for line in &swept.failed { eprintln!("wallfront: freeze sweep: not released: {line}"); }
+}
+
+fn read_spec_file(path: &Path) -> Result<FrontSpec, String> {
+    let bytes = read_regular(path).map_err(|e| format!("read spec {}: {e}", path.display()))?;
+    decode(&bytes).map_err(|e| format!("parse spec {}: {e}", path.display()))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValidatedSpec {
+    pub path: PathBuf,
+    pub seat: String,
+    pub port: u16,
+    pub upstream_port: u16,
+    pub route: PathBuf,
+    pub health_path: String,
+    pub held: bool,
+}
+
+/// Fail-closed preflight validation of a set of `front.route.owner.json` spec paths without binding ports.
+pub fn validate_specs(spec_paths: &[PathBuf]) -> Result<Vec<ValidatedSpec>, Vec<(PathBuf, String)>> {
+    if spec_paths.is_empty() {
+        return Err(vec![(PathBuf::new(), "no front.route.owner.json specs found".into())]);
+    }
+    let (mut ok, mut errs) = (Vec::with_capacity(spec_paths.len()), Vec::new());
+    let (mut seen_ports, mut seen_routes) = (BTreeMap::<u16, PathBuf>::new(), BTreeMap::<PathBuf, PathBuf>::new());
+    for path in spec_paths {
+        let spec = match read_spec_file(path) {
+            Ok(s) => s,
+            Err(why) => { errs.push((path.clone(), why)); continue; }
+        };
+        let bad = if spec.seat.trim().is_empty() {
+            Some("empty seat name".into())
+        } else if spec.route.as_os_str().is_empty() {
+            Some("empty route path".into())
+        } else if spec.port == 0 || spec.upstream_port == 0 || spec.port == spec.upstream_port {
+            Some(format!("invalid port pair {} -> {}", spec.port, spec.upstream_port))
+        } else if let Some(prev) = seen_ports.get(&spec.port) {
+            Some(format!("duplicate port {} (also in {})", spec.port, prev.display()))
+        } else if let Some(prev) = seen_routes.get(&spec.route) {
+            Some(format!("duplicate route {} (also in {})", spec.route.display(), prev.display()))
+        } else {
+            None
+        };
+        if let Some(why) = bad { errs.push((path.clone(), why)); continue; }
+        // gen3's follow read floats this setting on every check (wallhold.py `settled`); a spec whose
+        // settle is no number is refused here instead of served with a follow wait it could never read.
+        if let Err(why) = spec.follow_settle_s() { errs.push((path.clone(), why)); continue; }
+        let held = match saved_hold(&hold_path_for(&spec.route)) {
+            Ok(h) => h.is_some(),
+            Err(why) => { errs.push((path.clone(), why)); continue; }
+        };
+        seen_ports.insert(spec.port, path.clone());
+        seen_routes.insert(spec.route.clone(), path.clone());
+        let health_path = spec.health_path();
+        ok.push(ValidatedSpec { path: path.clone(), seat: spec.seat, port: spec.port, upstream_port: spec.upstream_port, route: spec.route, health_path, held });
+    }
+    if errs.is_empty() { Ok(ok) } else { Err(errs) }
+}
+
+/// Discover `front.route.owner.json` files under `<seats_dir>/*/` and `<seats_dir>/*/instances/*/`.
+pub fn discover_specs(seats_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let entries = match fs::read_dir(seats_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(format!("read seats dir {}: {e}", seats_dir.display())),
+    };
+    let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let is_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    for dir in entries.flatten().map(|e| e.path()).filter(|p| is_dir(p)) {
+        let top = dir.join(SPEC_FILENAME);
+        if is_file(&top) { out.push(top); }
+        if let Ok(insts) = fs::read_dir(dir.join("instances")) {
+            out.extend(insts.flatten().map(|e| e.path()).filter(|p| is_dir(p)).map(|ip| ip.join(SPEC_FILENAME)).filter(|c| is_file(c)));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+// -------------------------------------------------------------------------------------------------
+// CLI entry point (`fleetd wallfront [--check] (--spec PATH... | --seats-dir DIR) [--reload-s S]`).
+// -------------------------------------------------------------------------------------------------
+
+pub mod cli {
+    use super::*;
+    use fleetd_infra::signals::{ControlSignal, ControlSignals};
+
+    const USAGE: &str = "usage: fleetd wallfront [--check] (--spec PATH... | --seats-dir DIR) [--reload-s SECONDS]";
+
+    pub fn run(args: &[String], pager: Option<Arc<dyn LeadPager>>) -> i32 {
+        run_with_io(args, &mut io::stdout().lock(), &mut io::stderr().lock(), pager)
+    }
+
+    pub fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write, pager: Option<Arc<dyn LeadPager>>) -> i32 {
+        let (mut specs, mut seats_dir, mut reload_s, mut check_only, mut i) = (Vec::new(), None, 5.0f64, false, 0usize);
+        while i < args.len() {
+            match args[i].as_str() {
+                "--check" => { check_only = true; i += 1; }
+                "--spec" => if let Some(v) = args.get(i + 1) { specs.push(PathBuf::from(v)); i += 2; } else { let _ = writeln!(err, "wallfront: --spec requires a path\n{USAGE}"); return 2; }
+                "--seats-dir" => if let Some(v) = args.get(i + 1) { seats_dir = Some(PathBuf::from(v)); i += 2; } else { let _ = writeln!(err, "wallfront: --seats-dir requires a path\n{USAGE}"); return 2; }
+                "--reload-s" => if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) { reload_s = v; i += 2; } else { let _ = writeln!(err, "wallfront: --reload-s requires a non-negative number\n{USAGE}"); return 2; }
+                "-h" | "--help" => { let _ = writeln!(out, "{USAGE}"); return 0; }
+                other => { let _ = writeln!(err, "wallfront: unknown argument {other:?}\n{USAGE}"); return 2; }
+            }
+        }
+        if specs.is_empty() && seats_dir.is_none() { let _ = writeln!(err, "{USAGE}"); return 2; }
+        let collect = |fixed: &[PathBuf], dir: &Option<PathBuf>| -> Vec<PathBuf> {
+            let mut all = fixed.to_vec();
+            if let Some(d) = dir { if let Ok(found) = discover_specs(d) { all.extend(found); } }
+            all.sort(); all.dedup(); all
+        };
+        if check_only {
+            return match validate_specs(&collect(&specs, &seats_dir)) {
+                Ok(valid) if valid.is_empty() => {
+                    // FAIL CLOSED ON A GREEN THAT CHECKED NOTHING. `discover_specs` answers Ok(empty) for a seats dir that
+                    // is ABSENT, so a typo'd `--seats-dir` used to print `ok: true, count: 0` and exit 0: a preflight that
+                    // validated no spec at all reads exactly like a preflight that validated everything. A cutover script
+                    // runs this before it stops a live unit, so a silent green here is the shape that takes seats down.
+                    let _ = writeln!(err, "wallfront: --check validated 0 specs; a check that checked nothing does not pass");
+                    1
+                }
+                Ok(valid) => {
+                    let doc = json!({ "ok": true, "count": valid.len(), "specs": valid });
+                    if let Ok(mut bytes) = encode(&doc) { bytes.push(b'\n'); let _ = out.write_all(&bytes); let _ = out.flush(); }
+                    0
+                }
+                Err(errs) => {
+                    for (p, why) in errs { let _ = writeln!(err, "wallfront: {}: {why}", p.display()); }
+                    1
+                }
+            };
+        }
+        let Ok(mut sigs) = ControlSignals::block_before_threads() else { let _ = writeln!(err, "wallfront: failed to block control signals"); return 1; };
+        let mgr = Arc::new(WallfrontManager::native(pager));
+        for (p, why) in &mgr.reload_specs(&collect(&specs, &seats_dir)).errors { let _ = writeln!(err, "wallfront: {}: {why}", p.display()); }
+        mgr.tick_all();
+        sweep_log(&mgr.sweep_freezes());
+        let _ = writeln!(out, "wallfront: serving {} front(s)", mgr.health_all().len());
+        let _ = out.flush();
+        let stop_reload = Arc::new(AtomicBool::new(false));
+        let reload_handle = (reload_s > 0.0).then(|| {
+            let (m, s, fixed, dir) = (Arc::clone(&mgr), Arc::clone(&stop_reload), specs.clone(), seats_dir.clone());
+            thread::spawn(move || {
+                let (interval, mut slept) = (safe_duration_secs(reload_s, 0.25, MAX_DURATION_S), Duration::ZERO);
+                while !s.load(Ordering::Acquire) {
+                    let chunk = Duration::from_millis(50).min(interval.saturating_sub(slept));
+                    thread::sleep(chunk); slept += chunk;
+                    if slept >= interval && !s.load(Ordering::Acquire) { slept = Duration::ZERO; let _ = m.reload_specs(&collect(&fixed, &dir)); }
+                }
+            })
+        });
+        while let Ok(ControlSignal::Reload) = sigs.wait() {
+            for (p, why) in &mgr.reload_specs(&collect(&specs, &seats_dir)).errors { let _ = writeln!(err, "wallfront: reload {}: {why}", p.display()); }
+            mgr.tick_all();
+        }
+        stop_reload.store(true, Ordering::Release);
+        mgr.shutdown();
+        if let Some(h) = reload_handle { let _ = h.join(); }
+        0
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn forward_upstream_and_spec_timeout_guard_huge_and_non_finite_floats() {
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            target: "/health".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        for bad in [-1.0, f64::NAN, f64::INFINITY, 1e30] {
+            let res = forward_upstream(0, bad, &req);
+            assert!(res.is_err(), "expected io error (not panic) for timeout_s={bad}");
+        }
+
+        let mut settings = BTreeMap::new();
+        settings.insert("proxy.freeze_upstream_timeout_s".to_owned(), json!(1e30));
+        let spec = FrontSpec {
+            seat: "seat-a".to_owned(),
+            upstream_port: 0,
+            port: 0,
+            route: PathBuf::from("/tmp/route.json"),
+            fleet_home: PathBuf::from("/tmp/fleet"),
+            state_root: PathBuf::from("/tmp/fleet/_global/.state"),
+            chat_dir: PathBuf::from("/tmp/fleet/_global/.state/chat"),
+            settings,
+        };
+        let timeout_s = spec.upstream_timeout_s();
+        assert!(Duration::try_from_secs_f64(timeout_s).is_ok(), "upstream_timeout_s must fit Duration: {timeout_s}");
+    }
+}

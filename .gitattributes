@@ -1,0 +1,54 @@
+# Hand-kept ledger rows, one JSON object a line, each named by its jsonl-key field (unique in the file: ledger/check.py
+# refuses a duplicate divergence id, fleetd-front's words and routes tables read the duty rows by id and the routes by op,
+# the test inventory is one row a gen3 module). scripts/land merges them row by row (scripts/land --merge-jsonl, the
+# jsonl-keyed driver it hands every train merge): a row changed on one side takes that side, a deleted row stays deleted,
+# new rows append, and only one key changed differently on both sides is a conflict, named. An author's own merge can use
+# it too: git config merge.jsonl-keyed.driver 'bash scripts/land --merge-jsonl %O %A %B %P'.
+ledger/duty*.jsonl merge=jsonl-keyed jsonl-key=id
+ledger/divergences.jsonl merge=jsonl-keyed jsonl-key=id
+ledger/routes-duty1.jsonl merge=jsonl-keyed jsonl-key=op
+ledger/tests/inventory.jsonl merge=jsonl-keyed jsonl-key=module
+# Settings parity allow-lists (fleetd-store settings_gen3_parity.rs) and HARM-1 deny-path denominator:
+# one JSON object row per key/id, merged row-by-row via scripts/land --merge-jsonl so disjoint additions
+# compose cleanly without train bounce conflicts while same-key/id edits still fail closed.
+rust/crates/fleetd-store/tests/oracle/*-allowed-*.jsonl merge=jsonl-keyed jsonl-key=key
+go/replay/harm1/deny-paths.jsonl merge=jsonl-keyed jsonl-key=id
+# The shipped settings catalogs (rust/crates/fleetd-store/src/settings/shipped_*.json) are one JSON object each, not rows:
+# no attribute here. scripts/land hands their conflicts to the land door (door_kind catalog), which merges them setting by
+# setting (fleetd-gates land/door/merge/keyed_json.rs); one setting changed two ways stays a conflict, named.
+# Generated files: a function of the rest of the tree (ledger/generate.py, run by scripts/ledger-regen --write on fab).
+# scripts/land resolves a member merge whose only conflicts are these (and appends above) by regenerating them over the
+# train's merged tree, and gates that tree; land-regen-pin names a hand-moved input written inside a generated file (the
+# gen3 commit the ledger is read at). ledger/progress.json (a replay run's output) and the per-duty rows
+# (ledger/duty*.jsonl, edited in place) are not listed: nothing in a land can regenerate the first, and the second are
+# hand-written rows, merged by key above.
+# Their size is the generator's, not an author's: each is declared fleet-bulk=ok, so the commit hook's 1 MiB never-track
+# ceiling (fab's pre-commit, which the land's own regeneration commit in scripts/land runs too) does not refuse a
+# regeneration that first crosses it (12-08: a regenerated verdict_inputs.json came to 1,066,156 bytes and a lane's
+# commit was refused). The leak check in checks/run still scans them.
+ledger/manifest.json land-regen land-regen-pin=gen3_commit fleet-bulk=ok
+ledger/rows.jsonl land-regen fleet-bulk=ok
+ledger/SUMMARY.md land-regen fleet-bulk=ok
+ledger/OWNER-REVIEW.md land-regen fleet-bulk=ok
+# The carry log (ledger/carry.py at gen3_carry.json's judged_to, the hand-moved pin) is regenerated the same way.
+ledger/gen3_carry_log.jsonl land-regen fleet-bulk=ok
+# The row verdicts (scripts/ledger-regen: ledger/verdicts.py over the named cargo test targets it runs on the tree): every
+# lane that regenerates them writes its own job and sha into verdict_inputs.json, so a train regenerates all three over
+# the composed tree (the train's ledger-regen --write-for-train runs the tests there too) and two such lanes never conflict.
+ledger/verdict_inputs.json land-regen fleet-bulk=ok
+ledger/verdicts.json land-regen fleet-bulk=ok
+ledger/OWED.md land-regen fleet-bulk=ok
+# TestExportLedgerCopies projects these same-named ledger sources in row order. A keyed author merge can join
+# appends, but only the final projection follows the train's source order and applies the reviewed substitutions.
+export/rows.jsonl land-regen=ledger-copy fleet-bulk=ok
+export/divergences.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
+export/duty5.jsonl land-regen=ledger-copy
+export/duty7.jsonl land-regen=ledger-copy
+export/duty10.jsonl land-regen=ledger-copy
+# The porting ratchet has no committed baseline (12-08): checks/run's porting check classifies the base commit's own
+# tree, so ledger/port_state.json is neither committed nor regenerated (settings generated.never_tracked keeps it out).
+# Third-party source carried whole: rquickjs-sys 0.14.0's QuickJS engine, patched in place (rust/Cargo.toml [patch.crates-io]).
+# quickjs.c is upstream's one 2 MiB translation unit; splitting it is upstream's call, not ours, so it is declared, not split.
+rust/patched/rquickjs-sys/quickjs/quickjs.c fleet-bulk=ok
+# The never-track rung's own source names the export and dump headers it detects (gen3 declared its nevertrack.py the same way).
+rust/crates/fleetd-gates/src/commitguard/nevertrack.rs fleet-bulk=quotes

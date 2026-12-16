@@ -1,0 +1,244 @@
+//! The process allocator's bounds and interior-arena trimming. gen3's front ran under jemalloc with `narenas:4`
+//! (preloaded at launch); gen5's `fleetd` runs on glibc malloc, which gives each busy thread its own arena (up to 8 a
+//! core) and keeps each arena's high water. 12-06 the hub's `fleetd` (71 threads) held 6.8 GB of RssAnon in 175 arena
+//! heaps until `MemoryMax=8G` killed it; 12-08 with `M_ARENA_MAX=4` and `M_MMAP_THRESHOLD=1 MiB`, live `hot22` still
+//! inflated its 4 arenas to 1.72 GiB (949 MiB free interior holes) because transient 128 KiB..1 MiB buffers went into
+//! arenas and `M_TRIM_THRESHOLD` only trims the top of the main arena. Fixed `MMAP_THRESHOLD=128 KiB` sends transient
+//! buffers of 128 KiB or more straight to `mmap`/`munmap` on drop, and `trim()` (`malloc_trim(0)`) releases interior
+//! freed arena pages via `madvise(MADV_DONTNEED)` after boot warmup and periodically thereafter.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use std::sync::OnceLock;
+
+/// The most arenas glibc may make: gen3's jemalloc `narenas:4`.
+pub const ARENA_MAX: i32 = 4;
+/// Fixed mmap threshold (128 KiB, glibc's initial default): allocations at or above this are their own `mmap` mapping
+/// and `munmap` immediately on drop rather than fragmenting the 4 arenas, and setting it explicitly disables glibc's
+/// dynamic threshold inflation up to 32 MiB.
+pub const MMAP_THRESHOLD: i32 = 128 << 10;
+/// Free memory at the main arena's top past this goes back to the kernel.
+pub const TRIM_THRESHOLD: i32 = 1 << 20;
+/// Free bytes held inside allocator arenas (`mallinfo2().fordblks` on glibc, or resident + muzzy overhead past
+/// `stats.allocated` on preloaded jemalloc) past which periodic housekeeping calls [`trim`] to return freed arena
+/// pages via `madvise(MADV_DONTNEED)`.
+pub const TRIM_FREE_THRESHOLD: usize = 32 << 20;
+
+static TRIM_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of allocator arena accounting (from preloaded jemalloc `mallctl`, or glibc `mallinfo2()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaStats {
+    pub arena_bytes: usize,
+    pub in_use_bytes: usize,
+    pub free_bytes: usize,
+    pub mmap_bytes: usize,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type MallctlFn = unsafe extern "C" fn(
+    name: *const libc::c_char,
+    oldp: *mut libc::c_void,
+    oldlenp: *mut libc::size_t,
+    newp: *const libc::c_void,
+    newlen: libc::size_t,
+) -> libc::c_int;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JemallocStats {
+    pub allocated: usize,
+    pub active: usize,
+    pub resident: usize,
+    pub muzzy: usize,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn jemalloc_mallctl() -> Option<MallctlFn> {
+    static SYMBOL: OnceLock<Option<MallctlFn>> = OnceLock::new();
+    *SYMBOL.get_or_init(|| {
+        // SAFETY: `dlsym(RTLD_DEFAULT, "mallctl")` performs a read-only symbol lookup in the loaded dynamic
+        // symbol table for a NUL-terminated static string; if non-null, we verify the jemalloc `epoch` ABI
+        // before caching the function pointer.
+        #[allow(unsafe_code)]
+        unsafe {
+            let sym = libc::dlsym(libc::RTLD_DEFAULT, c"mallctl".as_ptr());
+            if sym.is_null() {
+                return None;
+            }
+            let mallctl: MallctlFn = std::mem::transmute::<*mut libc::c_void, MallctlFn>(sym);
+            let mut epoch: u64 = 1;
+            let mut sz: libc::size_t = std::mem::size_of::<u64>();
+            let rc = mallctl(
+                c"epoch".as_ptr(),
+                (&mut epoch as *mut u64).cast::<libc::c_void>(),
+                &mut sz,
+                (&epoch as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            );
+            (rc == 0).then_some(mallctl)
+        }
+    })
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn jemalloc_read_usize(mallctl: MallctlFn, name: &std::ffi::CStr) -> Option<usize> {
+    let mut val: usize = 0;
+    let mut sz: libc::size_t = std::mem::size_of::<usize>();
+    // SAFETY: `name` is a valid NUL-terminated CStr; `val` and `sz` are stack-owned and valid for the call.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        mallctl(
+            name.as_ptr(),
+            (&mut val as *mut usize).cast::<libc::c_void>(),
+            &mut sz,
+            std::ptr::null(),
+            0,
+        )
+    };
+    (rc == 0 && sz == std::mem::size_of::<usize>()).then_some(val)
+}
+
+/// Read live jemalloc stats via `mallctl` when `libjemalloc` is loaded (`LD_PRELOAD`), else `None`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn jemalloc_stats() -> Option<JemallocStats> {
+    let mallctl = jemalloc_mallctl()?;
+    let mut epoch: u64 = 1;
+    let mut sz: libc::size_t = std::mem::size_of::<u64>();
+    // SAFETY: Advances jemalloc's cached stats epoch using stack-owned `u64` buffers.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        mallctl(
+            c"epoch".as_ptr(),
+            (&mut epoch as *mut u64).cast::<libc::c_void>(),
+            &mut sz,
+            (&epoch as *const u64).cast::<libc::c_void>(),
+            std::mem::size_of::<u64>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let allocated = jemalloc_read_usize(mallctl, c"stats.allocated")?;
+    let active = jemalloc_read_usize(mallctl, c"stats.active")?;
+    let resident = jemalloc_read_usize(mallctl, c"stats.resident")?;
+    // In jemalloc 5.x, `stats.resident` excludes decayed muzzy (`MADV_FREE` / `LazyFree`) pages even though
+    // Linux still counts them in `RssAnon` until purged. Include `stats.arenas.4096.pmuzzy * arenas.page` so
+    // `arena_bytes`, `free_bytes`, and `trim_if_fragmented` see purgeable LazyFree overhead too.
+    let muzzy = jemalloc_read_usize(mallctl, c"stats.arenas.4096.pmuzzy")
+        .zip(jemalloc_read_usize(mallctl, c"arenas.page"))
+        .map_or(0, |(pages, page_size)| pages.saturating_mul(page_size));
+    Some(JemallocStats { allocated, active, resident, muzzy })
+}
+
+/// Number of times [`trim`] reported releasing memory to the OS in this process.
+pub fn trim_count() -> u64 {
+    TRIM_COUNT.load(Ordering::Relaxed)
+}
+
+/// Read the active allocator's arena accounting (preloaded jemalloc `mallctl`, else glibc `mallinfo2()`), or `None`
+/// off Linux glibc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn arena_stats() -> Option<ArenaStats> {
+    if let Some(j) = jemalloc_stats() {
+        let arena_bytes = j.resident.saturating_add(j.muzzy);
+        return Some(ArenaStats {
+            arena_bytes,
+            in_use_bytes: j.allocated,
+            free_bytes: arena_bytes.saturating_sub(j.allocated),
+            mmap_bytes: 0,
+        });
+    }
+    // SAFETY: mallinfo2 takes no arguments and returns a struct by value; it reads glibc's arena records under their
+    // locks and writes no memory of ours.
+    #[allow(unsafe_code)]
+    let info = unsafe { libc::mallinfo2() };
+    Some(ArenaStats {
+        arena_bytes: info.arena,
+        in_use_bytes: info.uordblks,
+        free_bytes: info.fordblks,
+        mmap_bytes: info.hblkhd,
+    })
+}
+
+/// Not Linux glibc: no glibc arenas to inspect.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn arena_stats() -> Option<ArenaStats> {
+    None
+}
+
+/// Total free bytes held inside allocator arenas (`mallinfo2().fordblks` on glibc, or resident + muzzy overhead past
+/// `stats.allocated` on preloaded jemalloc), or `None` off Linux glibc.
+pub fn arena_free_bytes() -> Option<usize> {
+    arena_stats().map(|s| s.free_bytes)
+}
+
+/// Release freed allocator arena pages (including interior holes and jemalloc dirty + muzzy `MADV_FREE` pages via
+/// `madvise(MADV_DONTNEED)`) back to the OS. Uses `mallctl("arena.4096.purge")` when jemalloc is preloaded, else
+/// glibc `malloc_trim(0)`. Returns whether memory release succeeded; no-op returning `false` off Linux glibc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim() -> bool {
+    let trimmed = if let Some(mallctl) = jemalloc_mallctl() {
+        // SAFETY: Both `thread.tcache.flush` and `arena.4096.purge` (MALLCTL_ARENAS_ALL = 4096) take null I/O
+        // pointers and operate strictly on jemalloc's internal caches/arenas.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = mallctl(
+                c"thread.tcache.flush".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+            );
+            mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+            ) == 0
+        }
+    } else {
+        // SAFETY: malloc_trim(0) operates solely on glibc's own free arena chunks under internal arena locks.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::malloc_trim(0) };
+        rc == 1
+    };
+    if trimmed {
+        TRIM_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    trimmed
+}
+
+/// Not Linux glibc: nothing to trim.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim() -> bool {
+    false
+}
+
+/// Call [`trim`] when glibc arenas hold at least `min_free_bytes` of free space (`mallinfo2().fordblks`).
+pub fn trim_if_fragmented(min_free_bytes: usize) -> bool {
+    arena_free_bytes().is_some_and(|free| free >= min_free_bytes) && trim()
+}
+
+/// Bound glibc malloc to [`ARENA_MAX`] arenas and fixed mmap and trim thresholds; -> whether every bound took. Call it
+/// before the process starts a thread: an arena made before it stays.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn bound() -> bool {
+    let set = |param: libc::c_int, value: libc::c_int| {
+        // SAFETY: mallopt sets one of glibc's malloc parameters from two integers; it reads and writes no memory of ours.
+        #[allow(unsafe_code)]
+        let took = unsafe { libc::mallopt(param, value) };
+        took == 1
+    };
+    let arenas = set(libc::M_ARENA_MAX, ARENA_MAX);
+    let mmap = set(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD);
+    let trim = set(libc::M_TRIM_THRESHOLD, TRIM_THRESHOLD);
+    arenas && mmap && trim
+}
+
+/// Not glibc: nothing to bound.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn bound() -> bool {
+    false
+}

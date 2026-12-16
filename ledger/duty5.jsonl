@@ -1,0 +1,604 @@
+{"id":"invocation:routes:fleet heal","gen3_source":"routes.json:2573","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:routes:fleet jobs","gen3_source":"routes.json:2585","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:routes:fleet q","gen3_source":"routes.json:2593","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:aliases:fab jobs","gen3_source":"routes.json:5","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q lands","gen3_source":"fleetd/bones/land.py:1514","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q stack","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q lanes","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fab jobs","gen3_source":"routes.json:5","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q lanes --seat <v>","gen3_source":"fleetd/bones/live.py:755","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q code-mode --seat <v>","gen3_source":"fleetd/codemode.py:352","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q seat-memory","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fab jobs --help","gen3_source":"routes.json:5","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q","gen3_source":"routes.json:2593","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q stack --json","gen3_source":"routes.json:2596","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fab jobs --running","gen3_source":"routes.json:5","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:shape:fab jobs show job_60c8ac57db4fc9712a17217c","gen3_source":"routes.json:5","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q cap","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q clock","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q code-mode","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q context-cost --hours <n>","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q episodes --open","gen3_source":"fleetd/bones/land.py:1385","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q episodes","gen3_source":"fleetd/bones/land.py:1385","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q events","gen3_source":"fleetd/bones/kernel.py:977","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q front --hours <n>","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q hook-stats --json","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q hooks --stats","gen3_source":"fleetd/seats/ops.py:881","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q hooks","gen3_source":"fleetd/seats/ops.py:881","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q lag","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q lands --help","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q lands --last <n>","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q lanes --seat <v> --json","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q main --hours <n>","gen3_source":"live-replay live-replay-20261203T061455Z-job_1cc7096b40fcfb4dec775770.json","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q release","gen3_source":"fleetd/seats/ops.py:881","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q seat <seat>","gen3_source":"fleetd/seats/ops.py:881","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q seat-health","gen3_source":"fleetd/seats/ops.py:881","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:shape:fleet q subscriptions","gen3_source":"fleetd/seats/ops.py:881","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q bnw","producer_duty":4,"gen3_source":"fleetd/bones/bnw.py:192","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q conflict","producer_duty":9,"gen3_source":"fleetd/bones/conflict.py:634","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q cutover","producer_duty":5,"gen3_source":"fleetd/bones/cutover.py:158","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q fire-inbox","producer_duty":14,"gen3_source":"fleetd/bones/fireinbox.py:148","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q heal","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:1537","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q lag","producer_duty":4,"gen3_source":"fleetd/bones/lag.py:156","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q lands","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1508","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q main","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1529","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q episodes","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1562","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q latch","producer_duty":2,"gen3_source":"fleetd/bones/latch.py:135","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q tagged","producer_duty":9,"gen3_source":"fleetd/bones/live.py:773","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q rapid-melds","producer_duty":9,"gen3_source":"fleetd/bones/live.py:782","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q loops","producer_duty":5,"gen3_source":"fleetd/bones/loops.py:562","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q mood","producer_duty":2,"gen3_source":"fleetd/bones/mood.py:359","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q outbound","producer_duty":9,"gen3_source":"fleetd/bones/outbound.py:408","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q pulse","producer_duty":5,"gen3_source":"fleetd/bones/pulse.py:203","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q pushes","producer_duty":9,"gen3_source":"fleetd/bones/pushes.py:176","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q reserve-park","producer_duty":2,"gen3_source":"fleetd/bones/reservepark.py:286","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q seat-affects","producer_duty":2,"gen3_source":"fleetd/bones/restlive.py:247","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q seat-health","producer_duty":2,"gen3_source":"fleetd/bones/seathealth.py:470","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q seat-memory","producer_duty":2,"gen3_source":"fleetd/bones/seatmem.py:402","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q seat-value","producer_duty":2,"gen3_source":"fleetd/bones/seatvalue.py:289","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q seat-wake","producer_duty":2,"gen3_source":"fleetd/bones/seatwake.py:1510","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q sensors","producer_duty":5,"gen3_source":"fleetd/bones/sensors.py:565","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q sessions","producer_duty":2,"gen3_source":"fleetd/bones/sessions.py:151","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q stack","producer_duty":5,"gen3_source":"fleetd/bones/stack.py:1753","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q waits","producer_duty":5,"gen3_source":"fleetd/bones/waits.py:282","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q wall-park","producer_duty":2,"gen3_source":"fleetd/bones/wallpark.py:302","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q code-mode","producer_duty":10,"gen3_source":"fleetd/codemode.py:352","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q gate-reuse","producer_duty":4,"gen3_source":"fleetd/gatereuse.py:360","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q landmeter","producer_duty":4,"gen3_source":"fleetd/landmeter.py:780","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q reviews","producer_duty":4,"gen3_source":"fleetd/reviewrows.py:1932","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q trace","producer_duty":5,"gen3_source":"fleetd/trace.py:428","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q unknown-candidates","producer_duty":4,"gen3_source":"fleetd/unknown_candidates.py:380","status":"gap","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q events","producer_duty":5,"gen3_source":"fleetd/bones/kernel.py:870","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q subscriptions","producer_duty":5,"gen3_source":"fleetd/bones/kernel.py:870","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q obligations","producer_duty":5,"gen3_source":"fleetd/bones/kernel.py:870","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q sources","producer_duty":5,"gen3_source":"fleetd/bones/kernel.py:870","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q clock","producer_duty":5,"gen3_source":"fleetd/bones/kernel.py:870","status":"tested","class":"invocation","duty":5}
+{"id":"op:q (bones-kernel.sock bridge)","gen3_source":"fleetd/bones/kernel_bridge.py:96","status":"gap","class":"op","duty":5}
+{"id":"op:cli.run#q|heal|jobs (cli.run verbs of this duty ride cli.run)","gen3_source":"fleetd/seats/ops.py:1463","status":"tested","class":"op","duty":5}
+{"id":"timer:upstream_watch","kind":"systemd-timer","producer_duty":13,"unit":"fleet-upstream-watch","schedule_setting":"upstream_watch.at","schedule_default":"\"05:52\"","gen3_source":"routes.json:2011","status":"mapped","class":"timer","duty":5}
+{"id":"timer:superfan","kind":"systemd-timer","producer_duty":14,"unit":"fleet-superfan","schedule_setting":"superfan.every","schedule_default":"\"30min\"","gen3_source":"routes.json:2019","status":"mapped","class":"timer","duty":5}
+{"id":"timer:calibrate","kind":"systemd-timer","producer_duty":6,"unit":"fleet-calibrate","schedule_setting":"calibrate.every","schedule_default":"\"1h\"","gen3_source":"routes.json:2023","status":"mapped","class":"timer","duty":5}
+{"id":"timer:owner_words","kind":"systemd-timer","producer_duty":6,"unit":"fleet-owner-words","schedule_setting":"quote_check.every","schedule_default":"\"10min\"","gen3_source":"routes.json:2029","status":"mapped","class":"timer","duty":5}
+{"id":"timer:burndown","kind":"systemd-timer","producer_duty":8,"unit":"fleet-burndown","schedule_setting":"burndown.at","schedule_default":"\"23:50\"","gen3_source":"routes.json:2035","status":"mapped","class":"timer","duty":5}
+{"id":"timer:corpus","kind":"systemd-timer","producer_duty":2,"unit":"fleet-corpus-backup","schedule_setting":"corpus.at","schedule_default":"\"00:08\"","gen3_source":"routes.json:2041","status":"mapped","class":"timer","duty":5}
+{"id":"timer:fabd_node","kind":"systemd-timer","producer_duty":3,"unit":"fleet-fabd-node","schedule_setting":"fabd_node.every","schedule_default":"\"10min\"","gen3_source":"routes.json:2047","status":"mapped","class":"timer","duty":5}
+{"id":"timer:seat_keys","kind":"systemd-timer","producer_duty":2,"unit":"fleet-seat-keys","schedule_setting":"seats.key_check_every","schedule_default":"\"15min\"","gen3_source":"routes.json:2056","status":"mapped","class":"timer","duty":5}
+{"id":"timer:tmp_quota","kind":"systemd-timer","producer_duty":13,"unit":"fleet-tmp-quota","schedule_setting":"tmp_quota.every","schedule_default":"\"10min\"","gen3_source":"routes.json:2059","status":"mapped","class":"timer","duty":5}
+{"id":"timer:release_gc","kind":"systemd-timer","producer_duty":7,"unit":"fleet-release-gc","schedule_setting":"door.gc_every","schedule_default":"\"1h\"","gen3_source":"routes.json:2068","status":"mapped","class":"timer","duty":5}
+{"id":"timer:utilization","kind":"systemd-timer","producer_duty":3,"unit":"fab-utilization","schedule_setting":"utilization.every","schedule_default":"\"1h\"","gen3_source":"routes.json:2072","status":"mapped","class":"timer","duty":5}
+{"id":"timer:stale","kind":"systemd-timer","producer_duty":8,"unit":"fleet-stale-bot","schedule_setting":"stale.every","schedule_default":"\"30min\"","gen3_source":"routes.json:2079","status":"mapped","class":"timer","duty":5}
+{"id":"timer:tuning","kind":"systemd-timer","producer_duty":14,"unit":"fleet-tuning-watch","schedule_setting":"tuning.every","schedule_default":"\"15min\"","gen3_source":"routes.json:2085","status":"mapped","class":"timer","duty":5}
+{"id":"timer:offpeak","kind":"systemd-timer","producer_duty":10,"unit":"fleet-offpeak-gate","schedule_setting":"offpeak.every","schedule_default":"\"1min\"","gen3_source":"routes.json:2095","status":"mapped","class":"timer","duty":5}
+{"id":"timer:autoswitch","kind":"systemd-timer","producer_duty":10,"unit":"fleet-autoswitch","schedule_setting":"autoswitch.every","schedule_default":"\"300s\"","gen3_source":"routes.json:2101","status":"tested","class":"timer","duty":5}
+{"id":"timer:scoreboard","kind":"systemd-timer","producer_duty":14,"unit":"fleet-scoreboard","schedule_setting":"scoreboard.every","schedule_default":"\"1h\"","gen3_source":"routes.json:2111","status":"mapped","class":"timer","duty":5}
+{"id":"timer:release_follow","kind":"systemd-timer","producer_duty":7,"unit":"fab-release-follow","schedule_setting":"releasefollow.every","schedule_default":"\"60s\"","gen3_source":"routes.json:2119","status":"mapped","class":"timer","duty":5}
+{"id":"timer:console_follow","kind":"systemd-timer","producer_duty":12,"unit":"fab-console-follow","schedule_setting":"consolefollow.every","schedule_default":"\"60s\"","gen3_source":"routes.json:2126","status":"mapped","class":"timer","duty":5}
+{"id":"timer:ci_trunk","kind":"systemd-timer","producer_duty":4,"unit":"fab-ci-trunk","schedule_setting":"keeper_lag.every","schedule_default":"\"600s\"","gen3_source":"routes.json:2133","status":"mapped","class":"timer","duty":5}
+{"id":"timer:ci_trunk_incremental","kind":"systemd-timer","producer_duty":4,"unit":"fab-ci-trunk-incremental","schedule_setting":"keeper_lag.incremental_every","schedule_default":"\"600s\"","gen3_source":"routes.json:2139","status":"mapped","class":"timer","duty":5}
+{"id":"timer:ci_trunk_attribution","kind":"systemd-timer","producer_duty":4,"unit":"fab-ci-trunk-attribution","schedule_setting":"keeper_lag.attribute_every","schedule_default":"\"300s\"","gen3_source":"routes.json:2145","clock":"look","status":"gap","class":"timer","duty":5}
+{"id":"timer:mirror_refresh","kind":"systemd-timer","producer_duty":3,"unit":"fab-mirror-refresh","schedule_setting":"mirror_refresh.every","schedule_default":"\"300s\"","gen3_source":"routes.json:2151","status":"mapped","class":"timer","duty":5}
+{"id":"timer:export_follow","kind":"systemd-timer","producer_duty":7,"unit":"fab-export-follow","schedule_setting":"exportfollow.every","schedule_default":"\"300s\"","gen3_source":"routes.json:2158","status":"mapped","class":"timer","duty":5}
+{"id":"timer:registry_publish","kind":"systemd-timer","producer_duty":11,"unit":"fleet-registry-publish","schedule_setting":"projects.publish_every","schedule_default":"\"1h\"","gen3_source":"routes.json:2164","status":"mapped","class":"timer","duty":5}
+{"id":"timer:vitals_collect","kind":"systemd-timer","producer_duty":13,"unit":"fleet-vitals-collect","schedule_setting":"vitals.timer_every","schedule_default":"\"120s\"","gen3_source":"routes.json:2170","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:agent-cost","kind":"kernel-tick","producer_duty":10,"interval_setting":"agentcost.refresh_s","gen3_source":"fleetd/agentcost.py:787","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:after-only-loss","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.afteronly.sample_s","gen3_source":"fleetd/bones/afterloss.py:143","status":"tested","divergence":"afteronly-loss-reads-the-one-front","class":"timer","duty":5}
+{"id":"timer:kernel:tick:ask-landed","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.asks.look_s","gen3_source":"fleetd/bones/asks.py:972","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:ask-lanes","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.asks.look_s","gen3_source":"fleetd/bones/asks.py:973","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:bnw-rows","kind":"kernel-tick","producer_duty":4,"interval_setting":"none in gen5: the event clock re-reads the task union when its ledgers, route index or the native record move, and at the instant the next owed row reaches bones.bnw.live_max_min; gen3 bones.bnw.look_s retired (divergence bnw-look-s-retired)","gen3_source":"fleetd/bones/bnw.py:191","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:routes","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.pulse.routes_look_s","gen3_source":"fleetd/bones/cutover.py:157","clock":"look","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:family-rest","kind":"kernel-tick","producer_duty":10,"interval_setting":"bones.family_rest.look_s","gen3_source":"fleetd/bones/familylanes.py:256","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:precompute","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.precompute.watch_s","gen3_source":"fleetd/bones/flagsrefresh.py:707","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:helper-pool","kind":"kernel-tick","producer_duty":8,"interval_setting":"every pass (bones.poll_s)","gen3_source":"fleetd/bones/helperpool.py:546","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:idle-seat","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.idleseat.look_s","gen3_source":"fleetd/bones/idleseat.py:472","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:key-429","kind":"kernel-tick","producer_duty":10,"interval_setting":"bones.key429.sample_s","gen3_source":"fleetd/bones/key429.py:297","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:trunk-fetch","kind":"kernel-tick","producer_duty":4,"interval_setting":"bones.keeper_lag.fetch_every_s","gen3_source":"fleetd/bones/lag.py:154","clock":"look","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:lane-capacity","kind":"kernel-tick","producer_duty":10,"interval_setting":"bones.lanecap.sample_s","gen3_source":"fleetd/bones/lanecap.py:606","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:lane-end","kind":"kernel-tick","producer_duty":8,"interval_setting":"look_s (mount argument, fleetd/bones/laneend.py:146)","gen3_source":"fleetd/bones/laneend.py:146","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:lane-spawn","kind":"kernel-tick","producer_duty":8,"interval_setting":"stack.look_s","gen3_source":"fleetd/bones/rulehostpub.py:368","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:obligation-digest","kind":"kernel-tick","producer_duty":8,"interval_setting":"actuators.recovery.every_s","gen3_source":"fleetd/bones/laneend.py:391","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:lane-fill","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.lanefill.look_s","gen3_source":"fleetd/bones/lanefill.py:414","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:lane-slots","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.laneslots.look_s","gen3_source":"fleetd/bones/laneslots.py:217","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:leftovers","kind":"kernel-tick","producer_duty":13,"interval_setting":"bones.leftovers.every_s","gen3_source":"fleetd/bones/leftovers.py:504","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:nativereplay","kind":"kernel-tick","producer_duty":6,"interval_setting":"bones.nativereplay.look_s","gen3_source":"fleetd/bones/nativereplay.py:398","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:pressure-cores","kind":"kernel-tick","producer_duty":5,"interval_setting":"pressurewatch.cores_sample_s","gen3_source":"fleetd/bones/pressure.py:364","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:pressure-stall","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.pressure.look_s","gen3_source":"fleetd/bones/pressure.py:612","status":"delete","class":"timer","duty":5}
+{"id":"timer:kernel:tick:pressure-memory","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.pressure.memory_sample_s","gen3_source":"fleetd/bones/pressure.py:366","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:proxyfork","kind":"kernel-tick","producer_duty":13,"interval_setting":"bones.proxyfork.look_s","gen3_source":"fleetd/bones/proxyfork.py:563","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:reserve-park","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.reserve_park.look_s","gen3_source":"fleetd/bones/reservepark.py:285","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:seat-affects","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.seat_affects.look_s","gen3_source":"fleetd/bones/restlive.py:246","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:seat-health","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.seathealth.look_s","gen3_source":"fleetd/bones/seathealth.py:525","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:seat-memory","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.seat_memory.look_s","gen3_source":"fleetd/bones/seatmem.py:401","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:seat-harness","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.seat_harness.look_s","gen3_source":"gen5-only pass over gen3's rule (fleetd/seats/harnessver.py 874564355c judged a seat's release inside the seat state and marked `update pending`; gen3 had no timer and asked for no relaunch)","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:seat-wake","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.seat_wake.look_s","gen3_source":"fleetd/bones/seatwake.py:1506","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:sensors","kind":"kernel-tick","producer_duty":5,"interval_setting":"stack.look_s","gen3_source":"fleetd/bones/sensors.py:564","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:stack-hub","kind":"kernel-tick","producer_duty":5,"interval_setting":"stack.look_s","gen3_source":"fleetd/bones/stack.py:1739","clock":"look","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:stack-fab","kind":"kernel-tick","producer_duty":5,"interval_setting":"stack.fab_look_s","gen3_source":"fleetd/bones/stack.py:1740","clock":"look","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:console-gauge","kind":"kernel-tick","producer_duty":12,"interval_setting":"console.gauge_every_s","gen3_source":"fleetd/console.py:1180","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:lane-plan-pass","kind":"kernel-tick","producer_duty":10,"interval_setting":"lane_plan.pass_s","gen3_source":"fleetd/queue_pull.py:583","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:plan-lead-tick","kind":"kernel-tick","producer_duty":10,"interval_setting":"runnext.tick_s","gen3_source":"fleetd/queue_pull.py:659","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:custody-outbox","kind":"kernel-tick","producer_duty":10,"interval_setting":"LITERAL 60 (fleetd/queue_pull.py:1592; gen5: a setting)","gen3_source":"fleetd/queue_pull.py:1592","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:rust-keys-export","kind":"kernel-tick","producer_duty":2,"interval_setting":"LITERAL RETRY_S=5 (fleetd/rustkeys.py:50; gen5: a setting)","gen3_source":"fleetd/rustkeys.py:357","status":"mapped","divergence":"rust-keys-export-served-by-front-store","class":"timer","duty":5}
+{"id":"timer:kernel:tick:devin-rate-limit","kind":"kernel-tick","producer_duty":2,"interval_setting":"every_s mount argument (fleetd/seats/wallhold.py:1233)","gen3_source":"fleetd/seats/wallhold.py:1234","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:wall-door","kind":"kernel-tick","producer_duty":2,"interval_setting":"bones.seathealth.look_s (fleetd/bones/walldoor.py:241; gen5 reads it each look: SeatsDuty::wall_door_look_s)","gen3_source":"fleetd/bones/walldoor.py:241","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tail:follow","kind":"kernel-filetail","producer_duty":8,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/follows.py:60","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tail:land-cost","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/heal.py:1515","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:labels","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/heal.py:1518","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:inject","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/heal.py:1519","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:runs","kind":"kernel-filetail","producer_duty":4,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/land.py:1422","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tail:release","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/live.py:197","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:seat-lsp","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/live.py:205","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:loop-outcomes","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/loops.py:546","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:loop-kernel-outcomes","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/loops.py:547","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:release-journal-hands","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/loops.py:549","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:canary-decisions","kind":"kernel-filetail","producer_duty":5,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/loops.py:552","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:places","kind":"kernel-filetail","producer_duty":8,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/places.py:480","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tail:owner-pushes","kind":"kernel-filetail","producer_duty":9,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/pushes.py:174","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:owner-cards","kind":"kernel-filetail","producer_duty":9,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/pushes.py:175","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:said-done","kind":"kernel-filetail","producer_duty":8,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/saiddone.py:594","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tail:seat-value-attribution","kind":"kernel-filetail","producer_duty":2,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/seatvalue.py:292","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tail:seat-value-mood","kind":"kernel-filetail","producer_duty":2,"interval_setting":"bones.poll_s (polled each pass; stat-keyed)","gen3_source":"fleetd/bones/seatvalue.py:293","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:deferred:conflict-latch","kind":"kernel-deferred","producer_duty":9,"gen3_source":"fleetd/bones/conflict.py:545","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:deferred:heal","kind":"kernel-deferred","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:1536","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:deferred:lag","kind":"kernel-deferred","producer_duty":4,"gen3_source":"fleetd/bones/lag.py:155","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:deferred:land","kind":"kernel-deferred","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1473","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:deferred:land-cost-bootstrap","kind":"kernel-deferred","producer_duty":5,"gen3_source":"fleetd/bones/live.py:326","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tail:settings-duty-<product>","kind":"kernel-filetail","producer_duty":11,"gen3_source":"fleetd/bones/live.py:890","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:source:chat-asks","kind":"kernel-source","producer_duty":8,"gen3_source":"fleetd/bones/asks.py:199","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:source:goal","kind":"kernel-source","producer_duty":8,"interval_setting":"bones.goal.every_s","gen3_source":"fleetd/bones/goal.py:3654","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:source:latch","kind":"kernel-source","producer_duty":2,"gen3_source":"fleetd/bones/latch.py:46","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:act-open-work","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/acts.py:326","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:ask-first-commit","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/asks.py:1005","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:ask-decline-handback","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/asks.py:1048","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:bnw-live","kind":"kernel-subscription","producer_duty":4,"gen3_source":"fleetd/bones/bnw.py:220","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:conflict-unanswered","kind":"kernel-subscription","producer_duty":9,"gen3_source":"fleetd/bones/conflict.py:673","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:feedback-kudos","kind":"kernel-subscription","producer_duty":14,"gen3_source":"fleetd/bones/feedback.py:189","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:fire-inbox-row","kind":"kernel-subscription","producer_duty":14,"gen3_source":"fleetd/bones/fireinbox.py:151","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:fire-cure-red","kind":"kernel-subscription","producer_duty":14,"gen3_source":"fleetd/bones/firered.py:244","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:fire-cure-red-unattributed","kind":"kernel-subscription","producer_duty":14,"gen3_source":"fleetd/bones/firered.py:255","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:goal-ready-not-live","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/goal.py:5174","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:goal-stall-notices","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/goal.py:5275","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:goal-ask-notice","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/goal.py:5305","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:goal-main","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/goal.py:5349","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:unmeasured-record","kind":"kernel-subscription","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:1585","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:unearned","kind":"kernel-subscription","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:1630","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:drift-bar","kind":"kernel-subscription","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:1685","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:helper-pool-claim","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/helperpool.py:593","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:helper-pool-results","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/helperpool.py:609","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:helper-pool-done","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/helperpool.py:623","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:helper-pool-ttl","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/helperpool.py:643","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:idle-seat-wake","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/idleseat.py:521","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:keeper-lag","kind":"kernel-subscription","producer_duty":4,"gen3_source":"fleetd/bones/lag.py:184","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:keeper-on-land","kind":"kernel-subscription","producer_duty":4,"gen3_source":"fleetd/bones/lag.py:218","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:main-steps","kind":"kernel-subscription","producer_duty":4,"gen3_source":"<project> fab/bin/gen5-main-watch.py (task/13713: the gen5-main-watch timer, ported into duty 4's watches)","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:red-episode","kind":"kernel-subscription","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1591","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:main-red","kind":"kernel-subscription","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1654","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:main-unknown","kind":"kernel-subscription","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1679","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:lane-end-open-row","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/laneend.py:174","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:lane-fill-nudge","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/lanefill.py:484","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:lane-slot-empty","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/laneslots.py:330","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:latch-idle","kind":"kernel-subscription","producer_duty":2,"gen3_source":"fleetd/bones/latch.py:155","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:mood-obligations","kind":"kernel-subscription","producer_duty":2,"gen3_source":"fleetd/bones/mood.py:469","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:outbound-watch","kind":"kernel-subscription","producer_duty":9,"gen3_source":"fleetd/bones/outbound.py:449","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:placer","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/places.py:507","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:retro-complete-open","kind":"kernel-subscription","producer_duty":5,"gen3_source":"fleetd/bones/retrocomplete.py:528","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:said-done-due","kind":"kernel-subscription","producer_duty":8,"gen3_source":"fleetd/bones/saiddone.py:617","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:seat-health-page","kind":"kernel-subscription","producer_duty":2,"gen3_source":"fleetd/bones/seathealth.py:571","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:sensor-look","kind":"kernel-subscription","producer_duty":5,"gen3_source":"fleetd/bones/sensors.py:574","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:sensor-disagree","kind":"kernel-subscription","producer_duty":5,"gen3_source":"fleetd/bones/sensors.py:599","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:stack-wake","kind":"kernel-subscription","producer_duty":5,"gen3_source":"fleetd/bones/stack.py:1843","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:wall-park-deadlines","kind":"kernel-subscription","producer_duty":2,"gen3_source":"fleetd/bones/wallpark.py:323","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:under-width","kind":"kernel-subscription","producer_duty":10,"gen3_source":"fleetd/bones/width.py:306","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:lane-owing","kind":"kernel-subscription","producer_duty":10,"gen3_source":"fleetd/bones/width.py:358","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:sub:landmeter-cap","kind":"kernel-subscription","producer_duty":4,"gen3_source":"fleetd/landmeter.py:770","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:sub:lane-end-refill","kind":"kernel-subscription","producer_duty":10,"gen3_source":"fleetd/queue_pull.py:1384","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:wall-custody-handoff","kind":"kernel-subscription","producer_duty":10,"gen3_source":"fleetd/queue_pull.py:1610","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:ask-wake","kind":"kernel-remedy","producer_duty":8,"gen3_source":"fleetd/bones/asks.py:1020","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:decline-handback","kind":"kernel-remedy","producer_duty":8,"gen3_source":"fleetd/bones/asks.py:1059","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:bnw-wake","kind":"kernel-remedy","producer_duty":4,"gen3_source":"fleetd/bones/bnw.py:234","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:conflict-digest","kind":"kernel-remedy","producer_duty":9,"gen3_source":"fleetd/bones/conflict.py:680","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:incident-resume","kind":"kernel-remedy","producer_duty":5,"gen3_source":"fleetd/bones/flips.py:52","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:drift-bar-page","kind":"kernel-remedy","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:1697","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:heal-post","kind":"kernel-remedy","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:1708","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:helper-pool-release","kind":"kernel-remedy","producer_duty":8,"gen3_source":"fleetd/bones/helperpool.py:656","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:idle-seat-wake","kind":"kernel-remedy","producer_duty":8,"gen3_source":"fleetd/bones/idleseat.py:593","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:owner-push","kind":"kernel-remedy","producer_duty":4,"gen3_source":"fleetd/bones/lag.py:227","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:page","kind":"kernel-remedy","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1696","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:keeper","kind":"kernel-remedy","producer_duty":4,"gen3_source":"fleetd/bones/land.py:1697","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:lane-end-wake","kind":"kernel-remedy","producer_duty":8,"gen3_source":"fleetd/bones/laneend.py:185","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:relaunch","kind":"kernel-remedy","producer_duty":2,"gen3_source":"fleetd/bones/latch.py:168","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:seat-health-page","kind":"kernel-remedy","producer_duty":2,"gen3_source":"fleetd/bones/seathealth.py:932","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:seat-health-reread","kind":"kernel-remedy","producer_duty":2,"gen3_source":"fleetd/bones/seathealth.py:945","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:sensor-page","kind":"kernel-remedy","producer_duty":5,"gen3_source":"fleetd/bones/sensors.py:626","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:stack-wake","kind":"kernel-remedy","producer_duty":5,"gen3_source":"fleetd/bones/stack.py:1859","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:wall-wake","kind":"kernel-remedy","producer_duty":2,"gen3_source":"fleetd/bones/wallpark.py:338","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:width-post","kind":"kernel-remedy","producer_duty":10,"gen3_source":"fleetd/bones/width.py:314","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:lane-owing-post","kind":"kernel-remedy","producer_duty":10,"gen3_source":"fleetd/bones/width.py:366","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:obligations","kind":"kernel-settle","producer_duty":5,"gen3_source":"fleetd/bones/kernel.py:542","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:clock","kind":"kernel-clock","producer_duty":5,"interval_setting":"none in gen5 (rule 2: no heartbeat); gen3 bones.poll_s / bones.first_s retired","gen3_source":"fleetd/bones/kernel.py:795","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:source:feedback-checkin-tail (CheckinTail)","kind":"kernel-source","producer_duty":14,"gen3_source":"fleetd/bones/feedback.py:122","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:source:fire-inbox-rows","kind":"kernel-source","producer_duty":14,"gen3_source":"fleetd/bones/fireinbox.py:32","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:source:heal-presence","kind":"kernel-source","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:383","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:source:keeper-logs","kind":"kernel-source","producer_duty":5,"gen3_source":"fleetd/bones/heal.py:544","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:source:keeper-record (KeeperRecord)","kind":"kernel-source","producer_duty":4,"gen3_source":"fleetd/bones/land.py:331","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:source:seat-value-prices","kind":"kernel-source","producer_duty":2,"gen3_source":"fleetd/bones/seatvalue.py:236","status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:source:cv","kind":"kernel-source","producer_duty":2,"gen3_source":"fleetd/bones/sessions.py:32","clock":"look","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:source:wall-park","kind":"kernel-source","producer_duty":2,"gen3_source":"fleetd/bones/wallpark.py:32","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:friction","kind":"resident-pass","producer_duty":14,"interval_setting":"frictionpilot.*","gen3_source":"fleetd/compose.py:518","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:gc","kind":"resident-pass","producer_duty":13,"interval_setting":"gcloop.*","gen3_source":"fleetd/gcloop.py:790","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:pace","kind":"resident-pass","producer_duty":10,"interval_setting":"paceloop.poll_s","gen3_source":"fleetd/paceloop.py:219","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:usage","kind":"resident-pass","producer_duty":10,"interval_setting":"usageread.poll_s / usageread.interval_s","gen3_source":"fleetd/usageread.py:943","clock":"look","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:longtail-usage","kind":"resident-pass","producer_duty":10,"interval_setting":"orcaread.poll_s","gen3_source":"fleetd/orcaread.py:604","clock":"look","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:vendor-usage","kind":"resident-pass","producer_duty":10,"interval_setting":"vendorread.poll_s","gen3_source":"fleetd/vendorread.py:833","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:agy-usage","kind":"resident-pass","producer_duty":10,"interval_setting":"autoswitch.agy_usage_poll_s","gen3_source":"fleetd/agyswitch.py:495","clock":"look","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:proxy-dead-wall","kind":"resident-pass","producer_duty":10,"interval_setting":"seats.proxy_dead_window_s","gen3_source":"fleetd/bones/seathealthread.py:1097","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:moneyread","kind":"resident-pass","producer_duty":10,"interval_setting":"moneyread.interval_s","gen3_source":"fleetd/moneyread.py:854","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:tierguard","kind":"resident-pass","producer_duty":13,"interval_setting":"tierguard.*","gen3_source":"fleetd/compose.py:441","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:proxyaddr","kind":"resident-pass","producer_duty":2,"interval_setting":"proxyaddr.*","gen3_source":"fleetd/compose.py:475","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:seat-events","kind":"resident-pass","producer_duty":2,"interval_setting":"seatevents.*","gen3_source":"fleetd/compose.py:545","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:meeting-stall","kind":"resident-pass","producer_duty":9,"interval_setting":"(chat stallwake)","gen3_source":"fleetd/compose.py:1187","status":"tested","class":"timer","duty":5}
+{"id":"timer:pass:goal-rearm","kind":"resident-pass","producer_duty":2,"interval_setting":"seats.goal_rearm_every_s","gen3_source":"fleetd/compose.py:1230","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:autofold","kind":"resident-pass","producer_duty":2,"interval_setting":"(autofold)","gen3_source":"fleetd/compose.py:1239","status":"drop","divergence":"drop-autofold","owner_ack":{"words":"Drop auto-fold OK, Drop offline fire list OK ... approve alll 89, with a quick check right now on those dozen, listed for me here to veto anything","at":"2026-12-05 9:25am PT"},"class":"timer","duty":5}
+{"id":"timer:pass:expert-expire","kind":"resident-pass","producer_duty":14,"interval_setting":"(experts)","gen3_source":"fleetd/compose.py:1244","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:beacon-pass","kind":"resident-pass","producer_duty":2,"interval_setting":"beacons.pass_every_s","gen3_source":"fleetd/compose.py:1252","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:proxywatch-pass","kind":"resident-pass","producer_duty":10,"interval_setting":"proxywatch.interval_s","gen3_source":"fleetd/compose.py:1282","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:capacity-probe","kind":"resident-pass","producer_duty":10,"interval_setting":"capacity.probe_interval_s","gen3_source":"fleetd/compose.py:1429","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:chat-flush","kind":"resident-pass","producer_duty":9,"interval_setting":"chat.log_flush_interval_s (chat.log_flush_first_s / chat.boot_restore_first_s at start)","gen3_source":"fleetd/compose.py:1453","status":"tested","class":"timer","duty":5}
+{"id":"timer:pass:shared-ff","kind":"resident-pass","producer_duty":4,"interval_setting":"(sharedff)","gen3_source":"fleetd/compose.py:1467","clock":"look","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:landmeter","kind":"resident-pass","producer_duty":4,"interval_setting":"(landmeter)","gen3_source":"fleetd/compose.py:1675","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:incidents","kind":"resident-pass","producer_duty":13,"interval_setting":"(incidents)","gen3_source":"fleetd/compose.py:1791","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:hub-cost","kind":"resident-pass","producer_duty":6,"interval_setting":"(hubcost)","gen3_source":"fleetd/compose.py:1793","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:sidecar-fold","kind":"resident-pass","producer_duty":5,"interval_setting":"(sidecar fold pass)","gen3_source":"fleetd/bones/sidecar.py:656","status":"drop","divergence":"drop-autofold","owner_ack":{"words":"Drop auto-fold OK, Drop offline fire list OK ... approve alll 89, with a quick check right now on those dozen, listed for me here to veto anything","at":"2026-12-05 9:25am PT"},"class":"timer","duty":5}
+{"id":"timer:pass:registry-names","kind":"resident-pass","producer_duty":11,"interval_setting":"(registrypublish)","gen3_source":"fleetd/registrypublish.py:158","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:native-route","kind":"resident-pass","producer_duty":1,"interval_setting":"(nativeroute)","gen3_source":"fleetd/seats/nativeroute.py:278","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:file-watch","kind":"resident-pass","producer_duty":5,"interval_setting":"fleetd.watch_revalidate_s","gen3_source":"fleetd/watched.py:158","status":"tested","class":"timer","duty":5}
+{"id":"timer:pass:agent-cost","kind":"resident-pass","producer_duty":10,"interval_setting":"agentcost.refresh_s","gen3_source":"fleetd/agentcost.py:633","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:planpace-refresh","kind":"resident-pass","producer_duty":10,"interval_setting":"planpace.refresh_s","gen3_source":"fleetd/hooks/planpace.py:1065","status":"mapped","divergence":"planner-reader-jobs-served-elsewhere","class":"timer","duty":5}
+{"id":"timer:pass:owner-warm","kind":"resident-pass","producer_duty":8,"interval_setting":"(one-shot warm at start)","gen3_source":"fleetd/ownerops.py:712","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:follow-round","kind":"resident-pass","producer_duty":8,"interval_setting":"follow.recheck_min_s","gen3_source":"fleetd/follow.py:2957","status":"mapped","class":"timer","duty":5}
+{"id":"timer:pass:capacity-board","kind":"resident-pass","producer_duty":10,"interval_setting":"capacity.board_budget_s","gen3_source":"fleetd/capboard.py:1192","status":"mapped","divergence":"planner-reader-jobs-served-elsewhere","class":"timer","duty":5}
+{"id":"timer:pass:work-first-board","kind":"resident-pass","producer_duty":8,"interval_setting":"(first board after start)","gen3_source":"fleetd/workread_live.py:484","status":"gap","class":"timer","duty":5}
+{"id":"fact:stop.sensor","gen3_source":"fleetd/hooks/rules/host.d.ts:332","status":"mapped","class":"fact","duty":5}
+{"id":"fact:door.sensor_admit","gen3_source":"fleetd/hooks/rules/host.d.ts:417","status":"mapped","class":"fact","duty":5}
+{"id":"fact:stack.board","gen3_source":"fleetd/hooks/rules/host.d.ts:441","status":"mapped","class":"fact","duty":5}
+{"id":"fact:stack.current","gen3_source":"fleetd/hooks/rules/host.d.ts:443","status":"mapped","class":"fact","duty":5}
+{"id":"fact:stack.phrase","gen3_source":"fleetd/hooks/rules/host.d.ts:445","status":"mapped","class":"fact","duty":5}
+{"id":"fact:stack.layer_index","gen3_source":"fleetd/hooks/rules/host.d.ts:447","status":"mapped","class":"fact","duty":5}
+{"id":"fact:stack.named_layers","gen3_source":"fleetd/hooks/rules/host.d.ts:449","status":"mapped","class":"fact","duty":5}
+{"id":"fact:clock.owner_tomorrow","gen3_source":"fleetd/hooks/rules/host.d.ts:470","status":"mapped","class":"fact","duty":5}
+{"id":"fact:clock.time","gen3_source":"fleetd/hooks/rules/host.d.ts:472","status":"mapped","class":"fact","duty":5}
+{"id":"state:setting:bones.json:bones.threads.path","gen3_source":"fleetd/defaults.d/bones.json:325","status":"mapped","class":"state","duty":5}
+{"id":"state:setting:bones.json:bones.threads.board_path","gen3_source":"fleetd/defaults.d/bones.json:330","status":"mapped","class":"state","duty":5}
+{"id":"state:setting:bones.json:bones.threads.ratchet_path","gen3_source":"fleetd/defaults.d/bones.json:333","status":"mapped","class":"state","duty":5}
+{"id":"state:setting:bones.json:stack.hub.disk_paths","gen3_source":"fleetd/defaults.d/bones.json:606","status":"mapped","class":"state","duty":5}
+{"id":"state:setting:bones.json:sensors.log_file","gen3_source":"fleetd/defaults.d/bones.json:863","status":"mapped","class":"state","duty":5}
+{"id":"state:setting:bones.json:heal.drift_paths","gen3_source":"fleetd/defaults.d/bones.json:1052","status":"mapped","class":"state","duty":5}
+{"id":"state:setting:bones.json:heal.product_paths","gen3_source":"fleetd/defaults.d/bones.json:1066","status":"mapped","class":"state","duty":5}
+{"id":"state:setting:bones.json:heal.guard_source_paths","gen3_source":"fleetd/defaults.d/bones.json:1140","status":"mapped","class":"state","duty":5}
+{"id":"state:file:artifact-manifest.json","gen3_source":"fleetd/bones/live.py:26","status":"mapped","class":"state","duty":5}
+{"id":"state:file:registry-authored.json","gen3_source":"fleetd/bones/live.py:45","status":"mapped","class":"state","duty":5}
+{"id":"state:file:trunk-keeper.json","gen3_source":"fleetd/bones/live.py:107","status":"mapped","class":"state","duty":5}
+{"id":"state:file:land_runs.jsonl","gen3_source":"fleetd/bones/live.py:112","status":"mapped","class":"state","duty":5}
+{"id":"state:file:journal.jsonl","gen3_source":"fleetd/bones/live.py:197","status":"mapped","class":"state","duty":5}
+{"id":"state:file:lands.jsonl","gen3_source":"fleetd/bones/live.py:324","status":"mapped","class":"state","duty":5}
+{"id":"state:file:fab-defaults.json","gen3_source":"fleetd/bones/live.py:425","status":"mapped","class":"state","duty":5}
+{"id":"state:file:defaults.json","gen3_source":"fleetd/bones/live.py:426","status":"mapped","class":"state","duty":5}
+{"id":"state:file:bones-outcomes.jsonl","gen3_source":"fleetd/bones/live.py:841","status":"mapped","class":"state","duty":5}
+{"id":"state:file:bones-kernel.sock","gen3_source":"fleetd/bones/kernel_bridge.py:15","status":"mapped","class":"state","duty":5}
+{"id":"state:file:writer.lock","gen3_source":"fleetd/bones/sidecar.py:144","status":"mapped","class":"state","duty":5}
+{"id":"state:file:registry.json","gen3_source":"fleetd/bones/sidecar.py:435","status":"mapped","class":"state","duty":5}
+{"id":"state:file:settings.json","gen3_source":"fleetd/bones/sidecar.py:439","status":"mapped","class":"state","duty":5}
+{"id":"state:file:retro-complete.jsonl","gen3_source":"fleetd/bones/retrocomplete.py:31","status":"mapped","class":"state","duty":5}
+{"id":"state:file:gate-jobs.jsonl","gen3_source":"fleetd/bones/waits.py:35","status":"mapped","class":"state","duty":5}
+{"id":"state:file:.fab-unit-prefixes.json","gen3_source":"fabd/usertimers.py:16","status":"mapped","class":"state","duty":5}
+{"id":"state:file:{global}/.state/burndown/days.jsonl","gen3_source":"fleetd/burndowntick.py:64","status":"mapped","class":"state","duty":5}
+{"id":"state:file:ledger-routes.json","gen3_source":"fleetd/burndowntick.py:78","status":"mapped","class":"state","duty":5}
+{"id":"state:file:tasks.jsonl","gen3_source":"fleetd/burndowntick.py:83","status":"mapped","class":"state","duty":5}
+{"id":"state:file:stack-onsets.json","gen3_source":"fleetd/bones/stack.py:1403","status":"mapped","class":"state","duty":5}
+{"id":"state:file:stack-breach-episodes.json","gen3_source":"fleetd/bones/stack_breaches.py:20","status":"mapped","class":"state","duty":5}
+{"id":"state:file:sensor-trust.json","gen3_source":"fleetd/bones/sensors.py:61","status":"mapped","class":"state","duty":5}
+{"id":"state:file:sensor-board.json","gen3_source":"fleetd/bones/sensors.py:469","status":"mapped","class":"state","duty":5}
+{"id":"state:file:sensor-guidance.jsonl","gen3_source":"fleetd/bones/sensors.py:531","status":"mapped","class":"state","duty":5}
+{"id":"state:file:pressure-watch.json","gen3_source":"fleetd/bones/pressure.py:49","status":"mapped","class":"state","duty":5}
+{"id":"state:file:pressure-watch-cores.json","gen3_source":"fleetd/bones/pressure.py:49","status":"mapped","class":"state","duty":5}
+{"id":"state:file:memory-ring.jsonl","gen3_source":"fleetd/bones/pressure.py:51","status":"mapped","class":"state","duty":5}
+{"id":"state:file:andon.json","gen3_source":"fleetd/bones/andon.py:43","status":"mapped","class":"state","duty":5}
+{"id":"state:file:andon.jsonl","gen3_source":"fleetd/bones/andon.py:44","status":"mapped","class":"state","duty":5}
+{"id":"state:file:after-only-loss.json","gen3_source":"fleetd/bones/afterloss.py:30","status":"mapped","class":"state","duty":5}
+{"id":"state:file:fleetd-native.sock","gen3_source":"fleetd/bones/afterloss.py:35","status":"mapped","class":"state","duty":5}
+{"id":"state:file:fabbind-seen.json","gen3_source":"fleetd/bones/fabbind.py:52","status":"mapped","class":"state","duty":5}
+{"id":"state:file:heal-unmeasured.json","gen3_source":"fleetd/bones/heal.py:1216","status":"mapped","class":"state","duty":5}
+{"id":"state:file:labels.jsonl","gen3_source":"fleetd/bones/heal.py:1518","status":"mapped","class":"state","duty":5}
+{"id":"state:file:inject-ledger.jsonl","gen3_source":"fleetd/bones/heal.py:1519","status":"mapped","class":"state","duty":5}
+{"id":"state:file:loop-outcomes.jsonl","gen3_source":"fleetd/bones/loops.py:62","status":"mapped","class":"state","duty":5}
+{"id":"state:file:.state/release-follow/last-decision.json","gen3_source":"fleetd/bones/loops.py:77","status":"mapped","class":"state","duty":5}
+{"id":"state:file:.state/release-follow/nodes.json","gen3_source":"fleetd/bones/loops.py:83","status":"mapped","class":"state","duty":5}
+{"id":"state:file:decisions.jsonl","gen3_source":"fleetd/bones/loops.py:552","status":"mapped","class":"state","duty":5}
+{"id":"state:file:code-imports.json","gen3_source":"fleetd/foldcheckpoint.py:78","status":"mapped","class":"state","duty":5}
+{"id":"setting:autoswitch.json:autoswitch.argv","gen3_source":"fleetd/defaults.d/autoswitch.json:3","status":"mapped","class":"setting","duty":5}
+{"id":"setting:autoswitch.json:autoswitch.every","gen3_source":"fleetd/defaults.d/autoswitch.json:11","status":"mapped","class":"setting","duty":5}
+{"id":"setting:autoswitch.json:autoswitch.timeout_s","gen3_source":"fleetd/defaults.d/autoswitch.json:33","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.afteronly.enabled","gen3_source":"fleetd/defaults.d/bones.json:131","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.afteronly.sample_s","gen3_source":"fleetd/defaults.d/bones.json:135","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.afteronly.page_seat","gen3_source":"fleetd/defaults.d/bones.json:139","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.afteronly.clear_after_s","gen3_source":"fleetd/defaults.d/bones.json:143","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.enabled","gen3_source":"fleetd/defaults.d/bones.json:282","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.poll_s","gen3_source":"fleetd/defaults.d/bones.json:283","status":"delete","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.first_s","gen3_source":"fleetd/defaults.d/bones.json:284","status":"delete","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pass_yield_budget_s","gen3_source":"fleetd/defaults.d/bones.json:285","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.replay_yield_events","gen3_source":"fleetd/defaults.d/bones.json:286","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.cost.share_pct","gen3_source":"fleetd/defaults.d/bones.json:287","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.cost.tick_ms","gen3_source":"fleetd/defaults.d/bones.json:288","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.cost.window_s","gen3_source":"fleetd/defaults.d/bones.json:289","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.ring_events","gen3_source":"fleetd/defaults.d/bones.json:290","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.retain_days","gen3_source":"fleetd/defaults.d/bones.json:291","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.read_timeout_s","gen3_source":"fleetd/defaults.d/bones.json:292","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.keeper.wake_enabled","gen3_source":"fleetd/defaults.d/bones.json:300","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pulse.routes_look_s","gen3_source":"fleetd/defaults.d/bones.json:304","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pulse.routes_window_min","gen3_source":"fleetd/defaults.d/bones.json:305","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pulse.old_route_values","gen3_source":"fleetd/defaults.d/bones.json:306","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.waits.min_s","gen3_source":"fleetd/defaults.d/bones.json:323","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.look_s","gen3_source":"fleetd/defaults.d/bones.json:324","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.path","gen3_source":"fleetd/defaults.d/bones.json:325","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.board","gen3_source":"fleetd/defaults.d/bones.json:326","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.flakes","gen3_source":"fleetd/defaults.d/bones.json:327","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.cures","gen3_source":"fleetd/defaults.d/bones.json:328","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.verbs","gen3_source":"fleetd/defaults.d/bones.json:329","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.board_path","gen3_source":"fleetd/defaults.d/bones.json:330","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.board_stale_s","gen3_source":"fleetd/defaults.d/bones.json:331","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.board_data_stale_s","gen3_source":"fleetd/defaults.d/bones.json:332","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.ratchet_path","gen3_source":"fleetd/defaults.d/bones.json:333","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.release_link","gen3_source":"fleetd/defaults.d/bones.json:334","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.flap_changes","gen3_source":"fleetd/defaults.d/bones.json:335","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.flap_settle_runs","gen3_source":"fleetd/defaults.d/bones.json:336","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.cure_settle_s","gen3_source":"fleetd/defaults.d/bones.json:337","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.git_first_n","gen3_source":"fleetd/defaults.d/bones.json:338","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.tail_first_bytes","gen3_source":"fleetd/defaults.d/bones.json:339","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.closed_keep_s","gen3_source":"fleetd/defaults.d/bones.json:340","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.history_horizon_s","gen3_source":"fleetd/defaults.d/bones.json:341","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.age_bar_s","gen3_source":"fleetd/defaults.d/bones.json:342","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.mention","gen3_source":"fleetd/defaults.d/bones.json:343","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.mentions_per_look","gen3_source":"fleetd/defaults.d/bones.json:344","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.threads.owners","gen3_source":"fleetd/defaults.d/bones.json:345","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.look_s","gen3_source":"fleetd/defaults.d/bones.json:459","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab_look_s","gen3_source":"fleetd/defaults.d/bones.json:466","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab_max_age_s","gen3_source":"fleetd/defaults.d/bones.json:473","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab_timeout_s","gen3_source":"fleetd/defaults.d/bones.json:480","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.load_per_core","gen3_source":"fleetd/defaults.d/bones.json:487","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.psi_cpu_pct","gen3_source":"fleetd/defaults.d/bones.json:494","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.psi_memory_pct","gen3_source":"fleetd/defaults.d/bones.json:501","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.mem_available_min_pct","gen3_source":"fleetd/defaults.d/bones.json:508","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.disk_free_min_pct","gen3_source":"fleetd/defaults.d/bones.json:515","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.inodes_free_min_pct","gen3_source":"fleetd/defaults.d/bones.json:522","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.hook_p99_ms","gen3_source":"fleetd/defaults.d/bones.json:529","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.page_p50_ms","gen3_source":"fleetd/defaults.d/bones.json:536","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.page_p95_ms","gen3_source":"fleetd/defaults.d/bones.json:543","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.page_min_draws","gen3_source":"fleetd/defaults.d/bones.json:550","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.pass_stale_multiple","gen3_source":"fleetd/defaults.d/bones.json:557","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.store_open_steps_max_pct","gen3_source":"fleetd/defaults.d/bones.json:558","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.store_pages_max_pct","gen3_source":"fleetd/defaults.d/bones.json:565","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.discard_guard_enabled","gen3_source":"fleetd/defaults.d/bones.json:572","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.discard_sustained_s","gen3_source":"fleetd/defaults.d/bones.json:578","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.discard_psi_pct","gen3_source":"fleetd/defaults.d/bones.json:585","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.fstrim_sustained_s","gen3_source":"fleetd/defaults.d/bones.json:592","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.discard_probe_timeout_s","gen3_source":"fleetd/defaults.d/bones.json:599","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.disk_paths","gen3_source":"fleetd/defaults.d/bones.json:606","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.hook_start_grace_s","gen3_source":"fleetd/defaults.d/bones.json:614","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.hook_min_calls","gen3_source":"fleetd/defaults.d/bones.json:621","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab.min_up_pct","gen3_source":"fleetd/defaults.d/bones.json:628","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab.queue_wait_max_min","gen3_source":"fleetd/defaults.d/bones.json:635","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab.disk_fill_max_pct","gen3_source":"fleetd/defaults.d/bones.json:642","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab.infra_fail_max_pct","gen3_source":"fleetd/defaults.d/bones.json:649","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.land.red_max_min","gen3_source":"fleetd/defaults.d/bones.json:656","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.land.verdict_max_min","gen3_source":"fleetd/defaults.d/bones.json:666","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.land.p50_max_min","gen3_source":"fleetd/defaults.d/bones.json:676","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.live.max_behind_min","gen3_source":"fleetd/defaults.d/bones.json:686","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.routes.max_old","gen3_source":"fleetd/defaults.d/bones.json:687","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hold_spawns","gen3_source":"fleetd/defaults.d/bones.json:688","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hold_seats","gen3_source":"fleetd/defaults.d/bones.json:694","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.wake_min","gen3_source":"fleetd/defaults.d/bones.json:695","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.lead_seat","gen3_source":"fleetd/defaults.d/bones.json:702","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.breach.release_grace_min","gen3_source":"fleetd/defaults.d/bones.json:703","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.breach.repeat_min","gen3_source":"fleetd/defaults.d/bones.json:704","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.breach.escalate_after_repeats","gen3_source":"fleetd/defaults.d/bones.json:705","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.breach.escalation_chain","gen3_source":"fleetd/defaults.d/bones.json:706","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.breach.act_grace_min","gen3_source":"fleetd/defaults.d/bones.json:707","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.breach.task_grace_max_h","gen3_source":"fleetd/defaults.d/bones.json:708","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.andon.enabled","gen3_source":"fleetd/defaults.d/bones.json:709","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.andon.readings","gen3_source":"fleetd/defaults.d/bones.json:710","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.andon.lift_s","gen3_source":"fleetd/defaults.d/bones.json:711","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.andon.rooms","gen3_source":"fleetd/defaults.d/bones.json:712","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.andon.exempt_seats","gen3_source":"fleetd/defaults.d/bones.json:713","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.breach.stop_guard_unanswered_min","gen3_source":"fleetd/defaults.d/bones.json:714","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.resident_slice","gen3_source":"fleetd/defaults.d/bones.json:715","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.resident_units","gen3_source":"fleetd/defaults.d/bones.json:720","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.resident_read_mbps","gen3_source":"fleetd/defaults.d/bones.json:728","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.resident_read_window_s","gen3_source":"fleetd/defaults.d/bones.json:735","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.resident_growth_mb_h","gen3_source":"fleetd/defaults.d/bones.json:742","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.resident_growth_window_s","gen3_source":"fleetd/defaults.d/bones.json:749","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.resident_growth_min_s","gen3_source":"fleetd/defaults.d/bones.json:756","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.call_walk","gen3_source":"fleetd/defaults.d/bones.json:763","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hub.call_cores_pct","gen3_source":"fleetd/defaults.d/bones.json:768","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab.shell_probe","gen3_source":"fleetd/defaults.d/bones.json:775","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab.shell_seen_s","gen3_source":"fleetd/defaults.d/bones.json:780","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.fab.probe_cwd","gen3_source":"fleetd/defaults.d/bones.json:787","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:stack.hold_reads_board","gen3_source":"fleetd/defaults.d/bones.json:788","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.enabled","gen3_source":"fleetd/defaults.d/bones.json:793","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.window_s","gen3_source":"fleetd/defaults.d/bones.json:799","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.stage_s","gen3_source":"fleetd/defaults.d/bones.json:806","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.stage_min_looks","gen3_source":"fleetd/defaults.d/bones.json:813","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.disagree_looks","gen3_source":"fleetd/defaults.d/bones.json:820","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.agree_pct","gen3_source":"fleetd/defaults.d/bones.json:830","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.unmeasure_stack","gen3_source":"fleetd/defaults.d/bones.json:840","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.hook_recent_s","gen3_source":"fleetd/defaults.d/bones.json:845","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.lead_seat","gen3_source":"fleetd/defaults.d/bones.json:852","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.stop_block","gen3_source":"fleetd/defaults.d/bones.json:853","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.log_file","gen3_source":"fleetd/defaults.d/bones.json:863","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.release.flip_actions","gen3_source":"fleetd/defaults.d/bones.json:868","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.latch.page_seat","gen3_source":"fleetd/defaults.d/bones.json:869","status":"gap","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.enabled","gen3_source":"fleetd/defaults.d/bones.json:976","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.look_s","gen3_source":"fleetd/defaults.d/bones.json:977","status":"delete","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.stall_pct","gen3_source":"fleetd/defaults.d/bones.json:978","status":"delete","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.unit","gen3_source":"fleetd/defaults.d/bones.json:979","status":"delete","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.memory_sample_s","gen3_source":"fleetd/defaults.d/bones.json:980","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.memory_ring_h","gen3_source":"fleetd/defaults.d/bones.json:981","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.memory_ring_max_bytes","gen3_source":"fleetd/defaults.d/bones.json:982","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.memory_ring_trim_to_pct","gen3_source":"fleetd/defaults.d/bones.json:983","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.pressure.memory_top","gen3_source":"fleetd/defaults.d/bones.json:984","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:pressurewatch.cores_enabled","gen3_source":"fleetd/defaults.d/bones.json:985","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:pressurewatch.cores_busy_pct","gen3_source":"fleetd/defaults.d/bones.json:991","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:pressurewatch.cores_sustain_s","gen3_source":"fleetd/defaults.d/bones.json:998","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:pressurewatch.cores_sample_s","gen3_source":"fleetd/defaults.d/bones.json:1005","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:pressurewatch.cores_clear_pct","gen3_source":"fleetd/defaults.d/bones.json:1012","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:pressurewatch.cores_clear_s","gen3_source":"fleetd/defaults.d/bones.json:1019","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:bones.cv.every_s","gen3_source":"fleetd/defaults.d/bones.json:1026","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.enabled","gen3_source":"fleetd/defaults.d/bones.json:1028","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.window_days","gen3_source":"fleetd/defaults.d/bones.json:1034","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.loops.short_h","gen3_source":"fleetd/defaults.d/bones.json:1041","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.loops.long_days","gen3_source":"fleetd/defaults.d/bones.json:1042","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.loops.hand_join_s","gen3_source":"fleetd/defaults.d/bones.json:1043","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.loops.stale_multiple","gen3_source":"fleetd/defaults.d/bones.json:1044","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.log_settle_s","gen3_source":"fleetd/defaults.d/bones.json:1045","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.drift_paths","gen3_source":"fleetd/defaults.d/bones.json:1052","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.product_paths","gen3_source":"fleetd/defaults.d/bones.json:1066","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.check.drift_fires","gen3_source":"fleetd/defaults.d/bones.json:1083","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.drift_bar.fires","gen3_source":"fleetd/defaults.d/bones.json:1090","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.drift_bar.window_days","gen3_source":"fleetd/defaults.d/bones.json:1097","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.check.real_max","gen3_source":"fleetd/defaults.d/bones.json:1104","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.rule.min_fires","gen3_source":"fleetd/defaults.d/bones.json:1105","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.rule.legit_share","gen3_source":"fleetd/defaults.d/bones.json:1112","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.pinned.overflow_share","gen3_source":"fleetd/defaults.d/bones.json:1119","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.refusal.min_fires","gen3_source":"fleetd/defaults.d/bones.json:1126","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.refusal.legit_share","gen3_source":"fleetd/defaults.d/bones.json:1133","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.guard_source_paths","gen3_source":"fleetd/defaults.d/bones.json:1140","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.max_open","gen3_source":"fleetd/defaults.d/bones.json:1151","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.answer_hours","gen3_source":"fleetd/defaults.d/bones.json:1158","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.lead_seat","gen3_source":"fleetd/defaults.d/bones.json:1165","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.stake_lands","gen3_source":"fleetd/defaults.d/bones.json:1166","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:heal.drift_bar.page_retry_s","gen3_source":"fleetd/defaults.d/bones.json:1176","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.audit.enabled","gen3_source":"fleetd/defaults.d/bones.json:1183","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.audit.every_s","gen3_source":"fleetd/defaults.d/bones.json:1189","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.audit.entries_per_pass","gen3_source":"fleetd/defaults.d/bones.json:1196","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.audit.bytes_per_pass","gen3_source":"fleetd/defaults.d/bones.json:1203","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.audit.max_files","gen3_source":"fleetd/defaults.d/bones.json:1210","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.counter_freshness_s","gen3_source":"fleetd/defaults.d/bones.json:1217","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.counter_stuck_s","gen3_source":"fleetd/defaults.d/bones.json:1224","status":"mapped","class":"setting","duty":5}
+{"id":"setting:bones.json:sensors.counter_min_observations","gen3_source":"fleetd/defaults.d/bones.json:1231","status":"mapped","class":"setting","duty":5}
+{"id":"setting:burndown.json:burndown.at","gen3_source":"fleetd/defaults.d/burndown.json:3","status":"mapped","class":"setting","duty":5}
+{"id":"setting:burndown.json:burndown.argv","gen3_source":"fleetd/defaults.d/burndown.json:8","status":"mapped","class":"setting","duty":5}
+{"id":"setting:burndown.json:burndown.timeout_s","gen3_source":"fleetd/defaults.d/burndown.json:20","status":"mapped","class":"setting","duty":5}
+{"id":"setting:calibration.json:calibrate.enabled","gen3_source":"fleetd/defaults.d/calibration.json:3","status":"mapped","class":"setting","duty":5}
+{"id":"setting:calibration.json:calibrate.every","gen3_source":"fleetd/defaults.d/calibration.json:35","status":"mapped","class":"setting","duty":5}
+{"id":"setting:calibration.json:calibrate.argv","gen3_source":"fleetd/defaults.d/calibration.json:36","status":"mapped","class":"setting","duty":5}
+{"id":"setting:calibration.json:calibrate.timeout_s","gen3_source":"fleetd/defaults.d/calibration.json:37","status":"mapped","class":"setting","duty":5}
+{"id":"setting:console.json:console.page_start_grace_s","gen3_source":"fleetd/defaults.d/console.json:166","status":"mapped","class":"setting","duty":5}
+{"id":"setting:console.json:console.page_window_s","gen3_source":"fleetd/defaults.d/console.json:173","status":"mapped","class":"setting","duty":5}
+{"id":"setting:door.json:door.gc_argv","gen3_source":"fleetd/defaults.d/door.json:45","status":"mapped","class":"setting","duty":5}
+{"id":"setting:door.json:door.gc_every","gen3_source":"fleetd/defaults.d/door.json:59","status":"mapped","class":"setting","duty":5}
+{"id":"setting:door.json:door.gc_timeout_s","gen3_source":"fleetd/defaults.d/door.json:67","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:releasefollow.argv","gen3_source":"fleetd/defaults.d/fab-release.json:3","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:releasefollow.every","gen3_source":"fleetd/defaults.d/fab-release.json:14","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:releasefollow.timeout_s","gen3_source":"fleetd/defaults.d/fab-release.json:24","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:exportfollow.argv","gen3_source":"fleetd/defaults.d/fab-release.json:64","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:exportfollow.every","gen3_source":"fleetd/defaults.d/fab-release.json:76","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:exportfollow.timeout_s","gen3_source":"fleetd/defaults.d/fab-release.json:81","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:consolefollow.argv","gen3_source":"fleetd/defaults.d/fab-release.json:100","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:consolefollow.every","gen3_source":"fleetd/defaults.d/fab-release.json:111","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-release.json:consolefollow.timeout_s","gen3_source":"fleetd/defaults.d/fab-release.json:116","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-sources.json:mirror_refresh.argv","gen3_source":"fleetd/defaults.d/fab-sources.json:3","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-sources.json:mirror_refresh.every","gen3_source":"fleetd/defaults.d/fab-sources.json:13","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fab-sources.json:mirror_refresh.timeout_s","gen3_source":"fleetd/defaults.d/fab-sources.json:23","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fabd.json:fabd_node.argv","gen3_source":"fleetd/defaults.d/fabd.json:37","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fabd.json:fabd_node.every","gen3_source":"fleetd/defaults.d/fabd.json:38","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fabd.json:fabd_node.timeout_s","gen3_source":"fleetd/defaults.d/fabd.json:39","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.loop_first_tick_ms","gen3_source":"fleetd/defaults.d/fleetd.json:48","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.loop_first_lag_ms","gen3_source":"fleetd/defaults.d/fleetd.json:55","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.loop_first_pause_ms","gen3_source":"fleetd/defaults.d/fleetd.json:62","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.loop_first_turn_lease_ms","gen3_source":"fleetd/defaults.d/fleetd.json:69","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.loop_first_wait_ms","gen3_source":"fleetd/defaults.d/fleetd.json:76","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.settle_collect_generation","gen3_source":"fleetd/defaults.d/fleetd.json:111","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.stat_racy_s","gen3_source":"fleetd/defaults.d/fleetd.json:265","status":"mapped","class":"setting","duty":5}
+{"id":"setting:fleetd.json:fleetd.watch_revalidate_s","gen3_source":"fleetd/defaults.d/fleetd.json:272","status":"mapped","class":"setting","duty":5}
+{"id":"setting:incidents.json:tmp_quota.argv","gen3_source":"fleetd/defaults.d/incidents.json:208","status":"mapped","class":"setting","duty":5}
+{"id":"setting:incidents.json:tmp_quota.every","gen3_source":"fleetd/defaults.d/incidents.json:217","status":"mapped","class":"setting","duty":5}
+{"id":"setting:incidents.json:tmp_quota.timeout_s","gen3_source":"fleetd/defaults.d/incidents.json:222","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.unit","gen3_source":"fleetd/defaults.d/land.json:19","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.argv","gen3_source":"fleetd/defaults.d/land.json:24","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.every","gen3_source":"fleetd/defaults.d/land.json:35","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.timeout_s","gen3_source":"fleetd/defaults.d/land.json:46","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.incremental_unit","gen3_source":"fleetd/defaults.d/land.json:47","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.incremental_argv","gen3_source":"fleetd/defaults.d/land.json:52","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.incremental_every","gen3_source":"fleetd/defaults.d/land.json:63","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.incremental_timeout_s","gen3_source":"fleetd/defaults.d/land.json:68","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.attribute_argv","gen3_source":"fleetd/defaults.d/land.json:75","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.attribute_every","gen3_source":"fleetd/defaults.d/land.json:86","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.attribute_timeout_s","gen3_source":"fleetd/defaults.d/land.json:91","status":"mapped","class":"setting","duty":5}
+{"id":"setting:land.json:keeper_lag.git_timeout_s","gen3_source":"fleetd/defaults.d/land.json:98","status":"mapped","class":"setting","duty":5}
+{"id":"setting:landmeter.json:land.meter.enabled","gen3_source":"fleetd/defaults.d/landmeter.json:51","status":"mapped","class":"setting","duty":5}
+{"id":"setting:mood.json:mood.state_clause","gen3_source":"fleetd/defaults.d/mood.json:248","status":"mapped","class":"setting","duty":5}
+{"id":"setting:projects.json:projects.publish_argv","gen3_source":"fleetd/defaults.d/projects.json:121","status":"mapped","class":"setting","duty":5}
+{"id":"setting:projects.json:projects.publish_every","gen3_source":"fleetd/defaults.d/projects.json:133","status":"mapped","class":"setting","duty":5}
+{"id":"setting:projects.json:projects.publish_timeout_s","gen3_source":"fleetd/defaults.d/projects.json:138","status":"mapped","class":"setting","duty":5}
+{"id":"setting:proxy-address.json:offpeak.argv","gen3_source":"fleetd/defaults.d/proxy-address.json:125","status":"mapped","class":"setting","duty":5}
+{"id":"setting:proxy-address.json:offpeak.every","gen3_source":"fleetd/defaults.d/proxy-address.json:138","status":"mapped","class":"setting","duty":5}
+{"id":"setting:proxy-address.json:offpeak.timeout_s","gen3_source":"fleetd/defaults.d/proxy-address.json:143","status":"mapped","class":"setting","duty":5}
+{"id":"setting:quote-check.json:quote_check.every","gen3_source":"fleetd/defaults.d/quote-check.json:44","status":"mapped","class":"setting","duty":5}
+{"id":"setting:quote-check.json:quote_check.argv","gen3_source":"fleetd/defaults.d/quote-check.json:49","status":"mapped","class":"setting","duty":5}
+{"id":"setting:quote-check.json:quote_check.timeout_s","gen3_source":"fleetd/defaults.d/quote-check.json:61","status":"mapped","class":"setting","duty":5}
+{"id":"setting:scoreboard.json:scoreboard.argv","gen3_source":"fleetd/defaults.d/scoreboard.json:3","status":"mapped","class":"setting","duty":5}
+{"id":"setting:scoreboard.json:scoreboard.every","gen3_source":"fleetd/defaults.d/scoreboard.json:15","status":"mapped","class":"setting","duty":5}
+{"id":"setting:scoreboard.json:scoreboard.timeout_s","gen3_source":"fleetd/defaults.d/scoreboard.json:20","status":"mapped","class":"setting","duty":5}
+{"id":"setting:seats.json:seats.key_check_argv","gen3_source":"fleetd/defaults.d/seats.json:616","status":"mapped","class":"setting","duty":5}
+{"id":"setting:seats.json:seats.key_check_every","gen3_source":"fleetd/defaults.d/seats.json:627","status":"mapped","class":"setting","duty":5}
+{"id":"setting:seats.json:seats.key_check_timeout_s","gen3_source":"fleetd/defaults.d/seats.json:632","status":"mapped","class":"setting","duty":5}
+{"id":"setting:sessions.json:corpus.at","gen3_source":"fleetd/defaults.d/sessions.json:122","status":"mapped","class":"setting","duty":5}
+{"id":"setting:sessions.json:corpus.argv","gen3_source":"fleetd/defaults.d/sessions.json:127","status":"mapped","class":"setting","duty":5}
+{"id":"setting:sessions.json:corpus.timeout_s","gen3_source":"fleetd/defaults.d/sessions.json:139","status":"mapped","class":"setting","duty":5}
+{"id":"setting:slice-limits.json:servicetier.resident_python","gen3_source":"fleetd/defaults.d/slice-limits.json:91","status":"mapped","class":"setting","duty":5}
+{"id":"setting:stale.json:stale.argv","gen3_source":"fleetd/defaults.d/stale.json:35","status":"mapped","class":"setting","duty":5}
+{"id":"setting:stale.json:stale.every","gen3_source":"fleetd/defaults.d/stale.json:47","status":"mapped","class":"setting","duty":5}
+{"id":"setting:stale.json:stale.timeout_s","gen3_source":"fleetd/defaults.d/stale.json:52","status":"mapped","class":"setting","duty":5}
+{"id":"setting:superfan.json:superfan.argv","gen3_source":"fleetd/defaults.d/superfan.json:126","status":"mapped","class":"setting","duty":5}
+{"id":"setting:superfan.json:superfan.every","gen3_source":"fleetd/defaults.d/superfan.json:138","status":"mapped","class":"setting","duty":5}
+{"id":"setting:superfan.json:superfan.timeout_s","gen3_source":"fleetd/defaults.d/superfan.json:143","status":"mapped","class":"setting","duty":5}
+{"id":"setting:tuning.json:tuning.argv","gen3_source":"fleetd/defaults.d/tuning.json:46","status":"mapped","class":"setting","duty":5}
+{"id":"setting:tuning.json:tuning.every","gen3_source":"fleetd/defaults.d/tuning.json:58","status":"mapped","class":"setting","duty":5}
+{"id":"setting:tuning.json:tuning.timeout_s","gen3_source":"fleetd/defaults.d/tuning.json:63","status":"mapped","class":"setting","duty":5}
+{"id":"setting:upstream-watch.json:upstream_watch.argv","gen3_source":"fleetd/defaults.d/upstream-watch.json:64","status":"mapped","class":"setting","duty":5}
+{"id":"setting:upstream-watch.json:upstream_watch.at","gen3_source":"fleetd/defaults.d/upstream-watch.json:77","status":"mapped","class":"setting","duty":5}
+{"id":"setting:upstream-watch.json:upstream_watch.timeout_s","gen3_source":"fleetd/defaults.d/upstream-watch.json:82","status":"mapped","class":"setting","duty":5}
+{"id":"setting:utilization.json:utilization.argv","gen3_source":"fleetd/defaults.d/utilization.json:55","status":"mapped","class":"setting","duty":5}
+{"id":"setting:utilization.json:utilization.every","gen3_source":"fleetd/defaults.d/utilization.json:64","status":"mapped","class":"setting","duty":5}
+{"id":"setting:utilization.json:utilization.timeout_s","gen3_source":"fleetd/defaults.d/utilization.json:69","status":"mapped","class":"setting","duty":5}
+{"id":"setting:vitals.json:vitals.timer_argv","gen3_source":"fleetd/defaults.d/vitals.json:28","status":"mapped","class":"setting","duty":5}
+{"id":"setting:vitals.json:vitals.timer_every","gen3_source":"fleetd/defaults.d/vitals.json:37","status":"mapped","class":"setting","duty":5}
+{"id":"setting:vitals.json:vitals.timer_timeout_s","gen3_source":"fleetd/defaults.d/vitals.json:42","status":"mapped","class":"setting","duty":5}
+{"id":"invocation:q:fleet q feedback","producer_duty":14,"gen3_source":"fleetd/bones/feedback.py:162","status":"mapped","class":"invocation","duty":5}
+{"id":"invocation:q:fleet q retro-complete","producer_duty":5,"gen3_source":"fleetd/bones/retrocomplete.py:479","status":"tested","class":"invocation","duty":5}
+{"id":"invocation:mode:fleet q <unknown projection> (rc 2 refusal)","producer_duty":5,"gen3_source":"fleetd/bones/kernel.py:897","status":"mapped","class":"invocation","duty":5}
+{"id":"timer:kernel:remedy:outbound-dm","kind":"kernel-remedy","producer_duty":9,"gen3_source":"fleetd/bones/outbound.py:473","status":"tested","class":"timer","duty":5}
+{"id":"timer:pass:chat-positions","kind":"resident-pass","producer_duty":9,"interval_setting":"chat.positions_keep_every_s","gen3_source":"fleetd/chatread/logflush.py:406","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:stalled-lanes","kind":"kernel-tick","producer_duty":8,"status":"tested","class":"timer","duty":5}
+{"id":"timer:kernel:tick:idle-assigned","kind":"kernel-tick","producer_duty":8,"interval_setting":"seats.idle_assigned.look_s","gen3_source":"gen5-only (no gen3 sensor or setting: the 12-05/12-06 class, lane/gen5-d2-idle-assigned-1206, merged forward on lane/gen5-d2-idle-assigned-seatwake-1210)","status":"tested","class":"timer","duty":5}
+{"id":"timer:pass:seat-facts","kind":"resident-pass","producer_duty":10,"interval_setting":"seats.facts_publish_s","gen3_source":"rust/crates/fleetd-bin/src/seat_facts_publish.rs:28","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:tick:desktop-wake","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.desktop_wake.every_s","clock":"look","status":"tested","class":"timer","duty":5}
+{"id":"timer:pass:owner-push-retry","kind":"resident-pass","producer_duty":8,"interval_setting":"decide.push_retry_s","gen3_source":"fleetd/ownerqueue.py:1319","clock":"look","status":"tested","class":"timer","duty":5}

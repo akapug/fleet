@@ -1,0 +1,5370 @@
+//! Resident precompute flag refresher and `fleet precompute` logic: gen3's Rust port (fleet-rebuild cc538084c8,
+//! rust/crates/fleetd-bones/src/precompute.rs, task/13229) merged forward onto gen5's serde values (owner 12-08 1:52pm PT:
+//! the force had been lost repeatedly; gen5's front answered `fleet precompute` not_implemented from its cutover on
+//! 12-07, so every home Claude Code refreshed since read `tengu_sepia_moth` false and its seats compacted in 60-120 s).
+//! The front composes it (fleetd_front::precompute): the verb on duty 1's words, the loop on its own thread.
+//!
+//! THE OUTCOME SENSOR (owner 12-08; the 11-17 lesson "a forced flag is not an outcome"): each guard pass reads every
+//! opted-in live seat's newest auto compactions from a byte cursor (`Outcomes`, never a rescan) and names a seat whose
+//! newest one was not precomputed, once per compaction, with its home's flag; `status` shows the same per seat.
+//!
+//! Mirrors Python `fleetd/bones/flagsrefresh.py`, `fleetd/bones/precompute.py`, and
+//! `fleetd/precomputeverb.py` natively in Rust:
+//! - Background tick loop every `bones.precompute.watch_s` (bounded `[1, 600]`):
+//!   fetches fresh flags every `precompute.interval_s`, guards forced homes every
+//!   `precompute.guard_interval_s` and on `.claude.json` or seat config dir change.
+//! - Shared `Mutex` between the background tick loop and `fleet precompute refresh`.
+//! - Incremental transcript cursor (`Outcomes`) for live seat compaction outcomes in `status`.
+//! - Zero `unsafe`, zero non-test `.unwrap()`/`.expect()`, bounded reads and child timeouts.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fleetd_infra::fs::{
+    fadvise_dontneed_range, open_no_follow, read_no_follow, replace_atomic, LockGuard,
+    ReplaceOptions, COLD_FADVISE_BYTES,
+};
+use serde_json::{Map, Value};
+
+/// A JSON object as gen3's fleetd_core held it; serde's map here (sorted keys, as gen3's BTreeMap).
+type JsonMap = Map<String, Value>;
+
+fn now_epoch_s() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub const CONFIG: &str = ".claude.json";
+pub const CREDS: &str = ".credentials.json";
+pub const FEATURES: &str = "cachedGrowthBookFeatures";
+pub const FEATURES_AT: &str = "cachedGrowthBookFeaturesAt";
+pub const SEED_KEYS: &[&str] = &["oauthAccount", "userID"];
+pub const PAIR: &[(&str, &str)] = &[
+    ("DISABLE_TELEMETRY", "1"),
+    ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1"),
+];
+pub const COMPACT_ENV: &[&str] = &[
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+];
+pub const STATE: &str = "precompute.json";
+pub const GUARD_KEY: &str = "guard_named";
+pub const BYPASS_KEY: &str = "bypass_named";
+pub const SCRATCH_PREFIX: &str = "precompute-fetch-";
+pub const WRITE_ATTEMPTS: usize = 3;
+
+pub const ARM_TABLE: &str = "tengu_amber_moleskin";
+pub const ARM_SCALAR: &str = "tengu_amber_rokovoko";
+pub const ARM_DEFAULT: f64 = 0.2;
+pub const REPLY_RESERVE: i64 = 20_000;
+pub const COMPACT_MARGIN: i64 = 13_000;
+pub const MIN_ARM_WINDOW: i64 = 200_000;
+pub const STATUS_WINDOW: usize = 12;
+
+const BOUNDARY: &[u8] = b"\"compact_boundary\"";
+const CHUNK: usize = 1 << 20;
+const LINE_END_PROBE: usize = 4096;
+const TAIL_WINDOW_BYTES: u64 = 64;
+const OUTCOMES_STATE: &str = "precompute-outcomes.json";
+/// 2: a checkpoint of schema 1 kept every row's time as null (the whole-second reader), so its rows are read again.
+const OUTCOMES_CKPT_SCHEMA: i64 = 2;
+const OUTCOMES_CKPT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_OUTCOMES_CURSORS: usize = 256;
+const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SMALL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PROC_BYTES: u64 = 1024 * 1024;
+const MIN_TAIL_BYTES: usize = 65_536;
+const MAX_TAIL_BYTES: usize = 1_073_741_824;
+const DEFAULT_TAIL_BYTES: usize = 67_108_864;
+
+pub const USAGE: &str = "usage: fleet precompute [status] [--json]\n       fleet precompute refresh [--due] [--dry-run] [--json]\n  status reads each account home's precompute flags and each opted-in seat; refresh runs one pass of fleetd's\n  refresher now (--due: fetch only when precompute.interval_s has passed; --dry-run: write nothing). the served front\n  runs the same pass on its own thread every bones.precompute.watch_s, so no timer or watch is needed.";
+
+pub fn no_timer_line(arg: &str) -> String {
+    format!(
+        "fleet precompute {arg}: the served front keeps precompute's flags itself (fleetd_bones::precompute, composed by fleetd_front::precompute): it fetches every precompute.interval_s, guards forced homes every precompute.guard_interval_s and within bones.precompute.watch_s of a write to one; there is no timer or watch process to run. `fleet precompute refresh` runs one pass now."
+    )
+}
+
+pub type SettingsFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
+pub type SeatNamesFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub type SeatRecordFn = Arc<dyn Fn(&str) -> Option<JsonMap> + Send + Sync>;
+pub type PostFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub enum FetchRunError {
+    TimedOut(u64),
+    Io(String),
+}
+
+pub type RunFn = Arc<
+    dyn Fn(&str, &Path, &BTreeMap<String, String>, u64) -> Result<i32, FetchRunError> + Send + Sync,
+>;
+
+/// Result of serving `fleet precompute ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecomputeAnswer {
+    pub lines: Vec<String>,
+    pub notes: Vec<String>,
+    pub rc: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Bounded file & JSON helpers
+// ---------------------------------------------------------------------------
+
+fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    // Procfs files and a Claude home's own JSON, read as Claude Code reads them (a symlinked config is followed).
+    // fail-open-allow: every failure is the caller's Err, never an empty read
+    let f = File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte cap"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_json_object_bounded(path: &Path, max_bytes: u64) -> Option<JsonMap> {
+    let raw = read_bounded(path, max_bytes).ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    match serde_json::from_str::<Value>(&text).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn realpath_lossy(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn expand_tilde(spelled: &str, user_home: &Path) -> PathBuf {
+    if spelled == "~" {
+        return user_home.to_path_buf();
+    }
+    if let Some(rest) = spelled.strip_prefix("~/") {
+        return user_home.join(rest);
+    }
+    PathBuf::from(spelled)
+}
+
+pub fn config_path(home: &Path) -> PathBuf {
+    home.join(CONFIG)
+}
+
+fn is_number_non_bool(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|f| f.is_finite())
+}
+
+/// `flagsrefresh.py` `read_flags(path)` -> `(features, fetched_at_ms, email)`.
+pub fn read_flags(path: &Path) -> (Option<JsonMap>, Option<f64>, Option<String>) {
+    let Some(doc) = read_json_object_bounded(path, MAX_CONFIG_BYTES) else {
+        return (None, None, None);
+    };
+    let features = match doc.get(FEATURES) {
+        Some(Value::Object(m)) => Some(m.clone()),
+        _ => None,
+    };
+    let at = doc.get(FEATURES_AT).and_then(is_number_non_bool);
+    let email = doc
+        .get("oauthAccount")
+        .and_then(Value::as_object)
+        .and_then(|acct| acct.get("emailAddress"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    (features, at, email)
+}
+
+/// `flagsrefresh.py` `all_true(features, force)`.
+pub fn all_true(features: Option<&JsonMap>, force: &[String]) -> bool {
+    let Some(feats) = features else {
+        return false;
+    };
+    !force.is_empty()
+        && force
+            .iter()
+            .all(|k| matches!(feats.get(k), Some(Value::Bool(true))))
+}
+
+/// `flagsrefresh.py` `merged(fresh, force)`.
+pub fn merged(fresh: &JsonMap, force: &[String]) -> JsonMap {
+    let mut out = fresh.clone();
+    for name in force {
+        out.insert(name.clone(), Value::Bool(true));
+    }
+    out
+}
+
+/// `flagsrefresh.py` `write_features(path, features)`: compare-and-replace ONLY `cachedGrowthBookFeatures`.
+pub fn write_features(path: &Path, features: &JsonMap) -> (bool, String) {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return (false, format!("{} is a symlink; not written", path.display()));
+    }
+    let mut raced: usize = 0;
+    for _attempt in 0..WRITE_ATTEMPTS {
+        let before = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => return (false, format!("unreadable ({e})")),
+        };
+        let raw = match read_bounded(path, MAX_CONFIG_BYTES) {
+            Ok(b) => b,
+            Err(e) => return (false, format!("unreadable ({e})")),
+        };
+        let text = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(_) => return (false, "not JSON; not written".into()),
+        };
+        let mut doc = match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(m)) => m,
+            Ok(_) => return (false, "not a JSON object; not written".into()),
+            Err(_) => return (false, "not JSON; not written".into()),
+        };
+        let target_val = Value::Object(features.clone());
+        if doc.get(FEATURES) == Some(&target_val) {
+            return (true, "already current".into());
+        }
+        doc.insert(FEATURES.into(), target_val);
+        let now = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => return (false, format!("vanished before the write ({e})")),
+        };
+        if (now.ino(), now.size(), now.mtime(), now.mtime_nsec())
+            != (before.ino(), before.size(), before.mtime(), before.mtime_nsec())
+        {
+            raced += 1;
+            continue;
+        }
+        let serialized = format_json_pretty(&Value::Object(doc), 2, false);
+        let mode = before.permissions().mode() & 0o7777;
+        if let Err(e) = replace_atomic(path, serialized.as_bytes(), ReplaceOptions { mode }) {
+            return (false, format!("write failed ({e})"));
+        }
+        if read_flags(path).0.as_ref() == Some(features) {
+            let note = if raced > 0 {
+                format!("written after {raced} race(s)")
+            } else {
+                "written".into()
+            };
+            return (true, note);
+        }
+        return (
+            false,
+            "RACE: the file changed again right after the write; the merge lands at the next pass or launch".into(),
+        );
+    }
+    (
+        false,
+        format!("RACE: the file changed under every one of {WRITE_ATTEMPTS} attempts; the merge lands at the next pass"),
+    )
+}
+
+/// `fleetd/seats/harnesses.py` `precompute_opted_in`.
+pub fn precompute_opted_in(
+    seat: Option<&str>,
+    family: Option<&str>,
+    proxy: bool,
+    seats: &[String],
+    proxy_seats: &[String],
+    exclude: &[String],
+) -> bool {
+    let Some(seat) = seat.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if exclude.iter().any(|e| e == seat) {
+        return false;
+    }
+    if let Some(fam) = family.filter(|f| !f.is_empty()) {
+        if exclude.iter().any(|e| e == fam) {
+            return false;
+        }
+    }
+    if seats.iter().any(|s| s == seat) || (!proxy && seats.iter().any(|s| s == "all")) {
+        return true;
+    }
+    if !proxy {
+        return false;
+    }
+    proxy_seats.iter().any(|s| s == "all" || s == seat)
+        || family
+            .filter(|f| !f.is_empty())
+            .is_some_and(|fam| proxy_seats.iter().any(|s| s == fam))
+}
+
+// ---------------------------------------------------------------------------
+// Python-compatible JSON formatting (`indent=1, sort_keys=True` and `indent=2`)
+// ---------------------------------------------------------------------------
+
+/// gen3 `json.dumps(v, indent=step, sort_keys=True, ensure_ascii=...)`: the state file and status --json in Python's
+/// bytes (ensure_ascii); a Claude Code config file as Claude Code writes it (UTF-8, two-space indent).
+pub fn format_json_pretty(v: &Value, step: usize, ensure_ascii: bool) -> String {
+    if ensure_ascii {
+        fleetd_infra::pyjson::dumps_value(v, Some(step), true)
+    } else {
+        serde_json::to_string_pretty(v).unwrap_or_default()
+    }
+}
+
+/// gen3 `json.dumps(v, sort_keys=True)`: one line, Python's separators.
+pub fn format_json_compact(v: &Value) -> String {
+    fleetd_infra::pyjson::dumps_value(v, None, true)
+}
+
+// ---------------------------------------------------------------------------
+// Arm points & compaction outcomes (`fleetd/bones/precompute.py`)
+// ---------------------------------------------------------------------------
+
+fn fraction_val(v: Option<&Value>) -> Option<f64> {
+    let f = is_number_non_bool(v?)?;
+    if (0.0..1.0).contains(&f) {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+/// `precompute.py` `arm_fraction(feats, window)`.
+pub fn arm_fraction(feats: &JsonMap, window: i64) -> f64 {
+    if let Some(Value::Object(table)) = feats.get(ARM_TABLE) {
+        if !table.is_empty() {
+            let ok = table.values().all(|v| {
+                v.as_object().is_some_and(|m| {
+                    fraction_val(m.get("repl")).is_some() && fraction_val(m.get("sdk")).is_some()
+                })
+            });
+            if ok {
+                let entry = table
+                    .get(&window.to_string())
+                    .or_else(|| table.get("default"))
+                    .and_then(Value::as_object);
+                if let Some(repl) = entry.and_then(|e| fraction_val(e.get("repl"))) {
+                    return repl;
+                }
+            }
+        }
+    }
+    fraction_val(feats.get(ARM_SCALAR)).unwrap_or(ARM_DEFAULT)
+}
+
+/// `precompute.py` `home_settings_env(home)`.
+pub fn home_settings_env(home: &Path) -> BTreeMap<String, String> {
+    let Some(doc) = read_json_object_bounded(&home.join("settings.json"), MAX_SMALL_FILE_BYTES)
+    else {
+        return BTreeMap::new();
+    };
+    let Some(Value::Object(env)) = doc.get("env") else {
+        return BTreeMap::new();
+    };
+    env.iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .collect()
+}
+
+/// `precompute.py` `effective_env(env, home)`.
+pub fn effective_env(env: &BTreeMap<String, String>, home: &Path) -> BTreeMap<String, String> {
+    let mut merged = home_settings_env(home);
+    for (k, v) in env {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+/// Python `round(x)` (round half to even) as `i64`.
+fn py_round_i64(x: f64) -> i64 {
+    x.round_ties_even() as i64
+}
+
+/// Python `round(x, 1)` (round half to even at 1 decimal place).
+fn py_round_1(x: f64) -> f64 {
+    (x * 10.0).round_ties_even() / 10.0
+}
+
+fn format_commas(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// `precompute.py` `arm_points(env, feats)` -> `Option<(Option<i64>, i64)>`.
+pub fn arm_points(
+    env: &BTreeMap<String, String>,
+    feats: &JsonMap,
+) -> Option<(Option<i64>, i64)> {
+    let window_str = env
+        .get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let window: i64 = match window_str {
+        Some(s) => s.trim().parse::<i64>().ok()?,
+        None => 0,
+    };
+    let pct_str = env
+        .get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let pct: f64 = match pct_str {
+        Some(s) => s.trim().parse::<f64>().ok()?,
+        None => 0.0,
+    };
+    if window <= REPLY_RESERVE || !pct.is_finite() {
+        return None;
+    }
+    let w = window - REPLY_RESERVE;
+    let compact = if pct > 0.0 && pct <= 100.0 {
+        ((w as f64) * pct / 100.0).trunc() as i64
+    } else {
+        w - COMPACT_MARGIN
+    }
+    .min(w - COMPACT_MARGIN);
+    if window < MIN_ARM_WINDOW {
+        return Some((None, compact));
+    }
+    let frac = arm_fraction(feats, window);
+    let arm = (w - py_round_i64((w as f64) * frac)).min(compact);
+    Some((Some(arm), compact))
+}
+
+pub fn no_head_start(points: Option<(Option<i64>, i64)>) -> bool {
+    match points {
+        None => false,
+        Some((None, _)) => true,
+        Some((Some(arm), compact)) => arm >= compact,
+    }
+}
+
+/// `precompute.py` `head_start_cause(env, points)`.
+pub fn head_start_cause(
+    env: &BTreeMap<String, String>,
+    points: Option<(Option<i64>, i64)>,
+) -> Option<String> {
+    if !no_head_start(points) {
+        return None;
+    }
+    let (arm, compact) = points?;
+    if arm.is_none() {
+        return Some(format!(
+            "its precompute has no head start: its window is under {} tokens, where precompute never arms",
+            format_commas(MIN_ARM_WINDOW)
+        ));
+    }
+    if let Some(pct) = env
+        .get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!(
+            "its precompute has no head start: CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={pct} puts its compaction at its arm point (about {} tokens), so every compaction pays the whole summary and a relaunch cannot change that",
+            format_commas(compact)
+        ));
+    }
+    Some(format!(
+        "its precompute has no head start: its compaction point is at or under its arm point (about {} tokens), so every compaction pays the whole summary",
+        format_commas(compact)
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundaryRow {
+    pub at: Option<f64>,
+    pub auto: bool,
+    pub precomputed: bool,
+    pub ms: Option<f64>,
+    /// The session's size when it compacted (`preTokens`); None when the row does not say, or was held by an older release.
+    pub tokens: Option<i64>,
+}
+
+impl BoundaryRow {
+    /// This compaction began below the seat's arm point, so no summary could have been ready: not a precompute miss. Claude
+    /// Code compacts a session that sat quiet for 54 minutes, before its one-hour cache ends, at whatever size it has
+    /// (12-15: 14 of one seat's 14 misses, at 202k to 399k tokens under an arm point of 408k).
+    fn under_arm(&self, arm: Option<i64>) -> bool {
+        !self.precomputed && matches!((self.tokens, arm), (Some(tokens), Some(arm)) if tokens < arm)
+    }
+}
+
+/// `precompute.py` `boundary_row(raw)`. Its time is read as gen3's `_epoch` read it (`datetime.fromisoformat`): Claude Code
+/// writes milliseconds (`2026-12-15T10:36:44.400Z`), which a whole-second reader takes for no time at all.
+pub fn boundary_row(raw: &[u8]) -> Option<BoundaryRow> {
+    let text = String::from_utf8_lossy(raw);
+    let Value::Object(d) = serde_json::from_str::<Value>(&text).ok()? else {
+        return None;
+    };
+    if d.get("type").and_then(Value::as_str) != Some("system")
+        || d.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
+    {
+        return None;
+    }
+    let is_sidechain = match d.get("isSidechain") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        _ => false,
+    };
+    if is_sidechain {
+        return None;
+    }
+    let meta = d.get("compactMetadata").and_then(Value::as_object);
+    let auto = meta
+        .and_then(|m| m.get("trigger"))
+        .and_then(Value::as_str)
+        == Some("auto");
+    let precomputed = matches!(
+        meta.and_then(|m| m.get("precomputed")),
+        Some(Value::Bool(true))
+    );
+    let ms = meta
+        .and_then(|m| m.get("durationMs"))
+        .and_then(is_number_non_bool);
+    let tokens = meta.and_then(|m| m.get("preTokens")).and_then(Value::as_i64);
+    let at = d
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc)
+        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    Some(BoundaryRow {
+        at,
+        auto,
+        precomputed,
+        ms,
+        tokens,
+    })
+}
+
+fn find_subslice_rev(haystack: &[u8], needle: &[u8], end: usize) -> Option<usize> {
+    let limit = end.min(haystack.len());
+    if needle.is_empty() || needle.len() > limit {
+        return None;
+    }
+    let start_max = limit - needle.len();
+    for i in (0..=start_max).rev() {
+        if &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+fn tail_hash_at(fh: &File, end: u64) -> Option<u64> {
+    let n = end.min(TAIL_WINDOW_BYTES) as usize;
+    let mut buf = [0u8; TAIL_WINDOW_BYTES as usize];
+    if n > 0 && fh.read_exact_at(&mut buf[..n], end - n as u64).is_err() {
+        return None;
+    }
+    Some(fnv1a_64(&buf[..n]))
+}
+
+/// `precompute.py` `auto_compactions(path, want, since, budget, end)` -> `(rows newest first, complete)`.
+pub fn auto_compactions(
+    path: &Path,
+    want: usize,
+    since: Option<f64>,
+    budget: usize,
+    end: Option<u64>,
+) -> (Vec<BoundaryRow>, bool) {
+    let fh = match open_no_follow(path, fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(_) => return (Vec::new(), false),
+    };
+    if !fh.metadata().is_ok_and(|m| m.is_file()) {
+        return (Vec::new(), false);
+    }
+    let mut out = Vec::new();
+    let Ok(file_len) = fh.metadata().map(|m| m.len()) else {
+        return (out, false);
+    };
+    let mut pos = match end {
+        Some(e) => e.min(file_len),
+        None => file_len,
+    };
+    let floor = pos.saturating_sub(budget as u64);
+    let mut carry: Vec<u8> = Vec::new();
+    while pos > floor {
+        let n = (CHUNK as u64).min(pos - floor) as usize;
+        pos -= n as u64;
+        let mut buf = vec![0u8; n];
+        if fh.read_exact_at(&mut buf, pos).is_err() {
+            return (out, false);
+        }
+        if file_len >= COLD_FADVISE_BYTES {
+            fadvise_dontneed_range(&fh, pos, n as u64);
+        }
+        buf.extend_from_slice(&carry);
+        carry.clear();
+        let data: &[u8] = if pos > 0 {
+            if let Some(cut) = buf.iter().position(|&b| b == b'\n') {
+                carry = buf[..cut].to_vec();
+                &buf[cut + 1..]
+            } else {
+                carry = buf;
+                continue;
+            }
+        } else {
+            &buf
+        };
+        let mut scan_end = data.len();
+        while let Some(i) = find_subslice_rev(data, BOUNDARY, scan_end) {
+            let lo = data[..i]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let hi = data[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| i + p)
+                .unwrap_or(data.len());
+            scan_end = lo;
+            let Some(row) = boundary_row(&data[lo..hi]) else {
+                continue;
+            };
+            if let (Some(s), Some(at)) = (since, row.at) {
+                if at < s {
+                    return (out, true);
+                }
+            }
+            if row.auto {
+                out.push(row);
+                if out.len() >= want {
+                    return (out, true);
+                }
+            }
+        }
+    }
+    (out, pos == 0)
+}
+
+#[derive(Debug, Clone)]
+struct CursorEntry {
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    tail_hash: u64,
+    rows: Vec<BoundaryRow>, // oldest first
+    last_seen: u64,
+}
+
+impl CursorEntry {
+    fn same_cursor(&self, other: &Self) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.offset == other.offset
+            && self.tail_hash == other.tail_hash
+            && self.rows == other.rows
+    }
+}
+
+fn parse_boundary_row(v: &Value) -> Option<BoundaryRow> {
+    let obj = v.as_object()?;
+    let at = match obj.get("at") {
+        None | Some(Value::Null) => None,
+        Some(n) => Some(is_number_non_bool(n)?),
+    };
+    let auto = obj.get("auto")?.as_bool()?;
+    let precomputed = obj.get("precomputed")?.as_bool()?;
+    let ms = match obj.get("ms") {
+        None | Some(Value::Null) => None,
+        Some(n) => Some(is_number_non_bool(n)?),
+    };
+    Some(BoundaryRow {
+        at,
+        auto,
+        precomputed,
+        ms,
+        tokens: obj.get("tokens").and_then(Value::as_i64),
+    })
+}
+
+fn boundary_row_to_value(row: &BoundaryRow) -> Value {
+    let mut m = Map::new();
+    m.insert(
+        "at".into(),
+        row.at
+            .filter(|f| f.is_finite())
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+    );
+    m.insert("auto".into(), Value::Bool(row.auto));
+    m.insert("precomputed".into(), Value::Bool(row.precomputed));
+    if let Some(tokens) = row.tokens {
+        m.insert("tokens".into(), Value::from(tokens));
+    }
+    m.insert(
+        "ms".into(),
+        row.ms
+            .filter(|f| f.is_finite())
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+    );
+    Value::Object(m)
+}
+
+fn load_outcomes_checkpoint(
+    path: &Path,
+    want: usize,
+) -> io::Result<HashMap<PathBuf, CursorEntry>> {
+    let (raw, _) = read_no_follow(path, OUTCOMES_CKPT_MAX_BYTES, false)?;
+    let doc: Value = serde_json::from_slice(&raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkpoint not object"))?;
+    if obj.get("schema").and_then(Value::as_i64) != Some(OUTCOMES_CKPT_SCHEMA) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint schema mismatch",
+        ));
+    }
+    if obj.get("want").and_then(Value::as_u64) != Some(want as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint window mismatch",
+        ));
+    }
+    let cursors_obj = obj
+        .get("cursors")
+        .and_then(Value::as_object)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkpoint missing cursors"))?;
+    if cursors_obj.len() > MAX_OUTCOMES_CURSORS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint exceeds cursor cap",
+        ));
+    }
+    let mut out = HashMap::with_capacity(cursors_obj.len());
+    for (path_str, entry_val) in cursors_obj {
+        let entry = entry_val
+            .as_object()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cursor not object"))?;
+        let dev = entry
+            .get("dev")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cursor missing dev"))?;
+        let ino = entry
+            .get("ino")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cursor missing ino"))?;
+        let offset = entry
+            .get("offset")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cursor missing offset"))?;
+        let tail_hex = entry
+            .get("tail_hash")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "cursor invalid tail_hash")
+            })?;
+        let tail_hash = u64::from_str_radix(tail_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cursor invalid tail_hash"))?;
+        let rows_arr = entry
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cursor missing rows"))?;
+        if rows_arr.len() > want {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cursor rows exceed want",
+            ));
+        }
+        let mut rows = Vec::with_capacity(rows_arr.len());
+        for rv in rows_arr {
+            let row = parse_boundary_row(rv).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "cursor invalid boundary row")
+            })?;
+            rows.push(row);
+        }
+        out.insert(
+            PathBuf::from(path_str),
+            CursorEntry {
+                dev,
+                ino,
+                offset,
+                tail_hash,
+                rows,
+                last_seen: 0,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Incremental transcript cursor (`fleetd/bones/precompute.py` `Outcomes`).
+pub struct Outcomes {
+    want: usize,
+    cursors: HashMap<PathBuf, CursorEntry>,
+    checkpoint: Option<PathBuf>,
+    dirty: bool,
+    touch: u64,
+    pub paths: HashMap<(PathBuf, String), Option<PathBuf>>,
+    pub whole: HashMap<PathBuf, bool>,
+    pub bytes_read: u64,
+}
+
+impl Outcomes {
+    pub fn new(want: usize) -> Self {
+        Self {
+            want,
+            cursors: HashMap::new(),
+            checkpoint: None,
+            dirty: false,
+            touch: 0,
+            paths: HashMap::new(),
+            whole: HashMap::new(),
+            bytes_read: 0,
+        }
+    }
+
+    fn with_checkpoint(mut self, checkpoint: PathBuf) -> Self {
+        self.cursors = load_outcomes_checkpoint(&checkpoint, self.want).unwrap_or_default();
+        self.checkpoint = Some(checkpoint);
+        self.dirty = false;
+        self
+    }
+
+    /// Drop what is held of `path`: the next read of it is cold.
+    fn forget(&mut self, path: &Path) {
+        self.whole.remove(path);
+        if self.cursors.remove(path).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn read(&mut self, path: &Path, budget: usize) -> Vec<BoundaryRow> {
+        let fh = match open_no_follow(path, fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(_) => {
+                if self.cursors.remove(path).is_some() {
+                    self.dirty = true;
+                }
+                self.whole.remove(path);
+                return Vec::new();
+            }
+        };
+        let Ok(st) = fh.metadata() else {
+            if self.cursors.remove(path).is_some() {
+                self.dirty = true;
+            }
+            self.whole.remove(path);
+            return Vec::new();
+        };
+        if !st.is_file() {
+            if self.cursors.remove(path).is_some() {
+                self.dirty = true;
+            }
+            self.whole.remove(path);
+            return Vec::new();
+        }
+        let dev = st.dev();
+        let ino = st.ino();
+        let size = st.size();
+
+        let valid_resume = self.cursors.get(path).is_some_and(|held| {
+            held.dev == dev
+                && held.ino == ino
+                && size >= held.offset
+                && (size - held.offset) <= (budget as u64)
+                && tail_hash_at(&fh, held.offset) == Some(held.tail_hash)
+        });
+
+        if valid_resume {
+            if let Some(held) = self.cursors.get_mut(path) {
+                self.touch = self.touch.saturating_add(1);
+                held.last_seen = self.touch;
+                if held.offset == size {
+                    return held.rows.clone();
+                }
+            }
+            if let Some(held) = self.cursors.get(path).cloned() {
+                let next = self.advance_file(&fh, dev, ino, held.clone(), size);
+                let changed = !next.same_cursor(&held);
+                let rows = next.rows.clone();
+                self.cursors.insert(path.to_path_buf(), next);
+                if changed {
+                    self.dirty = true;
+                }
+                return rows;
+            }
+        }
+
+        let end = Self::line_end_file(&fh, size, budget as u64);
+        let Some(tail_hash) = tail_hash_at(&fh, end) else {
+            return Vec::new();
+        };
+        let (mut got, complete) = auto_compactions(path, self.want, None, budget, Some(end));
+        self.whole.insert(path.to_path_buf(), complete);
+        self.bytes_read += end.min(budget as u64);
+        got.reverse();
+        self.touch = self.touch.saturating_add(1);
+        let next = CursorEntry {
+            dev,
+            ino,
+            offset: end,
+            tail_hash,
+            rows: got,
+            last_seen: self.touch,
+        };
+        let changed = self
+            .cursors
+            .get(path)
+            .is_none_or(|prev| !prev.same_cursor(&next));
+        let rows = next.rows.clone();
+        self.cursors.insert(path.to_path_buf(), next);
+        if changed {
+            self.dirty = true;
+        }
+        rows
+    }
+
+    fn line_end_file(fh: &File, size: u64, budget: u64) -> u64 {
+        let floor = size.saturating_sub(budget);
+        let mut pos = size;
+        let mut step = LINE_END_PROBE as u64;
+        while pos > floor {
+            let n = step.min(pos - floor) as usize;
+            let start = pos - (n as u64);
+            let mut buf = vec![0u8; n];
+            if fh.read_exact_at(&mut buf, start).is_err() {
+                return 0;
+            }
+            if step == (CHUNK as u64) && size >= COLD_FADVISE_BYTES {
+                fadvise_dontneed_range(fh, start, n as u64);
+            }
+            if let Some(cut) = buf.iter().rposition(|&b| b == b'\n') {
+                return start + (cut as u64) + 1;
+            }
+            pos = start;
+            step = CHUNK as u64;
+        }
+        0
+    }
+
+    fn advance_file(
+        &mut self,
+        fh: &File,
+        dev: u64,
+        ino: u64,
+        held: CursorEntry,
+        size: u64,
+    ) -> CursorEntry {
+        let mut rows = held.rows.clone();
+        let offset = held.offset;
+        if size <= offset {
+            return held;
+        }
+        let to_read = (size - offset) as usize;
+        let mut data = vec![0u8; to_read];
+        if fh.read_exact_at(&mut data, offset).is_err() {
+            return held;
+        }
+        self.bytes_read += data.len() as u64;
+        let Some(cut) = data.iter().rposition(|&b| b == b'\n') else {
+            return held;
+        };
+        for line in data[..cut].split(|&b| b == b'\n') {
+            if line.windows(BOUNDARY.len()).any(|w| w == BOUNDARY) {
+                if let Some(row) = boundary_row(line) {
+                    if row.auto {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        if rows.len() > self.want {
+            let drop_n = rows.len() - self.want;
+            rows.drain(0..drop_n);
+        }
+        let new_offset = offset + (cut as u64) + 1;
+        let new_tail_hash = if cut + 1 >= TAIL_WINDOW_BYTES as usize {
+            fnv1a_64(&data[cut + 1 - TAIL_WINDOW_BYTES as usize..cut + 1])
+        } else {
+            let Some(h) = tail_hash_at(fh, new_offset) else {
+                return held;
+            };
+            h
+        };
+        self.touch = self.touch.saturating_add(1);
+        CursorEntry {
+            dev,
+            ino,
+            offset: new_offset,
+            tail_hash: new_tail_hash,
+            rows,
+            last_seen: self.touch,
+        }
+    }
+
+    fn prune_and_bound(&mut self) {
+        self.cursors
+            .retain(|path, _| fs::symlink_metadata(path).is_ok());
+        if self.cursors.len() <= MAX_OUTCOMES_CURSORS {
+            return;
+        }
+        let mut by_age: Vec<(u64, PathBuf)> = self
+            .cursors
+            .iter()
+            .map(|(p, c)| (c.last_seen, p.clone()))
+            .collect();
+        by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let drop_n = self.cursors.len() - MAX_OUTCOMES_CURSORS;
+        for (_, path) in by_age.into_iter().take(drop_n) {
+            self.cursors.remove(&path);
+            self.whole.remove(&path);
+        }
+    }
+
+    fn save_if_dirty(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Some(ckpt) = self.checkpoint.clone() else {
+            self.dirty = false;
+            return;
+        };
+        self.prune_and_bound();
+        let mut cursors_map = Map::new();
+        for (path, entry) in &self.cursors {
+            let Some(key) = path.to_str() else {
+                continue;
+            };
+            let mut m = Map::new();
+            m.insert("dev".into(), Value::from(entry.dev));
+            m.insert("ino".into(), Value::from(entry.ino));
+            m.insert("offset".into(), Value::from(entry.offset));
+            m.insert(
+                "tail_hash".into(),
+                Value::String(format!("{:016x}", entry.tail_hash)),
+            );
+            m.insert(
+                "rows".into(),
+                Value::Array(entry.rows.iter().map(boundary_row_to_value).collect()),
+            );
+            cursors_map.insert(key.to_string(), Value::Object(m));
+        }
+        let mut doc = Map::new();
+        doc.insert("schema".into(), Value::from(OUTCOMES_CKPT_SCHEMA));
+        doc.insert("want".into(), Value::from(self.want as u64));
+        doc.insert("cursors".into(), Value::Object(cursors_map));
+        if let Some(parent) = ckpt.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec(&Value::Object(doc)) {
+            if replace_atomic(&ckpt, &bytes, ReplaceOptions { mode: 0o600 }).is_ok() {
+                self.dirty = false;
+            }
+        }
+    }
+}
+
+/// `precompute.py` `summary(rows)` -> `{n, precomputed, median_s, max_s}` or `None`.
+/// The outcome sensor's fields on one seat row, from its newest auto compactions (`rows`, as `Outcomes::read` keeps them):
+/// `last_at` and `last_precomputed` of the newest, `missed` (not precomputed within `window_s` of `now`) and their
+/// `missed_median_s`, `flag` (every forced flag true in the home's cached flags; null when its config does not read), and
+/// `red` when the newest was not precomputed. A seat with no compaction read has no verdict: nothing is said of it. A
+/// compaction that began under `arm`, the seat's arm point, is left out of all of these and counted in `under_arm`.
+pub fn sense(row: &mut JsonMap, rows: &[BoundaryRow], arm: Option<i64>, home: &Path, force: &[String], now: f64, window_s: f64) {
+    let feats = read_flags(&config_path(home)).0;
+    sense_with_flags(row, rows, arm, home, feats.as_ref(), force, now, window_s);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sense_with_flags(
+    row: &mut JsonMap,
+    rows: &[BoundaryRow],
+    arm: Option<i64>,
+    home: &Path,
+    feats: Option<&JsonMap>,
+    force: &[String],
+    now: f64,
+    window_s: f64,
+) {
+    let (under, rows): (Vec<&BoundaryRow>, Vec<&BoundaryRow>) = rows.iter().partition(|r| r.under_arm(arm));
+    let under = under.iter().filter(|r| r.at.is_some_and(|at| now - at <= window_s)).count();
+    if under > 0 {
+        row.insert("under_arm".into(), Value::from(under as i64));
+    }
+    let newest = rows.iter().filter(|r| r.at.is_some()).max_by(|a, b| a.at.unwrap_or(0.0).total_cmp(&b.at.unwrap_or(0.0)));
+    let mut missed: Vec<f64> = rows
+        .iter()
+        .filter(|r| !r.precomputed && r.at.is_some_and(|at| now - at <= window_s))
+        .filter_map(|r| r.ms.map(|ms| ms / 1000.0))
+        .collect();
+    missed.sort_by(|a, b| a.total_cmp(b));
+    let count = rows.iter().filter(|r| !r.precomputed && r.at.is_some_and(|at| now - at <= window_s)).count();
+    let median = (!missed.is_empty()).then(|| {
+        let mid = missed.len() / 2;
+        if missed.len() % 2 == 1 { missed[mid] } else { (missed[mid - 1] + missed[mid]) / 2.0 }
+    });
+    let flag = feats.map(|f| all_true(Some(f), force));
+    row.insert("last_at".into(), newest.and_then(|r| r.at).map(Value::from).unwrap_or(Value::Null));
+    row.insert("last_precomputed".into(), newest.map(|r| Value::Bool(r.precomputed)).unwrap_or(Value::Null));
+    row.insert("missed".into(), Value::from(count as i64));
+    row.insert("missed_median_s".into(), median.map(|m| Value::from(py_round_1(m))).unwrap_or(Value::Null));
+    row.insert("flag".into(), flag.map(Value::Bool).unwrap_or(Value::Null));
+    let red = newest.filter(|r| !r.precomputed).map(|r| {
+        let took = r.ms.map_or("?".to_string(), |ms| fleetd_infra::pyjson::float_repr(py_round_1(ms / 1000.0)));
+        let said = match flag {
+            Some(true) => "true".to_string(),
+            Some(false) => "false".to_string(),
+            None => "UNKNOWN (its config does not read)".to_string(),
+        };
+        format!(
+            "its newest auto compaction ({}) was not precomputed and took {took} s; {} of its compactions in the last {} s were not; its home {} reads {} {said}",
+            r.at.map_or("?".into(), gmtime_ymd_hm),
+            count,
+            window_s as i64,
+            home.display(),
+            force.join(", "),
+        )
+    });
+    row.insert("red".into(), red.map(Value::String).unwrap_or(Value::Null));
+}
+
+/// The red a seat's row is paged for: none while its launch words give precompute no head start (`arm_cause`), because then
+/// every compaction runs without it by design and `fleet precompute status` says so. None either for a compaction older
+/// than `window_s` (`precompute.outcome_window_s`), or one with no readable time: a page asks for an act now, and a sensor
+/// that first sees a seat late (a restart, a checkpoint read again) would page yesterday's. The status still shows it.
+fn slow_red(row: &JsonMap, now: f64, window_s: f64) -> Option<&str> {
+    let red = row.get("red").and_then(Value::as_str)?;
+    let recent = row.get("last_at").and_then(Value::as_f64).is_some_and(|at| now - at <= window_s);
+    (recent && !row.get("arm_cause").is_some_and(Value::is_string)).then_some(red)
+}
+
+pub fn summary(rows: &[BoundaryRow]) -> Option<JsonMap> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut stalls: Vec<f64> = rows
+        .iter()
+        .filter_map(|r| r.ms.map(|ms| ms / 1000.0))
+        .collect();
+    stalls.sort_by(|a, b| a.total_cmp(b));
+    let median = if stalls.is_empty() {
+        None
+    } else {
+        let mid = stalls.len() / 2;
+        if stalls.len() % 2 == 1 {
+            Some(stalls[mid])
+        } else {
+            Some((stalls[mid - 1] + stalls[mid]) / 2.0)
+        }
+    };
+    let mut m = Map::new();
+    m.insert("n".into(), Value::from(rows.len() as i64));
+    m.insert(
+        "precomputed".into(),
+        Value::from(rows.iter().filter(|r| r.precomputed).count() as i64),
+    );
+    m.insert(
+        "median_s".into(),
+        match median {
+            Some(v) => Value::from(py_round_1(v)),
+            None => Value::Null,
+        },
+    );
+    m.insert(
+        "max_s".into(),
+        match stalls.last() {
+            Some(&v) => Value::from(py_round_1(v)),
+            None => Value::Null,
+        },
+    );
+    Some(m)
+}
+
+// ---------------------------------------------------------------------------
+// `/proc` helpers (zero `unsafe`, bounded reads)
+// ---------------------------------------------------------------------------
+
+fn proc_starttime(pid: i64, proc_root: &Path) -> Option<i64> {
+    if pid <= 0 {
+        return None;
+    }
+    let raw = read_bounded(&proc_root.join(pid.to_string()).join("stat"), MAX_PROC_BYTES).ok()?;
+    let rparen = raw.iter().rposition(|&b| b == b')')?;
+    if rparen + 2 > raw.len() {
+        return None;
+    }
+    let fields: Vec<&[u8]> = raw[rparen + 2..]
+        .split(|b: &u8| b" \t\n\r\x0b\x0c".contains(b))
+        .filter(|f| !f.is_empty())
+        .collect();
+    if fields.first().copied() == Some(&b"Z"[..]) {
+        return None;
+    }
+    std::str::from_utf8(fields.get(19)?).ok()?.parse::<i64>().ok()
+}
+
+fn proc_alive(pid: Option<i64>, identity: Option<&str>, proc_root: &Path) -> Option<bool> {
+    let pid = pid.filter(|&p| p > 0)?;
+    let now = proc_starttime(pid, proc_root)?;
+    let ident = identity.filter(|s| !s.is_empty())?;
+    Some(ident == format!("proc:{now}"))
+}
+
+fn proc_read_environ(pid: i64, proc_root: &Path) -> Option<BTreeMap<String, String>> {
+    let raw =
+        read_bounded(&proc_root.join(pid.to_string()).join("environ"), MAX_PROC_BYTES).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let mut env = BTreeMap::new();
+    for pair in raw.split(|&b| b == 0) {
+        if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+            let key = String::from_utf8_lossy(&pair[..eq]).into_owned();
+            let val = String::from_utf8_lossy(&pair[eq + 1..]).into_owned();
+            env.insert(key, val);
+        }
+    }
+    Some(env)
+}
+
+fn which_program(name: &str) -> Option<PathBuf> {
+    let p = Path::new(name);
+    if p.components().count() > 1 {
+        if let Ok(meta) = fs::metadata(p) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(p.to_path_buf());
+            }
+        }
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn default_run_headless(
+    program: &str,
+    scratch: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_s: u64,
+) -> Result<i32, FetchRunError> {
+    let mut child = Command::new(program)
+        .args(["-p", ""])
+        .current_dir(scratch)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| FetchRunError::Io(e.to_string()))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_s.clamp(1, 600));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(FetchRunError::TimedOut(timeout_s));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(FetchRunError::Io(e.to_string()));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refresher inner state & watch marks
+// ---------------------------------------------------------------------------
+
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+type FlagsRead = (Option<JsonMap>, Option<f64>, Option<String>);
+
+/// Hard cap on stat-keyed `.claude.json` flag cache entries held by `RefresherState`.
+const FLAG_CACHE_MAX: usize = 512;
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let st = fs::metadata(path).ok()?;
+    st.is_file().then_some((
+        st.dev(),
+        st.ino(),
+        st.size(),
+        st.mtime(),
+        st.mtime_nsec(),
+        st.ctime(),
+        st.ctime_nsec(),
+    ))
+}
+
+/// What `read` says of the file at `path`, held by its stamp in `cache`: an unchanged file is not read again, and one
+/// rewritten while it was read is not held. None when there is no regular file there.
+fn stamped<T: Clone>(
+    cache: &mut HashMap<PathBuf, (FileStamp, T)>,
+    path: &Path,
+    read: impl FnOnce(&Path) -> T,
+) -> Option<T> {
+    let Some(stamp) = file_stamp(path) else {
+        cache.remove(path);
+        return None;
+    };
+    if let Some((_, held)) = cache.get(path).filter(|(at, _)| *at == stamp) {
+        return Some(held.clone());
+    }
+    let val = read(path);
+    if file_stamp(path) == Some(stamp) {
+        if cache.len() >= FLAG_CACHE_MAX && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (stamp, val.clone()));
+    }
+    Some(val)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchMark {
+    HomePresent(String, u64, u64, i64, i64),
+    HomeMissing(String),
+    SeatDir(String, String),
+}
+
+#[derive(Default)]
+struct RefresherState {
+    watched: Option<Vec<WatchMark>>,
+    envs: HashMap<(i64, i64), BTreeMap<String, String>>,
+    last_guard: Option<f64>,
+    covered: Option<BTreeMap<String, bool>>,
+    seen_pids: BTreeMap<String, i64>,
+    stamps: HashMap<i64, Option<i64>>,
+    last_report: Option<JsonMap>,
+    /// Bounded stat-keyed cache for `read_flags` (avoids re-reading 100+ unchanged 200-300 KiB `.claude.json` files
+    /// twice per guard pass and per seat outcome check).
+    flag_cache: HashMap<PathBuf, (FileStamp, FlagsRead)>,
+    /// Stat-keyed cache for `<global>/.state/precompute.json` (avoids re-reading on every 15s watch tick).
+    state_cache: Option<(FileStamp, JsonMap)>,
+}
+
+/// Resident precompute flag refresher (`fleetd/bones/flagsrefresh.py` `Refresher`).
+pub struct PrecomputeRefresher {
+    global_dir: PathBuf,
+    user_home: PathBuf,
+    proc_root: PathBuf,
+    setting: SettingsFn,
+    seat_names: SeatNamesFn,
+    seat_record: SeatRecordFn,
+    post: PostFn,
+    run: RunFn,
+    /// Shared pass lock: held by both the background tick loop and `fleet precompute refresh`.
+    inner: Mutex<RefresherState>,
+    /// Transcript cursors kept for the life of the resident (`fleetd/precomputeverb.py` `_OUTCOMES`).
+    outcomes: Mutex<Outcomes>,
+}
+
+impl PrecomputeRefresher {
+    pub fn new(
+        global_dir: PathBuf,
+        user_home: PathBuf,
+        setting: SettingsFn,
+        seat_names: SeatNamesFn,
+        seat_record: SeatRecordFn,
+        post: PostFn,
+    ) -> Self {
+        Self::with_overrides(
+            global_dir,
+            user_home,
+            PathBuf::from("/proc"),
+            setting,
+            seat_names,
+            seat_record,
+            post,
+            Arc::new(default_run_headless),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_overrides(
+        global_dir: PathBuf,
+        user_home: PathBuf,
+        proc_root: PathBuf,
+        setting: SettingsFn,
+        seat_names: SeatNamesFn,
+        seat_record: SeatRecordFn,
+        post: PostFn,
+        run: RunFn,
+    ) -> Self {
+        let outcomes_path = global_dir.join(".state").join(OUTCOMES_STATE);
+        Self {
+            global_dir,
+            user_home,
+            proc_root,
+            setting,
+            seat_names,
+            seat_record,
+            post,
+            run,
+            inner: Mutex::new(RefresherState::default()),
+            outcomes: Mutex::new(Outcomes::new(STATUS_WINDOW).with_checkpoint(outcomes_path)),
+        }
+    }
+
+    // -- settings helpers ---------------------------------------------------
+
+    fn setting_bool(&self, key: &str, default: bool) -> bool {
+        (self.setting)(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    }
+
+    fn setting_i64(&self, key: &str, default: i64) -> i64 {
+        (self.setting)(key)
+            .and_then(|v| is_number_non_bool(&v).map(|f| f as i64))
+            .unwrap_or(default)
+    }
+
+    fn setting_str(&self, key: &str, default: &str) -> String {
+        (self.setting)(key)
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    pub fn words(&self, key: &str) -> Vec<String> {
+        let default: &[&str] = match key {
+            "precompute.force_flags" => &["tengu_sepia_moth"],
+            "precompute.seats" | "precompute.proxy_seats" => &["all"],
+            "precompute.exclude_seats" => &["none"],
+            _ => &[],
+        };
+        let raw: Vec<String> = match (self.setting)(key) {
+            Some(Value::Array(items)) => items
+                .into_iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+            Some(Value::String(s)) => {
+                s.split_whitespace().map(String::from).collect()
+            }
+            _ => default.iter().map(|s| (*s).to_string()).collect(),
+        };
+        raw.into_iter()
+            .filter(|w| !w.is_empty() && w != "none")
+            .collect()
+    }
+
+    fn opted_in(&self, seat: Option<&str>, family: Option<&str>, proxy: bool) -> bool {
+        precompute_opted_in(
+            seat,
+            family,
+            proxy,
+            &self.words("precompute.seats"),
+            &self.words("precompute.proxy_seats"),
+            &self.words("precompute.exclude_seats"),
+        )
+    }
+
+    fn notify_seat(&self) -> String {
+        let s = self.setting_str("precompute.notify_seat", "");
+        if s.is_empty() {
+            "?".into()
+        } else {
+            s
+        }
+    }
+
+    fn tail_bytes(&self) -> usize {
+        let raw = self.setting_i64("bones.latch.tail_bytes", DEFAULT_TAIL_BYTES as i64);
+        (raw.max(0) as usize).clamp(MIN_TAIL_BYTES, MAX_TAIL_BYTES)
+    }
+
+    pub fn watch_s(&self) -> f64 {
+        let s = self.setting_i64("bones.precompute.watch_s", 15);
+        (s as f64).clamp(1.0, 600.0)
+    }
+
+    // -- state file (`<global>/.state/precompute.json`) ---------------------
+
+    pub fn state_path(&self) -> PathBuf {
+        self.global_dir.join(".state").join(STATE)
+    }
+
+    pub fn read_state(&self) -> JsonMap {
+        let mut st = read_json_object_bounded(&self.state_path(), MAX_SMALL_FILE_BYTES)
+            .unwrap_or_default();
+        for key in ["accounts", "launches"] {
+            if !matches!(st.get(key), Some(Value::Object(_))) {
+                st.insert(key.into(), Value::Object(Map::new()));
+            }
+        }
+        st
+    }
+
+    fn read_state_cached(&self, state: &mut RefresherState) -> JsonMap {
+        let path = self.state_path();
+        if let Some(stamp) = file_stamp(&path) {
+            if let Some((cached_stamp, cached_doc)) = &state.state_cache {
+                if *cached_stamp == stamp {
+                    return cached_doc.clone();
+                }
+            }
+            let doc = self.read_state();
+            if file_stamp(&path) == Some(stamp) {
+                state.state_cache = Some((stamp, doc.clone()));
+            }
+            return doc;
+        }
+        state.state_cache = None;
+        self.read_state()
+    }
+
+    fn read_flags_cached(state: &mut RefresherState, path: &Path) -> FlagsRead {
+        stamped(&mut state.flag_cache, path, read_flags).unwrap_or_default()
+    }
+
+    fn update_state<F>(&self, change: F) -> JsonMap
+    where
+        F: FnOnce(&mut JsonMap),
+    {
+        let lock_path = self.global_dir.join(".state").join(format!("{STATE}.lock"));
+        let _lock = LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(30), Duration::from_millis(20)).ok();
+        let mut st = self.read_state();
+        change(&mut st);
+        st.insert("schema".into(), Value::from(1));
+        let payload = format!("{}\n", format_json_pretty(&Value::Object(st.clone()), 1, true));
+        let _ = replace_atomic(&self.state_path(), payload.as_bytes(), ReplaceOptions { mode: 0o600 });
+        st
+    }
+
+    // -- process & seat scanning --------------------------------------------
+
+    fn stamp(&self, state: &mut RefresherState, pid: i64) -> Option<i64> {
+        if let Some(&cached) = state.stamps.get(&pid) {
+            return cached;
+        }
+        let s = proc_starttime(pid, &self.proc_root);
+        state.stamps.insert(pid, s);
+        s
+    }
+
+    fn env_for_pid(
+        &self,
+        state: &mut RefresherState,
+        pid: i64,
+    ) -> Option<BTreeMap<String, String>> {
+        let start = self.stamp(state, pid)?;
+        let key = (pid, start);
+        if let Some(hit) = state.envs.get(&key) {
+            return Some(hit.clone());
+        }
+        let env = proc_read_environ(pid, &self.proc_root)?;
+        let keys_to_check: Vec<(i64, i64)> = state.envs.keys().copied().collect();
+        for k in keys_to_check {
+            if self.stamp(state, k.0) != Some(k.1) {
+                state.envs.remove(&k);
+            }
+        }
+        let mut kept = BTreeMap::new();
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "FLEET_CHAT_NAME",
+            PAIR[0].0,
+            PAIR[1].0,
+            COMPACT_ENV[0],
+            COMPACT_ENV[1],
+        ] {
+            if let Some(v) = env.get(name) {
+                kept.insert(name.to_string(), v.clone());
+            }
+        }
+        state.envs.insert(key, kept.clone());
+        Some(kept)
+    }
+
+    fn live_seats(&self, state: &mut RefresherState) -> BTreeMap<String, i64> {
+        let mut best: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(&self.proc_root) else {
+            return BTreeMap::new();
+        };
+        let mut pids: Vec<i64> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+            .filter_map(|name| name.parse::<i64>().ok())
+            .collect();
+        pids.sort_unstable();
+        for pid in pids {
+            let Ok(raw) =
+                read_bounded(&self.proc_root.join(pid.to_string()).join("cmdline"), MAX_PROC_BYTES)
+            else {
+                continue;
+            };
+            let argv: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+            let Some(&first) = argv.first() else {
+                continue;
+            };
+            if !first.windows(6).any(|w| w == b"claude") {
+                continue;
+            }
+            let tail = &argv[1..];
+            let dashdash = tail.iter().position(|&w| w == b"--").unwrap_or(tail.len());
+            let words = &tail[..dashdash];
+            if words.iter().any(|&w| {
+                w == b"-p"
+                    || w == b"--print"
+                    || w.starts_with(b"-p=")
+                    || w.starts_with(b"--print=")
+            }) {
+                continue;
+            }
+            let seat = self
+                .env_for_pid(state, pid)
+                .and_then(|e| e.get("FLEET_CHAT_NAME").cloned());
+            let start = proc_starttime(pid, &self.proc_root);
+            if let (Some(seat), Some(start)) = (seat.filter(|s| !s.is_empty()), start) {
+                let replace = best
+                    .get(&seat)
+                    .is_none_or(|&(_, prev_start)| start < prev_start);
+                if replace {
+                    best.insert(seat, (pid, start));
+                }
+            }
+        }
+        best.into_iter().map(|(s, (pid, _))| (s, pid)).collect()
+    }
+
+    fn seat_rows(
+        &self,
+        state: &mut RefresherState,
+        st: &JsonMap,
+        force: &[String],
+    ) -> Vec<JsonMap> {
+        let mut out = Vec::new();
+        let mut live: Option<BTreeMap<String, i64>> = None;
+        let accounts = st.get("accounts").and_then(Value::as_object);
+        for seat in (self.seat_names)() {
+            let rec = (self.seat_record)(&seat).unwrap_or_default();
+            let harness = rec.get("harness").and_then(Value::as_str);
+            let proxy = harness == Some("claude-proxy");
+            let is_claude = matches!(harness, None | Some("claude-native") | Some("claude-proxy"));
+            let family = rec.get("family").and_then(Value::as_str);
+            if !is_claude || !self.opted_in(Some(&seat), family, proxy) {
+                continue;
+            }
+            let mut row = Map::new();
+            row.insert("seat".into(), Value::String(seat.clone()));
+            row.insert("pid".into(), Value::Null);
+            row.insert("state".into(), Value::String("NO-SESSION".into()));
+            row.insert("missing".into(), Value::Array(Vec::new()));
+            row.insert("proxy".into(), Value::Bool(proxy));
+            row.insert(
+                "family".into(),
+                match family {
+                    Some(f) => Value::String(f.to_string()),
+                    None => Value::Null,
+                },
+            );
+
+            let rec_pid = rec.get("session_pid").and_then(Value::as_i64);
+            let rec_ident = rec.get("session_pid_identity").and_then(Value::as_str);
+            let pid = if proc_alive(rec_pid, rec_ident, &self.proc_root) == Some(true) {
+                rec_pid
+            } else {
+                let map = live.get_or_insert_with(|| self.live_seats(state));
+                map.get(&seat).copied()
+            };
+            let Some(pid) = pid else {
+                out.push(row);
+                continue;
+            };
+            row.insert("pid".into(), Value::from(pid));
+            let Some(env) = self.env_for_pid(state, pid) else {
+                row.insert("state".into(), Value::String("UNKNOWN".into()));
+                out.push(row);
+                continue;
+            };
+            if let Some(dir) = env.get("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
+                let real = realpath_lossy(Path::new(dir)).to_string_lossy().into_owned();
+                row.insert("dir".into(), Value::String(dir.clone()));
+                row.insert("home".into(), Value::String(real.clone()));
+                let nat = accounts
+                    .and_then(|a| a.get(&real))
+                    .and_then(Value::as_object)
+                    .and_then(|a| a.get("natural"))
+                    .and_then(Value::as_object);
+                if all_true(nat, force) {
+                    row.insert("state".into(), Value::String("NATURAL".into()));
+                    out.push(row);
+                    continue;
+                }
+            }
+            let missing: Vec<Value> = PAIR
+                .iter()
+                .filter(|(k, v)| env.get(*k).map(String::as_str) != Some(*v))
+                .map(|(k, _)| Value::String((*k).to_string()))
+                .collect();
+            let st_label = if missing.is_empty() {
+                "CARRIED"
+            } else {
+                "BYPASSED"
+            };
+            row.insert("missing".into(), Value::Array(missing));
+            row.insert("state".into(), Value::String(st_label.into()));
+            out.push(row);
+        }
+        state.seen_pids = out
+            .iter()
+            .filter_map(|r| {
+                let s = r.get("seat")?.as_str()?.to_string();
+                let pid = r.get("pid")?.as_i64()?;
+                Some((s, pid))
+            })
+            .collect();
+        out
+    }
+
+    // -- homes & coverage ---------------------------------------------------
+
+    fn orca_homes(&self) -> Vec<PathBuf> {
+        let spelled = self.setting_str("seats.orca_user_data", "~/.config/orca");
+        let root = expand_tilde(&spelled, &self.user_home);
+        let profiles = root.join("claude-profiles");
+        let Ok(entries) = fs::read_dir(&profiles) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let home = entry.path().join("home");
+            if home.exists() {
+                out.push(home);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn coverage(&self) -> BTreeMap<String, bool> {
+        let mine = realpath_lossy(&self.user_home.join(".claude"))
+            .to_string_lossy()
+            .into_owned();
+        let mut out: BTreeMap<String, bool> = BTreeMap::new();
+        for path in self.orca_homes() {
+            let real = realpath_lossy(&path).to_string_lossy().into_owned();
+            out.entry(real).or_insert(false);
+        }
+        for seat in (self.seat_names)() {
+            let rec = (self.seat_record)(&seat).unwrap_or_default();
+            let harness = rec.get("harness").and_then(Value::as_str);
+            if !matches!(harness, Some("claude-native") | Some("claude-proxy")) {
+                continue;
+            }
+            let Some(cfg_home) = rec
+                .get("config_home")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let proxy = harness == Some("claude-proxy");
+            let family = rec.get("family").and_then(Value::as_str);
+            if !self.opted_in(Some(&seat), family, proxy) {
+                continue;
+            }
+            let real_path = realpath_lossy(&expand_tilde(cfg_home, &self.user_home));
+            let real = real_path.to_string_lossy().into_owned();
+            out.entry(real).or_insert_with(|| proxy && !real_path.join(CREDS).is_file());
+        }
+        out.into_iter()
+            .filter(|(h, _)| h != &mine && config_path(Path::new(h)).is_file())
+            .collect()
+    }
+
+    fn forced_homes(&self, state: &mut RefresherState, st: &JsonMap) -> BTreeSet<String> {
+        let mut held = BTreeSet::new();
+        if let Some(Value::Object(launches)) = st.get("launches") {
+            for (h, rec) in launches {
+                if let Some(m) = rec.as_object() {
+                    let seat = m.get("seat").and_then(Value::as_str);
+                    let family = m.get("family").and_then(Value::as_str);
+                    let proxy = m.get("proxy").and_then(Value::as_bool).unwrap_or(false);
+                    if self.opted_in(seat, family, proxy) {
+                        held.insert(h.clone());
+                    }
+                }
+            }
+        }
+        if self.setting_bool("precompute.force_all_homes", true) {
+            if state.covered.is_none() {
+                state.covered = Some(self.coverage());
+            }
+            if let Some(cov) = &state.covered {
+                for h in cov.keys() {
+                    held.insert(h.clone());
+                }
+            }
+        }
+        held
+    }
+
+    fn proxy_home(&self, state: &RefresherState, st: &JsonMap, home: &str) -> bool {
+        let from_launch = st
+            .get("launches")
+            .and_then(Value::as_object)
+            .and_then(|l| l.get(home))
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("proxy"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let from_cov = state
+            .covered
+            .as_ref()
+            .and_then(|c| c.get(home).copied())
+            .unwrap_or(false);
+        from_launch || from_cov
+    }
+
+    fn account_homes(&self, state: &mut RefresherState, st: &JsonMap) -> Vec<(String, Option<String>)> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut candidates: Vec<PathBuf> = self.orca_homes();
+        if let Some(Value::Object(launches)) = st.get("launches") {
+            for h in launches.keys() {
+                candidates.push(PathBuf::from(h));
+            }
+        }
+        if self.setting_bool("precompute.force_all_homes", true) {
+            if let Some(cov) = &state.covered {
+                for h in cov.keys() {
+                    candidates.push(PathBuf::from(h));
+                }
+            }
+        }
+        for path in candidates {
+            let real_path = realpath_lossy(&path);
+            let real = real_path.to_string_lossy().into_owned();
+            if seen.insert(real.clone()) && config_path(&real_path).is_file() {
+                let email = Self::read_flags_cached(state, &config_path(&real_path)).2;
+                out.push((real, email));
+            }
+        }
+        out
+    }
+
+    fn is_gone(path: &str) -> bool {
+        match fs::metadata(path) {
+            Ok(_) => false,
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
+    fn natural(st: &JsonMap, home: &str, force: &[String]) -> bool {
+        let nat = st
+            .get("accounts")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get(home))
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("natural"))
+            .and_then(Value::as_object);
+        all_true(nat, force)
+    }
+
+    fn telemetry_on(&self, state: &mut RefresherState, home: &str) -> Vec<(String, i64)> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.proc_root) else {
+            return out;
+        };
+        let mut pids: Vec<i64> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+            .filter_map(|name| name.parse::<i64>().ok())
+            .collect();
+        pids.sort_unstable();
+        for pid in pids {
+            let Ok(raw) =
+                read_bounded(&self.proc_root.join(pid.to_string()).join("cmdline"), MAX_PROC_BYTES)
+            else {
+                continue;
+            };
+            let first = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+            if !first.windows(6).any(|w| w == b"claude") {
+                continue;
+            }
+            let env = self.env_for_pid(state, pid).unwrap_or_default();
+            if let Some(dir) = env.get("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
+                let real = realpath_lossy(Path::new(dir)).to_string_lossy().into_owned();
+                let carries = PAIR
+                    .iter()
+                    .all(|(k, v)| env.get(*k).map(String::as_str) == Some(*v));
+                if real == home && !carries {
+                    let who = env
+                        .get("FLEET_CHAT_NAME")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "?".into());
+                    out.push((who, pid));
+                }
+            }
+        }
+        out
+    }
+
+    // -- headless fetch & scratch sweep -------------------------------------
+
+    fn fetch_fresh(&self, home: &str, now: f64) -> (Option<JsonMap>, Option<f64>, Option<String>) {
+        let creds_path = Path::new(home).join(CREDS);
+        let exp_ms = read_json_object_bounded(&creds_path, MAX_SMALL_FILE_BYTES)
+            .and_then(|d| d.get("claudeAiOauth").and_then(Value::as_object).cloned())
+            .and_then(|o| o.get("expiresAt").and_then(is_number_non_bool));
+        let Some(exp_ms) = exp_ms else {
+            return (
+                None,
+                None,
+                Some(format!("no readable login expiry in {CREDS}; not fetched")),
+            );
+        };
+        let exp = exp_ms / 1000.0;
+        let margin = self.setting_i64("precompute.fetch_login_margin_s", 1800) as f64;
+        if exp <= now {
+            return (
+                None,
+                None,
+                Some(format!(
+                    "login expired {}s ago (no seat has renewed it); not fetched",
+                    (now - exp) as i64
+                )),
+            );
+        }
+        if exp - now < margin {
+            return (
+                None,
+                None,
+                Some(format!(
+                    "login expires in {}s, inside precompute.fetch_login_margin_s ({}s); not fetched",
+                    (exp - now) as i64,
+                    margin as i64
+                )),
+            );
+        }
+        let claude_name = self.setting_str("bones.precompute.claude", "claude");
+        let Some(program) = which_program(&claude_name) else {
+            return (
+                None,
+                None,
+                Some(format!("no `{claude_name}` on PATH")),
+            );
+        };
+        let timeout_s = self.setting_i64("precompute.fetch_timeout_s", 60).clamp(1, 600) as u64;
+
+        // Seed scratch config dir with only SEED_KEYS (`oauthAccount`, `userID`).
+        let doc = read_json_object_bounded(&config_path(Path::new(home)), MAX_CONFIG_BYTES);
+        let mut seed = Map::new();
+        if let Some(doc) = doc {
+            for &k in SEED_KEYS {
+                if let Some(v) = doc.get(k) {
+                    seed.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        if !seed.contains_key("oauthAccount") {
+            return (None, None, Some(format!("{CONFIG} names no account; not fetched")));
+        }
+
+        let state_root = self.global_dir.join(".state");
+        if fs::create_dir_all(&state_root).is_err() {
+            return (None, None, Some("could not create scratch root".into()));
+        }
+        let unique = format!(
+            "{SCRATCH_PREFIX}{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let scratch = state_root.join(unique);
+        if fs::create_dir(&scratch).is_err() {
+            return (None, None, Some("could not create scratch dir".into()));
+        }
+        let _ = fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700));
+
+        let result = (|| {
+            let seed_json = format_json_compact(&Value::Object(seed));
+            if let Err(e) = replace_atomic(&config_path(&scratch), seed_json.as_bytes(), ReplaceOptions { mode: 0o600 }) {
+                return (None, None, Some(format!("the headless start did not run ({e})")));
+            }
+            let mut env: BTreeMap<String, String> = std::env::vars()
+                .filter(|(k, _)| {
+                    !k.starts_with("CLAUDE")
+                        && !k.starts_with("ANTHROPIC_")
+                        && !k.starts_with("DISABLE_")
+                        && !matches!(
+                            k.as_str(),
+                            "DO_NOT_TRACK" | "FLEET_CHAT_NAME" | "FLEET_RESTORE_LAUNCH"
+                        )
+                })
+                .collect();
+            env.insert(
+                "CLAUDE_CONFIG_DIR".into(),
+                scratch.to_string_lossy().into_owned(),
+            );
+            env.insert("CLAUDE_SECURESTORAGE_CONFIG_DIR".into(), home.to_string());
+            env.insert("DISABLE_AUTOUPDATER".into(), "1".into());
+
+            let prog_str = program.to_string_lossy().into_owned();
+            let rc = match (self.run)(&prog_str, &scratch, &env, timeout_s) {
+                Ok(code) => code,
+                Err(FetchRunError::TimedOut(t)) => {
+                    return (
+                        None,
+                        None,
+                        Some(format!("the headless start timed out after {t}s")),
+                    );
+                }
+                Err(FetchRunError::Io(e)) => {
+                    return (
+                        None,
+                        None,
+                        Some(format!("the headless start did not run ({e})")),
+                    );
+                }
+            };
+            let (feats, at, _) = read_flags(&config_path(&scratch));
+            match (feats, at) {
+                (Some(f), Some(ts)) if !f.is_empty() => (Some(f), Some(ts), None),
+                _ => (
+                    None,
+                    None,
+                    Some(format!("the headless start wrote no flags (exit {rc})")),
+                ),
+            }
+        })();
+
+        let _ = fs::remove_dir_all(&scratch);
+        result
+    }
+
+    fn sweep_scratch(&self, now: f64) {
+        let timeout = self.setting_i64("precompute.fetch_timeout_s", 60).max(1) as f64;
+        let cut = now - 2.0 * timeout;
+        let state_root = self.global_dir.join(".state");
+        let Ok(entries) = fs::read_dir(&state_root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(SCRATCH_PREFIX) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let mtime = meta.mtime() as f64 + (meta.mtime_nsec() as f64) / 1e9;
+            if mtime < cut && !meta.file_type().is_symlink() && meta.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    // -- pass & tick --------------------------------------------------------
+
+    pub fn fetch_due(&self, st: &JsonMap, now: f64) -> bool {
+        let last = st
+            .get("last_run")
+            .and_then(Value::as_object)
+            .and_then(|lr| lr.get("at"))
+            .and_then(is_number_non_bool);
+        let Some(last) = last else {
+            return true;
+        };
+        let interval = self.setting_i64("precompute.interval_s", 21_600);
+        let guard = self.setting_i64("precompute.guard_interval_s", 600);
+        now - last >= (interval - guard).max(0) as f64
+    }
+
+    fn watch_mark(&self, state: &mut RefresherState, st: &JsonMap) -> Vec<WatchMark> {
+        let mut marks = Vec::new();
+        let targets = self.forced_homes(state, st);
+        for home in targets {
+            match fs::metadata(config_path(Path::new(&home))) {
+                Ok(s) => marks.push(WatchMark::HomePresent(
+                    home,
+                    s.ino(),
+                    s.size(),
+                    s.mtime(),
+                    s.mtime_nsec(),
+                )),
+                Err(_) => marks.push(WatchMark::HomeMissing(home)),
+            }
+        }
+        let seen: Vec<(String, i64)> = state
+            .seen_pids
+            .iter()
+            .map(|(s, &p)| (s.clone(), p))
+            .collect();
+        for (seat, pid) in seen {
+            if let Some(st_ticks) = self.stamp(state, pid) {
+                if let Some(env) = state.envs.get(&(pid, st_ticks)) {
+                    if let Some(dir) = env.get("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
+                        let real = realpath_lossy(Path::new(dir)).to_string_lossy().into_owned();
+                        marks.push(WatchMark::SeatDir(seat, real));
+                    }
+                }
+            }
+        }
+        marks
+    }
+
+    fn run_pass_inner(&self, state: &mut RefresherState, now: f64, fetching: bool) -> JsonMap {
+        state.stamps.clear();
+        self.sweep_scratch(now);
+        let force = self.words("precompute.force_flags");
+        let mut st = self.read_state_cached(state);
+        state.covered = if self.setting_bool("precompute.force_all_homes", true) {
+            Some(self.coverage())
+        } else {
+            Some(BTreeMap::new())
+        };
+        let seated = self.seat_rows(state, &st, &force);
+        let unknown = seated
+            .iter()
+            .any(|r| r.get("state").and_then(Value::as_str) == Some("UNKNOWN"));
+        let live: BTreeSet<String> = seated
+            .iter()
+            .filter(|r| r.get("state").and_then(Value::as_str) != Some("BYPASSED"))
+            .filter_map(|r| r.get("home").and_then(Value::as_str).map(String::from))
+            .collect();
+
+        let (left, gone): (Vec<String>, Vec<String>) = if unknown {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut l = Vec::new();
+            let mut g = Vec::new();
+            if let Some(Value::Object(launches)) = st.get("launches") {
+                for (h, rec) in launches {
+                    let seen_live = rec
+                        .as_object()
+                        .and_then(|m| m.get("seen_live"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if seen_live && !live.contains(h) {
+                        l.push(h.clone());
+                    }
+                    if !live.contains(h) && Self::is_gone(h) {
+                        g.push(h.clone());
+                    }
+                }
+            }
+            l.sort();
+            g.sort();
+            (l, g)
+        };
+        if let Some(Value::Object(launches)) = st.get_mut("launches") {
+            for h in left.iter().chain(gone.iter()) {
+                launches.remove(h);
+            }
+        }
+
+        let mut adopted: BTreeMap<String, JsonMap> = BTreeMap::new();
+        let held = self.forced_homes(state, &st);
+        if !force.is_empty() {
+            for row in &seated {
+                let Some(home) = row.get("home").and_then(Value::as_str) else {
+                    continue;
+                };
+                if row.get("state").and_then(Value::as_str) == Some("BYPASSED")
+                    || held.contains(home)
+                    || adopted.contains_key(home)
+                {
+                    continue;
+                }
+                if Self::read_flags_cached(state, &config_path(Path::new(home))).0.is_some() {
+                    let mut rec = Map::new();
+                    if let Some(s) = row.get("seat") {
+                        rec.insert("seat".into(), s.clone());
+                    }
+                    rec.insert("at".into(), Value::from(now));
+                    rec.insert("seen_live".into(), Value::Bool(true));
+                    if row.get("proxy").and_then(Value::as_bool) == Some(true) {
+                        rec.insert("proxy".into(), Value::Bool(true));
+                        if let Some(f) = row.get("family") {
+                            rec.insert("family".into(), f.clone());
+                        }
+                    }
+                    adopted.insert(home.to_string(), rec);
+                }
+            }
+        }
+        if let Some(Value::Object(launches)) = st.get_mut("launches") {
+            for (h, rec) in &adopted {
+                launches.insert(h.clone(), Value::Object(rec.clone()));
+            }
+        }
+
+        let targets = self.forced_homes(state, &st);
+        let mut before: BTreeSet<String> = st
+            .get("covered")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(Value::Object(launches)) = st.get("launches") {
+            for (h, rec) in launches {
+                if rec.as_object().is_some() {
+                    before.insert(h.clone());
+                }
+            }
+        }
+
+        let mut lost: BTreeMap<String, (Option<f64>, Option<String>)> = BTreeMap::new();
+        for home in &targets {
+            let (live_flags, at, email) = Self::read_flags_cached(state, &config_path(Path::new(home)));
+            if !Self::natural(&st, home, &force)
+                && live_flags.as_ref().is_some_and(|f| !f.is_empty())
+                && !all_true(live_flags.as_ref(), &force)
+                && (before.contains(home) || live.contains(home))
+            {
+                lost.insert(home.clone(), (at, email));
+            }
+        }
+
+        let mut rows: Vec<JsonMap> = Vec::new();
+        let mut flips: Vec<JsonMap> = Vec::new();
+        let mut fetched: Vec<(f64, Option<String>, JsonMap)> = Vec::new();
+        let mut proxied: Vec<(String, Option<String>)> = Vec::new();
+
+        if fetching {
+            for (home, email) in self.account_homes(state, &st) {
+                if self.proxy_home(state, &st, &home) {
+                    proxied.push((home, email));
+                    continue;
+                }
+                let mut row = Map::new();
+                row.insert("home".into(), Value::String(home.clone()));
+                row.insert(
+                    "email".into(),
+                    email
+                        .as_ref()
+                        .map(|e| Value::String(e.clone()))
+                        .unwrap_or(Value::Null),
+                );
+                let (feats, at, why) = self.fetch_fresh(&home, now);
+                if let Some(err) = why {
+                    row.insert("mode".into(), Value::Null);
+                    row.insert("error".into(), Value::String(err));
+                    rows.push(row);
+                    continue;
+                }
+                let feats = feats.unwrap_or_default();
+                let at_val = at.unwrap_or(0.0);
+                let mut nat_map = Map::new();
+                for k in &force {
+                    nat_map.insert(k.clone(), feats.get(k).cloned().unwrap_or(Value::Null));
+                }
+                row.insert("natural".into(), Value::Object(nat_map));
+                row.insert("fetched_at_ms".into(), Value::from(at_val));
+                fetched.push((at_val, email.clone(), feats.clone()));
+
+                let is_natural = all_true(Some(&feats), &force);
+                let announced = st
+                    .get("accounts")
+                    .and_then(Value::as_object)
+                    .and_then(|a| a.get(&home))
+                    .and_then(Value::as_object)
+                    .and_then(|a| a.get("announced"))
+                    .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
+                let flipped: Vec<Value> = if is_natural && !announced {
+                    force.iter().cloned().map(Value::String).collect()
+                } else {
+                    Vec::new()
+                };
+                let has_flip = !flipped.is_empty();
+                row.insert("flipped".into(), Value::Array(flipped));
+
+                if targets.contains(&home) {
+                    row.insert(
+                        "mode".into(),
+                        Value::String(if is_natural { "natural" } else { "forced" }.into()),
+                    );
+                    let to_write = if is_natural {
+                        feats
+                    } else {
+                        merged(&feats, &force)
+                    };
+                    let cfg = config_path(Path::new(&home));
+                    let (written, note) = write_features(&cfg, &to_write);
+                    state.flag_cache.remove(&cfg);
+                    row.insert("written".into(), Value::Bool(written));
+                    row.insert("write".into(), Value::String(note));
+                } else {
+                    row.insert(
+                        "mode".into(),
+                        Value::String(if is_natural { "natural" } else { "off" }.into()),
+                    );
+                }
+                if has_flip {
+                    flips.push(row.clone());
+                }
+                rows.push(row);
+            }
+
+            for (home, email) in proxied {
+                let mut row = Map::new();
+                row.insert("home".into(), Value::String(home.clone()));
+                row.insert(
+                    "email".into(),
+                    email
+                        .as_ref()
+                        .map(|e| Value::String(e.clone()))
+                        .unwrap_or(Value::Null),
+                );
+                row.insert("proxy".into(), Value::Bool(true));
+                row.insert("natural".into(), Value::Null);
+                row.insert("flipped".into(), Value::Array(Vec::new()));
+                row.insert("fetched_at_ms".into(), Value::Null);
+
+                let own: Vec<&(f64, Option<String>, JsonMap)> = fetched
+                    .iter()
+                    .filter(|f| email.is_some() && f.1 == email)
+                    .collect();
+                let pool: Vec<&(f64, Option<String>, JsonMap)> = if !own.is_empty() {
+                    own
+                } else {
+                    fetched.iter().collect()
+                };
+                let pick = pool.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
+                let base = match pick {
+                    Some(p) => Some(p.2.clone()),
+                    None => Self::read_flags_cached(state, &config_path(Path::new(&home))).0,
+                };
+                row.insert(
+                    "borrowed_from".into(),
+                    match pick {
+                        Some(p) => Value::String(
+                            p.1.clone().unwrap_or_else(|| "?".into()),
+                        ),
+                        None => Value::Null,
+                    },
+                );
+                if !targets.contains(&home) {
+                    row.insert("mode".into(), Value::String("off".into()));
+                } else if base.as_ref().is_none_or(|b| b.is_empty()) {
+                    row.insert("mode".into(), Value::Null);
+                    row.insert(
+                        "error".into(),
+                        Value::String(
+                            "no account fetched this pass and no flag cache of its own; not forced"
+                                .into(),
+                        ),
+                    );
+                } else if let Some(base) = base {
+                    row.insert("mode".into(), Value::String("forced".into()));
+                    let cfg = config_path(Path::new(&home));
+                    let (written, note) = write_features(&cfg, &merged(&base, &force));
+                    state.flag_cache.remove(&cfg);
+                    row.insert("written".into(), Value::Bool(written));
+                    row.insert("write".into(), Value::String(note));
+                }
+                rows.push(row);
+            }
+        }
+
+        let mut guards: Vec<JsonMap> = Vec::new();
+        for home in &targets {
+            if Self::natural(&st, home, &force) {
+                continue;
+            }
+            let cfg = config_path(Path::new(home));
+            let (live_flags, at, email) = Self::read_flags_cached(state, &cfg);
+            let was = lost.get(home);
+            if all_true(live_flags.as_ref(), &force) && was.is_none() {
+                continue;
+            }
+            let mut g = Map::new();
+            g.insert("home".into(), Value::String(home.clone()));
+            let g_email = email.or_else(|| was.and_then(|w| w.1.clone()));
+            g.insert(
+                "email".into(),
+                g_email.map(Value::String).unwrap_or(Value::Null),
+            );
+            let g_at = was.and_then(|w| w.0).or(at);
+            g.insert(
+                "fetched_at_ms".into(),
+                g_at.map(Value::from).unwrap_or(Value::Null),
+            );
+            g.insert("lost".into(), Value::Bool(was.is_some()));
+            let tel: Vec<Value> = if was.is_some() {
+                self.telemetry_on(state, home)
+                    .into_iter()
+                    .map(|(s, pid)| {
+                        Value::Array(vec![Value::String(s), Value::from(pid)])
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            g.insert("telemetry_on".into(), Value::Array(tel));
+            if all_true(live_flags.as_ref(), &force) {
+                g.insert(
+                    "write".into(),
+                    Value::String("already forced by this pass".into()),
+                );
+                g.insert("ok".into(), Value::Bool(true));
+            } else if live_flags.as_ref().is_none_or(|f| f.is_empty()) {
+                g.insert(
+                    "write".into(),
+                    Value::String("no flag cache to force".into()),
+                );
+                g.insert("ok".into(), Value::Bool(false));
+            } else if let Some(live_flags) = live_flags {
+                let (ok, note) = write_features(&cfg, &merged(&live_flags, &force));
+                state.flag_cache.remove(&cfg);
+                g.insert("ok".into(), Value::Bool(ok));
+                g.insert("write".into(), Value::String(note));
+            }
+            guards.push(g);
+        }
+
+        // Persist updated state under flock.
+        let targets_vec: Vec<Value> =
+            targets.iter().cloned().map(Value::String).collect();
+        let lost_count = guards
+            .iter()
+            .filter(|g| g.get("lost").and_then(Value::as_bool) == Some(true))
+            .count() as i64;
+        let failed_count = guards
+            .iter()
+            .filter(|g| g.get("ok").and_then(Value::as_bool) == Some(false))
+            .count() as i64;
+        let adopted_clone = adopted.clone();
+        let left_clone = left.clone();
+        let gone_clone = gone.clone();
+        let rows_clone = rows.clone();
+        let force_clone = force.clone();
+
+        self.update_state(|s| {
+            let cur_held = self.forced_homes(state, s);
+            if let Some(Value::Object(launches)) = s.get_mut("launches") {
+                for (h, r) in &adopted_clone {
+                    if !cur_held.contains(h) {
+                        launches.insert(h.clone(), Value::Object(r.clone()));
+                    }
+                }
+                for home in &left_clone {
+                    let seen_live = launches
+                        .get(home)
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("seen_live"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if seen_live {
+                        launches.remove(home);
+                    }
+                }
+                for home in &gone_clone {
+                    if Self::is_gone(home) {
+                        launches.remove(home);
+                    }
+                }
+            }
+            s.insert("covered".into(), Value::Array(targets_vec));
+            let mut lg = Map::new();
+            lg.insert("at".into(), Value::from(now));
+            lg.insert("lost".into(), Value::from(lost_count));
+            lg.insert("failed".into(), Value::from(failed_count));
+            lg.insert("by".into(), Value::String("fleetd".into()));
+            s.insert("last_guard".into(), Value::Object(lg));
+            if !fetching {
+                return;
+            }
+            if let Some(Value::Object(accounts)) = s.get_mut("accounts") {
+                for row in &rows_clone {
+                    let Some(home) = row.get("home").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let entry = accounts
+                        .entry(home.to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    let Some(acct) = entry.as_object_mut() else {
+                        continue;
+                    };
+                    if let Some(e) = row.get("email") {
+                        acct.insert("email".into(), e.clone());
+                    }
+                    acct.insert("checked_at".into(), Value::from(now));
+                    if row.get("proxy").and_then(Value::as_bool) == Some(true) {
+                        acct.insert("proxy".into(), Value::Bool(true));
+                        acct.insert(
+                            "borrowed_from".into(),
+                            row.get("borrowed_from")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                    if let Some(err) = row.get("error").filter(|v| !matches!(v, Value::Null)) {
+                        acct.insert("error".into(), err.clone());
+                        continue;
+                    }
+                    acct.remove("error");
+                    acct.insert(
+                        "natural".into(),
+                        row.get("natural").cloned().unwrap_or(Value::Null),
+                    );
+                    acct.insert(
+                        "fetched_at_ms".into(),
+                        row.get("fetched_at_ms")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    acct.insert(
+                        "mode".into(),
+                        row.get("mode").cloned().unwrap_or(Value::Null),
+                    );
+                    if let Some(w) = row.get("write") {
+                        acct.insert("write".into(), w.clone());
+                    }
+                    let nat_obj = row.get("natural").and_then(Value::as_object);
+                    if !all_true(nat_obj, &force_clone) {
+                        acct.remove("announced");
+                        acct.remove("natural_true_since");
+                    } else if row
+                        .get("flipped")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        acct.entry("natural_true_since")
+                            .or_insert(Value::from(now));
+                    }
+                }
+            }
+            let err_count = rows_clone
+                .iter()
+                .filter(|r| {
+                    r.get("error")
+                        .is_some_and(|v| !matches!(v, Value::Null))
+                })
+                .count() as i64;
+            let mut lr = Map::new();
+            lr.insert("at".into(), Value::from(now));
+            lr.insert("accounts".into(), Value::from(rows_clone.len() as i64));
+            lr.insert("errors".into(), Value::from(err_count));
+            lr.insert("by".into(), Value::String("fleetd".into()));
+            s.insert("last_run".into(), Value::Object(lr));
+        });
+
+        let mut report = Map::new();
+        report.insert("at".into(), Value::from(now));
+        report.insert("fetched".into(), Value::Bool(fetching));
+        report.insert(
+            "rows".into(),
+            Value::Array(rows.into_iter().map(Value::Object).collect()),
+        );
+        report.insert(
+            "guard".into(),
+            Value::Array(guards.iter().cloned().map(Value::Object).collect()),
+        );
+        report.insert(
+            "left".into(),
+            Value::Array(left.into_iter().map(Value::String).collect()),
+        );
+        report.insert(
+            "gone".into(),
+            Value::Array(gone.into_iter().map(Value::String).collect()),
+        );
+        report.insert(
+            "adopted".into(),
+            Value::Array(adopted.keys().cloned().map(Value::String).collect()),
+        );
+        report.insert(
+            "seats".into(),
+            Value::Array(seated.iter().cloned().map(Value::Object).collect()),
+        );
+
+        let slow = self.name_slow(state, &seated, now);
+        report.insert("slow".into(), Value::Array(slow.into_iter().map(Value::String).collect()));
+
+        let guard_posted = self.name_lost(&guards, now);
+        report.insert(
+            "guard_posted".into(),
+            match guard_posted {
+                Some(b) => Value::Bool(b),
+                None => Value::Null,
+            },
+        );
+
+        if !flips.is_empty() {
+            let notify = self.notify_seat();
+            let mut flipped_names = BTreeSet::new();
+            let mut flip_who = BTreeSet::new();
+            for r in &flips {
+                if let Some(arr) = r.get("flipped").and_then(Value::as_array) {
+                    for k in arr.iter().filter_map(Value::as_str) {
+                        flipped_names.insert(k.to_string());
+                    }
+                }
+                let who = r
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .or_else(|| r.get("home").and_then(Value::as_str))
+                    .unwrap_or("?");
+                flip_who.insert(who.to_string());
+            }
+            let text = format!(
+                "@{notify} precompute compaction: Anthropic turned {} on NATURALLY for {} (fresh fetch, telemetry on). The force is dropped there; opted-in seats on that account launch telemetry-on from their next launch.",
+                flipped_names.into_iter().collect::<Vec<_>>().join(", "),
+                flip_who.into_iter().collect::<Vec<_>>().join(", "),
+            );
+            let key = format!("precompute/rollout/{}", now as i64);
+            if (self.post)(&text, &key) {
+                let flip_homes: Vec<String> = flips
+                    .iter()
+                    .filter_map(|r| r.get("home").and_then(Value::as_str).map(String::from))
+                    .collect();
+                self.update_state(|s| {
+                    if let Some(Value::Object(accounts)) = s.get_mut("accounts") {
+                        for h in &flip_homes {
+                            let entry = accounts
+                                .entry(h.clone())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            if let Some(m) = entry.as_object_mut() {
+                                m.insert("announced".into(), Value::from(now));
+                            }
+                        }
+                    }
+                });
+                report.insert("posted".into(), Value::Bool(true));
+            }
+        }
+
+        let bypass_named: Vec<Value> = if unknown {
+            Vec::new()
+        } else {
+            self.name_bypassed(&seated)
+                .into_iter()
+                .map(Value::String)
+                .collect()
+        };
+        report.insert("bypass_named".into(), Value::Array(bypass_named));
+
+        state.state_cache = None;
+        state.watched = Some(self.watch_mark(state, &st));
+        state.last_guard = Some(now);
+        state.last_report = Some(report.clone());
+        report
+    }
+
+    /// The outcome sensor's page: each opted-in live seat whose newest auto compaction was not precomputed, named once
+    /// per compaction (the post key is the seat and that compaction's time) to precompute.notify_seat. -> the seats named.
+    fn name_slow(&self, state: &mut RefresherState, seated: &[JsonMap], now: f64) -> Vec<String> {
+        let mut rows: Vec<JsonMap> = seated.to_vec();
+        self.add_outcomes(state, &mut rows, now);
+        let notify = self.notify_seat();
+        let window_s = self.setting_i64("precompute.outcome_window_s", 86_400) as f64;
+        let mut named = Vec::new();
+        for r in &rows {
+            let (Some(seat), Some(red)) = (r.get("seat").and_then(Value::as_str), slow_red(r, now, window_s)) else {
+                continue;
+            };
+            let at = r.get("last_at").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+            let text = format!(
+                "@{notify} precompute: seat {seat} compacted WITHOUT precompute: {red}. `fleet precompute status` shows every seat's newest compactions and each home's flag."
+            );
+            if (self.post)(&text, &format!("precompute/slow/{seat}/{at}")) {
+                named.push(seat.to_string());
+            }
+        }
+        named
+    }
+
+    fn name_lost(&self, guards: &[JsonMap], now: f64) -> Option<bool> {
+        let st = self.read_state();
+        let named = st.get(GUARD_KEY).and_then(Value::as_object);
+        let interval = self.setting_i64("precompute.interval_s", 21_600) as f64;
+        let due: Vec<&JsonMap> = guards
+            .iter()
+            .filter(|g| {
+                if g.get("lost").and_then(Value::as_bool) != Some(true) {
+                    return false;
+                }
+                let Some(home) = g.get("home").and_then(Value::as_str) else {
+                    return false;
+                };
+                let pids = extract_telemetry_pids(g);
+                let rec = named.and_then(|n| n.get(home)).and_then(Value::as_object);
+                let Some(rec) = rec else {
+                    return true;
+                };
+                let prev_pids: Vec<i64> = rec
+                    .get("pids")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                let prev_at = rec.get("at").and_then(is_number_non_bool);
+                prev_pids != pids || prev_at.is_none_or(|at| now - at >= interval)
+            })
+            .collect();
+        if due.is_empty() {
+            return None;
+        }
+        let notify = self.notify_seat();
+        let force_str = self.words("precompute.force_flags").join(", ");
+        let items: Vec<String> = due
+            .iter()
+            .map(|g| {
+                let email = g.get("email").and_then(Value::as_str).unwrap_or("?");
+                let home = g.get("home").and_then(Value::as_str).unwrap_or("?");
+                let write = g.get("write").and_then(Value::as_str).unwrap_or("");
+                let tel = format_telemetry_on(g, "none live");
+                format!("{email} ({home}), telemetry-on: {tel}, re-force: {write}")
+            })
+            .collect();
+        let text = format!(
+            "@{notify} precompute: {force_str} found OFF in {} forced home(s): {}. Each opted-in seat there compacted WITHOUT precompute since; re-forced now. A telemetry-on seat on a forced home refetches it: relaunch that seat through `fleet launch`.",
+            due.len(),
+            items.join("; ")
+        );
+        let key = format!("precompute/lost/{}", now as i64);
+        if !(self.post)(&text, &key) {
+            return Some(false);
+        }
+        let updates: Vec<(String, Vec<i64>)> = due
+            .iter()
+            .filter_map(|g| {
+                let h = g.get("home")?.as_str()?.to_string();
+                Some((h, extract_telemetry_pids(g)))
+            })
+            .collect();
+        self.update_state(|s| {
+            let mut held = s
+                .get(GUARD_KEY)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (h, pids) in updates {
+                let mut rec = Map::new();
+                rec.insert(
+                    "pids".into(),
+                    Value::Array(pids.into_iter().map(Value::from).collect()),
+                );
+                rec.insert("at".into(), Value::from(now));
+                held.insert(h, Value::Object(rec));
+            }
+            s.insert(GUARD_KEY.into(), Value::Object(held));
+        });
+        Some(true)
+    }
+
+    fn name_bypassed(&self, seated: &[JsonMap]) -> Vec<String> {
+        let bypassed: BTreeMap<String, &JsonMap> = seated
+            .iter()
+            .filter(|r| r.get("state").and_then(Value::as_str) == Some("BYPASSED"))
+            .filter_map(|r| Some((r.get("seat")?.as_str()?.to_string(), r)))
+            .collect();
+        let st = self.read_state();
+        let named = st.get(BYPASS_KEY).and_then(Value::as_object);
+        let notify = self.notify_seat();
+        let mut posted: Vec<(String, i64)> = Vec::new();
+        for (seat, r) in &bypassed {
+            let Some(pid) = r.get("pid").and_then(Value::as_i64) else {
+                continue;
+            };
+            if named
+                .and_then(|n| n.get(seat))
+                .and_then(Value::as_i64)
+                == Some(pid)
+            {
+                continue;
+            }
+            let missing: Vec<&str> = r
+                .get("missing")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let text = format!(
+                "@{notify} precompute: seat {seat} (pid {pid}) runs without the precompute pair (missing {}). It compacts without precompute until it relaunches through `fleet launch` (`fleet seat relaunch {seat}` for a proxy seat); nothing was restarted.",
+                missing.join(", ")
+            );
+            let key = format!("precompute/bypass/{seat}@{pid}");
+            if (self.post)(&text, &key) {
+                posted.push((seat.clone(), pid));
+            }
+        }
+        self.update_state(|s| {
+            let mut held = s
+                .get(BYPASS_KEY)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            held.retain(|k, _| bypassed.contains_key(k));
+            for (seat, pid) in &posted {
+                held.insert(seat.clone(), Value::from(*pid));
+            }
+            s.insert(BYPASS_KEY.into(), Value::Object(held));
+        });
+        posted.into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// `flagsrefresh.py` `tick(now)`.
+    pub fn tick(&self, now: f64) -> Option<JsonMap> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.setting_bool("bones.precompute.enabled", true) {
+            return None;
+        }
+        state.stamps.clear();
+        let st = self.read_state_cached(&mut state);
+        if self.fetch_due(&st, now) {
+            return Some(self.run_pass_inner(&mut state, now, true));
+        }
+        let guard_interval = self.setting_i64("precompute.guard_interval_s", 600) as f64;
+        if state
+            .last_guard
+            .is_none_or(|lg| now - lg >= guard_interval)
+        {
+            return Some(self.run_pass_inner(&mut state, now, false));
+        }
+        if let Some(prev) = state.watched.clone() {
+            let held = self.watch_mark(&mut state, &st);
+            if held != prev {
+                let force = self.words("precompute.force_flags");
+                let moved: Vec<&WatchMark> =
+                    held.iter().filter(|m| !prev.contains(m)).collect();
+                let seat_moved = moved
+                    .iter()
+                    .any(|m| matches!(m, WatchMark::SeatDir(_, _)));
+                let home_lost = moved.iter().any(|m| match m {
+                    WatchMark::HomePresent(h, ..) | WatchMark::HomeMissing(h) => {
+                        let live = Self::read_flags_cached(&mut state, &config_path(Path::new(h))).0;
+                        !all_true(live.as_ref(), &force) && !Self::natural(&st, h, &force)
+                    }
+                    WatchMark::SeatDir(_, _) => false,
+                });
+                if seat_moved || home_lost {
+                    return Some(self.run_pass_inner(&mut state, now, false));
+                }
+                state.watched = Some(held);
+            }
+        }
+        None
+    }
+
+    // -- `fleet precompute` verb rendering & serving ------------------------
+
+    fn transcript_path(outcomes: &mut Outcomes, home: &Path, session: &str) -> Option<PathBuf> {
+        let key = (home.to_path_buf(), session.to_string());
+        if let Some(Some(held)) = outcomes.paths.get(&key) {
+            if held.is_file() {
+                return Some(held.clone());
+            }
+        }
+        let projects = home.join("projects");
+        let Ok(entries) = fs::read_dir(&projects) else {
+            return None;
+        };
+        let filename = format!("{session}.jsonl");
+        let mut best: Option<(SystemTime, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let cand = entry.path().join(&filename);
+            if cand.is_file() {
+                let mtime = fs::metadata(&cand)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                    best = Some((mtime, cand));
+                }
+            }
+        }
+        let found = best.map(|(_, p)| p);
+        outcomes.paths.insert(key, found.clone());
+        found
+    }
+
+    fn add_outcomes(&self, state: &mut RefresherState, seats: &mut [JsonMap], now: f64) {
+        let budget = self.tail_bytes();
+        let force = self.words("precompute.force_flags");
+        let window_s = self.setting_i64("precompute.outcome_window_s", 86_400) as f64;
+        let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        for row in seats.iter_mut() {
+            let Some(pid) = row.get("pid").and_then(Value::as_i64) else {
+                continue;
+            };
+            let Some(home) = row
+                .get("home")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            let seat_name = row
+                .get("seat")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let session = (self.seat_record)(seat_name)
+                .and_then(|r| r.get("session").and_then(Value::as_str).map(String::from));
+            let path = session
+                .as_deref()
+                .and_then(|s| Self::transcript_path(&mut outcomes, &home, s));
+            let read = path.as_deref().map(|p| outcomes.read(p, budget)).unwrap_or_default();
+            row.insert("outcome".into(), summary(&read).map(Value::Object).unwrap_or(Value::Null));
+            let cfg_flags = Self::read_flags_cached(state, &config_path(&home)).0;
+            let proc_env = self.env_for_pid(state, pid).unwrap_or_default();
+            let eff_env = effective_env(&proc_env, &home);
+            let points = arm_points(&eff_env, cfg_flags.as_ref().unwrap_or(&JsonMap::new()));
+            let arm = points.and_then(|(arm, _)| arm);
+            sense_with_flags(row, &read, arm, &home, cfg_flags.as_ref(), &force, now, window_s);
+            row.insert(
+                "arm".into(),
+                match points {
+                    Some((arm, compact)) => Value::Array(vec![
+                        arm.map(Value::from).unwrap_or(Value::Null),
+                        Value::from(compact),
+                    ]),
+                    None => Value::Null,
+                },
+            );
+            let cause = head_start_cause(&eff_env, points);
+            row.insert(
+                "arm_cause".into(),
+                cause.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+        outcomes.save_if_dirty();
+    }
+
+    fn status_rows(
+        &self,
+        state: &mut RefresherState,
+        st: &JsonMap,
+        seats: &[JsonMap],
+    ) -> Vec<JsonMap> {
+        let force = self.words("precompute.force_flags");
+        let targets = self.forced_homes(state, st);
+        let mut carried: BTreeMap<String, String> = BTreeMap::new();
+        for row in seats {
+            if row.get("state").and_then(Value::as_str) == Some("CARRIED") {
+                if let (Some(home), Some(seat)) = (
+                    row.get("home").and_then(Value::as_str),
+                    row.get("seat").and_then(Value::as_str),
+                ) {
+                    carried
+                        .entry(home.to_string())
+                        .or_insert_with(|| seat.to_string());
+                }
+            }
+        }
+        let accounts = st.get("accounts").and_then(Value::as_object);
+        let launches = st.get("launches").and_then(Value::as_object);
+        let mut out = Vec::new();
+        for (home, email) in self.account_homes(state, st) {
+            let acct = accounts
+                .and_then(|a| a.get(&home))
+                .and_then(Value::as_object);
+            let live = Self::read_flags_cached(state, &config_path(Path::new(&home))).0;
+            let in_targets = targets.contains(&home);
+            let in_carried = carried.contains_key(&home);
+            let mode = if Self::natural(st, &home, &force) {
+                "natural"
+            } else if (in_targets || in_carried) && all_true(live.as_ref(), &force) {
+                "forced"
+            } else if in_carried || in_targets {
+                "lost"
+            } else {
+                "off"
+            };
+            let launch = launches
+                .and_then(|l| l.get(&home))
+                .and_then(Value::as_object);
+            let seat_val = if in_targets {
+                launch.and_then(|l| l.get("seat")).cloned().unwrap_or(Value::Null)
+            } else {
+                carried
+                    .get(&home)
+                    .cloned()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
+            };
+            let mut row = Map::new();
+            row.insert("home".into(), Value::String(home.clone()));
+            row.insert(
+                "email".into(),
+                email.map(Value::String).unwrap_or(Value::Null),
+            );
+            row.insert("mode".into(), Value::String(mode.into()));
+            row.insert(
+                "natural".into(),
+                acct.and_then(|a| a.get("natural"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            row.insert(
+                "checked_at".into(),
+                acct.and_then(|a| a.get("checked_at"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            row.insert(
+                "error".into(),
+                acct.and_then(|a| a.get("error"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            row.insert(
+                "proxy".into(),
+                Value::Bool(self.proxy_home(state, st, &home)),
+            );
+            row.insert(
+                "borrowed_from".into(),
+                acct.and_then(|a| a.get("borrowed_from"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            row.insert("seat".into(), seat_val);
+            out.push(row);
+        }
+        out
+    }
+
+    pub fn dry_run(&self, now: f64) -> JsonMap {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.covered = if self.setting_bool("precompute.force_all_homes", true) {
+            Some(self.coverage())
+        } else {
+            Some(BTreeMap::new())
+        };
+        let force = self.words("precompute.force_flags");
+        let st = self.read_state_cached(&mut state);
+        let targets = self.forced_homes(&mut state, &st);
+        let mut guards = Vec::new();
+        for home in &targets {
+            let (live, _at, email) = Self::read_flags_cached(&mut state, &config_path(Path::new(home)));
+            if Self::natural(&st, home, &force) || all_true(live.as_ref(), &force) {
+                continue;
+            }
+            let has_live = live.as_ref().is_some_and(|f| !f.is_empty());
+            let mut g = Map::new();
+            g.insert("home".into(), Value::String(home.clone()));
+            g.insert(
+                "email".into(),
+                email.map(Value::String).unwrap_or(Value::Null),
+            );
+            g.insert("lost".into(), Value::Bool(has_live));
+            g.insert("telemetry_on".into(), Value::Array(Vec::new()));
+            g.insert(
+                "write".into(),
+                Value::String(
+                    if has_live {
+                        "would re-force"
+                    } else {
+                        "no flag cache to force"
+                    }
+                    .into(),
+                ),
+            );
+            guards.push(Value::Object(g));
+        }
+        let mut report = Map::new();
+        report.insert("at".into(), Value::from(now));
+        report.insert("dry_run".into(), Value::Bool(true));
+        report.insert("fetched".into(), Value::Bool(false));
+        report.insert("fetch_due".into(), Value::Bool(self.fetch_due(&st, now)));
+        report.insert("rows".into(), Value::Array(Vec::new()));
+        report.insert("guard".into(), Value::Array(guards));
+        report.insert(
+            "forced".into(),
+            Value::Array(targets.into_iter().map(Value::String).collect()),
+        );
+        report
+    }
+
+    fn render_status(&self, st: &JsonMap, rows: &[JsonMap], seats: &[JsonMap]) -> Vec<String> {
+        let join_or_none = |key: &str| {
+            let w = self.words(key);
+            if w.is_empty() {
+                "none".into()
+            } else {
+                w.join(", ")
+            }
+        };
+        let mut out = vec![format!(
+            "precompute compaction (force {}; seats opted in: {}; proxy seats opted in: {}; excluded: {}; every known home forced: {})",
+            join_or_none("precompute.force_flags"),
+            join_or_none("precompute.seats"),
+            join_or_none("precompute.proxy_seats"),
+            join_or_none("precompute.exclude_seats"),
+            if self.setting_bool("precompute.force_all_homes", true) {
+                "on"
+            } else {
+                "off"
+            },
+        )];
+        let last_run = st.get("last_run").and_then(Value::as_object);
+        let last_guard = st.get("last_guard").and_then(Value::as_object);
+        out.push(format!(
+            "  last fetch {} ({} account(s), {} error(s)); last guard {} ({} lost, {} failed)",
+            clock_str(last_run.and_then(|m| m.get("at"))),
+            opt_display(last_run.and_then(|m| m.get("accounts"))),
+            opt_display(last_run.and_then(|m| m.get("errors"))),
+            clock_str(last_guard.and_then(|m| m.get("at"))),
+            opt_display(last_guard.and_then(|m| m.get("lost"))),
+            opt_display(last_guard.and_then(|m| m.get("failed"))),
+        ));
+        for r in rows {
+            let seat_part = match r.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(s) => format!(" (seat {s})"),
+                None => String::new(),
+            };
+            let err_part = match r.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(e) => format!("; last fetch: {e}"),
+                None => String::new(),
+            };
+            let tail = format!("{seat_part}{err_part}");
+            let mode = r
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_uppercase();
+            if r.get("proxy").and_then(Value::as_bool) == Some(true) {
+                let email = r
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(no account)");
+                let borrowed = r
+                    .get("borrowed_from")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("its own cache");
+                out.push(format!(
+                    "  {mode:<8} {email:<28} proxy home (no login), flags from {borrowed}, checked {}{tail}",
+                    clock_str(r.get("checked_at")),
+                ));
+                continue;
+            }
+            let email = r
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("?");
+            let nat_str = match r.get("natural") {
+                Some(v) if !matches!(v, Value::Null) => format_json_compact(v),
+                _ => "unread".into(),
+            };
+            out.push(format!(
+                "  {mode:<8} {email:<28} natural {nat_str}, checked {}{tail}",
+                clock_str(r.get("checked_at")),
+            ));
+        }
+        let mut idle = Vec::new();
+        for r in seats {
+            let seat = r.get("seat").and_then(Value::as_str).unwrap_or("?");
+            let state_str = r.get("state").and_then(Value::as_str).unwrap_or("?");
+            let proxy = r.get("proxy").and_then(Value::as_bool) == Some(true);
+            if proxy && state_str == "NO-SESSION" {
+                idle.push(seat.to_string());
+                continue;
+            }
+            let remedy = if proxy {
+                format!("it with `fleet seat relaunch {seat}`")
+            } else {
+                "it through `fleet launch`".into()
+            };
+            let pid_str = match r.get("pid").and_then(Value::as_i64) {
+                Some(p) => format!(" pid {p}"),
+                None => String::new(),
+            };
+            let missing_items: Vec<&str> = r
+                .get("missing")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let missing_str = if missing_items.is_empty() {
+                String::new()
+            } else {
+                format!(" (missing {}: relaunch {remedy})", missing_items.join(", "))
+            };
+            out.push(format!(
+                "  seat {seat:<28} {state_str:<10}{pid_str}{missing_str}{}",
+                outcome_text(r),
+            ));
+        }
+        if !idle.is_empty() {
+            out.push(format!(
+                "  {} opted-in proxy seat(s) with no live session: {}",
+                idle.len(),
+                idle.join(", "),
+            ));
+        }
+        out
+    }
+
+    /// Serve `fleet precompute <args>` (`fleetd/precomputeverb.py` `serve`).
+    pub fn serve(&self, args: &[String], now: Option<f64>) -> PrecomputeAnswer {
+        if let Some(early) = parse_early(args) {
+            return early;
+        }
+        let parsed = match parse_args(args) {
+            Ok(p) => p,
+            Err(ans) => return ans,
+        };
+        let now = now.unwrap_or_else(now_epoch_s);
+        match parsed {
+            ParsedCmd::Status { as_json } => {
+                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                state.stamps.clear();
+                state.covered = if self.setting_bool("precompute.force_all_homes", true) {
+                    Some(self.coverage())
+                } else {
+                    Some(BTreeMap::new())
+                };
+                let st = self.read_state_cached(&mut state);
+                let force = self.words("precompute.force_flags");
+                let mut seats = self.seat_rows(&mut state, &st, &force);
+                self.add_outcomes(&mut state, &mut seats, now);
+                let rows = self.status_rows(&mut state, &st, &seats);
+                if as_json {
+                    let mut doc = Map::new();
+                    doc.insert(
+                        "accounts".into(),
+                        Value::Array(rows.into_iter().map(Value::Object).collect()),
+                    );
+                    doc.insert(
+                        "seats".into(),
+                        Value::Array(seats.into_iter().map(Value::Object).collect()),
+                    );
+                    doc.insert(
+                        "last_run".into(),
+                        st.get("last_run").cloned().unwrap_or(Value::Null),
+                    );
+                    doc.insert(
+                        "last_guard".into(),
+                        st.get("last_guard").cloned().unwrap_or(Value::Null),
+                    );
+                    return PrecomputeAnswer {
+                        lines: vec![format_json_pretty(&Value::Object(doc), 1, true)],
+                        notes: Vec::new(),
+                        rc: 0,
+                    };
+                }
+                PrecomputeAnswer {
+                    lines: self.render_status(&st, &rows, &seats),
+                    notes: Vec::new(),
+                    rc: 0,
+                }
+            }
+            ParsedCmd::Refresh {
+                as_json,
+                dry_run,
+                due,
+            } => {
+                let report = if dry_run {
+                    self.dry_run(now)
+                } else {
+                    let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = self.read_state_cached(&mut state);
+                    let fetching = !due || self.fetch_due(&st, now);
+                    self.run_pass_inner(&mut state, now, fetching)
+                };
+                let lines = if as_json {
+                    vec![format_json_pretty(&Value::Object(report.clone()), 1, true)]
+                } else {
+                    render_run(&report)
+                };
+                let guard_failed = report
+                    .get("guard")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|g| {
+                            g.as_object()
+                                .and_then(|m| m.get("ok"))
+                                .and_then(Value::as_bool)
+                                == Some(false)
+                        })
+                    });
+                if guard_failed {
+                    return PrecomputeAnswer {
+                        lines,
+                        notes: Vec::new(),
+                        rc: 1,
+                    };
+                }
+                let non_proxy_rows: Vec<&JsonMap> = report
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_object)
+                            .filter(|r| r.get("proxy").and_then(Value::as_bool) != Some(true))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let all_errored = !non_proxy_rows.is_empty()
+                    && non_proxy_rows.iter().all(|r| {
+                        r.get("error")
+                            .is_some_and(|v| !matches!(v, Value::Null))
+                    });
+                PrecomputeAnswer {
+                    lines,
+                    notes: Vec::new(),
+                    rc: if all_errored { 1 } else { 0 },
+                }
+            }
+        }
+    }
+
+    /// Start the resident background precompute refresher thread.
+    pub fn start(self: Arc<Self>) -> io::Result<PrecomputeLoopHandle> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let me = Arc::clone(&self);
+        let join = thread::Builder::new()
+            .name("fleetd-precompute".into())
+            .spawn(move || loop {
+                let wait_s = me.watch_s();
+                let (lock, cvar) = &*stop_bg;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(guard, fleetd_infra::time::safe_duration_secs(wait_s))
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+                drop(guard);
+                let _ = me.tick(now_epoch_s());
+            })?;
+        Ok(PrecomputeLoopHandle {
+            stop,
+            join: Some(join),
+        })
+    }
+}
+
+/// Shutdown handle for the resident precompute background thread.
+pub struct PrecomputeLoopHandle {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PrecomputeLoopHandle {
+    pub fn stop(mut self) {
+        {
+            let (lock, cvar) = &*self.stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for PrecomputeLoopHandle {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing & rendering helpers (`fleetd/precomputeverb.py`)
+// ---------------------------------------------------------------------------
+
+enum ParsedCmd {
+    Status {
+        as_json: bool,
+    },
+    Refresh {
+        as_json: bool,
+        dry_run: bool,
+        due: bool,
+    },
+}
+
+/// Whether `args` is a mutating `refresh` call (non-dry-run).
+pub fn is_write_call(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return false;
+    }
+    matches!(
+        parse_args(args),
+        Ok(ParsedCmd::Refresh { dry_run: false, .. })
+    )
+}
+
+/// `flagsrefresh.py` `read_words`: the array-or-words setting as gen3's reader held it, its default when the key does not
+/// read, empty rows and `none` dropped (the refresher's `words` over a plain settings fn).
+fn read_words(setting: &SettingsFn, key: &str, default: &[&str]) -> Vec<String> {
+    let raw: Vec<String> = match setting(key) {
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        Some(Value::String(s)) => s.split_whitespace().map(String::from).collect(),
+        _ => default.iter().map(|s| (*s).to_string()).collect(),
+    };
+    raw.into_iter().filter(|w| !w.is_empty() && w != "none").collect()
+}
+
+/// gen3 `precompute.py` `started(pid, proc)`: the process's start as a wall-clock epoch (boot time plus its starttime
+/// ticks), or None when the process or its stat does not read. `/proc/stat`'s `btime` line supplies the boot; a stat file
+/// without it (a fixture that holds none) answers None, as gen3's StopIteration does.
+fn started(pid: i64, proc_root: &Path) -> Option<f64> {
+    let ticks = proc_starttime(pid, proc_root)?;
+    let stat = read_bounded(&proc_root.join("stat"), MAX_SMALL_FILE_BYTES).ok()?;
+    let text = String::from_utf8_lossy(&stat);
+    let boot: i64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("btime ").and_then(|rest| rest.trim().parse().ok()))?;
+    Some(boot as f64 + ticks as f64 / 100.0)
+}
+
+/// The LATCHED verdict gen3 `precompute.py` `Detector` reads (task/13229's header names the pieces; this port joins them
+/// against gen3's `Detector.detect`, not an invented verdict): per seat, a live process carrying the precompute pair whose
+/// home forces the flags, whose launch carries a head start, and whose newest `bones.latch.outcome_window` (proxy seats:
+/// `outcome_proxy_window`) auto compactions since the process started every one ran WITHOUT precompute. The verdict is
+/// held per (pid, transcript, size) and read from the held copy when the seat's process and transcript are unchanged, so
+/// an unchanged transcript is never re-read. `proc_root` is injectable (gen3's `proc="/proc"`): a fixture's fake /proc is
+/// the only door that does not read this process's real one.
+/// One held read: the (pid, transcript, size, outcome window) it was read at and its verdict, gen3 `self.kept`'s value. The
+/// window is gen5's: without it a changed setting left the old window's answer standing until the transcript grew.
+type Kept = ((i64, PathBuf, u64, i64), (Option<u32>, Option<String>));
+
+pub struct Detector {
+    setting: SettingsFn,
+    seat_names: SeatNamesFn,
+    seat_record: SeatRecordFn,
+    proc_root: PathBuf,
+    /// seat -> held read (gen3 `self.kept`).
+    kept: Mutex<BTreeMap<String, Kept>>,
+    /// {outcome window: Outcomes}: one cursor per transcript, so a pass reads what each transcript gained since the last,
+    /// never its last `bones.latch.tail_bytes` again (gen3's comment on `self.outcomes`, 11-16).
+    outcomes: Mutex<BTreeMap<usize, Arc<Mutex<Outcomes>>>>,
+    /// gen3 `LatchRecord.notes`: {seat: why it is not LATCHED}, kept from the last read (gen3's query never reads it).
+    notes: Mutex<BTreeMap<String, String>>,
+    /// Each home's flags and settings env, by file stamp: read whole for every seat they were 4 MB a poll (12-15).
+    homes: Mutex<HomeReads>,
+    /// Where the transcript cursors outlive the process ([`Detector::with_checkpoints`]).
+    checkpoints: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct HomeReads {
+    flags: HashMap<PathBuf, (FileStamp, FlagsRead)>,
+    envs: HashMap<PathBuf, (FileStamp, BTreeMap<String, String>)>,
+}
+
+impl Detector {
+    /// `setting` reads the five `bones.latch.*` keys plus `precompute.force_flags`; `seat_names` every seat, `seat_record`
+    /// each seat's register record (its `harness`, `session`, `session_pid`, `session_pid_identity`).
+    pub fn new(
+        setting: SettingsFn,
+        seat_names: SeatNamesFn,
+        seat_record: SeatRecordFn,
+        proc_root: PathBuf,
+    ) -> Detector {
+        Detector {
+            setting,
+            seat_names,
+            seat_record,
+            proc_root,
+            kept: Mutex::new(BTreeMap::new()),
+            outcomes: Mutex::new(BTreeMap::new()),
+            notes: Mutex::new(BTreeMap::new()),
+            homes: Mutex::new(HomeReads::default()),
+            checkpoints: None,
+        }
+    }
+
+    /// Keep each window's transcript cursors in `dir`, as the refresher keeps its own: without it every start of the front
+    /// read the last `bones.latch.tail_bytes` of every watched transcript again (365 MB on 12-15).
+    pub fn with_checkpoints(mut self, dir: PathBuf) -> Detector {
+        self.checkpoints = Some(dir);
+        self
+    }
+
+    fn outcomes(&self, window: usize) -> Arc<Mutex<Outcomes>> {
+        let mut held = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        held.entry(window)
+            .or_insert_with(|| {
+                let fresh = Outcomes::new(window);
+                Arc::new(Mutex::new(match &self.checkpoints {
+                    Some(dir) => fresh.with_checkpoint(dir.join(format!("latch-outcomes-{window}.json"))),
+                    None => fresh,
+                }))
+            })
+            .clone()
+    }
+
+    /// gen3 `Detector.seat(seat)`: (pid, None) LATCHED, (None, Some(why)) not, (None, None) not this check's seat.
+    fn seat(&self, seat: &str) -> (Option<u32>, Option<String>) {
+        let rec = (self.seat_record)(seat).unwrap_or_default();
+        let pid = rec.get("session_pid").and_then(Value::as_i64).filter(|p| *p > 0);
+        let ident = rec
+            .get("session_pid_identity")
+            .and_then(Value::as_str)
+            .map(String::from);
+        if proc_alive(pid, ident.as_deref(), &self.proc_root) != Some(true) {
+            return (None, None);
+        }
+        let pid = pid.unwrap_or(0);
+        let env = proc_read_environ(pid, &self.proc_root).unwrap_or_default();
+        let carries = PAIR.iter().all(|(k, v)| env.get(*k).map(String::as_str) == Some(*v));
+        let Some(dir) = env.get("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) else {
+            return (None, None); // not carrying the pair: a natural or bypassed seat, not this check's
+        };
+        if !carries {
+            return (None, None);
+        }
+        let home = realpath_lossy(Path::new(dir));
+        let force = read_words(&self.setting, "precompute.force_flags", &["tengu_sepia_moth"]);
+        let (features, mut launch_env) = {
+            let mut held = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+            let (features, _, _) = stamped(&mut held.flags, &config_path(&home), read_flags).unwrap_or_default();
+            let env = stamped(&mut held.envs, &home.join("settings.json"), |_| home_settings_env(&home));
+            (features, env.unwrap_or_default())
+        };
+        if !all_true(features.as_ref(), &force) {
+            return (
+                None,
+                Some(format!(
+                    "its home's flag cache does not hold {} (the flag-refresh guard re-forces it)",
+                    force.join(", ")
+                )),
+            );
+        }
+        let feats = features.unwrap_or_default();
+        launch_env.extend(env); // the process's own words win over its home's, as `effective_env` says
+        let points = arm_points(&launch_env, &feats);
+        if let Some(cause) = head_start_cause(&launch_env, points) {
+            return (None, Some(cause));
+        }
+        // gen3 counted every miss, so a seat whose quiet session Claude Code compacts under its arm point read LATCHED and was
+        // restarted for what no restart changes (divergence a-compaction-under-its-arm-point-is-no-miss).
+        let Some(arm) = points.and_then(|(arm, _)| arm) else {
+            return (None, Some("its arm point does not read, so no compaction is known to have had a head start".to_string()));
+        };
+        let proxy = rec.get("harness").and_then(Value::as_str) == Some("claude-proxy");
+        let window = (self.setting)(if proxy {
+            "bones.latch.outcome_proxy_window"
+        } else {
+            "bones.latch.outcome_window"
+        })
+        .and_then(|v| is_number_non_bool(&v).map(|f| f as i64))
+        .unwrap_or(0);
+        if window <= 0 {
+            return (None, Some("the outcome check is off".to_string()));
+        }
+        let session = rec
+            .get("session")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_default();
+        let outcomes = self.outcomes(window as usize);
+        let mut outcomes = outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = transcript_path(&mut outcomes, &home, &session) else {
+            let clip: String = session.chars().take(8).collect();
+            return (None, Some(format!("no transcript for session {clip}")));
+        };
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mark = (pid, path.clone(), size, window);
+        let held = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(seat).cloned();
+        if let Some((held_mark, verdict)) = held {
+            if held_mark == mark {
+                return verdict;
+            }
+        }
+        let budget = {
+            let raw = (self.setting)("bones.latch.tail_bytes")
+                .and_then(|v| is_number_non_bool(&v).map(|f| f as i64))
+                .unwrap_or(DEFAULT_TAIL_BYTES as i64);
+            (raw.max(0) as usize).clamp(MIN_TAIL_BYTES, MAX_TAIL_BYTES)
+        };
+        let kept = outcomes.read(&path, budget); // the newest `window` auto compactions, oldest first
+        // The verdict ends a live process, so it is made only of compactions known to be this process's own: gen3 counted a
+        // row with no time, and every row when the process's start did not read (divergence latch-restarts-a-seat-once).
+        let Some(since) = started(pid, &self.proc_root) else {
+            return (None, Some("its process's start does not read, so no compaction is known to be its own".to_string()));
+        };
+        let own: Vec<&BoundaryRow> = kept.iter().filter(|r| r.at.is_some_and(|at| at >= since)).collect();
+        let rows: Vec<&BoundaryRow> =
+            own.iter().copied().filter(|r| r.precomputed || r.tokens.is_some_and(|tokens| tokens >= arm)).collect();
+        let unarmed = own.len() - rows.len();
+        let undated = kept.iter().filter(|r| r.at.is_none()).count();
+        // Complete as auto_compactions' own read was: `window` rows since the start, a kept row older than the start (the
+        // read reached past it), or a tail read that reached the file's start.
+        let complete = own.len() >= window as usize
+            || kept.iter().any(|r| r.at.is_some_and(|at| at < since))
+            || outcomes.whole.get(&path).copied().unwrap_or(false);
+        let hit = rows.iter().filter(|r| r.precomputed).count();
+        let verdict = if rows.len() >= window as usize && hit == 0 {
+            (Some(pid as u32), None)
+        } else {
+            (
+                None,
+                Some(format!(
+                    "{} of its last {} auto compaction(s) precomputed{}{}{}",
+                    hit,
+                    rows.len(),
+                    if complete { "" } else { " (a floor)" },
+                    if unarmed > 0 { format!(", and {unarmed} more not known to have reached its arm point") } else { String::new() },
+                    if undated > 0 { format!(", and {undated} more with no readable time") } else { String::new() }
+                )),
+            )
+        };
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(seat.to_string(), (mark, (verdict.0, verdict.1.clone())));
+        (verdict.0, verdict.1)
+    }
+
+    /// The fresh look before an act: `seat`'s verdict read again from its transcript's last `bones.latch.tail_bytes`, with no
+    /// cursor, checkpoint or held answer, `Ok` only when it is LATCHED at `pid` still. A cursor is believed by the bytes
+    /// before it, so a row changed earlier in the file stays miscounted until a cold read; nothing may end a live process
+    /// on that. `record` reads the seat's register record, and must not come from the poll's own short memo: a seat that
+    /// took another session under the same pid is judged by that session's transcript. When the two disagree what was held is dropped, so the next poll reads the transcript as this did.
+    pub fn confirm(&self, seat: &str, pid: u32, record: SeatRecordFn) -> Result<(), String> {
+        let fresh = Detector::new(
+            Arc::clone(&self.setting),
+            Arc::clone(&self.seat_names),
+            record,
+            self.proc_root.clone(),
+        );
+        let (now, why) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fresh.seat(seat)))
+            .unwrap_or((None, Some("unreadable: a panic".to_string())));
+        if now == Some(pid) {
+            return Ok(());
+        }
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).remove(seat);
+        *self.homes.lock().unwrap_or_else(|e| e.into_inner()) = HomeReads::default();
+        let read = fresh.kept.lock().unwrap_or_else(|e| e.into_inner()).get(seat).map(|(mark, _)| mark.1.clone());
+        if let Some(path) = read {
+            let held: Vec<Arc<Mutex<Outcomes>>> =
+                self.outcomes.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+            for o in held {
+                o.lock().unwrap_or_else(|e| e.into_inner()).forget(&path);
+            }
+        }
+        Err(match now {
+            Some(other) => format!("it runs as pid {other}"),
+            None => why.unwrap_or_else(|| "its process is gone, or is not one this check reads".to_string()),
+        })
+    }
+
+    /// gen3 `Detector.detect()`: ({seat: pid} LATCHED, {seat: why it is not}), one seat's unreadable failure never
+    /// failing the read, and the held verdicts pruned to the seats that still exist.
+    pub fn detect(&self) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
+        let (mut latched, mut why) = (BTreeMap::new(), BTreeMap::new());
+        let names: BTreeSet<String> = (self.seat_names)().into_iter().collect();
+        for seat in &names {
+            let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.seat(seat)))
+                .unwrap_or((None, Some("unreadable: a panic".to_string())));
+            match verdict {
+                (Some(pid), _) => {
+                    latched.insert(seat.clone(), pid);
+                }
+                (None, Some(note)) => {
+                    why.insert(seat.clone(), note);
+                }
+                (None, None) => {}
+            }
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|s, _| names.contains(s));
+        let live: BTreeSet<PathBuf> = kept.values().map(|(mark, _)| mark.1.clone()).collect();
+        let held: Vec<Arc<Mutex<Outcomes>>> =
+            self.outcomes.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for o in held {
+            let mut o = o.lock().unwrap_or_else(|e| e.into_inner());
+            // gen3 pops `cursors` and `whole` per dead path; gen5's `cursors` is private (each entry re-stats on its own),
+            // so the pruning the read can act on is `whole`.
+            o.whole.retain(|p, _| live.contains(p));
+            o.save_if_dirty();
+        }
+        *self.notes.lock().unwrap_or_else(|e| e.into_inner()) = why.clone();
+        (latched, why)
+    }
+
+    /// The gen3 `LatchRecord.notes` this port keeps: {seat: why it is not LATCHED} from the last `detect()`. gen3 stores
+    /// it and its query never reads it (the fold holds the turns); the front's `fleet q latch` may read it later.
+    pub fn notes(&self) -> BTreeMap<String, String> {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The [`crate::latch::Detect`] seam (gen3 `LatchRecord.poll`'s `self.detect()` call): the LATCHED read as the clock's
+    /// seam reads it, `Err` only when the read itself fails — one seat's unreadable verdict is a note, never the read's.
+    pub fn detect_seam(&self) -> Result<BTreeMap<String, u32>, String> {
+        let (latched, _) = self.detect();
+        Ok(latched)
+    }
+}
+
+/// gen3 `Detector.seat`'s transcript glob (`home/projects/*/<session>.jsonl`, newest by mtime), over the refresher's own
+/// memoized lookup ([`PrecomputeRefresher::transcript_path`], moved here with its only caller).
+fn transcript_path(outcomes: &mut Outcomes, home: &Path, session: &str) -> Option<PathBuf> {
+    PrecomputeRefresher::transcript_path(outcomes, home, session)
+}
+
+fn parse_early(args: &[String]) -> Option<PrecomputeAnswer> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Some(PrecomputeAnswer {
+            lines: USAGE.split('\n').map(String::from).collect(),
+            notes: Vec::new(),
+            rc: 0,
+        });
+    }
+    if args.len() == 1 && args[0] == "--install-timer" {
+        return Some(PrecomputeAnswer {
+            lines: vec![no_timer_line("--install-timer")],
+            notes: Vec::new(),
+            rc: 0,
+        });
+    }
+    None
+}
+
+fn parse_args(args: &[String]) -> Result<ParsedCmd, PrecomputeAnswer> {
+    let (sub, rest): (&str, &[String]) = match args.first() {
+        Some(first) if !first.starts_with('-') => (first.as_str(), &args[1..]),
+        _ => ("status", args),
+    };
+    let allowed: &[&str] = match sub {
+        "status" => &["--json"],
+        "refresh" => &["--json", "--dry-run", "--due"],
+        "watch" => &[],
+        other => {
+            return Err(PrecomputeAnswer {
+                lines: Vec::new(),
+                notes: vec![
+                    format!("fleet precompute: unknown subverb {}", py_repr_str(other)),
+                    USAGE.to_string(),
+                ],
+                rc: 2,
+            });
+        }
+    };
+    if let Some(bad) = rest.iter().find(|a| !allowed.contains(&a.as_str())) {
+        return Err(PrecomputeAnswer {
+            lines: Vec::new(),
+            notes: vec![
+                format!(
+                    "fleet precompute {sub}: unknown argument {}",
+                    py_repr_str(bad)
+                ),
+                USAGE.to_string(),
+            ],
+            rc: 2,
+        });
+    }
+    if sub == "watch" {
+        return Err(PrecomputeAnswer {
+            lines: vec![no_timer_line("watch")],
+            notes: Vec::new(),
+            rc: 0,
+        });
+    }
+    let as_json = rest.iter().any(|a| a == "--json");
+    if sub == "status" {
+        Ok(ParsedCmd::Status { as_json })
+    } else {
+        Ok(ParsedCmd::Refresh {
+            as_json,
+            dry_run: rest.iter().any(|a| a == "--dry-run"),
+            due: rest.iter().any(|a| a == "--due"),
+        })
+    }
+}
+
+/// Python's repr of a str (gen3 goalutil::py_repr).
+fn py_repr_str(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// gen3 goalutil::gmtime_ymd_hm: "YYYY-MM-DD HH:MMZ".
+fn gmtime_ymd_hm(ts: f64) -> String {
+    let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(ts.floor() as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
+    match (stamp.get(..10), stamp.get(11..16)) {
+        (Some(day), Some(hm)) => format!("{day} {hm}Z"),
+        _ => "?".into(),
+    }
+}
+
+/// A number as Python prints it: an int's digits, a float's repr.
+fn py_number(n: &serde_json::Number) -> String {
+    match (n.as_i64(), n.as_u64(), n.as_f64()) {
+        (Some(i), _, _) => i.to_string(),
+        (_, Some(u), _) => u.to_string(),
+        (_, _, Some(f)) => fleetd_infra::pyjson::float_repr(f),
+        _ => "None".into(),
+    }
+}
+
+fn clock_str(v: Option<&Value>) -> String {
+    match v.and_then(is_number_non_bool) {
+        Some(ts) => gmtime_ymd_hm(ts),
+        None => "never".into(),
+    }
+}
+
+fn opt_display(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Number(n)) => py_number(n),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.into(),
+        _ => "?".into(),
+    }
+}
+
+fn outcome_text(row: &JsonMap) -> String {
+    let mut text = if let Some(Value::Object(out)) = row.get("outcome") {
+        let n = out.get("n").and_then(Value::as_i64).unwrap_or(0);
+        let pre = out
+            .get("precomputed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let med = format_opt_float(out.get("median_s"));
+        let max = format_opt_float(out.get("max_s"));
+        format!(" last {n} auto: {pre} precomputed, median {med}s, max {max}s")
+    } else {
+        String::new()
+    };
+    if let Some(red) = row.get("red").and_then(Value::as_str) {
+        text.push_str("; SLOW: ");
+        text.push_str(red);
+    }
+    if let Some(n) = row.get("under_arm").and_then(Value::as_i64) {
+        text.push_str(&format!("; {n} began under its arm point (a quiet session compacts before its cache ends), no miss"));
+    }
+    if let Some(cause) = row
+        .get("arm_cause")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        text.push_str("; ");
+        text.push_str(cause);
+    }
+    text
+}
+
+fn format_opt_float(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Number(n)) => py_number(n),
+        _ => "None".into(),
+    }
+}
+
+fn extract_telemetry_pids(g: &JsonMap) -> Vec<i64> {
+    let mut pids: Vec<i64> = g
+        .get("telemetry_on")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_array()?.get(1)?.as_i64())
+                .collect()
+        })
+        .unwrap_or_default();
+    pids.sort_unstable();
+    pids
+}
+
+fn format_telemetry_on(g: &JsonMap, empty_word: &str) -> String {
+    let items: Vec<String> = g
+        .get("telemetry_on")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let pair = item.as_array()?;
+                    let who = pair.first()?.as_str()?;
+                    let pid = pair.get(1)?.as_i64()?;
+                    Some(format!("{who} pid {pid}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        empty_word.into()
+    } else {
+        items.join(", ")
+    }
+}
+
+pub fn render_run(report: &JsonMap) -> Vec<String> {
+    let dry_run = report.get("dry_run").and_then(Value::as_bool) == Some(true);
+    let fetched = report.get("fetched").and_then(Value::as_bool) == Some(true);
+    let fetch_due = report.get("fetch_due").and_then(Value::as_bool) == Some(true);
+    let rows_len = report
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let detail = if fetched {
+        format!("{rows_len} account(s)")
+    } else if !dry_run {
+        "guard pass, no fetch due".into()
+    } else if fetch_due {
+        "a fetch is due".into()
+    } else {
+        "a fetch is not due".into()
+    };
+    let mut out = vec![format!(
+        "fleet precompute refresh{}: {detail}",
+        if dry_run { " (dry run)" } else { "" }
+    )];
+    if let Some(guards) = report.get("guard").and_then(Value::as_array) {
+        for g in guards.iter().filter_map(Value::as_object) {
+            let tag = if g.get("lost").and_then(Value::as_bool) == Some(true) {
+                "LOST"
+            } else {
+                "REFORCE"
+            };
+            let email = g
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("?");
+            let home = g.get("home").and_then(Value::as_str).unwrap_or("?");
+            let tel = format_telemetry_on(g, "none");
+            let write = g.get("write").and_then(Value::as_str).unwrap_or("");
+            out.push(format!(
+                "  {tag:<8} {email:<28} {home}; telemetry-on: {tel}; {write}"
+            ));
+        }
+    }
+    if let Some(left) = report.get("left").and_then(Value::as_array) {
+        for home in left.iter().filter_map(Value::as_str) {
+            out.push(format!(
+                "  LEFT     no live seat runs here, no longer forced: {home}"
+            ));
+        }
+    }
+    if let Some(gone) = report.get("gone").and_then(Value::as_array) {
+        for home in gone.iter().filter_map(Value::as_str) {
+            out.push(format!(
+                "  GONE     its directory no longer exists, no longer forced: {home}"
+            ));
+        }
+    }
+    if let Some(Value::Bool(posted)) = report.get("guard_posted") {
+        out.push(format!(
+            "  lost forced home(s) posted to chat: {}",
+            if *posted { "yes" } else { "FAILED" }
+        ));
+    }
+    if let Some(rows) = report.get("rows").and_then(Value::as_array) {
+        for r in rows.iter().filter_map(Value::as_object) {
+            if let Some(err) = r
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let who = r
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| r.get("home").and_then(Value::as_str))
+                    .unwrap_or("?");
+                out.push(format!("  SKIP     {who:<28} {err}"));
+            } else if r.get("proxy").and_then(Value::as_bool) == Some(true) {
+                let mode = r
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_uppercase();
+                let email = r
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(no account)");
+                let borrowed = r
+                    .get("borrowed_from")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("its own cache");
+                let w = match r.get("write").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    Some(w) => format!("; {w}"),
+                    None => String::new(),
+                };
+                out.push(format!(
+                    "  {mode:<8} {email:<28} proxy home, flags from {borrowed}{w}"
+                ));
+            } else {
+                let mode = r
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_uppercase();
+                let email = r
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("?");
+                let nat = r
+                    .get("natural")
+                    .map(format_json_compact)
+                    .unwrap_or_else(|| "null".into());
+                let flipped = if r
+                    .get("flipped")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    " FLIPPED"
+                } else {
+                    ""
+                };
+                let w = match r.get("write").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    Some(w) => format!("; {w}"),
+                    None => String::new(),
+                };
+                out.push(format!(
+                    "  {mode:<8} {email:<28} natural {nat}{flipped}{w}"
+                ));
+            }
+        }
+    }
+    if let Some(forced) = report.get("forced").and_then(Value::as_array) {
+        for home in forced.iter().filter_map(Value::as_str) {
+            out.push(format!("  FORCED   {home}"));
+        }
+    }
+    if let Some(Value::Bool(posted)) = report.get("posted") {
+        out.push(format!(
+            "  natural rollout posted to chat: {}",
+            if *posted { "yes" } else { "FAILED" }
+        ));
+    }
+    if let Some(bypass) = report.get("bypass_named").and_then(Value::as_array) {
+        let names: Vec<&str> = bypass.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            out.push(format!(
+                "  bypassed seat(s) named in chat: {}",
+                names.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn write_creds(home: &Path, expires_ms: i64) {
+        let mut oauth = Map::new();
+        oauth.insert("expiresAt".into(), Value::from(expires_ms));
+        let mut doc = Map::new();
+        doc.insert("claudeAiOauth".into(), Value::Object(oauth));
+        fs::write(
+            home.join(CREDS),
+            format_json_compact(&Value::Object(doc)),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn opted_in_matches_python_rules() {
+        let all = vec!["all".to_string()];
+        let none: Vec<String> = vec![];
+        let excl = vec!["bad-seat".to_string(), "bad-fam".to_string()];
+        assert!(precompute_opted_in(Some("s1"), Some("claude"), false, &all, &none, &excl));
+        assert!(!precompute_opted_in(Some("bad-seat"), Some("claude"), false, &all, &none, &excl));
+        assert!(!precompute_opted_in(Some("s2"), Some("bad-fam"), false, &all, &none, &excl));
+        assert!(!precompute_opted_in(Some("p1"), Some("codex"), true, &all, &none, &excl));
+        assert!(precompute_opted_in(
+            Some("p1"),
+            Some("codex"),
+            true,
+            &none,
+            &["codex".to_string()],
+            &excl
+        ));
+    }
+
+    #[test]
+    fn arm_points_and_head_start_cause_match_python() {
+        let mut env = BTreeMap::new();
+        env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "400000".into());
+        env.insert("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), "80".into());
+        let mut default_entry = Map::new();
+        default_entry.insert("repl".into(), Value::from(0.15));
+        default_entry.insert("sdk".into(), Value::from(0.15));
+        let mut table = Map::new();
+        table.insert("default".into(), Value::Object(default_entry));
+        let mut feats = Map::new();
+        feats.insert(ARM_TABLE.into(), Value::Object(table));
+
+        let pts = arm_points(&env, &feats);
+        assert_eq!(pts, Some((Some(304_000), 304_000)));
+        let cause = head_start_cause(&env, pts).unwrap();
+        assert!(cause.contains("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80"));
+        assert!(cause.contains("304,000 tokens"));
+
+        // Healthy head start produces no cause
+        env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "700000".into());
+        env.insert("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), "90".into());
+        let pts_ok = arm_points(&env, &Map::new());
+        assert_eq!(head_start_cause(&env, pts_ok), None);
+    }
+
+    #[test]
+    fn outcomes_cursor_reads_tail_and_appends_incrementally() {
+        let dir = tmp_dir("outcomes");
+        let path = dir.join("sess.jsonl");
+        let line = |pre: bool, ms: i64| {
+            let row = serde_json::json!({"type": "system", "subtype": "compact_boundary", "timestamp": "2027-01-15T08:00:00Z",
+                "compactMetadata": {"trigger": "auto", "precomputed": pre, "durationMs": ms}});
+            format!("{row}\n")
+        };
+        fs::write(&path, format!("{}{}", line(false, 67000), line(true, 71000))).unwrap();
+
+        let mut outcomes = Outcomes::new(STATUS_WINDOW);
+        let rows = outcomes.read(&path, 1 << 20);
+        assert_eq!(rows.len(), 2);
+        let bytes_after_seed = outcomes.bytes_read;
+
+        // Second read at rest reads 0 bytes.
+        let rows2 = outcomes.read(&path, 1 << 20);
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(outcomes.bytes_read, bytes_after_seed);
+
+        // Append one line and verify only appended bytes are read.
+        let extra = line(false, 60000);
+        let mut fh = OpenOptions::new().append(true).open(&path).unwrap();
+        io::Write::write_all(&mut fh, extra.as_bytes()).unwrap();
+        let rows3 = outcomes.read(&path, 1 << 20);
+        assert_eq!(rows3.len(), 3);
+        assert_eq!(outcomes.bytes_read, bytes_after_seed + extra.len() as u64);
+
+        let sum = summary(&rows3).unwrap();
+        assert_eq!(sum.get("n"), Some(&Value::from(3)));
+        assert_eq!(sum.get("precomputed"), Some(&Value::from(1)));
+        assert_eq!(sum.get("median_s"), Some(&Value::from(67.0)));
+        assert_eq!(sum.get("max_s"), Some(&Value::from(71.0)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_and_refresh_due_and_dry_run() {
+        let dir = tmp_dir("verb");
+        let global_dir = dir.join("global");
+        let orca_dir = dir.join("orca");
+        let home = orca_dir.join("claude-profiles").join("p1").join("home");
+        let mut flags = Map::new();
+        flags.insert("tengu_sepia_moth".into(), Value::Bool(false));
+        flags.insert("kill".into(), Value::Bool(true));
+        write_claude_config(&home, "a@example.invalid", flags);
+        write_creds(&home, 2_000_000_000_000);
+
+        let orca_str = orca_dir.to_string_lossy().into_owned();
+        let settings: SettingsFn = Arc::new(move |key: &str| match key {
+            "seats.orca_user_data" => Some(Value::String(orca_str.clone())),
+            "precompute.seats" => Some(Value::Array(vec![Value::String("cred-steward-seat".into())])),
+            "precompute.proxy_seats" => Some(Value::Array(vec![Value::String("none".into())])),
+            "precompute.exclude_seats" => Some(Value::Array(vec![Value::String("none".into())])),
+            "precompute.force_flags" => Some(Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
+            "precompute.force_all_homes" => Some(Value::Bool(true)),
+            "precompute.interval_s" => Some(Value::from(21_600)),
+            "precompute.guard_interval_s" => Some(Value::from(600)),
+            "bones.precompute.enabled" => Some(Value::Bool(true)),
+            "bones.precompute.claude" => Some(Value::String("/bin/sh".into())),
+            _ => None,
+        });
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetches_bg = Arc::clone(&fetches);
+        let fake_run: RunFn = Arc::new(move |_prog, scratch, _env, _timeout| {
+            fetches_bg.fetch_add(1, Ordering::SeqCst);
+            let mut f = Map::new();
+            f.insert("tengu_sepia_moth".into(), Value::Bool(false));
+            f.insert("kill".into(), Value::Bool(true));
+            write_claude_config(scratch, "a@example.invalid", f);
+            Ok(0)
+        });
+
+        let ref_ = PrecomputeRefresher::with_overrides(
+            global_dir.clone(),
+            dir.clone(),
+            dir.join("proc"),
+            settings,
+            Arc::new(Vec::new),
+            Arc::new(|_| None),
+            Arc::new(|_, _| true),
+            fake_run,
+        );
+
+        let now = 1_800_000_000.0;
+        // Dry-run writes nothing
+        let dry = ref_.serve(
+            &["refresh".into(), "--dry-run".into()],
+            Some(now),
+        );
+        assert_eq!(dry.rc, 0);
+        assert_eq!(dry.lines[0], "fleet precompute refresh (dry run): a fetch is due");
+        assert!(dry.lines.join("\n").contains("would re-force"));
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+
+        // Refresh fetches and forces
+        let run = ref_.serve(&["refresh".into()], Some(now));
+        assert_eq!(run.rc, 0);
+        assert_eq!(run.lines[0], "fleet precompute refresh: 1 account(s)");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        let live_flags = read_flags(&config_path(&home)).0.unwrap();
+        assert_eq!(live_flags.get("tengu_sepia_moth"), Some(&Value::Bool(true)));
+
+        // Drop flag, then refresh --due runs guard pass (no fetch) and re-forces
+        let mut dropped = Map::new();
+        dropped.insert("tengu_sepia_moth".into(), Value::Bool(false));
+        dropped.insert("kill".into(), Value::Bool(true));
+        write_claude_config(&home, "a@example.invalid", dropped);
+        let due = ref_.serve(&["refresh".into(), "--due".into()], Some(now + 60.0));
+        assert_eq!(due.rc, 0);
+        assert_eq!(due.lines[0], "fleet precompute refresh: guard pass, no fetch due");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        let re_forced = read_flags(&config_path(&home)).0.unwrap();
+        assert_eq!(re_forced.get("tengu_sepia_moth"), Some(&Value::Bool(true)));
+
+        // watch / --install-timer / invalid args
+        assert_eq!(ref_.serve(&["watch".into()], Some(now)).rc, 0);
+        assert_eq!(ref_.serve(&["--install-timer".into()], Some(now)).rc, 0);
+        assert_eq!(ref_.serve(&["nonsense".into()], Some(now)).rc, 2);
+        assert_eq!(ref_.serve(&["status".into(), "--due".into()], Some(now)).rc, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+#[test]
+    fn sense_reds_a_seat_whose_newest_compaction_was_not_precomputed() {
+        let dir = tmp_dir("sense");
+        let home = dir.join("home");
+        let mut flags = Map::new();
+        flags.insert("tengu_sepia_moth".into(), Value::Bool(false));
+        write_claude_config(&home, "a@example.invalid", flags);
+        let force = vec!["tengu_sepia_moth".to_string()];
+        let now = 1_800_000_000.0;
+        let row_at = |at: f64, pre: bool, ms: f64| BoundaryRow { at: Some(at), auto: true, precomputed: pre, ms: Some(ms), tokens: None };
+        // The 12-07 lapse: precomputed until the flag read false, then 71 s and 118 s in the foreground.
+        let lapsed = [row_at(now - 90_000.0, true, 2_500.0), row_at(now - 7_200.0, false, 71_000.0), row_at(now - 600.0, false, 118_000.0)];
+        let mut row = Map::new();
+        sense(&mut row, &lapsed, Some(408_000), &home, &force, now, 86_400.0);
+        assert_eq!(row.get("last_precomputed"), Some(&Value::Bool(false)));
+        assert_eq!(row.get("missed"), Some(&Value::from(2)));
+        assert_eq!(row.get("missed_median_s"), Some(&Value::from(94.5)));
+        assert_eq!(row.get("flag"), Some(&Value::Bool(false)));
+        let red = row.get("red").and_then(Value::as_str).expect("a slow newest compaction reads red");
+        assert!(red.contains("took 118.0 s") && red.contains("tengu_sepia_moth false"), "{red}");
+        // Paged, unless its launch words give precompute no head start: then no compaction of it can be precomputed.
+        assert_eq!(slow_red(&row, now, 86_400.0), Some(red));
+        // TOOTH (12-15, batch 60's start): a compaction of 25 hours before was paged as "0 in the last 86400 s were not".
+        assert_eq!(slow_red(&row, now + 85_000.0, 86_400.0), Some(red), "inside the window");
+        assert_eq!(slow_red(&row, now + 90_000.0, 86_400.0), None, "past the window it is told by the status, not paged");
+        let mut undated = row.clone();
+        undated.insert("last_at".into(), Value::Null);
+        assert_eq!(slow_red(&undated, now, 86_400.0), None, "no readable time");
+        let mut small = row.clone();
+        small.insert("arm_cause".into(), Value::from("its window is under 200,000 tokens, where precompute never arms"));
+        assert_eq!(slow_red(&small, now, 86_400.0), None);
+        // Forced again: the newest compaction precomputed, so no verdict, though older misses stay counted in the window.
+        let mut cured = Map::new();
+        cured.insert("tengu_sepia_moth".into(), Value::Bool(true));
+        write_claude_config(&home, "a@example.invalid", cured);
+        let healed = [row_at(now - 7_200.0, false, 71_000.0), row_at(now - 60.0, true, 3_000.0)];
+        let mut row = Map::new();
+        sense(&mut row, &healed, Some(408_000), &home, &force, now, 86_400.0);
+        assert_eq!(row.get("red"), Some(&Value::Null));
+        assert_eq!(row.get("last_precomputed"), Some(&Value::Bool(true)));
+        assert_eq!(row.get("missed"), Some(&Value::from(1)));
+        assert_eq!(row.get("flag"), Some(&Value::Bool(true)));
+        // TOOTH (12-15): a lead's quiet session was compacted under its arm point four times in a day, and paged as four misses
+        // of a precompute that never had a size to start at. A miss at full size is still told, whatever came after it.
+        let sized = |at: f64, tokens: i64| BoundaryRow { tokens: Some(tokens), ..row_at(at, false, 52_300.0) };
+        let mut row = Map::new();
+        sense(&mut row, &[sized(now - 7_200.0, 222_328), sized(now - 60.0, 233_700)], Some(408_000), &home, &force, now, 86_400.0);
+        assert_eq!((row.get("red"), row.get("missed"), row.get("under_arm")), (Some(&Value::Null), Some(&Value::from(0)), Some(&Value::from(2))));
+        assert_eq!(slow_red(&row, now, 86_400.0), None);
+        assert!(outcome_text(&row).contains("2 began under its arm point"), "{}", outcome_text(&row));
+        let mut row = Map::new();
+        sense(&mut row, &[sized(now - 7_200.0, 431_000), sized(now - 60.0, 233_700)], Some(408_000), &home, &force, now, 86_400.0);
+        assert!(slow_red(&row, now, 86_400.0).is_some_and(|red| red.contains("; 1 of its compactions")), "{row:?}");
+        let mut row = Map::new();
+        sense(&mut row, &[sized(now - 60.0, 233_700)], None, &home, &force, now, 86_400.0);
+        assert!(slow_red(&row, now, 86_400.0).is_some(), "an arm point that does not read excuses nothing");
+        // No compaction read: no verdict either way.
+        let mut row = Map::new();
+        sense(&mut row, &[], None, &dir.join("gone"), &force, now, 86_400.0);
+        assert_eq!(row.get("red"), Some(&Value::Null));
+        assert_eq!(row.get("flag"), Some(&Value::Null));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    pub(super) fn thread_io() -> (u64, u64) {
+        let text = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+        let mut rchar = 0u64;
+        let mut syscr = 0u64;
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("rchar:") {
+                rchar = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("syscr:") {
+                syscr = v.trim().parse().unwrap_or(0);
+            }
+        }
+        (rchar, syscr)
+    }
+
+    /// Hub Phase 5 regression + A/B `/proc/thread-self/io` proof for `fleetd-precompute`:
+    /// Guard passes over 20 unchanged ~150 KiB `.claude.json` homes must hit the stat-keyed flag cache
+    /// (cutting per-pass rchar by >10x) and immediately detect + re-force when a home loses the flag.
+    #[test]
+    fn p5_guard_pass_caches_unchanged_claude_json_and_invalidates_on_edit() {
+        let dir = tmp_dir("p5-flag-cache");
+        let global = dir.join("global");
+        let user_home = dir.join("user");
+        let orca_profiles = user_home.join(".config/orca/claude-profiles");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&orca_profiles).unwrap();
+
+        let pad = "p".repeat(140_000);
+        let mut homes = Vec::new();
+        for i in 0..20usize {
+            let h = orca_profiles.join(format!("prof-{i:02}/home"));
+            fs::create_dir_all(&h).unwrap();
+            let doc = serde_json::json!({
+                "cachedGrowthBookFeatures": {"tengu_sepia_moth": true},
+                "cachedGrowthBookFeaturesFetchedAt": 1_700_000_000_000.0,
+                "oauthAccount": {"emailAddress": format!("acct-{i}@example.invalid")},
+                "projects": {"pad": pad}
+            });
+            fs::write(config_path(&h), serde_json::to_vec(&doc).unwrap()).unwrap();
+            homes.push(h);
+        }
+
+        let orca_dir = user_home.join(".config/orca").to_string_lossy().into_owned();
+        let setting: SettingsFn = Arc::new(move |k: &str| match k {
+            "seats.orca_user_data" => Some(Value::String(orca_dir.clone())),
+            "precompute.force_all_homes" => Some(Value::Bool(true)),
+            "precompute.guard_interval_s" => Some(Value::from(60)),
+            "precompute.interval_s" => Some(Value::from(86_400)),
+            _ => None,
+        });
+        let refresher = PrecomputeRefresher::with_overrides(
+            global.clone(),
+            user_home.clone(),
+            dir.join("proc"),
+            setting,
+            Arc::new(Vec::new),
+            Arc::new(|_| None),
+            Arc::new(|_, _| true),
+            Arc::new(|_, _, _, _| Ok(0)),
+        );
+        // Seed precompute.json with a recent last_run so ticks run guard passes (not headless fetches).
+        fs::create_dir_all(global.join(".state")).unwrap();
+        let now = 1_797_200_000.0;
+        fs::write(
+            refresher.state_path(),
+            serde_json::json!({"schema": 1, "accounts": {}, "launches": {}, "last_run": {"at": now - 10.0}}).to_string(),
+        )
+        .unwrap();
+
+        // Cold guard pass 1: populates flag_cache (~2.8 MiB read once instead of 2x).
+        let (c0, cs0) = thread_io();
+        let r1 = refresher.tick(now).expect("cold guard pass runs");
+        let (c1, cs1) = thread_io();
+        let cold_rchar = c1.saturating_sub(c0);
+        let cold_syscr = cs1.saturating_sub(cs0);
+        assert_eq!(r1.get("fetched"), Some(&Value::Bool(false)));
+        assert!(cold_rchar > 2_000_000, "cold pass must read seeded configs: {cold_rchar}");
+
+        // Warm guard pass 2 (after guard_interval_s) + 5 idle watch ticks: must read <256 KiB total.
+        let (w0, ws0) = thread_io();
+        for step in 1..=5 {
+            assert!(refresher.tick(now + step as f64 * 5.0).is_none());
+        }
+        let r2 = refresher.tick(now + 120.0).expect("warm guard pass runs");
+        let (w1, ws1) = thread_io();
+        let warm_rchar = w1.saturating_sub(w0);
+        let warm_syscr = ws1.saturating_sub(ws0);
+        eprintln!("AB_PRECOMPUTE: cold=({cold_rchar} B, {cold_syscr} syscr) warm_guard+5ticks=({warm_rchar} B, {warm_syscr} syscr)");
+        assert_eq!(r2.get("fetched"), Some(&Value::Bool(false)));
+        assert!(
+            warm_rchar * 10 < cold_rchar && warm_rchar < 256_000,
+            "warm guard pass + 5 ticks must hit flag_cache (>10x drop): warm_rchar={warm_rchar} cold_rchar={cold_rchar} warm_syscr={warm_syscr} cold_syscr={cold_syscr}"
+        );
+
+        // Regression tooth: flip flag off in home 0 (new size/mtime) -> next tick must detect loss and re-force.
+        let mutated = serde_json::json!({
+            "cachedGrowthBookFeatures": {"tengu_sepia_moth": false},
+            "cachedGrowthBookFeaturesFetchedAt": 1_700_000_000_123.0,
+            "oauthAccount": {"emailAddress": "acct-0@example.invalid"},
+            "projects": {"pad": format!("{pad}x")}
+        });
+        fs::write(config_path(&homes[0]), serde_json::to_vec(&mutated).unwrap()).unwrap();
+        let r3 = refresher.tick(now + 135.0).expect("watch_mark must detect flag loss");
+        let guards = r3.get("guard").and_then(Value::as_array).expect("guard array");
+        assert_eq!(guards.len(), 1, "must re-force the one mutated home: {guards:?}");
+        assert_eq!(
+            read_flags(&config_path(&homes[0])).0.unwrap().get("tengu_sepia_moth"),
+            Some(&Value::Bool(true))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn compact_line(ts: &str, pre: bool, ms: i64) -> String {
+        let row = serde_json::json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "timestamp": ts,
+            "compactMetadata": {"trigger": "auto", "precomputed": pre, "durationMs": ms}
+        });
+        format!("{row}\n")
+    }
+
+    fn write_large_transcript(path: &Path, filler_mib: usize, rows: &[(&str, bool, i64)]) {
+        let mut fh = fs::File::create(path).unwrap();
+        let filler_val = serde_json::json!({"type": "assistant", "text": "a".repeat(4000)});
+        let mut filler = serde_json::to_vec(&filler_val).unwrap();
+        filler.push(b'\n');
+        let lines_per_mib = (1 << 20) / filler.len();
+        let total_filler = lines_per_mib * filler_mib;
+        let step = if rows.is_empty() { total_filler + 1 } else { (total_filler / rows.len()).max(1) };
+        let mut row_idx = 0usize;
+        for i in 0..total_filler {
+            if row_idx < rows.len() && i == row_idx * step {
+                let (ts, pre, ms) = rows[row_idx];
+                io::Write::write_all(&mut fh, compact_line(ts, pre, ms).as_bytes()).unwrap();
+                row_idx += 1;
+            }
+            io::Write::write_all(&mut fh, &filler).unwrap();
+        }
+        while row_idx < rows.len() {
+            let (ts, pre, ms) = rows[row_idx];
+            io::Write::write_all(&mut fh, compact_line(ts, pre, ms).as_bytes()).unwrap();
+            row_idx += 1;
+        }
+    }
+
+    /// Gate 2 regression + `/proc/thread-self/io` A/B proof:
+    /// Restarting a fresh `Outcomes` against a multi-MiB transcript with persisted
+    /// `<global>/.state/precompute-outcomes.json` reads O(delta) (<8 KiB unchanged, <64 KiB small append),
+    /// writes nothing on quiet ticks, and matches a cold `Outcomes` identically.
+    #[test]
+    fn outcomes_checkpoint_restart_reads_o_delta_and_matches_cold() {
+        let dir = tmp_dir("outcomes-ckpt-delta");
+        let ckpt = dir.join(".state").join(OUTCOMES_STATE);
+        let path = dir.join("sess-multi-mib.jsonl");
+        let initial_rows = [
+            ("2027-01-15T08:00:00Z", true, 2400),
+            ("2027-01-15T09:00:00Z", false, 68000),
+            ("2027-01-15T10:00:00Z", true, 3100),
+        ];
+        write_large_transcript(&path, 6, &initial_rows);
+
+        // Seed checkpoint on first process instance.
+        let mut seeded = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let seeded_rows = seeded.read(&path, DEFAULT_TAIL_BYTES);
+        seeded.save_if_dirty();
+        assert_eq!(seeded_rows.len(), 3);
+        let ckpt_meta_1 = fs::metadata(&ckpt).expect("checkpoint file persisted");
+        assert_eq!(ckpt_meta_1.permissions().mode() & 0o777, 0o600);
+        assert!(ckpt_meta_1.len() < 4096, "checkpoint must stay tiny: {} B", ckpt_meta_1.len());
+
+        // Cold baseline measurement (fresh Outcomes without checkpoint).
+        let (c0, _) = thread_io();
+        let mut cold = Outcomes::new(STATUS_WINDOW);
+        let cold_rows = cold.read(&path, DEFAULT_TAIL_BYTES);
+        let (c1, _) = thread_io();
+        let cold_rchar = c1.saturating_sub(c0);
+        assert_eq!(cold_rows, seeded_rows);
+        assert!(cold_rchar >= 5_000_000, "cold scan must read multi-MiB transcript: {cold_rchar}");
+
+        // Restart unchanged: fresh Outcomes loads checkpoint, verifies 64B tail hash, reads < 8 KiB, writes nothing.
+        let (u0, _) = thread_io();
+        let mut restarted = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let unchanged_rows = restarted.read(&path, DEFAULT_TAIL_BYTES);
+        restarted.save_if_dirty();
+        let (u1, _) = thread_io();
+        let unchanged_rchar = u1.saturating_sub(u0);
+        assert_eq!(unchanged_rows, cold_rows, "restarted rows must match cold identically");
+        assert_eq!(restarted.bytes_read, 0, "unchanged restart must scan 0 transcript bytes");
+        assert!(
+            unchanged_rchar < 8_192 && unchanged_rchar * 100 < cold_rchar,
+            "unchanged restart must read < 8 KiB: unchanged_rchar={unchanged_rchar} cold_rchar={cold_rchar}"
+        );
+        let ckpt_meta_2 = fs::metadata(&ckpt).unwrap();
+        assert_eq!(
+            (ckpt_meta_2.ino(), ckpt_meta_2.mtime(), ckpt_meta_2.mtime_nsec()),
+            (ckpt_meta_1.ino(), ckpt_meta_1.mtime(), ckpt_meta_1.mtime_nsec()),
+            "quiet tick must not rewrite checkpoint"
+        );
+
+        // Restart after small append: reads only delta (< 64 KiB) and matches cold identically.
+        let append_line = compact_line("2027-01-15T11:00:00Z", false, 72500);
+        let mut fh = OpenOptions::new().append(true).open(&path).unwrap();
+        io::Write::write_all(&mut fh, append_line.as_bytes()).unwrap();
+        drop(fh);
+
+        let (a0, _) = thread_io();
+        let mut restarted_append = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let append_rows = restarted_append.read(&path, DEFAULT_TAIL_BYTES);
+        restarted_append.save_if_dirty();
+        let (a1, _) = thread_io();
+        let append_rchar = a1.saturating_sub(a0);
+
+        let mut cold_after = Outcomes::new(STATUS_WINDOW);
+        let cold_after_rows = cold_after.read(&path, DEFAULT_TAIL_BYTES);
+        eprintln!(
+            "AB_PRECOMPUTE_OUTCOMES: cold={cold_rchar} B restart_unchanged={unchanged_rchar} B restart_append={append_rchar} B"
+        );
+        assert_eq!(append_rows.len(), 4);
+        assert_eq!(append_rows, cold_after_rows, "appended restart rows must match cold identically");
+        assert_eq!(restarted_append.bytes_read, append_line.len() as u64);
+        assert!(
+            append_rchar < 65_536 && append_rchar * 50 < cold_rchar,
+            "small append restart must read < 64 KiB: append_rchar={append_rchar} cold_rchar={cold_rchar}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Gate 2 fail-closed teeth: rotation (new inode), truncation (size < offset),
+    /// in-place rewrite before offset (tail-hash mismatch), corrupt checkpoint, symlinked checkpoint,
+    /// and vanished-path eviction.
+    #[test]
+    fn outcomes_checkpoint_fails_closed_on_rotation_truncation_rewrite_corrupt_and_symlink() {
+        let dir = tmp_dir("outcomes-ckpt-failclosed");
+        let ckpt = dir.join(".state").join(OUTCOMES_STATE);
+        let path = dir.join("sess.jsonl");
+
+        let seed_payload = format!(
+            "{}{}",
+            compact_line("2027-01-15T08:00:00Z", true, 11000),
+            compact_line("2027-01-15T09:00:00Z", false, 22000),
+        );
+        fs::write(&path, &seed_payload).unwrap();
+
+        let mut o = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        assert_eq!(o.read(&path, DEFAULT_TAIL_BYTES).len(), 2);
+        o.save_if_dirty();
+
+        // 1. Rotation (new inode via atomic rename) -> cold re-read.
+        let rotated_tmp = dir.join("sess.rotated.tmp");
+        let rotated_payload = compact_line("2027-01-15T10:00:00Z", true, 33000);
+        fs::write(&rotated_tmp, &rotated_payload).unwrap();
+        fs::rename(&rotated_tmp, &path).unwrap();
+        let mut o_rot = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let rot_rows = o_rot.read(&path, DEFAULT_TAIL_BYTES);
+        o_rot.save_if_dirty();
+        assert_eq!(rot_rows.len(), 1);
+        assert_eq!(rot_rows[0].ms, Some(33000.0));
+        assert!(o_rot.bytes_read > 0);
+
+        // 2. Truncation (same inode, size < offset) -> cold re-read.
+        let longer = format!(
+            "{}{}{}",
+            compact_line("2027-01-15T08:00:00Z", true, 11000),
+            compact_line("2027-01-15T09:00:00Z", false, 22000),
+            compact_line("2027-01-15T10:00:00Z", true, 44000),
+        );
+        fs::write(&path, &longer).unwrap();
+        let mut o_seed2 = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        assert_eq!(o_seed2.read(&path, DEFAULT_TAIL_BYTES).len(), 3);
+        o_seed2.save_if_dirty();
+
+        let shorter = compact_line("2027-01-15T11:00:00Z", false, 55000);
+        {
+            let mut fh = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+            io::Write::write_all(&mut fh, shorter.as_bytes()).unwrap();
+        }
+        let mut o_trunc = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let trunc_rows = o_trunc.read(&path, DEFAULT_TAIL_BYTES);
+        o_trunc.save_if_dirty();
+        assert_eq!(trunc_rows.len(), 1);
+        assert_eq!(trunc_rows[0].ms, Some(55000.0));
+        assert!(o_trunc.bytes_read > 0);
+
+        // 3. In-place rewrite inside [offset - 64..offset) (same dev, same ino, exact same size) -> tail-hash mismatch -> cold re-read.
+        let before_rewrite = fs::read_to_string(&path).unwrap();
+        let old_ts = "2027-01-15T11:00:00Z";
+        let new_ts = "2027-01-15T12:34:56Z";
+        let pos = before_rewrite.find(old_ts).expect("timestamp present in tail window") as u64;
+        assert!(
+            before_rewrite.len() as u64 - pos <= TAIL_WINDOW_BYTES,
+            "rewritten timestamp must lie inside the 64-byte tail window"
+        );
+        {
+            let fh = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            fh.write_all_at(new_ts.as_bytes(), pos).unwrap();
+        }
+        let expected_at = fleetd_infra::time::strict_ts_epoch(new_ts);
+        let mut o_rw = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let rw_rows = o_rw.read(&path, DEFAULT_TAIL_BYTES);
+        o_rw.save_if_dirty();
+        assert_eq!(rw_rows.len(), 1);
+        assert_eq!(rw_rows[0].at, expected_at, "tail-hash mismatch must force full re-read");
+        assert!(o_rw.bytes_read > 0);
+
+        // 4. Corrupt checkpoint file -> fails closed into full cold seed and heals on save.
+        fs::write(&ckpt, b"{corrupt json").unwrap();
+        let mut o_corrupt = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let corrupt_rows = o_corrupt.read(&path, DEFAULT_TAIL_BYTES);
+        o_corrupt.save_if_dirty();
+        assert_eq!(corrupt_rows.len(), 1);
+        assert_eq!(corrupt_rows[0].at, expected_at);
+        assert!(o_corrupt.bytes_read > 0);
+        assert!(load_outcomes_checkpoint(&ckpt, STATUS_WINDOW).is_ok());
+
+        // 5. Symlinked checkpoint file -> refused by read_no_follow (never trusts forged target).
+        let forged_target = dir.join("forged-ckpt.json");
+        let st = fs::metadata(&path).unwrap();
+        let fh_real = fs::File::open(&path).unwrap();
+        let real_hash = tail_hash_at(&fh_real, st.size()).unwrap();
+        let forged_doc = serde_json::json!({
+            "schema": OUTCOMES_CKPT_SCHEMA,
+            "want": STATUS_WINDOW,
+            "cursors": {
+                path.to_string_lossy(): {
+                    "dev": st.dev(),
+                    "ino": st.ino(),
+                    "offset": st.size(),
+                    "tail_hash": format!("{real_hash:016x}"),
+                    "rows": [{"at": 1_800_000_000.0, "auto": true, "precomputed": true, "ms": 12345.0}]
+                }
+            }
+        });
+        fs::write(&forged_target, serde_json::to_vec(&forged_doc).unwrap()).unwrap();
+        fs::remove_file(&ckpt).unwrap();
+        std::os::unix::fs::symlink(&forged_target, &ckpt).unwrap();
+        let mut o_sym = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        let sym_rows = o_sym.read(&path, DEFAULT_TAIL_BYTES);
+        assert_eq!(sym_rows.len(), 1);
+        assert_eq!(sym_rows[0].ms, Some(55000.0), "symlinked checkpoint must be refused fail-closed");
+        assert!(o_sym.bytes_read > 0);
+
+        // 6. Vanished path eviction on save.
+        o_sym.save_if_dirty();
+        let vanished = dir.join("vanished.jsonl");
+        fs::write(&vanished, compact_line("2027-01-15T12:00:00Z", true, 1500)).unwrap();
+        let mut o_ev = Outcomes::new(STATUS_WINDOW).with_checkpoint(ckpt.clone());
+        assert_eq!(o_ev.read(&vanished, DEFAULT_TAIL_BYTES).len(), 1);
+        o_ev.save_if_dirty();
+        assert!(load_outcomes_checkpoint(&ckpt, STATUS_WINDOW).unwrap().contains_key(&vanished));
+        fs::remove_file(&vanished).unwrap();
+        assert!(o_ev.read(&vanished, DEFAULT_TAIL_BYTES).is_empty());
+        o_ev.save_if_dirty();
+        assert!(!load_outcomes_checkpoint(&ckpt, STATUS_WINDOW).unwrap().contains_key(&vanished));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Gate 2 cold-seed tooth: `line_end_file` probes 4 KiB first (not 1 MiB) and still falls back
+    /// cleanly to 1 MiB chunks when an incomplete trailing line exceeds 4 KiB.
+    #[test]
+    fn outcomes_line_end_probes_4k_before_1m_and_handles_long_partial_tail() {
+        let dir = tmp_dir("outcomes-line-end");
+        let path = dir.join("big.jsonl");
+        write_large_transcript(&path, 4, &[("2027-01-15T08:00:00Z", true, 2000)]);
+        let fh = fs::File::open(&path).unwrap();
+        let size = fh.metadata().unwrap().size();
+
+        let (r0, _) = thread_io();
+        let end = Outcomes::line_end_file(&fh, size, DEFAULT_TAIL_BYTES as u64);
+        let (r1, _) = thread_io();
+        let probe_rchar = r1.saturating_sub(r0);
+        assert_eq!(end, size);
+        assert!(
+            probe_rchar <= 8_192,
+            "line_end on normal newline-terminated file must probe 4 KiB, not 1 MiB: probe_rchar={probe_rchar}"
+        );
+
+        // Append a 10 KiB partial line with no trailing newline -> must fall back and return previous `size`.
+        let mut w = OpenOptions::new().append(true).open(&path).unwrap();
+        io::Write::write_all(&mut w, "x".repeat(10_000).as_bytes()).unwrap();
+        drop(w);
+        let new_size = fh.metadata().unwrap().size();
+        assert_eq!(Outcomes::line_end_file(&fh, new_size, DEFAULT_TAIL_BYTES as u64), size);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end production wiring tooth: restarting `PrecomputeRefresher` reuses
+    /// `<global>/.state/precompute-outcomes.json` across restarts with O(delta) IO.
+    #[test]
+    fn precompute_refresher_restart_persists_and_reuses_outcomes_checkpoint() {
+        let dir = tmp_dir("refresher-outcomes-restart");
+        let global = dir.join("global");
+        let user_home = dir.join("user");
+        let proc_root = dir.join("proc");
+        let seat_home = dir.join("seat-home");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(proc_root.join("4242")).unwrap();
+        fs::create_dir_all(seat_home.join("projects").join("p")).unwrap();
+
+        let mut flags = Map::new();
+        flags.insert("tengu_sepia_moth".into(), Value::Bool(true));
+        write_claude_config(&seat_home, "seat@example.invalid", flags);
+
+        let transcript = seat_home.join("projects").join("p").join("sess-1.jsonl");
+        write_large_transcript(
+            &transcript,
+            4,
+            &[
+                ("2027-01-15T08:00:00Z", true, 2500),
+                ("2027-01-15T09:00:00Z", true, 3500),
+            ],
+        );
+
+        // Fake /proc/4242/stat (starttime at field index 19 after ')') and /proc/4242/environ.
+        fs::write(
+            proc_root.join("4242/stat"),
+            "4242 (claude) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 20 0 1 12345 0 0\n",
+        )
+        .unwrap();
+        assert_eq!(proc_starttime(4242, &proc_root), Some(12345));
+        fs::write(
+            proc_root.join("4242/environ"),
+            format!(
+                "CLAUDE_CONFIG_DIR={}\0DISABLE_TELEMETRY=1\0CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF=1\0",
+                seat_home.display()
+            ),
+        )
+        .unwrap();
+
+        let make_refresher = || {
+            let setting: SettingsFn = Arc::new(|k: &str| match k {
+                "precompute.force_all_homes" => Some(Value::Bool(false)),
+                "precompute.seats" => Some(Value::Array(vec![Value::String("all".into())])),
+                _ => None,
+            });
+            let seat_names: SeatNamesFn = Arc::new(|| vec!["seat-a".into()]);
+            let seat_record: SeatRecordFn = Arc::new(|s: &str| {
+                if s != "seat-a" {
+                    return None;
+                }
+                let mut m = Map::new();
+                m.insert("harness".into(), Value::String("claude-native".into()));
+                m.insert("session".into(), Value::String("sess-1".into()));
+                m.insert("session_pid".into(), Value::from(4242));
+                m.insert("session_pid_identity".into(), Value::String("proc:12345".into()));
+                Some(m)
+            });
+            PrecomputeRefresher::with_overrides(
+                global.clone(),
+                user_home.clone(),
+                proc_root.clone(),
+                setting,
+                seat_names,
+                seat_record,
+                Arc::new(|_, _| true),
+                Arc::new(|_, _, _, _| Ok(0)),
+            )
+        };
+
+        let now = 1_800_000_000.0;
+        let first = make_refresher();
+        let (c0, _) = thread_io();
+        let ans1 = first.serve(&["status".into(), "--json".into()], Some(now));
+        let (c1, _) = thread_io();
+        let cold_rchar = c1.saturating_sub(c0);
+        assert_eq!(ans1.rc, 0);
+        assert!(cold_rchar >= 3_500_000, "cold status must scan 4 MiB transcript: {cold_rchar}");
+        assert!(
+            global.join(".state").join(OUTCOMES_STATE).is_file(),
+            "PrecomputeRefresher must persist <global>/.state/{OUTCOMES_STATE}"
+        );
+
+        let (w0, _) = thread_io();
+        let restarted = make_refresher();
+        let ans2 = restarted.serve(&["status".into(), "--json".into()], Some(now + 15.0));
+        let (w1, _) = thread_io();
+        let warm_rchar = w1.saturating_sub(w0);
+        assert_eq!(ans2.rc, 0);
+        assert_eq!(ans2.lines, ans1.lines, "restarted status JSON must match cold identically");
+        assert!(
+            warm_rchar < 65_536 && warm_rchar * 50 < cold_rchar,
+            "restarted PrecomputeRefresher must reuse persisted cursors: warm_rchar={warm_rchar} cold_rchar={cold_rchar}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hardening_w2_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn auto_compactions_does_not_block_on_fifo() {
+        let dir = std::env::temp_dir().join(format!("g5-precompute-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.jsonl");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let got = auto_compactions(&fifo_bg, 5, None, 4096, None);
+            let _ = tx.send(got);
+        });
+        let timed_out = match rx.recv_timeout(Duration::from_millis(300)) {
+            Ok((rows, ok)) => {
+                assert!(rows.is_empty() && !ok, "FIFO must read as empty/unread");
+                false
+            }
+            Err(_) => {
+                let _unblock = fs::OpenOptions::new().write(true).open(&fifo);
+                true
+            }
+        };
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!timed_out, "auto_compactions blocked on FIFO instead of failing nonblocking");
+    }
+}
+
+/// A unique temp dir for a detector tooth, at module scope so both `tests` and `detector_tests` reach it (the one inside
+/// `mod tests` is not visible to a sibling module).
+#[cfg(test)]
+fn tmp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "fleetd-precompute-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A seat home's `.claude.json` with `flags` as its cached growth-book features, at module scope so both `tests` and
+/// `detector_tests` reach it.
+#[cfg(test)]
+fn write_claude_config(home: &Path, email: &str, flags: JsonMap) {
+    fs::create_dir_all(home).unwrap();
+    let mut acct = Map::new();
+    acct.insert("emailAddress".into(), Value::String(email.into()));
+    let mut doc = Map::new();
+    doc.insert("oauthAccount".into(), Value::Object(acct));
+    doc.insert("userID".into(), Value::String("u1".into()));
+    doc.insert(FEATURES.into(), Value::Object(flags));
+    doc.insert(FEATURES_AT.into(), Value::from(1_700_000_000_000_i64));
+    fs::write(
+        config_path(home),
+        format_json_pretty(&Value::Object(doc), 2, false),
+    )
+    .unwrap();
+}
+
+/// The LATCHED detector's teeth, against gen3 `tests/fleetd/test_bones_latch.py` `Detect` (its fixture: a fake /proc with
+/// btime + each pid's stat and environ, a seat home's flag cache and its transcript). The cases gen3 names: six auto misses
+/// since the process started read LATCHED; one precomputed row, fewer than the window, a manual row or an earlier process
+/// read not; a zero window turns the check off; an unchanged transcript is not re-read.
+#[cfg(test)]
+mod detector_tests {
+    use super::*;
+
+    const BTIME: i64 = 1_799_000_000;
+    const TCK: f64 = 100.0;
+
+    /// A stamp as Claude Code writes one, milliseconds and all (`2026-12-15T10:36:44.400Z`): with whole seconds here the
+    /// suite passed while every real compaction's time read as none (12-15).
+    fn iso(t: i64) -> String {
+        let d = UNIX_EPOCH + Duration::from_secs(t as u64);
+        let secs = d.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let (days, rem) = (secs / 86_400, secs % 86_400);
+        let (y, mo, da) = fleetd_infra::time::civil_from_days(days as i64);
+        format!(
+            "{y:04}-{mo:02}-{da:02}T{:02}:{:02}:{:02}.400Z",
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        )
+    }
+
+    /// The fake /proc, one seat home and one transcript per `seat`; returns the detector and the maps the closures read.
+    /// The maps are `Arc<Mutex<_>>` (not `RefCell`) because the seam closures must be `Send + Sync` (`SettingsFn` and its
+    /// kin), and `Arc` gives the closures a shareable handle to the same map the fixture writes through.
+    struct Fixture {
+        det: Detector,
+        settings: Arc<Mutex<BTreeMap<String, Value>>>,
+        names: Arc<Mutex<BTreeMap<String, Value>>>,
+        records: Arc<Mutex<BTreeMap<String, Value>>>,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            let root = tmp_dir(&format!("latch-det-{tag}"));
+            let proc = root.join("proc");
+            fs::create_dir_all(&proc).unwrap();
+            fs::write(proc.join("stat"), format!("cpu 1 2 3\nbtime {BTIME}\nprocesses 9\n")).unwrap();
+            // The maps the closures read; the fixture holds the same Arcs so a test can override a setting.
+            let settings_map = Arc::new(Mutex::new(BTreeMap::from([
+                ("bones.latch.outcome_window".to_string(), Value::from(6)),
+                ("bones.latch.outcome_proxy_window".to_string(), Value::from(12)),
+                ("bones.latch.tail_bytes".to_string(), Value::from(1 << 20)),
+                ("precompute.force_flags".to_string(), Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
+            ])));
+            let names_map = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+            let records_map = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+            let setting: SettingsFn = {
+                let slot = settings_map.clone();
+                Arc::new(move |key: &str| slot.lock().unwrap().get(key).cloned())
+            };
+            let seat_names: SeatNamesFn = {
+                let slot = names_map.clone();
+                Arc::new(move || slot.lock().unwrap().keys().cloned().collect())
+            };
+            let seat_record: SeatRecordFn = {
+                let slot = records_map.clone();
+                Arc::new(move |seat: &str| {
+                    let rec = slot.lock().unwrap().get(seat).cloned()?;
+                    match rec {
+                        Value::Object(m) => Some(m),
+                        _ => None,
+                    }
+                })
+            };
+            Fixture {
+                det: Detector::new(setting, seat_names, seat_record, proc),
+                settings: settings_map,
+                names: names_map,
+                records: records_map,
+                root,
+            }
+        }
+
+        fn set(&self, key: &str, value: Value) {
+            self.settings.lock().unwrap().insert(key.to_string(), value);
+        }
+
+        /// gen3 `Detect.seat`: seat `seat`'s live process `pid` started at `started`; `rows` (at, auto, precomputed) its
+        /// compact boundaries; `env` its launch words; `harness` its register harness; `flags` its home's cache.
+        #[allow(clippy::too_many_arguments)]
+        fn seat(
+            &self,
+            seat: &str,
+            pid: i64,
+            started: i64,
+            env: &[(&str, &str)],
+            harness: &str,
+            flags: bool,
+            rows: &[(String, bool, bool)],
+        ) {
+            let ticks = ((started - BTIME) as f64 * TCK) as i64;
+            let proc = self.root.join("proc").join(pid.to_string());
+            fs::create_dir_all(&proc).unwrap();
+            // stat: after the comm's ')' the parser reads fields.get(19) as starttime; pid + comm + 3 fields + 17 filler
+            // put ticks at index 19 (verified against proc_starttime's field indexing).
+            let mut fields = vec![pid.to_string(), "(claude)".into(), "S".into(), "1".into()];
+            fields.extend(std::iter::repeat_n("0", 17).map(String::from));
+            fields.push(ticks.to_string());
+            fs::write(self.root.join("proc").join(pid.to_string()).join("stat"), format!("{} {}\n", fields.join(" "), "")).unwrap();
+            let home = self.root.join(format!("home-{seat}"));
+            let mut environ = env.to_vec();
+            environ.push(("CLAUDE_CONFIG_DIR", home.to_str().unwrap()));
+            if !env.iter().any(|(k, _)| *k == "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
+                environ.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "400000")); // its arm point: 323,000 tokens
+            }
+            // /proc environ: NUL-separated `K=V` pairs, a trailing NUL.
+            let mut blob: Vec<u8> = Vec::new();
+            for (k, v) in &environ {
+                blob.extend_from_slice(format!("{k}={v}").as_bytes());
+                blob.push(0);
+            }
+            fs::write(proc.join("environ"), &blob).unwrap();
+            let mut flags_map = JsonMap::new();
+            flags_map.insert("tengu_sepia_moth".into(), Value::Bool(flags));
+            write_claude_config(&home, "never-read@example.invalid", flags_map);
+            let mut lines = vec![serde_json::json!({"type": "user", "timestamp": iso(started)}).to_string()];
+            for (at, auto, pre) in rows {
+                lines.push(
+                    serde_json::json!({"type": "system", "subtype": "compact_boundary", "timestamp": at,
+                        "compactMetadata": {"trigger": if *auto { "auto" } else { "manual" }, "preTokens": FULL, "precomputed": *pre}})
+                        .to_string(),
+                );
+                lines.push(serde_json::json!({"type": "assistant", "timestamp": "x", "message": "x".repeat(200)}).to_string());
+            }
+            let project = home.join("projects").join("-x");
+            fs::create_dir_all(&project).unwrap();
+            fs::write(project.join(format!("sess-{seat}.jsonl")), format!("{}\n", lines.join("\n"))).unwrap();
+            let mut rec = Map::new();
+            rec.insert("session".into(), Value::String(format!("sess-{seat}")));
+            rec.insert("session_pid".into(), Value::from(pid));
+            rec.insert("session_pid_identity".into(), Value::String(format!("proc:{ticks}")));
+            rec.insert("harness".into(), Value::String(harness.into()));
+            rec.insert("config_home".into(), Value::String(home.to_string_lossy().into_owned()));
+            self.records.lock().unwrap().insert(seat.to_string(), Value::Object(rec));
+            self.names.lock().unwrap().insert(seat.to_string(), Value::Null);
+        }
+
+        /// Six auto misses since `BTIME + 2000`, gen3 `Detect.misses`.
+        fn misses(n: usize) -> Vec<(String, bool, bool)> {
+            Self::misses_from(n, BTIME + 2000)
+        }
+
+        // gen3 `Detect.misses(n, start)`: n auto compactions, none precomputed, from `start`.
+        fn misses_from(n: usize, start: i64) -> Vec<(String, bool, bool)> {
+            (0..n).map(|i| (iso(start + 60 * i as i64), true, false)).collect()
+        }
+
+        fn latched(&self) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
+            self.det.detect()
+        }
+
+        /// The register as it stands now, read past whatever the detector was built over.
+        fn fresh_record(&self) -> SeatRecordFn {
+            let records = Arc::clone(&self.records);
+            Arc::new(move |s: &str| records.lock().unwrap().get(s).and_then(Value::as_object).cloned())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The size a session compacts at when it fills its window, past the arm point of every fixture here.
+    const FULL: i64 = 612_000;
+
+    const PAIR: &[(&str, &str)] = &[
+        ("DISABLE_TELEMETRY", "1"),
+        ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1"),
+    ];
+
+    #[test]
+    fn six_auto_misses_since_the_process_started_read_latched() {
+        let f = Fixture::new("latch");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        let (latched, why) = f.latched();
+        assert_eq!(latched.get("s"), Some(&501), "six auto misses, none precomputed: {why:?}");
+        assert!(why.is_empty(), "a LATCHED seat carries no why: {why:?}");
+        // gen3 `test_no_latched_seat_reads_nothing_and_says_no_error`: no seats, no error.
+        let empty = Fixture::new("latch-empty");
+        let (latched, why) = empty.latched();
+        assert!(latched.is_empty() && why.is_empty());
+        let seam = empty.det.detect_seam().expect("an empty read is Ok, never Err");
+        assert!(seam.is_empty());
+    }
+
+    #[test]
+    fn one_precomputed_row_or_fewer_than_the_window_or_a_manual_row_is_not_latched() {
+        let f = Fixture::new("latch-not");
+        // gen3 `test_one_precomputed_compaction_fewer_than_the_window_or_an_earlier_process_reads_no_latch`,
+        // case "a": three misses, one precomputed, three more misses. The precomputed row sits among
+        // the newest `window` (6) auto rows, so hit=1 and the seat is not latched.
+        let mut one_pre = Fixture::misses_from(3, BTIME + 2000);
+        one_pre.push((iso(BTIME + 2500), true, true));
+        one_pre.extend(Fixture::misses_from(3, BTIME + 3000));
+        f.seat("a", 601, BTIME + 1000, PAIR, "claude-native", true, &one_pre);
+        // gen3 case "b": five misses then a manual row — a manual compaction never counts.
+        let mut manual = Fixture::misses_from(5, BTIME + 2000);
+        manual.push((iso(BTIME + 2900), false, false));
+        f.seat("b", 602, BTIME + 1000, PAIR, "claude-native", true, &manual);
+        // gen3 case "c": the process started after the early rows, so the since-filter drops them;
+        // only three auto rows remain, fewer than the window.
+        let mut early = Fixture::misses_from(4, BTIME + 2000);
+        early.extend(Fixture::misses_from(3, BTIME + 6000));
+        f.seat("c", 603, BTIME + 5000, PAIR, "claude-native", true, &early);
+        let (latched, why) = f.latched();
+        assert!(latched.is_empty(), "none of these latches: {latched:?}");
+        assert!(why.get("a").map(String::as_str).unwrap_or_default().starts_with("1 of its last 6 auto compaction(s) precomputed"), "{:?}", why.get("a"));
+        assert!(why.get("b").map(String::as_str).unwrap_or_default().starts_with("0 of its last 5 auto compaction(s) precomputed"), "{:?}", why.get("b"));
+        assert!(why.get("c").map(String::as_str).unwrap_or_default().starts_with("0 of its last 3 auto compaction(s) precomputed"), "{:?}", why.get("c"));
+    }
+
+    /// TOOTH (12-15): Claude Code compacts a session that sat quiet for 54 minutes, at whatever size it has. Six of those read
+    /// LATCHED, and the remedy restarted a project's lead twice for what no restart changes. A compaction convicts only when it
+    /// is known to have begun at or past the arm point.
+    #[test]
+    fn a_quiet_session_compacted_under_its_arm_point_never_convicts() {
+        let f = Fixture::new("latch-quiet");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        assert_eq!(f.latched().0.get("s"), Some(&501), "six at full size do");
+        let transcript = f.root.join("home-s/projects/-x/sess-s.jsonl");
+        let full = fs::read_to_string(&transcript).unwrap();
+        let size = format!("\"preTokens\":{FULL}");
+        assert_eq!(full.matches(&size).count(), 6);
+        for (written, what) in [("\"preTokens\":233700", "under the arm point"), ("\"x\":1", "no size written")] {
+            fs::write(&transcript, full.replacen(&size, written, 5)).unwrap();
+            let why = f.det.confirm("s", 501, f.fresh_record()).expect_err(what);
+            assert_eq!(why, "0 of its last 1 auto compaction(s) precomputed, and 5 more not known to have reached its arm point", "{what}");
+            assert!(f.latched().0.is_empty(), "{what}");
+        }
+        let unread: Vec<(&str, &str)> = PAIR.iter().copied().chain([("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "")]).collect();
+        f.seat("t", 502, BTIME + 1000, &unread, "claude-native", true, &Fixture::misses(6));
+        assert!(f.latched().1["t"].starts_with("its arm point does not read"), "{:?}", f.latched());
+    }
+
+    /// Claude Code's own stamp reads, to the millisecond: the slow-compaction page and the LATCHED read both go blind without it.
+    #[test]
+    fn a_compactions_millisecond_stamp_reads() {
+        let row = boundary_row(br#"{"type":"system","subtype":"compact_boundary","timestamp":"2027-01-15T08:00:00.400Z","compactMetadata":{"trigger":"auto"}}"#);
+        assert_eq!(row.unwrap().at, Some(1_800_000_000.4));
+    }
+
+    /// TOOTH (12-15 14:12Z): the latch remedy restarted a seat, and one minute later its NEW process read LATCHED on the six
+    /// compactions its old process had made in the same conversation, so /exit was typed into it again.
+    #[test]
+    fn a_relaunched_process_is_not_latched_by_the_compactions_its_old_process_made() {
+        let f = Fixture::new("latch-relaunched");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        assert_eq!(f.latched().0.get("s"), Some(&501), "the old process made all six");
+        f.seat("s", 502, BTIME + 9000, PAIR, "claude-native", true, &Fixture::misses(6));
+        let (latched, why) = f.latched();
+        assert!(latched.is_empty(), "the new process made none of them: {latched:?}");
+        assert_eq!(why.get("s").map(String::as_str), Some("0 of its last 0 auto compaction(s) precomputed"));
+    }
+
+    /// TOOTH (12-15, gate 2's read rate): a poll over seats where nothing changed read every home's whole `.claude.json` and
+    /// `settings.json` again, 4 MB a minute on the hub. A home whose flags change is still seen at the next poll.
+    #[test]
+    fn a_poll_over_unchanged_homes_reads_none_of_their_files_again() {
+        let f = Fixture::new("latch-steady");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(5));
+        let home = f.root.join("home-s");
+        let mut doc = read_json_object_bounded(&config_path(&home), MAX_CONFIG_BYTES).unwrap();
+        doc.insert("projects".into(), Value::String("p".repeat(300_000)));
+        fs::write(config_path(&home), format_json_compact(&Value::Object(doc))).unwrap();
+        fs::write(home.join("settings.json"), format_json_compact(&serde_json::json!({"env": {"PAD": "e".repeat(80_000)}}))).unwrap();
+        let first = f.latched();
+        let (r0, _) = super::tests::thread_io();
+        let second = f.latched();
+        let (r1, _) = super::tests::thread_io();
+        assert_eq!(first, second);
+        assert!(first.1["s"].starts_with("0 of its last 5"), "{first:?}");
+        assert!(r1 - r0 < 16_384, "an unchanged poll read {} bytes", r1 - r0);
+        write_claude_config(&home, "never-read@example.invalid", JsonMap::from_iter([("tengu_sepia_moth".to_string(), Value::Bool(false))]));
+        assert!(f.latched().1["s"].contains("flag cache does not hold"), "a rewritten home is read at the next poll");
+    }
+
+    /// TOOTH (codex's read of dfddd50ca0): a cursor is believed by the bytes just before it, so a miss corrected to a hit
+    /// earlier in the file stays a miss in what is held, across a restart too. The look before an act reads the file itself,
+    /// and what it disagrees with is dropped.
+    #[test]
+    fn a_miss_corrected_earlier_in_the_file_is_seen_by_the_look_before_the_act() {
+        use std::io::Write;
+        let f = Fixture::new("latch-corrected");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(5));
+        let transcript = f.root.join("home-s/projects/-x/sess-s.jsonl");
+        let grow = |text: String| fs::OpenOptions::new().append(true).open(&transcript).unwrap().write_all(text.as_bytes()).unwrap();
+        grow(format!("{}\n", serde_json::json!({"type": "assistant", "message": "x".repeat(4000)})).repeat(40));
+        let (names, records, settings) = (Arc::clone(&f.names), Arc::clone(&f.records), Arc::clone(&f.settings));
+        let start = || {
+            let (names, records, settings) = (Arc::clone(&names), Arc::clone(&records), Arc::clone(&settings));
+            Detector::new(
+                Arc::new(move |k: &str| settings.lock().unwrap().get(k).cloned()),
+                Arc::new(move || names.lock().unwrap().keys().cloned().collect()),
+                Arc::new(move |s: &str| records.lock().unwrap().get(s).and_then(Value::as_object).cloned()),
+                f.root.join("proc"),
+            )
+            .with_checkpoints(f.root.join("state"))
+        };
+        assert!(start().detect().1["s"].starts_with("0 of its last 5"));
+        let text = fs::read_to_string(&transcript).unwrap();
+        let (miss, hit) = ("\"precomputed\":false", "\"precomputed\":true ");
+        let at = text.find(miss).expect("a miss written as Claude Code writes one");
+        std::os::unix::fs::FileExt::write_all_at(&fs::OpenOptions::new().write(true).open(&transcript).unwrap(), hit.as_bytes(), at as u64).unwrap();
+        grow(format!("{}\n", serde_json::json!({"type": "system", "subtype": "compact_boundary", "timestamp": iso(BTIME + 4000),
+            "compactMetadata": {"trigger": "auto", "preTokens": FULL, "precomputed": false}})));
+        let det = start();
+        assert_eq!(det.detect().0.get("s"), Some(&501), "the held rows alone convict it");
+        let why = det.confirm("s", 501, f.fresh_record()).expect_err("the transcript does not");
+        assert!(why.starts_with("1 of its last 6"), "{why}");
+        assert!(det.detect().0.is_empty(), "and the next poll reads what the look read");
+        assert!(start().detect().0.is_empty(), "so does the next start");
+    }
+
+    #[test]
+    fn the_look_before_the_act_agrees_only_for_this_very_process() {
+        let f = Fixture::new("latch-confirm");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        assert_eq!(f.latched().0.get("s"), Some(&501));
+        assert_eq!(f.det.confirm("s", 501, f.fresh_record()), Ok(()));
+        assert!(f.det.confirm("s", 777, f.fresh_record()).unwrap_err().contains("pid 501"));
+        assert!(f.det.confirm("nobody", 501, f.fresh_record()).is_err());
+        f.set("bones.latch.outcome_window", Value::from(0));
+        assert!(f.det.confirm("s", 501, f.fresh_record()).unwrap_err().contains("the outcome check is off"), "a check switched off since the poll acts on nothing");
+    }
+
+    /// TOOTH (codex's read of 27ca049823): the front's register read is held for a few seconds, so a seat that took another
+    /// session under the same pid was judged by the transcript it had left.
+    #[test]
+    fn the_look_before_the_act_reads_the_session_the_seat_has_now() {
+        let f = Fixture::new("latch-session");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        assert_eq!(f.latched().0.get("s"), Some(&501));
+        let hits: Vec<String> = Fixture::misses(6).iter().map(|(at, ..)| serde_json::json!({"type": "system", "subtype": "compact_boundary",
+            "timestamp": at, "compactMetadata": {"trigger": "auto", "precomputed": true}}).to_string()).collect();
+        fs::write(f.root.join("home-s/projects/-x/sess-next.jsonl"), format!("{}\n", hits.join("\n"))).unwrap();
+        let mut now = f.fresh_record()("s").unwrap();
+        now.insert("session".into(), Value::String("sess-next".into()));
+        let why = f.det.confirm("s", 501, Arc::new(move |_: &str| Some(now.clone()))).expect_err("its present session precomputes");
+        assert!(why.starts_with("6 of its last 6"), "{why}");
+    }
+
+    /// TOOTH (codex's read of dfddd50ca0): the held answer was keyed on the process and the file only.
+    #[test]
+    fn a_changed_outcome_window_is_read_under_an_unchanged_transcript() {
+        let f = Fixture::new("latch-window");
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        assert_eq!(f.latched().0.get("s"), Some(&501));
+        f.set("bones.latch.outcome_window", Value::from(12));
+        assert!(f.latched().0.is_empty(), "six misses do not fill a window of twelve");
+        f.set("bones.latch.outcome_window", Value::from(6));
+        assert_eq!(f.latched().0.get("s"), Some(&501));
+    }
+
+    /// TOOTH (12-15): the detector kept its cursors in memory only, so every start of the front read the last
+    /// `bones.latch.tail_bytes` of every watched transcript again (365 MB). The verdict is the same after a restart.
+    #[test]
+    fn a_restarted_detector_reads_only_what_each_transcript_gained() {
+        let f = Fixture::new("latch-restart");
+        f.set("bones.latch.tail_bytes", Value::from(8 << 20));
+        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(5));
+        let transcript = f.root.join("home-s/projects/-x/sess-s.jsonl");
+        let grow = |text: String| {
+            use std::io::Write;
+            fs::OpenOptions::new().append(true).open(&transcript).unwrap().write_all(text.as_bytes()).unwrap();
+        };
+        grow(format!("{}\n", serde_json::json!({"type": "assistant", "message": "x".repeat(4000)})).repeat(1000));
+        let start = || {
+            let names = Arc::clone(&f.names);
+            let records = Arc::clone(&f.records);
+            let settings = Arc::clone(&f.settings);
+            Detector::new(
+                Arc::new(move |k: &str| settings.lock().unwrap().get(k).cloned()),
+                Arc::new(move || names.lock().unwrap().keys().cloned().collect()),
+                Arc::new(move |s: &str| records.lock().unwrap().get(s).and_then(Value::as_object).cloned()),
+                f.root.join("proc"),
+            )
+            .with_checkpoints(f.root.join("state"))
+        };
+        let read = |det: &Detector| {
+            let (a, _) = super::tests::thread_io();
+            let said = det.detect();
+            (super::tests::thread_io().0 - a, said)
+        };
+        let (cold, said) = read(&start());
+        assert!(cold > 4_000_000, "the first start reads the transcript: {cold}");
+        assert!(said.1["s"].starts_with("0 of its last 5"), "{said:?}");
+        grow(format!("{}\n", serde_json::json!({"type": "system", "subtype": "compact_boundary", "timestamp": iso(BTIME + 4000),
+            "compactMetadata": {"trigger": "auto", "preTokens": FULL, "precomputed": false}})));
+        let (warm, said) = read(&start());
+        assert_eq!(said.0.get("s"), Some(&501), "the sixth miss latches it, the first five read from the checkpoint: {said:?}");
+        assert!(warm < 65_536, "a restart read {warm} bytes, the first start {cold}");
+    }
+
+    /// A compaction whose time does not read is nobody's, and a process whose start does not read owns none: neither may
+    /// convict, because the verdict ends a live process.
+    #[test]
+    fn a_compaction_or_a_process_with_no_readable_time_never_convicts() {
+        let f = Fixture::new("latch-undated");
+        let undated: Vec<_> = (0..6).map(|_| ("yesterday".to_string(), true, false)).collect();
+        f.seat("undated", 651, BTIME + 1000, PAIR, "claude-native", true, &undated);
+        let (latched, why) = f.latched();
+        assert!(latched.is_empty(), "{latched:?}");
+        assert!(why["undated"].contains("6 more with no readable time"), "{why:?}");
+        f.seat("s", 652, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        fs::write(f.root.join("proc").join("stat"), "cpu 1 2 3\n").unwrap();
+        let (latched, why) = f.latched();
+        assert!(latched.is_empty(), "{latched:?}");
+        assert!(why["s"].contains("its process's start does not read"), "{why:?}");
+    }
+
+    #[test]
+    fn an_unforced_home_says_its_flag_cache_does_not_hold_the_flags() {
+        let f = Fixture::new("latch-unforced");
+        f.seat("unforced", 611, BTIME + 1000, PAIR, "claude-native", false, &Fixture::misses(6));
+        let (latched, why) = f.latched();
+        assert!(latched.is_empty());
+        assert!(why.get("unforced").map(String::as_str).unwrap_or_default().contains("does not hold tengu_sepia_moth"), "{:?}", why.get("unforced"));
+    }
+
+    #[test]
+    fn a_seat_without_the_pair_or_a_config_dir_is_not_this_checks_seat() {
+        let f = Fixture::new("latch-natural");
+        // No pair: a natural seat, (None, None) — never a why.
+        f.seat("natural", 621, BTIME + 1000, &[("DISABLE_TELEMETRY", "0")], "claude-native", true, &Fixture::misses(6));
+        let (latched, why) = f.latched();
+        assert!(latched.is_empty() && why.is_empty(), "a natural seat reads nothing: {latched:?} {why:?}");
+    }
+
+    #[test]
+    fn the_window_off_judges_nothing_and_an_unchanged_transcript_is_not_reread() {
+        let f = Fixture::new("latch-off");
+        f.seat("s", 631, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
+        assert_eq!(f.latched().0.get("s"), Some(&631));
+        // The held verdict comes back without re-reading: appending nothing, the mark is unchanged.
+        let (latched, _) = f.latched();
+        assert_eq!(latched.get("s"), Some(&631));
+        f.set("bones.latch.outcome_window", Value::from(0));
+        let (latched, why) = f.latched();
+        assert!(latched.is_empty());
+        assert_eq!(why.get("s").map(String::as_str), Some("the outcome check is off"), "{:?}", why.get("s"));
+    }
+
+    #[test]
+    fn a_proxy_seat_reads_its_proxy_window_and_a_head_start_seat_reads_its_cause() {
+        let f = Fixture::new("latch-proxy");
+        f.seat("proxy", 641, BTIME + 1000, PAIR, "claude-proxy", true, &Fixture::misses(12));
+        f.seat("fable", 642, BTIME + 1000,
+                &[("DISABLE_TELEMETRY", "1"), ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1"),
+                  ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "700000"), ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "90")],
+                "claude-native", true, &Fixture::misses(6));
+        let (latched, why) = f.latched();
+        assert_eq!(latched.get("proxy"), Some(&641), "12 misses under the proxy window: {why:?}");
+        assert_eq!(latched.get("fable"), Some(&642), "a seat with a head start still latches: {why:?}");
+    }
+}

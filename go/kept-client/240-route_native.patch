@@ -1,0 +1,683 @@
+No verb execs a release script (gen5 ships none, 12-11): fab ci trunk runs this release's fleetd keeper pass, fab land and
+fab train land go to the land service (fabd's forms to fabc), fleet memory check to the front, install-guard to the fleet
+home's guard release with the chain read back, and a land or fire form gen5 has no path for refuses by name
+(cmd/fleet/gen5_route_native.go, gen5_installguard.go); serveScript is gone. Its route.go hunks sit on lines earlier
+patches edit, so it is applied last, on the whole overlaid tree.
+
+diff --git a/cmd/fleet/gen5_fire_list.go b/cmd/fleet/gen5_fire_list.go
+index 209f7c4..b4703a3 100644
+--- a/cmd/fleet/gen5_fire_list.go
++++ b/cmd/fleet/gen5_fire_list.go
+@@ -9,8 +9,16 @@ import (
+ // other tail keep the installed script. A miss on list must not fall back to
+ // that script: the new state read requires the socket's seat proof.
+ func serveFire(args []string, call routeCall) routeOutcome {
+-	if len(args) == 0 || args[0] != "list" || fireListHelp(args[1:]) {
+-		return serveScript(args, call)
++	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
++		fmt.Println("usage: fleet fire list [WORDS...]   (only list is served; see fleet fire list --help)")
++		return routeOutcome{served: true, exit: 0}
++	}
++	if len(args) == 0 || args[0] != "list" {
++		return fireNotServed(args)
++	}
++	if fireListHelp(args[1:]) {
++		fmt.Println("usage: fleet fire list [WORDS...]   (the fire home's list, served by the front, duty 14; fleet fire's other words are not served in gen5)")
++		return routeOutcome{served: true, exit: 0}
+ 	}
+ 	words := append([]string{"fire"}, args...)
+ 	socket := call.socket
+diff --git a/cmd/fleet/gen5_installguard.go b/cmd/fleet/gen5_installguard.go
+new file mode 100644
+index 0000000..dcffee5
+--- /dev/null
++++ b/cmd/fleet/gen5_installguard.go
+@@ -0,0 +1,156 @@
++package main
++
++// fab work install-guard in gen5's kept client. gen3 served it by exec-ing the release's scripts/install_commithooks.py, which
++// no gen5 release ships, so every call failed "cannot exec" (12-11) and every guarded clone was born unarmed.
++//
++//	fab work install-guard [--repo DIR]...                  read each repository's guard chain back; writes nothing
++//	fab work install-guard [--repo DIR]... --apply [--profile leak|rail]
++//
++// THE GUARD'S HOME. The leak guard every armed hook runs is the fleet home's guard release
++// (<fleet home>/_global/artifacts/fleet/front): its scanners, its hook templates and the installer that renders them from
++// those templates. --apply runs that release's own installer, found from the fleet home (never from a source checkout's hook,
++// a PATH entry or this release), with the interpreter the guard runs on.
++//
++// ARMED IS READ BACK, never an exit code. After the installer ran, each repository's effective chain is read back
++// (verifyGuardChain, gen5_guardverify.go): exit 0 only when every door is the sealed fleet guard; not_armed and unknown exit 1
++// with the reason. The dry run is that same read, natively, and writes nothing.
++//
++// REFUSED BY NAME. --restore (it removes hooks: this client deletes nothing it did not create in this call; run the guard
++// release's installer by hand), --registered (a sweep: name each --repo), and any word this verb does not take.
++
++import (
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++)
++
++const installGuardUsage = "usage: fab work install-guard [--repo DIR]... [--apply [--profile leak|rail]]"
++
++// guardPython is the interpreter the guard release's installer runs on, and bakes into the hooks it writes; a test plants its own.
++var guardPython = func() (string, error) { return exec.LookPath("python3.14") }
++
++// guardInstallRun runs the installer argv with the caller's streams: its exit code, which decides nothing.
++var guardInstallRun = func(argv []string, out, errw io.Writer) int {
++	cmd := exec.Command(argv[0], argv[1:]...)
++	cmd.Stdout, cmd.Stderr = out, errw
++	if err := cmd.Run(); err != nil {
++		if exit, ok := err.(*exec.ExitError); ok {
++			return exit.ExitCode()
++		}
++		fmt.Fprintf(errw, "fab work install-guard: the guard release's installer did not run: %v\n", err)
++		return -1
++	}
++	return 0
++}
++
++func serveInstallGuard(args []string, call routeCall) routeOutcome {
++	return routeOutcome{served: true, exit: installGuard(args, os.Stdout, os.Stderr)}
++}
++
++// fleetGuardInstaller is the fleet home's guard release installer, or why there is none.
++func fleetGuardInstaller() (string, error) {
++	home, err := guardFleetHome()
++	if err != nil || home == "" {
++		return "", fmt.Errorf("the fleet home is UNKNOWN (%v)", err)
++	}
++	script := filepath.Join(home, "_global", "artifacts", "fleet", "front", "scripts", "install_commithooks.py")
++	if info, err := os.Stat(script); err != nil || !info.Mode().IsRegular() {
++		return "", fmt.Errorf("the fleet home's guard release carries no installer at %s (%v)", script, err)
++	}
++	return script, nil
++}
++
++// installGuard is the verb: 0 every repository armed (or a dry run that read every chain), 1 a chain not armed or unknown,
++// 2 a refused argv.
++func installGuard(argv []string, out, errw io.Writer) int {
++	var repos []string
++	apply, profile := false, ""
++	for i := 0; i < len(argv); i++ {
++		switch w := argv[i]; {
++		case w == "-h" || w == "--help":
++			fmt.Fprintln(out, installGuardUsage)
++			return 0
++		case w == "--apply":
++			apply = true
++		case (w == "--repo" || w == "--profile") && i+1 < len(argv):
++			if w == "--repo" {
++				repos = append(repos, argv[i+1])
++			} else {
++				profile = argv[i+1]
++			}
++			i++
++		case strings.HasPrefix(w, "--repo="):
++			repos = append(repos, strings.TrimPrefix(w, "--repo="))
++		case strings.HasPrefix(w, "--profile="):
++			profile = strings.TrimPrefix(w, "--profile=")
++		case w == "--restore":
++			fmt.Fprintln(errw, "fab work install-guard --restore: REFUSED, nothing written: a restore removes hooks, and this client "+
++				"deletes nothing it did not create in this call. Run the guard release's own installer by hand: "+
++				"python3.14 -I <fleet home>/_global/artifacts/fleet/front/scripts/install_commithooks.py 'fab work install-guard' --restore --repo DIR [--apply]")
++			return 2
++		case w == "--registered":
++			fmt.Fprintln(errw, "fab work install-guard --registered: REFUSED, nothing written: name each repository with --repo DIR")
++			return 2
++		default:
++			fmt.Fprintf(errw, "fab work install-guard: %s is not a word of this verb, REFUSED rather than dropped (%s)\n", w, installGuardUsage)
++			return 2
++		}
++	}
++	if profile != "" && (profile != "leak" && profile != "rail" || !apply) {
++		fmt.Fprintf(errw, "fab work install-guard: --profile takes leak or rail, with --apply (%s)\n", installGuardUsage)
++		return 2
++	}
++	if len(repos) == 0 {
++		cwd, err := os.Getwd()
++		if err != nil {
++			fmt.Fprintf(errw, "fab work install-guard: no working directory to read: %v\n", err)
++			return 1
++		}
++		repos = []string{cwd}
++	}
++	installer, python := "", ""
++	if apply {
++		var err error
++		if installer, err = fleetGuardInstaller(); err != nil {
++			fmt.Fprintf(errw, "fab work install-guard: UNKNOWN, nothing written: %v\n", err)
++			return 1
++		}
++		if python, err = guardPython(); err != nil {
++			fmt.Fprintf(errw, "fab work install-guard: UNKNOWN, nothing written: no python3.14 runs the guard release's installer: %v\n", err)
++			return 1
++		}
++	}
++	rc := 0
++	for _, repo := range repos {
++		if apply {
++			run := []string{python, "-I", installer, "fab work install-guard", "--repo", repo, "--apply"}
++			if profile != "" {
++				run = append(run, "--profile", profile)
++			}
++			if code := guardInstallRun(run, out, errw); code != 0 {
++				fmt.Fprintf(errw, "fab work install-guard: %s: the guard release's installer exited %d; the chain is read back below\n", repo, code)
++			}
++		}
++		verdict := verifyGuardChain(repo)
++		switch {
++		case verdict.armed():
++			release := ""
++			if len(verdict.Hooks) > 0 {
++				release = verdict.Hooks[0].Release
++			}
++			fmt.Fprintf(out, "fab work install-guard: %s: armed (%s, guard release %s)\n", repo, strings.Join(guardDoors, ", "), release)
++		case apply:
++			fmt.Fprintf(errw, "fab work install-guard: %s: %s after the install: %s\n", repo, strings.ToUpper(string(verdict.State)), verdict.Reason)
++			rc = 1
++		case verdict.State == guardUnknown:
++			fmt.Fprintf(errw, "fab work install-guard: %s: UNKNOWN: %s\n", repo, verdict.Reason)
++			rc = 1
++		default:
++			fmt.Fprintf(out, "fab work install-guard: %s: NOT ARMED: %s; dry run, nothing written: --apply arms it\n", repo, verdict.Reason)
++		}
++	}
++	return rc
++}
+diff --git a/cmd/fleet/gen5_installguard_test.go b/cmd/fleet/gen5_installguard_test.go
+new file mode 100644
+index 0000000..4c4002d
+--- /dev/null
++++ b/cmd/fleet/gen5_installguard_test.go
+@@ -0,0 +1,93 @@
++package main
++
++import (
++	"bytes"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// installGuardFixture is a guard fixture whose fleet home's front carries an installer, with the installer run stood in for.
++func installGuardFixture(t *testing.T, install func(argv []string) int) (*guardFixture, *[][]string) {
++	f := newGuardFixture(t)
++	f.put(filepath.Join(f.release, "scripts", "install_commithooks.py"), "# the installer\n", 0o644)
++	calls := &[][]string{}
++	oldRun, oldPy := guardInstallRun, guardPython
++	guardInstallRun = func(argv []string, out, errw io.Writer) int { *calls = append(*calls, argv); return install(argv) }
++	guardPython = func() (string, error) { return f.python, nil }
++	t.Cleanup(func() { guardInstallRun, guardPython = oldRun, oldPy })
++	return f, calls
++}
++
++func runInstallGuard(argv ...string) (int, string, string) {
++	var out, errw bytes.Buffer
++	rc := installGuard(argv, &out, &errw)
++	return rc, out.String(), errw.String()
++}
++
++func TestInstallGuardDryRunReadsTheChainAndWritesNothing(t *testing.T) {
++	f, calls := installGuardFixture(t, func([]string) int { return 0 })
++	rc, out, errw := runInstallGuard("--repo", f.repo)
++	if rc != 0 || !strings.Contains(out, "NOT ARMED: pre-commit: no hook at") || len(*calls) != 0 {
++		t.Fatalf("rc %d out %s err %s calls %v", rc, out, errw, *calls)
++	}
++	f.arm(f.own(), f.release)
++	if rc, out, _ = runInstallGuard("--repo", f.repo); rc != 0 || !strings.Contains(out, ": armed (") {
++		t.Fatalf("armed dry run: rc %d %s", rc, out)
++	}
++}
++
++// The installer is the fleet home's guard release's, and armed is the chain read back, never its exit code.
++func TestInstallGuardApplyRunsTheFleetHomesInstallerAndReadsArmedBack(t *testing.T) {
++	var f *guardFixture
++	writes := true
++	f, calls := installGuardFixture(t, func([]string) int {
++		if writes {
++			f.arm(f.own(), filepath.Join(f.home, "_global", "artifacts", "fleet", "front"))
++		}
++		return 3
++	})
++	rc, out, errw := runInstallGuard("--apply", "--repo", f.repo, "--profile", "leak")
++	front := filepath.Join(f.home, "_global", "artifacts", "fleet", "front")
++	want := []string{f.python, "-I", filepath.Join(front, "scripts", "install_commithooks.py"), "fab work install-guard", "--repo", f.repo, "--apply", "--profile", "leak"}
++	if len(*calls) != 1 || !reflect.DeepEqual((*calls)[0], want) {
++		t.Fatalf("installer argv %v, want %v", *calls, want)
++	}
++	if rc != 0 || !strings.Contains(out, "armed") || !strings.Contains(errw, "installer exited 3") {
++		t.Fatalf("an installer exit is not the verdict: rc %d out %s err %s", rc, out, errw)
++	}
++	// An installer that says 0 and leaves the chain unarmed is not armed.
++	other := filepath.Join(filepath.Dir(f.repo), "other")
++	writes = false
++	os.MkdirAll(other, 0o755)
++	gitInitAt(t, other)
++	rc, _, errw = runInstallGuard("--apply", "--repo", other)
++	if rc != 1 || !strings.Contains(errw, "NOT_ARMED after the install: pre-commit: no hook at") {
++		t.Fatalf("an unarmed chain after the install: rc %d %s", rc, errw)
++	}
++}
++
++func gitInitAt(t *testing.T, dir string) {
++	t.Helper()
++	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
++		t.Fatalf("git init: %v %s", err, out)
++	}
++}
++
++func TestInstallGuardRefusesByNameAndFailsClosed(t *testing.T) {
++	f, calls := installGuardFixture(t, func([]string) int { return 0 })
++	for _, argv := range [][]string{{"--restore", "--repo", f.repo}, {"--registered"}, {"--bogus"}, {"--profile", "leak"}, {"--apply", "--profile", "loose"}} {
++		if rc, _, errw := runInstallGuard(argv...); rc != 2 || errw == "" {
++			t.Errorf("%v: rc %d %s", argv, rc, errw)
++		}
++	}
++	os.Remove(filepath.Join(f.release, "scripts", "install_commithooks.py"))
++	rc, _, errw := runInstallGuard("--apply", "--repo", f.repo)
++	if rc != 1 || !strings.Contains(errw, "UNKNOWN, nothing written") || len(*calls) != 0 {
++		t.Fatalf("no installer: rc %d %s calls %v", rc, errw, *calls)
++	}
++}
+diff --git a/cmd/fleet/gen5_route_native.go b/cmd/fleet/gen5_route_native.go
+new file mode 100644
+index 0000000..28a50b0
+--- /dev/null
++++ b/cmd/fleet/gen5_route_native.go
+@@ -0,0 +1,104 @@
++package main
++
++// The verbs gen3 served by exec-ing a release script (routes.json's "scripts" table: land/keeper.py, land/lander.py,
++// land/trainverb.py, fleetd/memorygc.py, fire/fire.py, scripts/install_commithooks.py, ...), served by what gen5 has instead.
++// A gen5 release ships no gen3 script, so each of those rows failed every call with "cannot exec" (12-11); serveScript is
++// gone with the table's rows, and a spelling gen5 has no path for refuses here by name, exit 2, naming what serves it.
++//
++//	fab ci trunk ARGS     the trunk keeper in the caller's process: <release>/bin/fleetd tick ci_trunk ARGS (fleetd-gates
++//	                      keeper, the same pass the keeper timers run)
++//	fab land ...          fabd's forms (--tip, --ref, status, resume, log, a bound fabd) to this release's fab client; every
++//	                      other form as fleet land (the land service, or the native reads)
++//	fab train land ...    fleet land; fab train read|status refuse: gen5 keeps no land read ledger
++//	fleet fire WORD       only fire list is served (the front, duty 14); every other word refuses
++//	fleet memory check    the front's memory verb (duty 13), as fleet memory gc
++//	fab test split        retired here (its leading words are fab test, which a retired row cannot shadow)
++//	fleet plainland, fab landmerge, fleet landmerge, fleet toy witness: retired rows of routes.json
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++)
++
++// routeExec replaces this process with a release binary; a test stands in for it.
++var routeExec = syscall.Exec
++
++// serveCiTrunk answers fab ci trunk with this release's fleetd keeper pass, which reads FLEET_HOME and FAB_HOME as the
++// keeper timers do.
++func serveCiTrunk(args []string, call routeCall) routeOutcome {
++	fleetd := filepath.Join(call.release, "bin", "fleetd")
++	if info, err := os.Stat(fleetd); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
++		fmt.Fprintf(os.Stderr, "fab ci trunk: this release ships no executable %s, the trunk keeper's pass; nothing was judged\n", fleetd)
++		return routeOutcome{served: true, exit: 2}
++	}
++	err := routeExec(fleetd, append([]string{fleetd, "tick", "ci_trunk"}, args...), os.Environ())
++	fmt.Fprintf(os.Stderr, "fab ci trunk: cannot exec %s: %v\n", fleetd, err)
++	return routeOutcome{served: true, exit: 2}
++}
++
++// serveFabLand: fabd's land forms are the fab client's; every other one is fleet land's.
++func serveFabLand(args []string, call routeCall) routeOutcome {
++	if landFabd(args, os.Getenv) {
++		execFabc(call.release, args, []string{"land"})
++		return routeOutcome{served: true, exit: 2}
++	}
++	return serveLandService(args, call)
++}
++
++// landNotServed is the answer for a land form gen5 has no path for: gen3's lander took it, and no gen5 release ships one.
++func landNotServed(args []string, call routeCall) routeOutcome {
++	fmt.Fprintf(os.Stderr, "%s %s: REFUSED, nothing ran: gen5 has no lander for this form (gen3's land/lander.py, which no gen5 release "+
++		"ships). Served: %s [--apply] [--repo DIR] and its check, revert, withdraw, batch and on-main (the land service, duty 4); "+
++		"report and trains (read here); --fix, --via-fabd, --json and --past-jam on a land have no gen5 path: a cure lands as an "+
++		"ordinary lane (scripts/land). Usage: %s --help\n", call.verb, strings.Join(args, " "), call.verb, call.verb)
++	return routeOutcome{served: true, exit: landUsageRC}
++}
++
++const trainUsage = "usage: fab train land [fleet land's words]   (the land service, as fleet land)\n" +
++	"fab train read and fab train status are not served in gen5: no read gates a land, and gen5 keeps no land read ledger " +
++	"(gen3's <fab home>/<project>/.state/landfast/reads.jsonl). Ask for and answer a read in the pair's meld room " +
++	"(fleet chat meld); read a lane's lands with fleet land report."
++
++// serveTrain answers fab train: land is fleet land's; every other word refuses by name.
++func serveTrain(args []string, call routeCall) routeOutcome {
++	if len(args) == 0 || landHelpWord(args) {
++		fmt.Println(trainUsage)
++		return routeOutcome{served: true, exit: 0}
++	}
++	if args[0] == "land" {
++		call.verb = "fleet land"
++		return serveLandService(args[1:], call)
++	}
++	fmt.Fprintf(os.Stderr, "fab train %s: REFUSED, nothing recorded: %s\n", args[0], trainUsage)
++	return routeOutcome{served: true, exit: 2}
++}
++
++// testSplitRetired is the successor fab test split names: its leading words are fab test, a verb this client serves, so a
++// routes.json retired row would never reach the call; it is retired here, by the same line a retired row answers.
++const testSplitRetired = "gen3's scripts/testsplit.py split slow Python test modules, which gen5 has none of; split a slow Rust test " +
++	"file into tests/*.rs modules by hand, and run a crate's tests in parallel with scripts/cargo-test-par"
++
++// serveTestSplit answers fab test split as retired: exit 2, or 0 with the line on stdout when help was asked for.
++func serveTestSplit(args []string, call routeCall) routeOutcome {
++	line := retiredAnswer(call.verb, testSplitRetired)
++	if asksHelp(args) {
++		fmt.Println(line)
++		return routeOutcome{served: true, exit: 0}
++	}
++	fmt.Fprintln(os.Stderr, line)
++	return routeOutcome{served: true, exit: exitRetired}
++}
++
++// fireNotServed is the answer for every fleet fire word but list.
++func fireNotServed(args []string) routeOutcome {
++	word := "(no word)"
++	if len(args) > 0 {
++		word = args[0]
++	}
++	fmt.Fprintf(os.Stderr, "fleet fire %s: REFUSED, nothing ran: gen5 serves only fleet fire list (the front, duty 14). "+
++		"fire's other words ran gen3's fire/fire.py against gen3's fire home, and no gen5 release ships it\n", word)
++	return routeOutcome{served: true, exit: 2}
++}
+diff --git a/cmd/fleet/gen5_route_native_test.go b/cmd/fleet/gen5_route_native_test.go
+new file mode 100644
+index 0000000..9ad7c67
+--- /dev/null
++++ b/cmd/fleet/gen5_route_native_test.go
+@@ -0,0 +1,145 @@
++package main
++
++import (
++	"bytes"
++	"io"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// nativeRouteCapture runs fn with stdout and stderr captured.
++func nativeRouteCapture(t *testing.T, fn func() routeOutcome) (routeOutcome, string, string) {
++	t.Helper()
++	oldOut, oldErr := os.Stdout, os.Stderr
++	ro, wo, _ := os.Pipe()
++	re, we, _ := os.Pipe()
++	os.Stdout, os.Stderr = wo, we
++	var out, errw bytes.Buffer
++	done := make(chan struct{}, 2)
++	go func() { io.Copy(&out, ro); done <- struct{}{} }()
++	go func() { io.Copy(&errw, re); done <- struct{}{} }()
++	got := fn()
++	wo.Close()
++	we.Close()
++	<-done
++	<-done
++	os.Stdout, os.Stderr = oldOut, oldErr
++	return got, out.String(), errw.String()
++}
++
++// Every verb gen3 served by exec-ing a release script is native here or retired by name: no handler execs a release file.
++func TestNoRouteHandlerExecsAReleaseScript(t *testing.T) {
++	for _, verb := range []string{"fab ci trunk", "fab land", "fab train", "fleet land", "fleet fire", "fleet memory check", "fab work install-guard", "fab work clone"} {
++		if routeHandlers[verb] == nil {
++			t.Errorf("%s has no native handler", verb)
++		}
++	}
++	for _, verb := range []string{"fleet plainland", "fab landmerge", "fleet toy witness"} {
++		if routeHandlers[verb] != nil {
++			t.Errorf("%s still has a handler; it is retired by its routes.json row", verb)
++		}
++	}
++}
++
++func TestTestSplitIsRetiredByName(t *testing.T) {
++	got, _, errw := nativeRouteCapture(t, func() routeOutcome { return serveTestSplit([]string{"tests/x.py"}, routeCall{verb: "fab test split"}) })
++	if got.exit != 2 || !strings.HasPrefix(errw, "fab test split: retired; ") || !strings.Contains(errw, "cargo-test-par") {
++		t.Fatalf("%+v %s", got, errw)
++	}
++	got, out, _ := nativeRouteCapture(t, func() routeOutcome { return serveTestSplit([]string{"--help"}, routeCall{verb: "fab test split"}) })
++	if got.exit != 0 || !strings.HasPrefix(out, "fab test split: retired; ") {
++		t.Fatalf("help: %+v %s", got, out)
++	}
++}
++
++func TestCiTrunkRunsTheReleasesKeeperPassInTheCaller(t *testing.T) {
++	release := t.TempDir()
++	var argv []string
++	old := routeExec
++	routeExec = func(path string, a []string, env []string) error {
++		argv = append([]string{path}, a...)
++		return os.ErrPermission
++	}
++	t.Cleanup(func() { routeExec = old })
++	got, _, errw := nativeRouteCapture(t, func() routeOutcome {
++		return serveCiTrunk([]string{"--json"}, routeCall{verb: "fab ci trunk", release: release})
++	})
++	if !got.served || got.exit != 2 || argv != nil || !strings.Contains(errw, "ships no executable") {
++		t.Fatalf("no fleetd: %+v %v %s", got, argv, errw)
++	}
++	fleetd := filepath.Join(release, "bin", "fleetd")
++	os.MkdirAll(filepath.Dir(fleetd), 0o755)
++	os.WriteFile(fleetd, []byte("#!/bin/sh\n"), 0o755)
++	got, _, errw = nativeRouteCapture(t, func() routeOutcome {
++		return serveCiTrunk([]string{"--json", "--reds"}, routeCall{verb: "fab ci trunk", release: release})
++	})
++	if want := []string{fleetd, fleetd, "tick", "ci_trunk", "--json", "--reds"}; !reflect.DeepEqual(argv, want) {
++		t.Fatalf("exec %v, want %v", argv, want)
++	}
++	if got.exit != 2 || !strings.Contains(errw, "cannot exec") {
++		t.Fatalf("a failed exec: %+v %s", got, errw)
++	}
++}
++
++// A land form the service does not take, which gen3's lander did, refuses by name: it never execs a release file.
++func TestLandFormsWithNoGen5PathRefuseByName(t *testing.T) {
++	t.Setenv("FABD_CLIENT_ROOT", "")
++	t.Setenv("FABD_SOCKET", "")
++	for _, c := range []struct {
++		handler func([]string, routeCall) routeOutcome
++		verb    string
++		args    []string
++	}{
++		{serveFabLand, "fab land", []string{"report", "--bogus"}},
++		{serveLandService, "fleet land", []string{"--fix"}},
++		{serveLandService, "fleet land", []string{"--via-fabd", "--apply"}},
++		{serveLandService, "fleet land", []string{"trains", "--last", "x"}},
++	} {
++		got, _, errw := nativeRouteCapture(t, func() routeOutcome { return c.handler(c.args, routeCall{verb: c.verb}) })
++		if !got.served || got.exit != 2 || !strings.Contains(errw, "REFUSED, nothing ran: gen5 has no lander") {
++			t.Errorf("%s %v: %+v %s", c.verb, c.args, got, errw)
++		}
++	}
++}
++
++func TestTrainLandsAsFleetLandAndRefusesTheReadLedger(t *testing.T) {
++	got, out, _ := nativeRouteCapture(t, func() routeOutcome { return serveTrain(nil, routeCall{verb: "fab train"}) })
++	if got.exit != 0 || !strings.Contains(out, "usage: fab train land") {
++		t.Fatalf("bare: %+v %s", got, out)
++	}
++	for _, word := range []string{"read", "status", "queue"} {
++		got, _, errw := nativeRouteCapture(t, func() routeOutcome {
++			return serveTrain([]string{word, "abc123"}, routeCall{verb: "fab train"})
++		})
++		if got.exit != 2 || !strings.Contains(errw, "fab train "+word+": REFUSED") || !strings.Contains(errw, "no land read ledger") {
++			t.Errorf("%s: %+v %s", word, got, errw)
++		}
++	}
++	// land is fleet land: a form the service does not take refuses in fleet land's words.
++	got, _, errw := nativeRouteCapture(t, func() routeOutcome {
++		return serveTrain([]string{"land", "--past-jam", "r"}, routeCall{verb: "fab train"})
++	})
++	if got.exit != 2 || !strings.Contains(errw, "fleet land --past-jam r: REFUSED") {
++		t.Fatalf("train land: %+v %s", got, errw)
++	}
++}
++
++func TestFireServesOnlyListAndRefusesEveryOtherWord(t *testing.T) {
++	for _, args := range [][]string{nil, {"start", "x"}, {"stop"}} {
++		got, _, errw := nativeRouteCapture(t, func() routeOutcome { return serveFire(args, routeCall{verb: "fleet fire"}) })
++		if !got.served || got.exit != 2 || !strings.Contains(errw, "gen5 serves only fleet fire list") {
++			t.Errorf("%v: %+v %s", args, got, errw)
++		}
++	}
++	parent, usage, _ := nativeRouteCapture(t, func() routeOutcome { return serveFire([]string{"--help"}, routeCall{verb: "fleet fire"}) })
++	if parent.exit != 0 || !strings.Contains(usage, "usage: fleet fire list") {
++		t.Fatalf("fire help: %+v %s", parent, usage)
++	}
++	got, out, _ := nativeRouteCapture(t, func() routeOutcome { return serveFire([]string{"list", "--help"}, routeCall{verb: "fleet fire"}) })
++	if got.exit != 0 || !strings.Contains(out, "usage: fleet fire list") {
++		t.Fatalf("list help: %+v %s", got, out)
++	}
++}
+diff --git a/cmd/fleet/landread.go b/cmd/fleet/landread.go
+index 47b9a15..78df24c 100644
+--- a/cmd/fleet/landread.go
++++ b/cmd/fleet/landread.go
+@@ -75,11 +75,12 @@ var (
+ 
+ const landTrainsLast = 10
+ 
+-// serveLand answers the spellings this file reads, and execs the release's lander, with the argv whole, for every other one.
++// serveLand answers the spellings this file reads, and refuses every other one by name (landNotServed): gen3 execed the
++// release's lander with it, and no gen5 release ships one.
+ func serveLand(args []string, call routeCall) routeOutcome {
+ 	read := landNativeRead(call.verb, args, os.Getenv, call.release)
+ 	if read == nil {
+-		return serveScript(args, call)
++		return landNotServed(args, call)
+ 	}
+ 	rc := read()
+ 	landAnnounceExit(rc, call.verb)
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index 315817a..4f8e552 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -110,9 +110,10 @@ type routeTable struct {
+ 	// runs any other file, and none runs an older release's verb: there is none.
+ 	Wraps map[string]string `json:"wraps"`
+ 	// Scripts are verbs a file of this release serves in the caller's own process, with its working directory, environment
+-	// and credentials (a land's git push needs the caller's own, and a resident must not borrow them): the front execs the
+-	// file with the verb's spelling first, then the rest of the argv. Each routes new, to the serveScript handler; `routes
+-	// check` refuses a release that lacks the file or carries it not executable.
++	// and credentials (a land's git push needs the caller's own, and a resident must not borrow them): gen3's front execed the
++	// file with the verb's spelling first. A gen5 release ships no such file and this client execs none: the table is empty,
++	// each verb gen3 served this way is native or retired by name (gen5_route_native.go), and `routes unbuilt` still names
++	// any row whose file the release lacks.
+ 	Scripts map[string]string `json:"scripts"`
+ 	// Aliases are a verb's other spellings, each naming its home's words. One whose target this release
+ 	// serves runs as that target (aliasOf).
+@@ -128,22 +129,12 @@ type routeTable struct {
+ type routeCall struct {
+ 	socket  string
+ 	timeout time.Duration
+-	// verb and script: the routed verb, and the release file the table's `scripts` names for it ("" when none).
+-	verb, script string
++	// verb is the routed verb.
++	verb string
+ 	// release is the selected release's directory, whose enrol door a seat's first add or launch runs (seatenrol.go).
+ 	release string
+ }
+ 
+-// serveScript execs the release file the table's `scripts` names for the verb, and returns only when that failed, which it says.
+-func serveScript(args []string, call routeCall) routeOutcome {
+-	if call.script == "" {
+-		routeFail("%s routes %q to a release script and its scripts table names none", routesFile, call.verb)
+-	}
+-	err := syscall.Exec(call.script, append([]string{call.script, call.verb}, args...), os.Environ())
+-	routeFail("cannot exec %s, which serves %s: %v", call.script, call.verb, err)
+-	return routeOutcome{}
+-}
+-
+ // outcome of a served verb: served (printed, this is the exit code), not served
+ // (this shape of the verb has no 0.1 handler: notYetLine), or no answer from the service.
+ type routeOutcome struct {
+@@ -159,17 +150,14 @@ var frontEntrances = map[string]bool{"fleet door": true}
+ // routeHandlers are the verbs this binary can serve. A table that routes any other
+ // verb here is refused when the door mints the release (`fleetc routes check`).
+ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+-	"fab ci trunk":           serveScript,
++	"fab ci trunk":           serveCiTrunk,
+ 	"fab gate":               serveGateService,
+-	"fab land":               serveLand,
+-	"fab landmerge":          serveLand,
+-	"fab train":              serveScript,
+-	"fleet plainland":        serveLand,
++	"fab land":               serveFabLand,
++	"fab train":              serveTrain,
+ 	"fleet land":             serveLandService,
+ 	"fleet corpus backup":    serveCorpusTick,
+-	"fleet memory check":     serveScript,
++	"fleet memory check":     serveCLI("memory", "check"),
+ 	"fleet fire":             serveFire,
+-	"fleet toy witness":      serveScript,
+ 	"fleet chat join":        servedBy(runChatJoin),
+ 	"fleet chat seat rename": servedBy(chatSeatAs("rename")),
+ 	"fleet chat seat disown": servedBy(chatSeatAs("disown")),
+@@ -250,9 +238,9 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fab release nightly status":          serveCLI("release", "nightly", "status"),
+ 	"fab release nightly run":             serveCLI("release", "nightly", "run"),
+ 	"fab release nightly --install-timer": serveCLI("release", "nightly", "--install-timer"),
+-	"fab work install-guard": serveScript,
++	"fab work install-guard": serveInstallGuard,
+ 	"fab work clone":         serveWorkClone,
+-	"fab test split":         serveScript,
++	"fab test split":         serveTestSplit,
+ 	"fab task show":          serveTaskRead("show"),
+ 	"fab task history":       serveTaskRead("history"),
+ 	"fab task list":          serveTaskRead("list"),
+@@ -1284,14 +1272,6 @@ func serve(release string, table *routeTable, product, verb string, domain route
+ 		}
+ 	}
+ 	handler, ok := routeHandlers[verb]
+-	if file, script := table.Scripts[verb]; ok && script && fabVerbs[verb] {
+-		// A release carrying no script for a verb the compiled client serves too (a try copy, scripts/try.py, ships its clients
+-		// and table only, as with bindHop) leaves the call to that client: `fab land`'s fabd forms then still answer.
+-		if _, err := os.Stat(filepath.Join(release, file)); err != nil {
+-			execFabc(release, args[1:], args)
+-			return
+-		}
+-	}
+ 	if (product == "fab" || verb == "fleet pr") && !ok {
+ 		if bindHop(release, verb, args) {
+ 			computeBind(release, args)
+@@ -1317,9 +1297,6 @@ func serve(release string, table *routeTable, product, verb string, domain route
+ 	}
+ 	timeout := service.timeoutFor(verb, rest)
+ 	call := routeCall{socket: socket, timeout: timeout, verb: verb, release: release}
+-	if file, ok := table.Scripts[verb]; ok {
+-		call.script = filepath.Join(release, file)
+-	}
+ 	outcome := handler(rest, call)
+ 	if outcome.served {
+ 		os.Exit(outcome.exit)
+@@ -1844,6 +1821,10 @@ func (t *routeTable) unbuilt(release string) []unbuiltRow {
+ func printUnbuilt(table *routeTable, release string, asJSON bool) {
+ 	rows := table.unbuilt(release)
+ 	if asJSON {
++		if rows == nil {
++			// A table every verb of which is reachable lists none: an empty list, never null (12-11, the first such table).
++			rows = []unbuiltRow{}
++		}
+ 		out, _ := json.Marshal(rows)
+ 		fmt.Println(string(out))
+ 		return

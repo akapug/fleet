@@ -1,0 +1,126 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/akapug/fleet-gen5/go/fabclient"
+)
+
+// Gen3 367f19c8e1: ending a later booking on the same host must not be the suggested command.
+func TestBookEndEarlyHintNamesReturnedID(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, root, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		if req["op"] != "node.book" || req["action"] != "set" {
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
+		}
+		book := map[string]any{"id": "b1796800000-12ab34", "state": "ACTIVE", "cores": req["cores"]}
+		if req["whole"] != nil {
+			book["id"], book["state"] = "b1796800001-56cd78", "DRAINING"
+		}
+		return map[string]any{"ok": true, "book": book}, true
+	})
+	for _, tc := range []struct{ flag, value, id string }{
+		{"--cores", "2", "b1796800000-12ab34"},
+		{"--whole", "maintenance", "b1796800001-56cd78"},
+	} {
+		code, stdout, stderr := captureRouted([]string{"book", "n002", "--hours", "1", tc.flag, tc.value, "--client-root", root})
+		want := "end it early: fab book n002 end --id " + tc.id
+		if code != 0 || stderr != "" || !strings.HasSuffix(strings.TrimSpace(stdout), want) {
+			t.Fatalf("%s: want %q; code=%d stdout=%q stderr=%q", tc.flag, want, code, stdout, stderr)
+		}
+	}
+}
+
+// TestRow4BookEndIdThroughRunRouted verifies the receiving bin/fabclient side of the gen5 fleetc
+// `fab book` handoff: `computeBind` sets FABD_CLIENT_ROOT and execs `bin/fabclient book HOST end --id B ...`
+// (and `execFabc` hands bound/--client-root/--help calls directly to `bin/fabclient`).
+func TestRow4BookEndIdThroughRunRouted(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	var mu sync.Mutex
+	var reqs []map[string]any
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+		if req["op"] != "node.book" {
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": fmt.Sprint(req["op"])}, true
+		}
+		if fabclient.Str(req["id"]) == "b1796800000-gone00" {
+			return map[string]any{
+				"ok":        true,
+				"unchanged": "fab book n002 end --id b1796800000-gone00: not booked",
+			}, true
+		}
+		return map[string]any{
+			"ok":        true,
+			"node":      req["node"],
+			"host":      req["host"],
+			"displaced": false,
+			"book": map[string]any{
+				"id":     fabclient.Str(req["id"]),
+				"holder": "local-ai-claude",
+				"state":  "ACTIVE",
+			},
+		}, true
+	})
+
+	// 1. Exact `fleetc computeBind` handoff: FABD_CLIENT_ROOT set in env + `--project demo` still on argv.
+	t.Setenv("FABD_CLIENT_ROOT", rootDir)
+	t.Setenv("FABD_SOCKET", "")
+	code, stdout, stderr := captureRouted([]string{
+		"book", "n002", "end", "--id", "b1796800000-12ab34", "--project", "demo",
+	})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "book=b1796800000-12ab34") || !strings.Contains(stdout, "n002 takes new placement again") {
+		t.Fatalf("routed book end --id (env root): code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	mu.Lock()
+	got := reqs[len(reqs)-1]
+	mu.Unlock()
+	if got["op"] != "node.book" || got["action"] != "end" || got["node"] != "n002" || got["host"] != "n002" || got["id"] != "b1796800000-12ab34" {
+		t.Fatalf("routed book end --id req = %#v", got)
+	}
+
+	// 2. Explicit `--client-root` + `--id=...` + `--force --why --by` with FABD_CLIENT_ROOT unset.
+	t.Setenv("FABD_CLIENT_ROOT", "")
+	code, stdout, stderr = captureRouted([]string{
+		"book", "n002", "end", "--id=b1796800000-56cd78", "--force", "--why", "reclaim", "--by", "demo-claude",
+		"--client-root", rootDir,
+	})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "book=b1796800000-56cd78") {
+		t.Fatalf("routed book end --id= (--client-root): code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	mu.Lock()
+	got = reqs[len(reqs)-1]
+	mu.Unlock()
+	if got["action"] != "end" || got["id"] != "b1796800000-56cd78" || got["force"] != true || got["why"] != "reclaim" || got["by"] != "demo-claude" {
+		t.Fatalf("routed book end --force req = %#v", got)
+	}
+
+	// 3. Server `unchanged` reply prints cleanly and exits 0.
+	code, stdout, stderr = captureRouted([]string{
+		"book", "n002", "end", "--id", "b1796800000-gone00", "--client-root", rootDir,
+	})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "not booked") {
+		t.Fatalf("routed book end unchanged: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// 4. `fab book --help` documents `end (--id B | --holder NAME)` without contacting fabd.
+	mu.Lock()
+	before := len(reqs)
+	mu.Unlock()
+	code, stdout, stderr = captureRouted([]string{"book", "--help"})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "end (--id B | --holder NAME)") {
+		t.Fatalf("routed book --help: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	mu.Lock()
+	after := len(reqs)
+	mu.Unlock()
+	if after != before {
+		t.Fatalf("book --help contacted fabd (%d extra RPCs)", after-before)
+	}
+}

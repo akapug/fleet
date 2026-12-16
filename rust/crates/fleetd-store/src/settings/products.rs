@@ -1,0 +1,813 @@
+//! Gen3 `fleetd/settings_products.py` read side: `Product` (fleet & fab),
+//! stat-checked `read_file`, 4-layer lookup (`default -> culture -> override -> project`),
+//! cross-read sibling overrides, `explain`, `diff`, `history`, `search`, and version counter (`stale` is stale.rs).
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use fleetd_infra::time::UtcTimestamp;
+
+use super::catalog::{self, Catalog};
+use super::hostbinding;
+use super::timed;
+use super::val::{self, Value};
+
+pub const CONFIG: &str = "settings.json";
+pub const CHANGES: &str = "settings-changes.jsonl";
+pub const VERSION_FILE: &str = ".settings-version";
+pub const REFUSED_LEDGER: &str = "settings-refused.jsonl";
+
+pub fn running_release_root() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("FLEET_RELEASE_ROOT").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_dir()) {
+        return Some(p);
+    }
+    let exe = fs::read_link("/proc/self/exe").or_else(|_| std::env::current_exe().and_then(fs::canonicalize)).ok()?;
+    let (bin, tree) = (exe.parent()?, exe.parent()?.parent()?);
+    let ch = tree.parent()?.file_name()?;
+    (bin.file_name()? == "bin" && (ch == "releases" || ch == "releases-staging")).then(|| tree.to_path_buf())
+}
+
+/// Gen3 `fleetd/culturepaths.py` `culture_dir`: `<release>/culture/<name>`, then
+/// `<global>/<culture.installed_dir>/<name>`, then (non-`plain`) `<release>/contrib/cultures/<name>`.
+pub fn resolve_culture_dir(global: &Path, name: &str, release_root: Option<&Path>) -> Option<PathBuf> {
+    if !catalog::is_valid_culture_name(name) { return None; }
+    let rel = release_root.map(Path::to_path_buf).or_else(running_release_root);
+    if let Some(p) = rel.as_ref().map(|r| r.join("culture").join(name)).filter(|p| p.is_dir()) { return Some(p); }
+    let installed = read_file_shared(&global.join(CONFIG)).0
+        .and_then(|d| d.get("culture.installed_dir").and_then(Value::as_str).map(str::trim)
+            .filter(|s| !s.is_empty() && !matches!(*s, "." | "..") && !s.contains(['/', '\\'])).map(str::to_owned))
+        .unwrap_or_else(|| "cultures".to_string());
+    let p = global.join(installed).join(name);
+    if p.is_dir() { return Some(p); }
+    (name != "plain").then(|| rel.as_ref().map(|r| r.join("contrib/cultures").join(name))).flatten().filter(|p| p.is_dir())
+}
+
+/// Gen3 `fleetd/culturepaths.py` `part`: resolve one carried part (`settings` or `store`) of culture `name`.
+pub fn resolve_culture_part(global: &Path, name: &str, kind: &str, release_root: Option<&Path>) -> Option<PathBuf> {
+    let dir = resolve_culture_dir(global, name, release_root)?;
+    let rel = match read_file_shared(&dir.join("culture.json")) {
+        (Some(doc), None) => doc.get("carries")?.get(kind)?.as_str().map(str::trim).filter(|s| !s.is_empty())
+            .map(Path::new).filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))?.to_path_buf(),
+        (None, None) => PathBuf::from(match kind { "settings" => CONFIG, "store" => "store", _ => return None }),
+        (_, Some(_)) => return None,
+    };
+    Some(dir.join(rel))
+}
+
+pub(crate) fn read_culture_settings_in(global: &Path, name: &str, release_root: Option<&Path>) -> Option<Arc<Value>> {
+    read_file_shared(&resolve_culture_part(global, name, "settings", release_root)?).0
+}
+
+pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] |set subagent_cap.by_family --drop NAME --because TEXT | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] [--project P] | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+
+/// One product (`fleet` or `fab`) with its catalog, override path, sibling path, and state root.
+#[derive(Clone, Debug)]
+pub struct Product {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub cat: Arc<Catalog>,
+    pub own_path: PathBuf,
+    pub other_path: Option<PathBuf>,
+    pub state_root: PathBuf,
+    pub projects_root: Option<PathBuf>,
+    pub other_name: Option<&'static str>,
+    pub release_root: Option<PathBuf>,
+}
+
+impl Product {
+    pub fn fleet(global_dir: &Path, fab_home: Option<&Path>, cat: impl Into<Arc<Catalog>>) -> Self {
+        let own_path = global_dir.join(CONFIG);
+        let other_path = fab_home.map(|h| h.join("_global").join(CONFIG));
+        Self {
+            name: "fleet",
+            usage: FLEET_USAGE,
+            cat: cat.into(),
+            own_path,
+            other_path,
+            state_root: global_dir.to_path_buf(),
+            projects_root: None,
+            other_name: Some("fab"),
+            release_root: None,
+        }
+    }
+
+    pub fn with_release_root(mut self, release_root: Option<&Path>) -> Self { self.release_root = release_root.map(Path::to_path_buf); self }
+
+    pub fn fab(fab_home: &Path, fleet_global: Option<&Path>, cat: impl Into<Arc<Catalog>>) -> Self {
+        let global_dir = fab_home.join("_global");
+        let own_path = global_dir.join(CONFIG);
+        let other_path = fleet_global.map(|g| g.join(CONFIG));
+        Self {
+            name: "fab",
+            usage: FAB_USAGE,
+            cat: cat.into(),
+            own_path,
+            other_path,
+            state_root: global_dir,
+            projects_root: Some(fab_home.to_path_buf()),
+            other_name: Some("fleet"),
+            release_root: None,
+        }
+    }
+
+    pub fn project_override_path(&self, project: &str) -> Option<PathBuf> {
+        if check_project_name(project).is_some() {
+            return None;
+        }
+        self.projects_root
+            .as_ref()
+            .map(|root| root.join(project).join(CONFIG))
+    }
+
+    pub fn changes_path(&self) -> PathBuf {
+        self.own_path
+            .parent()
+            .unwrap_or(&self.state_root)
+            .join(CHANGES)
+    }
+
+    pub fn other_changes_path(&self) -> Option<PathBuf> {
+        self.other_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|d| d.join(CHANGES))
+    }
+
+    pub fn version(&self) -> i64 {
+        let p = self.state_root.join(VERSION_FILE);
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn bump_version(&self) -> i64 {
+        let next = self.version() + 1;
+        let p = self.state_root.join(VERSION_FILE);
+        let _ = fleetd_infra::fs::replace_atomic(
+            &p,
+            format!("{next}\n").as_bytes(),
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        );
+        next
+    }
+
+    pub fn now_secs() -> f64 {
+        UtcTimestamp::now()
+            .map(UtcTimestamp::as_unix_f64)
+            .unwrap_or(0.0)
+    }
+
+    pub fn now_iso() -> String {
+        UtcTimestamp::now()
+            .map(UtcTimestamp::format_utc_seconds)
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+    }
+
+    /// Resolve `fleet.culture` using the one selector rule (`584a87fd669d`).
+    pub fn culture_name(&self, own_doc: Option<&Value>) -> String {
+        let raw = own_doc.and_then(|d| d.get("fleet.culture"));
+        catalog::selected_culture(raw)
+    }
+
+    /// Lookup a single key at current wall time: `Some((value, source))` or `None` if unknown.
+    pub fn lookup(&self, key: &str, project: Option<&str>) -> Option<(Value, String)> {
+        self.lookup_at(key, project, Self::now_secs())
+    }
+
+    /// Read an unscoped, host-only text authority setting for admission, not display. Like Gen3's
+    /// `Product.lookup_state`, distinguish a missing override (use the catalog default) from a
+    /// failed read or an invalid value (refuse). This API cannot be used for layered or aliased keys.
+    pub fn lookup_host_authority(&self, key: &str) -> Result<Value, String> {
+        let canon = self.cat.resolve_key(key).ok_or("unknown authority setting")?;
+        let entry = self.cat.entry(canon).ok_or("unknown authority setting")?;
+        if self.name != "fleet" || self.cat.authority_of(canon).is_none() || self.cat.is_cross_read(canon)
+            || entry.get("type").and_then(Value::as_str) != Some("text") || entry.get("was").is_some()
+        {
+            return Err(format!("{canon} is not an unscoped, host-only text authority setting"));
+        }
+        let (doc, failed) = read_file_shared(&self.own_path);
+        if let Some(why) = failed {
+            return Err(why);
+        }
+        let current = if let Some(doc) = doc.as_deref() {
+            let seen = timed::view(doc, canon, Self::now_secs());
+            if seen.malformed {
+                return Err(format!("{canon} has a malformed timed override"));
+            }
+            seen.value
+        } else {
+            // The display loader reports ENOENT both for absence and for a dangling alias.
+            // Only a genuinely absent directory entry may fall through to the default.
+            match fs::symlink_metadata(&self.own_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                _ => return Err("the authority settings file did not resolve".to_owned()),
+            }
+        };
+        let value = current.or_else(|| entry.get("default").cloned()).ok_or("authority setting has no default")?;
+        if let Some(why) = catalog::value_error(canon, &value, entry, Some(self.state_root.as_path())) {
+            return Err(why);
+        }
+        Ok(value)
+    }
+
+    /// Lookup a single key at explicit `now` (unix seconds).
+    pub fn lookup_at(&self, key: &str, project: Option<&str>, now: f64) -> Option<(Value, String)> {
+        self.lookup_with_layers(key, project, None, now)
+    }
+
+    fn lookup_with_layers(&self, key: &str, project: Option<&str>, pre: Option<&PreloadedLayers<'_>>, now: f64) -> Option<(Value, String)> {
+        let canon = self.cat.resolve_key(key)?;
+        let entry = self.cat.entry(canon)?;
+        let root = Some(self.state_root.as_path());
+        let tag = |base: String, until: Option<String>| match until { Some(u) => format!("{base} until {u}"), None => base };
+
+        // 2. Own host override (`<global>/settings.json`) — loaded first so keyed project/sibling overrides can resolve culture beneath.
+        let own_owned;
+        let own_doc = match pre {
+            Some(l) => l.own.as_deref(),
+            None => { own_owned = read_file_shared(&self.own_path).0; own_owned.as_deref() }
+        };
+        let pick_valid = |doc: &Value, base: String| {
+            let (raw, until) = self.pick_from_doc(doc, canon, entry, now)?;
+            let (v, by_word) = self.keyed(canon, entry, &raw, own_doc, pre, now);
+            catalog::value_error(canon, &v, entry, root).is_none().then(|| (v, tag(format!("{base}{by_word}"), until)))
+        };
+
+        // 1. Project layer (fab only, when project is requested)
+        let p_owned;
+        let proj_pair = match (pre, project) {
+            (Some(l), _) => l.project.as_ref().and_then(|(p, d)| d.as_deref().map(|v| (*p, v))),
+            (None, Some(proj)) => { p_owned = self.project_override_path(proj).and_then(|p| read_file_shared(&p).0); p_owned.as_deref().map(|d| (proj, d)) }
+            (None, None) => None,
+        };
+        if let Some((proj, doc)) = proj_pair {
+            if let Some(hit) = pick_valid(doc, format!("project {proj} override")) { return Some(hit); }
+        }
+
+        // A timed write the clock ended reads as what answers without it, named with its end (gen3
+        // fleetd/settings_until.py `view`'s " (until <instant> expired)" suffix on every layer's source below).
+        let ended = own_doc.and_then(|doc| timed::expired_note(doc, canon, now)).unwrap_or_default();
+        let named = |(v, src): (Value, String)| (v, format!("{src}{ended}"));
+        if let Some(doc) = own_doc {
+            if let Some((raw, until)) = self.pick_from_doc(doc, canon, entry, now) {
+                let (v, by_word) = self.keyed(canon, entry, &raw, Some(doc), pre, now);
+                match catalog::value_error(canon, &v, entry, root) {
+                    None => return Some(named((v, tag(format!("override{by_word}"), until)))),
+                    Some(why) => self.record_refusal_once(canon, &v, &why),
+                }
+            }
+        }
+
+        // 3. Sibling cross-read override
+        if self.cat.is_cross_read(canon) {
+            let other_owned;
+            let other_doc = match pre {
+                Some(l) => l.other.as_deref(),
+                None => { other_owned = self.other_path.as_deref().and_then(|p| read_file_shared(p).0); other_owned.as_deref() }
+            };
+            if let Some(doc) = other_doc {
+                if let Some(hit) = pick_valid(doc, format!("{} override", self.other_name.unwrap_or("other"))) { return Some(named(hit)); }
+            }
+        }
+
+        self.beneath_override(canon, entry, own_doc, pre, now).map(named)
+    }
+
+    fn keyed(
+        &self,
+        canon: &str,
+        entry: &Value,
+        value: &Value,
+        own_doc: Option<&Value>,
+        pre: Option<&PreloadedLayers<'_>>,
+        now: f64,
+    ) -> (Value, String) {
+        if entry.get("keyed") == Some(&Value::Bool(true)) {
+            if let Some((base, source)) = self.beneath_override(canon, entry, own_doc, pre, now) {
+                if let Some(merged) = catalog::keyed_merge(entry, &base, value) {
+                    return (merged, format!(" by word over {source}"));
+                }
+            }
+        }
+        (value.clone(), String::new())
+    }
+
+    /// What `canon` reads when no override of this product's own names it: its culture's value, else its default.
+    pub(super) fn shipped(&self, canon: &str, entry: &Value, now: f64) -> Option<Value> {
+        self.beneath_override(canon, entry, read_file_shared(&self.own_path).0.as_deref(), None, now).map(|(value, _)| value)
+    }
+
+    fn beneath_override(
+        &self,
+        canon: &str,
+        entry: &Value,
+        own_doc: Option<&Value>,
+        pre: Option<&PreloadedLayers<'_>>,
+        now: f64,
+    ) -> Option<(Value, String)> {
+        let root = Some(self.state_root.as_path());
+        // 4. Culture values cannot replace authority keys. Opted-in words may
+        // still extend the shipped list, never a host/project override.
+        let default = entry.get("default")?;
+        let takes_value = self.cat.authority_of(canon).is_none();
+        let takes_adds = entry.get("type").and_then(Value::as_str) == Some("words")
+            && entry.get("culture_adds").and_then(val::as_bool) == Some(true);
+        if self.name == "fleet" && canon != "fleet.culture" && (takes_value || takes_adds) {
+            let cult_owned;
+            let (name, cult_doc) = match pre.and_then(|l| l.culture.as_ref()) {
+                Some((n, d)) => (n.as_str(), d.as_deref()),
+                None => {
+                    let n = self.culture_name(own_doc);
+                    cult_owned = (n.clone(), read_culture_settings_in(&self.state_root, &n, self.release_root.as_deref()));
+                    (cult_owned.0.as_str(), cult_owned.1.as_deref())
+                }
+            };
+            if let Some(doc) = cult_doc {
+                if takes_value {
+                    if let Some((v, _)) = self.pick_from_doc(doc, canon, entry, now) {
+                        if catalog::value_error(canon, &v, entry, root).is_none() {
+                            return Some((v, format!("culture {name}")));
+                        }
+                    }
+                }
+                if takes_adds {
+                    let sum = (|| catalog::append_culture_words(val::as_list(default)?, val::as_list(doc.get("adds")?.get(canon)?)?, Value::as_str))();
+                    if let Some(sum) = sum.map(Value::Array) {
+                        if catalog::value_error(canon, &sum, entry, root).is_none() {
+                            return Some((sum, format!("culture {name} adds")));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Shipped default
+        Some((default.clone(), "default".to_string()))
+    }
+
+    fn pick_from_doc(
+        &self,
+        doc: &Value,
+        canon: &str,
+        entry: &Value,
+        now: f64,
+    ) -> Option<(Value, Option<String>)> {
+        let tv = timed::view(doc, canon, now);
+        if let Some(v) = tv.value {
+            return Some((v, tv.until));
+        }
+        // Check `was` aliases
+        match entry.get("was") {
+            Some(Value::Str(old)) => {
+                let tv = timed::view(doc, old, now);
+                if let Some(v) = tv.value {
+                    return Some((v, tv.until));
+                }
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if let Some(old) = item.as_str() {
+                        let tv = timed::view(doc, old, now);
+                        if let Some(v) = tv.value {
+                            return Some((v, tv.until));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn preload_layers<'a>(&self, project: Option<&'a str>) -> PreloadedLayers<'a> {
+        let project = project.map(|p| (p, self.project_override_path(p).and_then(|pp| read_file_shared(&pp).0)));
+        let own = read_file_shared(&self.own_path).0;
+        let other = (!self.cat.cross_read.is_empty()).then(|| self.other_path.as_deref().and_then(|p| read_file_shared(p).0)).flatten();
+        let culture = (self.name == "fleet").then(|| {
+            let name = self.culture_name(own.as_deref());
+            (name.clone(), read_culture_settings_in(&self.state_root, &name, self.release_root.as_deref()))
+        });
+        PreloadedLayers { project, own, other, culture }
+    }
+
+    /// All catalog keys with `(key, value, source)` sorted by key.
+    pub fn entries(&self, project: Option<&str>) -> Vec<(String, Value, String)> {
+        let (now, layers) = (Self::now_secs(), self.preload_layers(project));
+        self.cat.keys.keys().filter_map(|k| self.lookup_with_layers(k, project, Some(&layers), now).map(|(v, s)| (k.clone(), v, s))).collect()
+    }
+
+    /// Explain lines for one key (matching Gen3 `job_b287d4701b5244ca12aa8beb` + hotfix `dcb6876f`).
+    pub fn explain_lines(&self, key: &str, host: &hostbinding::Host) -> Option<Vec<String>> {
+        let canon = self.cat.resolve_key(key)?;
+        let entry = self.cat.entry(canon)?;
+        let (val, src) = self.lookup(canon, None)?;
+
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let default = entry.get("default").unwrap_or(&Value::Null);
+        let mut head = format!("{canon}: type {kind}, default {}", val::repr_py(default));
+        if let Some(min_v) = entry.get("min").filter(|v| !matches!(v, Value::Null)) {
+            head.push_str(&format!(", floor {}", val::repr_py(min_v)));
+        }
+        if let Some(max_v) = entry.get("max").filter(|v| !matches!(v, Value::Null)) {
+            head.push_str(&format!(", ceiling {}", val::repr_py(max_v)));
+        }
+        if let Some(choices) = entry.get("choices").and_then(val::as_list) {
+            let cs: Vec<String> = choices.iter().map(val::str_py).collect();
+            if !cs.is_empty() {
+                head.push_str(&format!(", choices {}", cs.join(", ")));
+            }
+        }
+        let mut lines = vec![head];
+        if let Some(doc) = entry.get("doc").and_then(Value::as_str) {
+            if !doc.is_empty() {
+                lines.push(format!("  {doc}"));
+            }
+        }
+        lines.push(format!("  this host reads {} ({src})", val::repr_py(&val)));
+        if let Some(bind_line) = hostbinding::line(entry, host) {
+            lines.push(format!("  {bind_line}"));
+        }
+        lines.push("  source readers: UNKNOWN; 0 production, 0 test, 0 uncertain".to_string());
+        Some(lines)
+    }
+
+    /// `settings diff`: list keys in own override that differ from default, plus retired/unknown/refused.
+    pub fn diff_lines(&self) -> Vec<String> {
+        let (doc, why) = read_file(&self.own_path);
+        if let Some(w) = why {
+            return vec![format!(
+                "{}'s host override ({CONFIG}) {w}",
+                self.name
+            )];
+        }
+        let Some(doc) = doc else {
+            return vec![format!(
+                "{} settings diff: no overrides in {}'s host override",
+                self.name, self.name
+            )];
+        };
+        let Some(pairs) = val::as_map(&doc) else {
+            return vec![];
+        };
+        let now = Self::now_secs();
+        let mut lines = Vec::new();
+        let mut keys: Vec<&str> = pairs
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| *k != timed::RECORDS)
+            .collect();
+        keys.sort_unstable();
+        for k in keys {
+            if let Some(entry) = self.cat.entry(k) {
+                let tv = timed::view(&doc, k, now);
+                if let Some(ended) = tv.ended.as_deref() {
+                    // The clock ended a timed write: what reads now, named with its end, never left out of the diff.
+                    let def = entry.get("default").unwrap_or(&Value::Null);
+                    let (v, src) = self.lookup_at(k, None, now).unwrap_or_else(|| (def.clone(), "default".to_string()));
+                    let src = if src.ends_with(" expired)") { src } else { format!("{src} (until {ended} expired)") };
+                    lines.push(format!("{k} = {} ({src}; default {})", val::repr_py(&v), val::repr_py(def)));
+                    continue;
+                }
+                if let Some(v) = tv.value {
+                    if let Some(err) = catalog::value_error(k, &v, entry, Some(&self.state_root)) {
+                        lines.push(format!("{k}: REFUSED ({err}); the default stands"));
+                    } else {
+                        let def = entry.get("default").unwrap_or(&Value::Null);
+                        let tag = match tv.until {
+                            Some(u) => format!("override until {u}"),
+                            None => "override".to_string(),
+                        };
+                        lines.push(format!(
+                            "{k} = {} ({tag}; default {})",
+                            val::repr_py(&v),
+                            val::repr_py(def)
+                        ));
+                    }
+                }
+            } else if let Some(why) = self.cat.retired_why(k) {
+                lines.push(format!("{k}: IGNORED (retired: {why})"));
+            } else {
+                lines.push(format!(
+                    "{k}: REFUSED ({k} is not a settings key ({} settings explain lists them)); the default stands",
+                    self.name
+                ));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(format!(
+                "{} settings diff: no overrides in {}'s host override",
+                self.name, self.name
+            ));
+        }
+        lines
+    }
+
+    /// `settings history [KEY] [--last N]`: read `settings-changes.jsonl` from own + sibling ledgers. KEY is a key or a
+    /// dotted prefix of keys (`classbrief`, `classbrief.` and `classbrief.*` each name every classbrief.* key), as gen3's
+    /// reader takes it (fleetd/settings_products.py `_history`). A row reads in either writer's shape: gen3's `action`,
+    /// float `until` and `refused` phase, or gen5's `op` and ISO `until`.
+    pub fn history_lines(&self, key: Option<&str>, last: Option<usize>) -> Vec<String> {
+        let key = key.map(|k| k.trim_end_matches(['.', '*'])).filter(|k| !k.is_empty());
+        let under = key.map(|k| format!("{k}."));
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut read_ledger = |path: &Path, default_prod: &str| {
+            // A ledger a line at a time (fleetd_infra::lines), never whole; one that does not read to its end adds no
+            // row, as a whole read that failed added none.
+            // fail-open-allow: settings history reads each ledger as the base's whole read did, now a line at a time: a ledger that does not open adds no row, as before
+            let Ok(file) = fs::File::open(path) else {
+                return;
+            };
+            let mut read = Vec::new();
+            for line in fleetd_infra::lines::Lines::new(file, 0).text() {
+                let Ok(line) = line else {
+                    return;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(obj) = val::loads_strict(trimmed) else {
+                    continue;
+                };
+                let rkey = obj.get("key").and_then(Value::as_str).unwrap_or("");
+                if let (Some(want), Some(under)) = (key, under.as_deref()) {
+                    if rkey != want && !rkey.starts_with(under) {
+                        continue;
+                    }
+                }
+                let ts = obj.get("ts").and_then(Value::as_str).unwrap_or("").to_string();
+                let prod = obj
+                    .get("product")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_prod);
+                let str_of = |a: &str, b: &str| obj.get(a).and_then(Value::as_str).or_else(|| obj.get(b).and_then(Value::as_str));
+                let refused = if obj.get("phase").and_then(Value::as_str) == Some("refused") { " REFUSED" } else { "" };
+                let op = format!("{}{refused}", str_of("op", "action").unwrap_or("set"));
+                let who = str_of("who", "by").unwrap_or("unknown");
+                let why = str_of("why", "because").unwrap_or("");
+                let until = match obj.get("until") {
+                    Some(Value::Str(s)) if !s.is_empty() => format!(" until {s}"),
+                    Some(v @ (Value::Float(_) | Value::Int(_))) => {
+                        val::as_f64(v).and_then(timed::format_iso).map(|s| format!(" until {s}")).unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                let change_str = match obj.get("change").and_then(val::as_list) {
+                    Some([old_v, new_v]) => {
+                        format!("{} -> {}", val::repr_py(old_v), val::repr_py(new_v))
+                    }
+                    _ => String::new(),
+                };
+                let formatted = if change_str.is_empty() {
+                    format!("{ts}  {prod}  {op} {rkey}{until} by {who}: {why}")
+                } else {
+                    format!("{ts}  {prod}  {op} {rkey}: {change_str}{until} by {who}: {why}")
+                };
+                read.push((ts, formatted));
+            }
+            rows.append(&mut read);
+        };
+        read_ledger(&self.changes_path(), self.name);
+        if let Some(opath) = self.other_changes_path() {
+            read_ledger(&opath, self.other_name.unwrap_or("other"));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = rows.len();
+        let shown: Vec<String> = match last {
+            Some(n) if n < rows.len() => rows[rows.len() - n..].iter().map(|r| r.1.clone()).collect(),
+            _ => rows.into_iter().map(|r| r.1).collect(),
+        };
+        let suffix = match key {
+            Some(k) => format!(" for {k}"),
+            None => String::new(),
+        };
+        let noun = if total == 1 { "write" } else { "writes" };
+        let mut out = vec![format!(
+            "{} settings history: {} of {} {} in the fleet and fab ledgers{}, merged by time, oldest first (store: the ledger that recorded it)",
+            self.name,
+            shown.len(),
+            total,
+            noun,
+            suffix
+        )];
+        out.extend(shown);
+        out
+    }
+
+    /// Record a catalog-law refusal once per `(state_root, key, why)` (hotfix `f4fe9b7af135`): when, the flat file it came
+    /// from, the key, the refused value's type and why, keys sorted. Gen3's row (rust/crates/fleetd-hooks/src/settings.rs:
+    /// 100-113 `record`) held the value itself; a value the law refused is unvalidated contents, so only its type is kept
+    /// (ledger/divergences.jsonl `settings-refused-value-redacted`). `fleet hooks status` names each as `KEY = <TYPE>: WHY`.
+    fn record_refusal_once(&self, key: &str, value: &Value, why: &str) {
+        type RefusalKey = (PathBuf, String, String);
+        static SEEN: OnceLock<Mutex<HashMap<RefusalKey, ()>>> = OnceLock::new();
+        let map = SEEN.get_or_init(Default::default);
+        let token = (self.state_root.clone(), key.to_string(), why.to_string());
+        {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.contains_key(&token) {
+                return;
+            }
+            guard.insert(token, ());
+        }
+        let state_dir = self.state_root.join(".state");
+        if fs::create_dir_all(&state_dir).is_err() {
+            return;
+        }
+        let path = state_dir.join(REFUSED_LEDGER);
+        let row = val::map(vec![
+            ("at", Value::Float(Self::now_secs())),
+            ("file", Value::Str(self.own_path.to_string_lossy().into_owned())),
+            ("key", Value::Str(key.to_string())),
+            ("type", Value::Str(val::type_name_py(value).to_string())),
+            ("why", Value::Str(why.to_string())),
+        ]);
+        let mut line = val::dumps_compact(&row);
+        line.push('\n');
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        if let Ok(mut f) = fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
+            if f.metadata().is_ok_and(|m| m.is_file()) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+}
+
+/// Stat-checked read of a JSON object file (`settings.json`).
+pub fn read_file(path: &Path) -> (Option<Value>, Option<String>) {
+    let (doc, why) = read_file_shared(path);
+    (doc.map(|d| (*d).clone()), why)
+}
+
+pub(crate) type StatSig = (u64, u64, u64, i64, i64, i64, i64);
+
+type Kept = (StatSig, bool, (Option<Arc<Value>>, Option<String>));
+/// Each settings file read, parsed, until its stat moves; one entry per file ever read.
+static MEMO: OnceLock<Mutex<HashMap<PathBuf, Kept>>> = OnceLock::new();
+
+/// The parsed settings files held.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    let Some(memo) = MEMO.get() else { return Vec::new() };
+    // The parsed documents (PyJson) are not walked: the entry count names the files held.
+    vec![fleetd_infra::heap::Reading::new("store.settings.files", "settings/products.rs:MEMO", "settings files").read(memo, |r, held| r.entries(held.len()))]
+}
+
+pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
+    let memo = MEMO.get_or_init(Default::default);
+    let sig = match stat_sig(path) {
+        Ok(sig) => sig,
+        Err(_) => {
+            memo.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            let (doc, why) = read_file_fresh(path);
+            return (doc.map(Arc::new), why);
+        }
+    };
+    let kept = memo
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .filter(|(s, was_racy, _)| *s == sig && !*was_racy)
+        .map(|(_, _, got)| got.clone());
+    if let Some(got) = kept {
+        return got;
+    }
+    let (doc, why) = read_file_fresh(path);
+    let got = (doc.map(Arc::new), why);
+    let keep = got.0.is_some() && got.1.is_none() && stat_sig(path).ok() == Some(sig);
+    let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if keep {
+        guard.insert(path.to_path_buf(), (sig, is_racy(&sig), got.clone()));
+    } else {
+        guard.remove(path);
+    }
+    got
+}
+
+pub fn read_file_fresh(path: &Path) -> (Option<Value>, Option<String>) {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(e) => return (None, Some(format!("did not read: {e}"))),
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return (None, Some("did not read: invalid UTF-8".to_string())),
+    };
+    match val::loads_strict(&text) {
+        Ok(doc @ Value::Object(_)) => (Some(doc), None),
+        Ok(_) => (None, Some("is not a JSON object".to_string())),
+        Err(_) => (None, Some("did not read: invalid JSON".to_string())),
+    }
+}
+
+pub(crate) fn stat_sig(path: &Path) -> Result<StatSig, std::io::Error> {
+    let md = fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((
+            md.dev(),
+            md.ino(),
+            md.size(),
+            md.mtime(),
+            md.mtime_nsec(),
+            md.ctime(),
+            md.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, 0, md.len(), 0, 0, 0, 0))
+    }
+}
+
+pub(crate) fn is_racy(sig: &StatSig) -> bool {
+    let changed = (sig.3 as f64 + sig.4 as f64 / 1e9).max(sig.5 as f64 + sig.6 as f64 / 1e9);
+    let wall = Product::now_secs();
+    wall - changed < 2.0
+}
+
+struct PreloadedLayers<'a> {
+    project: Option<(&'a str, Option<Arc<Value>>)>,
+    own: Option<Arc<Value>>,
+    other: Option<Arc<Value>>,
+    culture: Option<(String, Option<Arc<Value>>)>,
+}
+
+pub fn check_project_name(project: &str) -> Option<String> {
+    if project.is_empty()
+        || project == "."
+        || project == ".."
+        || project.contains(['/', '\\', '\0'])
+    {
+        return Some(format!(
+            "project {} must be a plain project name",
+            val::repr_py(&Value::Str(project.to_string()))
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod ledger_stream_tooth {
+    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
+    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
+    use super::*;
+    use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
+
+    fn dir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("fleet-ledger-tooth-store-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// One kilobyte that is no JSON row.
+    fn line() -> Vec<u8> {
+        format!("{}\n", "t".repeat(1023)).into_bytes()
+    }
+
+    #[test]
+    fn a_64_mib_settings_ledger_reads_a_line_at_a_time() {
+        let d = dir();
+        let product = Product::fleet(&d, None, Catalog::shipped_fleet());
+        tooth_ledger(&product.changes_path(), &line()).unwrap();
+        let (got, held) = peak(|| product.history_lines(Some("tooth.key"), None));
+        assert!(!got.iter().any(|l| l.contains("tooth.key by")), "no line is a row: {got:?}");
+        assert!(held < TOOTH_PEAK_MAX, "history_lines held {held} bytes over a 64 MiB ledger");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn audit16_project_override_path_rejects_traversal() {
+        let d = std::env::temp_dir().join(format!("g5products-trav-{}", std::process::id()));
+        let product = Product::fab(&d, None, Catalog::shipped_fab());
+        assert!(product.project_override_path("../escaped").is_none());
+        assert!(product.project_override_path("..").is_none());
+        assert!(product.project_override_path("a/b").is_none());
+        assert!(product.project_override_path("bad\0name").is_none());
+    }
+
+    #[test]
+    fn audit16_record_refusal_once_refuses_symlink() {
+        let d = std::env::temp_dir().join(format!("g5products-refuse-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let global = d.join("_global");
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let victim = d.join("victim.txt");
+        std::fs::write(&victim, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&victim, global.join(".state").join(REFUSED_LEDGER)).unwrap();
+
+        let product = Product::fleet(&global, None, Catalog::shipped_fleet());
+        product.record_refusal_once("audit16.symlink.key", &Value::Int("1".into()), "bad");
+        let after = std::fs::read_to_string(&victim).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(after, "keep\n", "record_refusal_once must never append through symlink");
+    }
+}

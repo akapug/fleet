@@ -1,0 +1,592 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/akapug/fleet-gen5/go/fabclient"
+)
+
+const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N]]] [--client-root DIR]\n" +
+	"       fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME]\n" +
+	"       fab book HOST --hours N --whole WHY [--start now|drained] [--prio P] [--purpose TEXT] [--holder NAME]\n" +
+	"       fab book HOST end (--id B | --holder NAME) [--force --why TEXT] [--by NAME]\n" +
+	"       fab book HOST yield --id B --why TEXT [--by NAME]\n" +
+	"       fab book HOST started\n" +
+	"       fab book HOST touch --why TEXT\n" +
+	"       fab book HOST purpose [--id B] [--purpose TEXT | TEXT...]"
+
+func wantsHelpArg(args []string) bool {
+	if len(args) > 0 && args[0] == "help" {
+		return true
+	}
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func takeFlag(argv []string, name string) (value string, found bool, rest []string, err error) {
+	rest = make([]string, 0, len(argv))
+	prefix := name + "="
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--" {
+			rest = append(rest, argv[i:]...)
+			break
+		}
+		if argv[i] == name {
+			if i+1 >= len(argv) {
+				return "", false, nil, fmt.Errorf("fab: %s needs a value", name)
+			}
+			value = argv[i+1]
+			found = true
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(argv[i], prefix); ok {
+			value = v
+			found = true
+			continue
+		}
+		rest = append(rest, argv[i])
+	}
+	return value, found, rest, nil
+}
+
+func hasFlag(argv []string, name string) (bool, []string) {
+	found := false
+	rest := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--" {
+			rest = append(rest, argv[i:]...)
+			break
+		}
+		if argv[i] == name {
+			found = true
+			continue
+		}
+		rest = append(rest, argv[i])
+	}
+	if !found {
+		return false, argv
+	}
+	return true, rest
+}
+
+type cliFlagSpec struct {
+	usage        string
+	unknownUsage bool
+	errUsage     string
+	bools        map[string]*bool
+	strs         map[string]*string
+	seen         map[string]*bool
+	custom       func(name, eqVal string, hasEq bool, args []string, i *int) (bool, int)
+	onPos        func(arg string) bool
+}
+
+func parseCLIFlags(args []string, spec cliFlagSpec) (bool, int) {
+	failUnknown := func(a string) (bool, int) {
+		if spec.unknownUsage {
+			fmt.Fprintln(os.Stderr, spec.usage)
+		} else {
+			fmt.Fprintf(os.Stderr, "fab: unknown argument %q\n%s", a, spec.errUsage)
+		}
+		return true, 1
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, eqVal, hasEq := a, "", false
+		if strings.HasPrefix(a, "--") {
+			name, eqVal, hasEq = strings.Cut(a, "=")
+		}
+		if name == "-h" || name == "--help" {
+			if hasEq {
+				return failUnknown(a)
+			}
+			if strings.HasSuffix(spec.usage, "\n") {
+				fmt.Print(spec.usage)
+			} else {
+				fmt.Println(spec.usage)
+			}
+			return true, 0
+		}
+		if spec.custom != nil {
+			if handled, code := spec.custom(name, eqVal, hasEq, args, &i); handled {
+				if code != 0 {
+					return true, code
+				}
+				continue
+			}
+		}
+		if dst, ok := spec.bools[name]; ok {
+			if hasEq {
+				return failUnknown(a)
+			}
+			*dst = true
+			continue
+		}
+		if dst, ok := spec.strs[name]; ok {
+			if hasEq {
+				*dst = eqVal
+			} else {
+				if i+1 >= len(args) {
+					fmt.Fprintf(os.Stderr, "fab: %s needs a value\n", name)
+					return true, 1
+				}
+				i++
+				*dst = args[i]
+			}
+			if s, ok := spec.seen[name]; ok {
+				*s = true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") || spec.onPos == nil || !spec.onPos(a) {
+			return failUnknown(a)
+		}
+	}
+	return false, 0
+}
+
+func takeFlagValues(argv []string, names ...string) (map[string]string, []string, error) {
+	vals := make(map[string]string, len(names))
+	rest := argv
+	for _, name := range names {
+		v, _, next, err := takeFlag(rest, name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if v != "" {
+			vals[name] = v
+		}
+		rest = next
+	}
+	return vals, rest, nil
+}
+
+func replyReadAt(reply map[string]any) int64 {
+	if moment := fabclient.NumInt(reply["read_at"]); moment != 0 {
+		return moment
+	}
+	return time.Now().Unix()
+}
+
+func nodeBinding(argv *[]string) (*fabclient.Binding, error) {
+	vals, rest, err := takeFlagValues(*argv, "--client-root", "--project")
+	if err != nil {
+		return nil, err
+	}
+	ownConnection, rest := hasFlag(rest, "--own-connection")
+	*argv = rest
+	b, err := fabclient.Bind(vals["--client-root"])
+	if err != nil {
+		return nil, err
+	}
+	if vals["--project"] != "" {
+		b.Project = vals["--project"]
+	}
+	if ownConnection && b.Gateway != nil {
+		door := *b.Gateway
+		door.NoMux = true
+		b.Gateway = &door
+	}
+	return b, nil
+}
+
+func whenSaidUTC(epoch int64) string {
+	return time.Unix(epoch, 0).UTC().Format("Mon 15:04Z")
+}
+
+func holdNodeName(row map[string]any) string {
+	if s := fabclient.Str(row["node"]); s != "" {
+		return s
+	}
+	return fabclient.Str(row["host"])
+}
+
+func holdUntilEpoch(row map[string]any) int64 {
+	if u, ok := fabclient.NumIntOK(row["until"]); ok && u > 0 {
+		return u
+	}
+	if ms, ok := fabclient.NumIntOK(row["expires_ms"]); ok && ms > 0 {
+		return ms / 1000
+	}
+	return 0
+}
+
+func maintAnswerErr(err error) int {
+	if code, said := fabclient.SaidUnchanged(err); said {
+		return code
+	}
+	var refused *fabclient.Refused
+	if errors.As(err, &refused) {
+		if refused.Code == "HOLD_NOT_YOURS" {
+			fmt.Fprintf(os.Stderr, "fab maint: %s; unchanged\n", refused.Detail)
+			return 3
+		}
+		fmt.Fprintf(os.Stderr, "fab: REFUSED %s\n", refused.Error())
+		return fabclient.ExitRefused
+	}
+	var un *fabclient.Unreachable
+	if errors.As(err, &un) {
+		fmt.Fprintf(os.Stderr, "fab: no answer from fabd: %s\n", un.Error())
+		return fabclient.UnknownExit()
+	}
+	fmt.Fprintln(os.Stderr, err.Error())
+	return 1
+}
+
+func bookErr(err error) int {
+	if code, said := fabclient.SaidUnchanged(err); said {
+		return code
+	}
+	var refused *fabclient.Refused
+	if errors.As(err, &refused) {
+		fmt.Fprintf(os.Stderr, "fab: fab book: %s\n", refused.Detail)
+		return fabclient.ExitRefused
+	}
+	return maintAnswerErr(err)
+}
+
+func endedBookLine(row map[string]any) string {
+	notice := fabclient.Str(row["notice"])
+	if note := fabclient.Str(row["notice_note"]); note != "" {
+		notice += " (" + note + ")"
+	}
+	return fmt.Sprintf("ENDED %-10s %s book=%s holder=%s by=%s: %s [rule: %s] notice=%s",
+		holdNodeName(row), whenSaidUTC(fabclient.NumInt(row["ended_at"])), fabclient.Str(row["book_id"]),
+		fabclient.Str(row["holder"]), fabclient.Str(row["by"]), fabclient.Str(row["why"]),
+		fabclient.Str(row["rule_says"]), notice)
+}
+
+func bookEnded(b *fabclient.Binding, argv []string) int {
+	hoursText, hasHours, rest, err := takeFlag(argv, "--hours")
+	if err != nil || len(rest) > 0 {
+		fmt.Fprintln(os.Stderr, bookUsage)
+		return 1
+	}
+	hours := 0
+	if hasHours {
+		n, perr := strconv.Atoi(strings.TrimSpace(hoursText))
+		if perr != nil || n < 1 {
+			fmt.Fprintln(os.Stderr, "fab book list --ended: --hours takes a whole number of hours from 1")
+			return 1
+		}
+		hours = n
+	}
+	reply, err := fabclient.NodeHolds(b, true, hours)
+	if err != nil {
+		return maintAnswerErr(err)
+	}
+	ended, _ := reply["ended"].([]any)
+	for _, one := range ended {
+		row, _ := one.(map[string]any)
+		fmt.Println(endedBookLine(row))
+	}
+	if len(ended) == 0 {
+		fmt.Println("no booking ended in that window")
+	}
+	return 0
+}
+
+func bookList(b *fabclient.Binding, argv []string) int {
+	if len(argv) > 1 && argv[1] == "--ended" {
+		return bookEnded(b, argv[2:])
+	}
+	hostsOnly := len(argv) > 1 && argv[1] == "--hosts"
+	if len(argv) > 2 || (len(argv) == 2 && !hostsOnly) {
+		fmt.Fprintln(os.Stderr, bookUsage)
+		return 1
+	}
+	reply, err := fabclient.NodeHolds(b, false, 0)
+	if err != nil {
+		return maintAnswerErr(err)
+	}
+	holds, _ := reply["holds"].([]any)
+	displaced, _ := reply["displaced"].([]any)
+	moment := replyReadAt(reply)
+	said := false
+	for _, one := range holds {
+		row, _ := one.(map[string]any)
+		book, ok := row["book"].(map[string]any)
+		if !ok {
+			continue
+		}
+		said = true
+		node := holdNodeName(row)
+		if hostsOnly {
+			fmt.Println(node)
+		} else {
+			fmt.Println(fabclient.FormatBookLine(node, holdUntilEpoch(row), moment, book))
+		}
+	}
+	if hostsOnly {
+		return 0
+	}
+	for _, one := range displaced {
+		row, _ := one.(map[string]any)
+		book, _ := row["book"].(map[string]any)
+		node := holdNodeName(row)
+		said = true
+		fmt.Printf("DISPLACED %-7s %-8s holder=%s book=%s: back when %s's current record ends, unless that is after %s\n",
+			node, fabclient.Str(book["state"]), fabclient.Str(book["holder"]), fabclient.Str(book["id"]),
+			node, whenSaidUTC(holdUntilEpoch(row)))
+	}
+	if !said {
+		fmt.Println("no nodes booked")
+	}
+	return 0
+}
+
+func cmdBook(args []string) int {
+	if wantsHelpArg(args) {
+		fmt.Println(bookUsage)
+		return 0
+	}
+	argv := append([]string(nil), args...)
+	b, err := nodeBinding(&argv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 1
+	}
+	if len(argv) == 0 || argv[0] == "list" {
+		return bookList(b, argv)
+	}
+	if strings.HasPrefix(argv[0], "-") {
+		fmt.Fprintln(os.Stderr, "fab book: name the node first ("+bookUsage+")")
+		return 1
+	}
+	host := argv[0]
+	if len(argv) > 1 && (argv[1] == "end" || argv[1] == "yield") {
+		verb := argv[1]
+		vals, rest, err := takeFlagValues(argv[2:], "--id", "--why", "--by", "--holder")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fab book: "+err.Error()+" ("+bookUsage+")")
+			return 1
+		}
+		force, rest := hasFlag(rest, "--force")
+		if vals["--id"] == "" && len(rest) == 1 && !strings.HasPrefix(rest[0], "-") {
+			vals["--id"], rest = rest[0], nil
+		}
+		if len(rest) > 0 {
+			fmt.Fprintln(os.Stderr, "fab book: "+verb+" takes a booking id (--id B or B), --holder NAME, --force, --why TEXT and --by NAME ("+bookUsage+")")
+			return 1
+		}
+		if verb == "yield" && (vals["--id"] == "" || vals["--why"] == "") {
+			fmt.Fprintln(os.Stderr, "fab book: yield names the booking it judged and why: fab book "+host+" yield --id B --why TEXT ("+bookUsage+")")
+			return 1
+		}
+		fields := map[string]any{}
+		for _, k := range []string{"id", "why", "by", "holder"} {
+			if v := vals["--"+k]; v != "" {
+				fields[k] = v
+			}
+		}
+		if force {
+			if verb == "yield" {
+				fmt.Fprintln(os.Stderr, "fab book: yield takes no --force: it ends nothing ("+bookUsage+")")
+				return 1
+			}
+			fields["force"] = true
+		}
+		reply, err := fabclient.NodeBook(b, host, verb, fields)
+		if err != nil {
+			return bookErr(err)
+		}
+		book, _ := reply["book"].(map[string]any)
+		if verb == "yield" {
+			fmt.Printf("fab book: %s's booking of %s (book=%s) gave its cores back to fleet work and stays until %s\n",
+				fabclient.Str(book["holder"]), host, fabclient.Str(book["id"]), whenSaidUTC(holdUntilEpoch(reply)))
+			return 0
+		}
+		if fabclient.Truthy(reply["displaced"]) {
+			fmt.Printf("fab book: %s's displaced booking of %s (book=%s) ended; the record on %s now is not a booking and stays\n",
+				fabclient.Str(book["holder"]), host, fabclient.Str(book["id"]), host)
+		} else {
+			fmt.Printf("fab book: %s's booking of %s (book=%s) ended; %s takes new placement again\n",
+				fabclient.Str(book["holder"]), host, fabclient.Str(book["id"]), host)
+		}
+		return 0
+	}
+	if len(argv) > 1 && argv[1] == "started" {
+		if len(argv) != 2 {
+			fmt.Fprintln(os.Stderr, "fab book: started takes nothing after it ("+bookUsage+")")
+			return 1
+		}
+		reply, err := fabclient.NodeBook(b, host, "started", nil)
+		if err != nil {
+			return bookErr(err)
+		}
+		book, _ := reply["book"].(map[string]any)
+		fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; fab no longer releases it as a hold without work\n",
+			fabclient.Str(book["holder"]), host, fabclient.Str(book["id"]))
+		return 0
+	}
+	if len(argv) > 1 && argv[1] == "touch" {
+		why, _, rest, err := takeFlag(argv[2:], "--why")
+		if err != nil || len(rest) > 0 {
+			fmt.Fprintln(os.Stderr, "fab book: touch takes only --why ("+bookUsage+")")
+			return 1
+		}
+		if strings.TrimSpace(why) == "" {
+			fmt.Fprintln(os.Stderr, "fab book: touch needs --why, what uses "+host+" outside fab: fab book "+host+" touch --why 'model refill over nc'")
+			return 1
+		}
+		reply, err := fabclient.NodeBook(b, host, "touch", map[string]any{"why": why})
+		if err != nil {
+			return bookErr(err)
+		}
+		book, _ := reply["book"].(map[string]any)
+		fmt.Printf("fab book: %s touched for %s (book=%s, %s until %s)\n",
+			host, fabclient.Str(book["holder"]), fabclient.Str(book["id"]),
+			fabclient.Str(book["state"]), whenSaidUTC(holdUntilEpoch(reply)))
+		return 0
+	}
+	if len(argv) > 1 && argv[1] == "purpose" {
+		id, _, rest, err := takeFlag(argv[2:], "--id")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fab book: "+err.Error()+" ("+bookUsage+")")
+			return 1
+		}
+		purpose, hasPurpose, rest, err := takeFlag(rest, "--purpose")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fab book: "+err.Error()+" ("+bookUsage+")")
+			return 1
+		}
+		for _, w := range rest {
+			if strings.HasPrefix(w, "-") {
+				fmt.Fprintf(os.Stderr, "fab book: unknown flag %q (%s)\n", w, bookUsage)
+				return 1
+			}
+		}
+		if hasPurpose && len(rest) > 0 {
+			fmt.Fprintln(os.Stderr, "fab book: purpose takes [--id B] and --purpose TEXT or positional text ("+bookUsage+")")
+			return 1
+		}
+		if !hasPurpose && len(rest) > 0 {
+			purpose = strings.Join(rest, " ")
+			hasPurpose = true
+		}
+		if !hasPurpose {
+			fmt.Fprintln(os.Stderr, "fab book: purpose needs text: fab book "+host+" purpose [--id B] 'cards=C,C TEXT'")
+			return 1
+		}
+		fields := map[string]any{"purpose": purpose}
+		if id != "" {
+			fields["id"] = id
+		}
+		reply, err := fabclient.NodeBook(b, host, "purpose", fields)
+		if err != nil {
+			return bookErr(err)
+		}
+		book, _ := reply["book"].(map[string]any)
+		shown := fabclient.Str(book["purpose"])
+		if shown == "" {
+			shown = purpose
+		}
+		fmt.Printf("fab book: %s's booking of %s (book=%s) purpose updated: %s\n",
+			fabclient.Str(book["holder"]), host, fabclient.Str(book["id"]), shown)
+		return 0
+	}
+	return bookSet(b, host, argv[1:])
+}
+
+func bookSet(b *fabclient.Binding, host string, rest []string) int {
+	vals, rest, err := takeFlagValues(rest, "--hours", "--prio", "--cores", "--mem-gb", "--start", "--purpose", "--holder", "--whole")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 1
+	}
+	if len(rest) > 0 {
+		fmt.Fprintln(os.Stderr, "fab book: one node at a time, no other words ("+bookUsage+")")
+		return 1
+	}
+	hoursText, prioText := vals["--hours"], vals["--prio"]
+	hours, herr := strconv.Atoi(strings.TrimSpace(hoursText))
+	if herr != nil || hours < 1 {
+		fmt.Fprintf(os.Stderr, "fab: fab book: --hours must be a whole number of hours (got '%s'): fab book %s --hours 4\n", hoursText, host)
+		return fabclient.ExitRefused
+	}
+	prio := 0
+	if prioText != "" {
+		if prio, herr = strconv.Atoi(strings.TrimSpace(prioText)); herr != nil {
+			fmt.Fprintln(os.Stderr, "fab book: --prio must be a whole number (got '"+prioText+"')")
+			return 1
+		}
+	}
+	fields := map[string]any{"hours": hours, "prio": prio}
+	for _, name := range []string{"start", "purpose", "holder", "whole"} {
+		if v := vals["--"+name]; v != "" {
+			fields[name] = v
+		}
+	}
+	for _, opt := range []struct {
+		flag, field, unit string
+	}{
+		{"--cores", "cores", "cores"},
+		{"--mem-gb", "mem_gb", "GiB"},
+	} {
+		if text := vals[opt.flag]; text != "" {
+			n, nerr := strconv.Atoi(strings.TrimSpace(text))
+			if nerr != nil || n < 1 {
+				fmt.Fprintf(os.Stderr, "fab book: %s must be a whole number of %s from 1 (got '%s')\n", opt.flag, opt.unit, text)
+				return 1
+			}
+			fields[opt.field] = n
+		}
+	}
+	reply, err := fabclient.NodeBook(b, host, "set", fields)
+	if err != nil {
+		return bookErr(err)
+	}
+	book, _ := reply["book"].(map[string]any)
+	state := fabclient.Str(book["state"])
+	fmt.Printf("fab book: %s booked for %s, %dh at prio %d (book=%s), %s\n",
+		host, fabclient.Str(book["holder"]), hours, prio, fabclient.Str(book["id"]), state)
+	cores, gb := fabclient.NumInt(book["cores"]), fabclient.NumInt(book["mem_gb"])
+	if cores > 0 {
+		fmt.Printf("  %d cores of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+	}
+	if gb > 0 {
+		fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
+	}
+	if cores > 0 || gb > 0 {
+		if cores > 0 {
+			fmt.Println("  running jobs stay, and the cores they free are not given out again past the booking")
+		} else {
+			fmt.Println("  running jobs stay")
+		}
+		fmt.Printf("  ACTIVE now, until %s\n", whenSaidUTC(holdUntilEpoch(reply)))
+		fmt.Printf("  end it early: fab book %s end --id %s\n", host, fabclient.Str(book["id"]))
+		return 0
+	}
+	fmt.Printf("  new placement on %s is refused from now on (DRAINING and ACTIVE both block it)\n", host)
+	fmt.Printf("  until its run starts, fab releases it when the node shows no work for it; mark the start: fab book %s started\n", host)
+	jobs, _ := reply["jobs"].([]any)
+	if len(jobs) == 0 {
+		fmt.Printf("  running on %s now: no fab job\n", host)
+	} else {
+		fmt.Printf("  running on %s now (fab book never kills a job):\n", host)
+		for _, job := range jobs {
+			fmt.Printf("    %s\n", fabclient.Str(job))
+		}
+	}
+	fmt.Printf("  jobs queued on %s: a movable one is placed elsewhere, a pinned one waits out the booking\n", host)
+	if state == "ACTIVE" {
+		fmt.Printf("  ACTIVE now, until %s\n", whenSaidUTC(holdUntilEpoch(reply)))
+	} else {
+		fmt.Printf("  ACTIVE once %s runs no fab job, and the %dh count from then; still busy at %s, the booking ends\n",
+			host, hours, whenSaidUTC(fabclient.NumInt(reply["drain_until"])))
+	}
+	fmt.Printf("  end it early: fab book %s end --id %s\n", host, fabclient.Str(book["id"]))
+	return 0
+}

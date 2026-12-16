@@ -1,0 +1,97 @@
+fab gate's run, joins, imports and reconcile go to the front's gate verb (gate_run.rs); list and show stay fabc's.
+
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -161,6 +161,6 @@
+ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fab ci trunk":           serveScript,
+-	"fab gate":               serveScript,
++	"fab gate":               serveGateService,
+ 	"fab land":               serveLand,
+ 	"fab landmerge":          serveLand,
+ 	"fab train":              serveScript,
+diff --git a/cmd/fleet/gen5_gate.go b/cmd/fleet/gen5_gate.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_gate.go
+@@ -0,0 +1,39 @@
++package main
++
++import (
++	"fmt"
++	"os"
++)
++
++// gen5's `fab gate` is served by its front: the land duty's gate verb (fleetd-gates gate_run.rs) runs the project's
++// declared gate as one fabd job whose node process is the release's bin/fab-gate-mint, then imports the receipt into the
++// shared ledger. One cli.run with one attempt id, asked again with that attempt while the front still runs it, as a land
++// is (landServiceCall): a client killed under a running gate loses nothing, the front finishes the import. list and show
++// stay this release's compiled fabd client (fabc gateread.go), which reads the ledger itself.
++func serveGateService(args []string, call routeCall) routeOutcome {
++	if gateReadsLedger(args) {
++		words := append([]string{"gate"}, args...)
++		execFabc(call.release, words[1:], words)
++		return routeOutcome{served: true, exit: 1}
++	}
++	socket := call.socket
++	if explicit := os.Getenv("FLEETD_SOCK"); explicit != "" {
++		socket = explicit
++	}
++	answer, err := landServiceCall(socket, append([]string{"gate"}, args...))
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "fab gate: the front's answer did not arrive: %v; what this gate did is UNKNOWN here: `fab gate reconcile` imports a finished job's receipt\n", err)
++		return routeOutcome{served: true, exit: 1}
++	}
++	if answer.NotMoved || answer.Exec != nil {
++		fmt.Fprintln(os.Stderr, "fab gate: the front sent an answer that is not a gate's")
++		return routeOutcome{served: true, exit: 1}
++	}
++	return routeOutcome{served: true, exit: cliFinish(answer)}
++}
++
++// gateReadsLedger: the words the compiled client answers from the ledger alone (fab gate list, fab gate show, and their
++// help), never the front.
++func gateReadsLedger(args []string) bool {
++	return len(args) > 0 && (args[0] == "list" || args[0] == "show")
++}
+diff --git a/cmd/fleet/gen5_gate_test.go b/cmd/fleet/gen5_gate_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_gate_test.go
+@@ -0,0 +1,35 @@
++package main
++
++import "testing"
++
++// fab gate's run, joins, imports and reconcile are the front's: one cli.run carrying the words, never a release script.
++func TestFabGateRunsGoToTheFront(t *testing.T) {
++	answers := []map[string]any{{"ok": true, "data": map[string]any{"lines": []string{}, "notes": []string{"fab-gate: RECEIPT IMPORTED and READ BACK"}, "rc": 0}}}
++	path, requests := attemptFront(t, answers)
++	t.Setenv("FLEETD_KEY_FILE", writeSeatKey(t))
++	answer, err := landServiceCall(path, []string{"gate", "run", "--detach"})
++	if err != nil || answer.RC != 0 {
++		t.Fatalf("answer %+v err %v", answer, err)
++	}
++	req := <-requests
++	words, _ := req["words"].([]any)
++	if req["op"] != "cli.run" || len(words) != 3 || words[0] != "gate" || words[1] != "run" {
++		t.Fatalf("the gate asked %v", req)
++	}
++	if cwd, _ := req["cwd"].(string); cwd == "" {
++		t.Fatal("the gate's ask carries no cwd: the front could not find the checkout")
++	}
++}
++
++func TestFabGateListAndShowStayTheCompiledClients(t *testing.T) {
++	for _, args := range [][]string{{"list"}, {"list", "--json"}, {"show", "abc"}} {
++		if !gateReadsLedger(args) {
++			t.Fatalf("%v went to the front", args)
++		}
++	}
++	for _, args := range [][]string{{}, {"run"}, {"--join", "job_x"}, {"reconcile"}, {"import", "x"}, {"--help"}} {
++		if gateReadsLedger(args) {
++			t.Fatalf("%v stayed in the client", args)
++		}
++	}
++}

@@ -1,0 +1,1074 @@
+//! The owner's words a power-compact carry holds (gen3 fleetd/hooks/powercompact.py `_owner_rows_from`, `read_owner_words`,
+//! `_capture_manifest_snapshot`, `cached_owner_words`, `distinct_owner_words`; the native twin gen3
+//! rust/crates/fleetd-hooks/src/powercompact.rs and its reader settle_ownerwords.rs `OwnerReader`).
+//!
+//! An owner word is a transcript record `ownerwords.owner_row` qualifies: a prompt the harness stamped human-typed
+//! (turnOrigin, origin.kind, promptSource, promptId, sessionId), or a message he typed while a turn ran (a queued_command
+//! attachment), never one fleet typed (an upkeep wire, a resume-turn injection by digest) and never relayed machine text.
+//! Reads are incremental per session through the resume file gen3 keeps (`<store>/<session>.owners.json`, v1).
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::heap::Reading;
+use serde_json::{json, Map, Value};
+
+use super::{file_stamp, owners_path, write_text, FileStamp};
+use crate::facts::truthy;
+use crate::settle::owner_provenance::{opens_a_machine_envelope, poster_mark, OWNER_PROMPT_SOURCES};
+
+const OWNERS_V: i64 = 1;
+/// The bytes at the head and before the resume point whose digest proves the transcript was only appended to since.
+const OWNERS_PROBE: u64 = 256;
+/// A bounded sample immediately before the witness cut, not proof of the whole prefix.
+pub(super) const MANIFEST_CUT_BYTES: u64 = 4096;
+/// Upper bound on the anchor allocation when a trailing partial line extends past `MANIFEST_CUT_BYTES`.
+const MAX_ANCHOR_BYTES: u64 = 1 << 20;
+/// One owner word as a carry holds it (`_owner_item`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnerWord {
+    pub id: String,
+    pub ts: String,
+    pub text: String,
+    pub family: String,
+    pub is_correction: bool,
+}
+
+impl OwnerWord {
+    pub fn to_json(&self) -> Value {
+        json!({"id": self.id, "ts": self.ts, "text": self.text, "family": self.family, "is_correction": self.is_correction})
+    }
+
+    /// A saved row (gen3's or this module's) as a carry renders it.
+    pub fn of_row(row: &Value) -> Option<Self> {
+        let m = row.as_object()?;
+        Some(OwnerWord {
+            id: py_str(m.get("id"), "?"),
+            ts: py_str(m.get("ts"), ""),
+            text: py_str(m.get("text"), ""),
+            family: py_str(m.get("family"), "claude"),
+            is_correction: m.get("is_correction").is_some_and(truthy),
+        })
+    }
+}
+
+/// `str(value)` of a JSON value as Python prints it in an f-string, `default` when absent.
+pub fn py_str(v: Option<&Value>, default: &str) -> String {
+    match v {
+        None => default.to_string(),
+        Some(Value::Null) => "None".into(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.into(),
+        Some(Value::Number(n)) => n.as_f64().filter(|_| n.is_f64()).map_or_else(|| n.to_string(), fleetd_infra::pyjson::float_repr),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// The owner words already taken, by both keys `distinct_owner_words` merges on: one per named id (a row with no id,
+/// or `of_row`'s "?", is never merged by id), then one per (time, words with whitespace folded) (a row with no time is
+/// never merged by its words).
+#[derive(Default)]
+struct Taken {
+    ids: BTreeSet<String>,
+    said: BTreeSet<(String, String)>,
+}
+
+impl Taken {
+    fn take(&mut self, w: &OwnerWord) -> bool {
+        let named = !w.id.is_empty() && w.id != "?";
+        let said = (!w.ts.is_empty()).then(|| (w.ts.clone(), w.text.split_whitespace().collect::<Vec<_>>().join(" ")));
+        if (named && self.ids.contains(&w.id)) || said.as_ref().is_some_and(|k| self.said.contains(k)) {
+            return false;
+        }
+        if named {
+            self.ids.insert(w.id.clone());
+        }
+        if let Some(k) = said {
+            self.said.insert(k);
+        }
+        true
+    }
+}
+
+/// `distinct_owner_words`: `words` (oldest first) with each owner word once, its first row kept. Claude Code logs a
+/// message a compaction keeps a second time past the boundary (12-03 20:53Z: 541 owner rows for 523 ids).
+pub fn distinct(words: impl IntoIterator<Item = OwnerWord>) -> Vec<OwnerWord> {
+    let mut taken = Taken::default();
+    words.into_iter().filter(|w| taken.take(w)).collect()
+}
+
+/// Saved rows (oldest first) as the words a carry renders, newest first, each once.
+fn newest_first(rows: &[Value]) -> Vec<OwnerWord> {
+    let mut words = distinct(rows.iter().filter_map(OwnerWord::of_row));
+    words.reverse();
+    words
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `_CORRECTION_RE.search(text)`: `\b(?:don't|do not|never|stop|instead|correction|actually|must not|wrong|no,)\b`, any case.
+pub fn is_correction(text: &str) -> bool {
+    const WORDS: [&str; 10] = ["don't", "do not", "never", "stop", "instead", "correction", "actually", "must not", "wrong", "no,"];
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len() {
+        if i > 0 && is_word_char(chars[i - 1]) {
+            continue;
+        }
+        for word in WORDS {
+            let w: Vec<char> = word.chars().collect();
+            if i + w.len() > chars.len() || !chars[i..i + w.len()].iter().zip(&w).all(|(a, b)| a.to_lowercase().eq(std::iter::once(*b))) {
+                continue;
+            }
+            let last_word = is_word_char(w[w.len() - 1]);
+            let next_word = chars.get(i + w.len()).is_some_and(|c| is_word_char(*c));
+            if last_word != next_word {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// --- provenance (gen3 settle_ownerwords.rs) --------------------------------------------------------------------------
+
+fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+type ResumeStamp = (u64, u64, u64, i64, i64, i64, i64);
+type DigestSet = Option<Arc<BTreeSet<String>>>;
+type ResumeEntry = (PathBuf, ResumeStamp, DigestSet);
+const RESUME_CACHE_CAP: usize = 16;
+const RESUME_SETTLE_S: f64 = 2.0;
+
+fn resume_stamp(meta: &fs::Metadata) -> ResumeStamp {
+    (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+}
+
+fn resume_settled(meta: &fs::Metadata) -> bool {
+    let Some(now_ns) = fleetd_infra::time::unix_now_ns() else {
+        return false;
+    };
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    now_ns - mtime_ns.max(ctime_ns) >= (RESUME_SETTLE_S * 1e9) as i128
+}
+
+/// `resumeturn.typed_injection_digests()` over `<global>/.state/resumeturn.json`: every typed injection's digest, each
+/// validated (text, generation, digest == sha256(text)). None is UNKNOWN: a store that does not read proves nothing.
+fn typed_injection_digests(global_dir: &Path) -> DigestSet {
+    static CACHE: OnceLock<Mutex<Vec<ResumeEntry>>> = OnceLock::new();
+    let path = global_dir.join(".state").join("resumeturn.json");
+    let meta = match fs::metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Arc::new(BTreeSet::new())),
+        _ => return None,
+    };
+    let stamp = resume_stamp(&meta);
+    let settled = resume_settled(&meta);
+    let cache = CACHE.get_or_init(Default::default);
+    if settled {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
+            let val = held[pos].2.clone();
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            return val;
+        }
+    }
+    let parsed = parse_typed_injection_digests(&path);
+    if settled {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(p, _, _)| p != &path);
+        while held.len() >= RESUME_CACHE_CAP {
+            held.remove(0);
+        }
+        held.push((path, stamp, parsed.clone()));
+    }
+    parsed
+}
+
+fn parse_typed_injection_digests(path: &Path) -> Option<Arc<BTreeSet<String>>> {
+    let mut found = BTreeSet::new();
+    let bytes = match fleetd_infra::fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Arc::new(found)),
+        Err(_) => return None,
+    };
+    let Ok(Value::Object(entries)) = fleetd_infra::json::decode::<Value>(&bytes) else { return None };
+    let typed = |inj: &Value| -> Option<String> {
+        let text = inj.get("text").and_then(Value::as_str).filter(|t| !t.is_empty())?;
+        inj.get("generation").and_then(Value::as_str).filter(|g| !g.is_empty())?;
+        let digest = inj.get("digest").and_then(Value::as_str)?;
+        (digest == sha256_hex(text.as_bytes())).then(|| digest.to_string())
+    };
+    for entry in entries.values() {
+        let entry = entry.as_object()?;
+        let empty = Map::new();
+        let history = match entry.get("typed_injections") {
+            None => &empty,
+            Some(Value::Object(m)) => m,
+            Some(_) => return None,
+        };
+        for (generation, inj) in history {
+            let digest = typed(inj)?;
+            if inj.get("generation").and_then(Value::as_str) != Some(generation.as_str()) {
+                return None;
+            }
+            found.insert(digest);
+        }
+        if let Some(inj) = entry.get("injection") {
+            let digest = typed(inj)?;
+            let generation = inj.get("generation").and_then(Value::as_str)?;
+            if let Some(original) = history.get(generation) {
+                if ["generation", "session", "handle", "text", "digest", "adapter", "pids"].iter().any(|k| original.get(*k) != inj.get(*k)) {
+                    return None;
+                }
+            }
+            found.insert(digest);
+        }
+    }
+    Some(Arc::new(found))
+}
+
+fn extract_text(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(s) => (!s.trim().is_empty()).then(|| s.clone()),
+        Value::Array(arr) if !arr.is_empty() => {
+            let mut texts = Vec::new();
+            for item in arr {
+                let obj = item.as_object()?;
+                match obj.get("type").and_then(Value::as_str)? {
+                    "text" => texts.push(obj.get("text").and_then(Value::as_str)?),
+                    "image" => {}
+                    _ => return None,
+                }
+            }
+            let joined = texts.join("\n");
+            (!joined.trim().is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
+fn passes_owner_provenance(record: &Map<String, Value>) -> Option<String> {
+    let text = |k: &str| record.get(k).and_then(Value::as_str);
+    if text("turnOrigin") != Some("human") || text("type") != Some("user") {
+        return None;
+    }
+    for k in ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"] {
+        if record.get(k).is_some_and(|v| !v.is_boolean() || truthy(v)) {
+            return None;
+        }
+    }
+    if record.get("agentId").is_some_and(truthy) || record.get("agent_id").is_some_and(truthy) || record.contains_key("toolUseResult") {
+        return None;
+    }
+    if record.get("origin").and_then(Value::as_object)?.get("kind").and_then(Value::as_str) != Some("human") {
+        return None;
+    }
+    if !OWNER_PROMPT_SOURCES.contains(&text("promptSource")?) || text("sessionId")?.is_empty() || text("promptId")?.is_empty() {
+        return None;
+    }
+    let msg = record.get("message").and_then(Value::as_object)?;
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let words = extract_text(msg.get("content"))?;
+    (!opens_a_machine_envelope(&words) && !poster_mark(&words)).then_some(words)
+}
+
+/// `ownerwords.owner_row` over many records of one read: the resume-turn store is read once, not per record, and the
+/// estate's settings (the first-turn templates fleet's upkeep text is recognised by) once, when a word first asks.
+pub struct OwnerReader {
+    typed: Option<Arc<BTreeSet<String>>>,
+    global_dir: PathBuf,
+    settings: OnceLock<std::collections::BTreeMap<String, Value>>,
+}
+
+/// One qualified owner row: (id, at, text).
+struct OwnerRow(String, String, String);
+
+impl OwnerReader {
+    pub fn new(global_dir: &Path) -> Self {
+        OwnerReader { typed: typed_injection_digests(global_dir), global_dir: global_dir.to_path_buf(), settings: OnceLock::new() }
+    }
+
+    /// `punt._fleet_typed`: Some(true) fleet typed it, None UNKNOWN (an unreadable resume-turn store), Some(false) neither.
+    fn fleet_typed(&self, text: &str) -> Option<bool> {
+        // The one upkeep reader the owner-words record uses too (12-12: this copy's wires knew no relaunch first turn, so a
+        // relaunch's recipe rode the carry as the owner's words, "never moved" marking it [CORRECTION]).
+        let settings = self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir));
+        if crate::settle::owner_provenance::upkeep_prompt(text, settings) {
+            return Some(true);
+        }
+        let typed = self.typed.as_ref()?;
+        let folded: Vec<&str> = text.split(is_py_space).filter(|w| !w.is_empty()).collect();
+        Some([sha256_hex(text.as_bytes()), sha256_hex(folded.join(" ").as_bytes())].iter().any(|d| typed.contains(d)))
+    }
+
+    fn owner_row(&self, record: &Map<String, Value>) -> Option<OwnerRow> {
+        if record.get("type").and_then(Value::as_str) == Some("attachment") {
+            return self.delivered_owner(record);
+        }
+        let text = passes_owner_provenance(record)?;
+        if self.fleet_typed(&text) != Some(false) {
+            return None;
+        }
+        let field = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let id = field("uuid").or_else(|| field("promptId")).unwrap_or_default();
+        let at = record.get("timestamp").and_then(Value::as_str).unwrap_or("").to_string();
+        Some(OwnerRow(id, at, text))
+    }
+
+    /// `punt._delivered_owner`: a message typed while a turn ran, as its queued_command attachment.
+    fn delivered_owner(&self, d: &Map<String, Value>) -> Option<OwnerRow> {
+        if d.get("isSidechain") != Some(&Value::Bool(false)) {
+            return None;
+        }
+        let session = d.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        if ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"].iter().any(|k| d.get(*k).is_some_and(truthy)) {
+            return None;
+        }
+        let att = d.get("attachment").and_then(Value::as_object)?;
+        if att.get("type").and_then(Value::as_str) != Some("queued_command")
+            || att.get("commandMode").and_then(Value::as_str) != Some("prompt")
+            || att.get("humanTurn") != Some(&Value::Bool(true))
+            || att.get("origin") != Some(&json!({"kind": "human"}))
+            || att.get("isMeta").is_some_and(truthy)
+        {
+            return None;
+        }
+        let str_of = |m: &Map<String, Value>, k: &str| m.get(k).filter(|v| truthy(v)).and_then(Value::as_str).map(str::to_string);
+        let ident = str_of(att, "delivery_id").or_else(|| str_of(d, "uuid")).filter(|s| !s.is_empty())?;
+        let stamp = match att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp")) {
+            Some(Value::String(s)) => s.clone(),
+            _ => return None,
+        };
+        let prompt = att.get("prompt").cloned().unwrap_or(Value::Null);
+        let shaped = json!({
+            "type": "user", "isSidechain": false, "sessionId": session, "promptId": ident, "timestamp": stamp,
+            "origin": {"kind": "human"}, "promptSource": "queued", "turnOrigin": "human",
+            "message": {"role": "user", "content": prompt},
+        });
+        let checked = passes_owner_provenance(shaped.as_object()?)?;
+        if self.fleet_typed(&checked) != Some(false) {
+            return None;
+        }
+        let text = match &prompt {
+            Value::String(s) => s.clone(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .map(|b| b.get("text").and_then(Value::as_str).unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        (!text.trim().is_empty()).then_some(OwnerRow(ident, stamp, text))
+    }
+
+    /// `owner_row` then `_owner_item` for one transcript line: None when it holds no owner word.
+    pub fn word(&self, line: &str) -> Option<OwnerWord> {
+        if !line.contains("\"human\"") {
+            return None;
+        }
+        let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else { return None };
+        let OwnerRow(id, ts, text) = self.owner_row(&rec)?;
+        (!text.trim().is_empty()).then(|| OwnerWord { is_correction: is_correction(&text), id, ts, text, family: "claude".into() })
+    }
+}
+
+/// `_owner_rows_from`: the owner words in `lines` (oldest first) and the bytes consumed. Only whole lines are consumed;
+/// with `limit` the read stops at the first line end at or past that many bytes.
+pub fn rows_from(lines: &mut impl BufRead, reader: &OwnerReader, limit: Option<u64>) -> (Vec<OwnerWord>, u64) {
+    let (mut found, mut used, mut buf) = (Vec::new(), 0u64, Vec::new());
+    while limit.is_none_or(|l| used < l) {
+        buf.clear();
+        match lines.read_until(b'\n', &mut buf) {
+            Ok(n) if n > 0 && buf.ends_with(b"\n") => used += n as u64,
+            _ => break,
+        }
+        if let Some(w) = reader.word(&String::from_utf8_lossy(&buf)) {
+            found.push(w);
+        }
+    }
+    (found, used)
+}
+
+/// `_probe`: the digest of the transcript's head and of the bytes just before `offset`.
+fn probe(fh: &mut File, offset: u64) -> Option<String> {
+    let mut head = vec![0u8; OWNERS_PROBE.min(offset) as usize];
+    fh.seek(SeekFrom::Start(0)).ok()?;
+    fh.read_exact(&mut head).ok()?;
+    let start = offset.saturating_sub(OWNERS_PROBE);
+    let mut before = vec![0u8; (offset - start) as usize];
+    fh.seek(SeekFrom::Start(start)).ok()?;
+    fh.read_exact(&mut before).ok()?;
+    head.push(0);
+    head.extend_from_slice(&before);
+    Some(sha256_hex(&head))
+}
+
+/// Bounded LRU stat-keyed cache of parsed `<session>.owners.json` files.
+const OWNERS_FILE_CACHE_CAP: usize = 64;
+/// Maximum distance behind a saved `.owners.json` offset that `capture` will scan to prove
+/// `[line_cut..saved_offset]` contains zero owner words before falling back to a full scan.
+const MAX_BACKTRACK_BYTES: u64 = 16 << 20;
+
+struct CachedOwnersDoc {
+    v: Option<i64>,
+    path: Option<String>,
+    family: Option<String>,
+    dev: Option<u64>,
+    ino: Option<u64>,
+    offset: Option<u64>,
+    probe: Option<String>,
+    rows: Option<Vec<Value>>,
+    newest: Vec<OwnerWord>,
+    approx_bytes: u64,
+}
+
+type OwnersCacheEntry = (PathBuf, FileStamp, Arc<CachedOwnersDoc>);
+
+static OWNERS_FILE_CACHE: OnceLock<Mutex<Vec<OwnersCacheEntry>>> = OnceLock::new();
+
+fn owners_file_cache() -> &'static Mutex<Vec<OwnersCacheEntry>> {
+    OWNERS_FILE_CACHE.get_or_init(Default::default)
+}
+
+pub(super) fn census() -> Vec<Reading> {
+    let base = Reading::new(
+        "hooks.powercompact.owners_files",
+        "powercompact/owners.rs:OWNERS_FILE_CACHE",
+        "OWNERS_FILE_CACHE_CAP (64) stat-keyed parsed owners.json caches",
+    )
+    .bound(OWNERS_FILE_CACHE_CAP);
+    match OWNERS_FILE_CACHE.get() {
+        Some(m) => vec![base.read(m, |r, held| {
+            let bytes: u64 = held
+                .iter()
+                .map(|(p, _, d)| (p.as_os_str().len() as u64).saturating_add(d.approx_bytes))
+                .fold(0u64, u64::saturating_add);
+            r.entries(held.len()).bytes(bytes)
+        })],
+        None => vec![base.entries(0).bytes(0)],
+    }
+}
+
+fn approx_owners_doc_bytes(rows: Option<&[Value]>, newest: &[OwnerWord], raw_len: usize) -> u64 {
+    let words_b: u64 = newest
+        .iter()
+        .map(|w| (w.id.capacity() + w.ts.capacity() + w.text.capacity() + w.family.capacity() + 128) as u64)
+        .sum();
+    let rows_b = rows.map_or(0, |r| (r.len() * 128) as u64).max(raw_len as u64);
+    256u64.saturating_add(words_b).saturating_add(rows_b)
+}
+
+fn owners_cache_put(path: PathBuf, stamp: FileStamp, doc: Arc<CachedOwnersDoc>) {
+    let mut held = owners_file_cache().lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(p, _, _)| p != &path);
+    while held.len() >= OWNERS_FILE_CACHE_CAP {
+        held.remove(0);
+    }
+    held.push((path, stamp, doc));
+}
+
+fn owners_cache_evict(path: &Path) {
+    if let Some(c) = OWNERS_FILE_CACHE.get() {
+        c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+    }
+}
+
+fn load_owners_doc(cache: &Path) -> Option<Arc<CachedOwnersDoc>> {
+    let meta = match fs::symlink_metadata(cache) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            owners_cache_evict(cache);
+            return None;
+        }
+    };
+    let stamp = file_stamp(&meta);
+    {
+        let mut held = owners_file_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == cache && *s == stamp) {
+            let doc = Arc::clone(&held[pos].2);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            return Some(doc);
+        }
+    }
+    let bytes = match fleetd_infra::fs::read_regular(cache) {
+        Ok(b) => b,
+        Err(_) => {
+            owners_cache_evict(cache);
+            return None;
+        }
+    };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else {
+        owners_cache_evict(cache);
+        return None;
+    };
+    let Some(m) = doc.as_object() else {
+        owners_cache_evict(cache);
+        return None;
+    };
+    let v = m.get("v").and_then(Value::as_i64);
+    let rows = m.get("rows").and_then(Value::as_array).cloned();
+    let newest = if v == Some(OWNERS_V) {
+        newest_first(rows.as_deref().unwrap_or(&[]))
+    } else {
+        Vec::new()
+    };
+    let approx_bytes = approx_owners_doc_bytes(rows.as_deref(), &newest, bytes.len());
+    let cached = Arc::new(CachedOwnersDoc {
+        v,
+        path: m.get("path").and_then(Value::as_str).map(str::to_owned),
+        family: m.get("family").and_then(Value::as_str).map(str::to_owned),
+        dev: m.get("dev").and_then(Value::as_u64),
+        ino: m.get("ino").and_then(Value::as_u64),
+        offset: m.get("offset").and_then(Value::as_u64),
+        probe: m.get("probe").and_then(Value::as_str).map(str::to_owned),
+        rows,
+        newest,
+        approx_bytes,
+    });
+    if fs::symlink_metadata(cache).is_ok_and(|post| post.file_type().is_file() && file_stamp(&post) == stamp) {
+        owners_cache_put(cache.to_path_buf(), stamp, Arc::clone(&cached));
+    }
+    Some(cached)
+}
+
+/// `_owners_resume`: the saved read (offset, rows oldest first) when it still describes this transcript's head.
+fn resume(cache: &Path, path: &str, meta: &fs::Metadata, fh: &mut File) -> Option<(u64, Vec<Value>)> {
+    let doc = load_owners_doc(cache)?;
+    if doc.v != Some(OWNERS_V)
+        || doc.path.as_deref() != Some(path)
+        || doc.family.as_deref() != Some("claude")
+        || doc.dev != Some(meta.dev())
+        || doc.ino != Some(meta.ino())
+    {
+        return None;
+    }
+    let offset = doc.offset.filter(|o| *o <= meta.len())?;
+    let rows = doc.rows.as_ref()?.clone();
+    (doc.probe.as_deref() == Some(probe(fh, offset)?.as_str())).then_some((offset, rows))
+}
+
+/// `_save_owner_cache`: publish only complete rows, atomically; a cache failure does not invalidate the read.
+fn save(cache: &Path, path: &str, meta: &fs::Metadata, session: &str, offset: u64, fh: &mut File, rows: &[Value]) {
+    let Some(digest) = probe(fh, offset) else { return };
+    let doc = json!({"v": OWNERS_V, "path": path, "dev": meta.dev(), "ino": meta.ino(), "family": "claude", "sid": session,
+                     "offset": offset, "probe": digest, "rows": rows});
+    let serialized = fleetd_infra::pyjson::dumps_value(&doc, None, true) + "\n";
+    let _ = write_text(cache, &serialized);
+    if let Ok(post) = fs::symlink_metadata(cache) {
+        if post.file_type().is_file() {
+            let newest = newest_first(rows);
+            let rows_vec = rows.to_vec();
+            let approx_bytes = approx_owners_doc_bytes(Some(&rows_vec), &newest, serialized.len());
+            owners_cache_put(
+                cache.to_path_buf(),
+                file_stamp(&post),
+                Arc::new(CachedOwnersDoc {
+                    v: Some(OWNERS_V),
+                    path: Some(path.to_owned()),
+                    family: Some("claude".to_owned()),
+                    dev: Some(meta.dev()),
+                    ino: Some(meta.ino()),
+                    offset: Some(offset),
+                    probe: Some(digest),
+                    rows: Some(rows_vec),
+                    newest,
+                    approx_bytes,
+                }),
+            );
+        }
+    }
+}
+
+/// A saved read's rows (oldest first) and this read's `new` words, each only when `distinct` would keep it.
+fn merged(mut rows: Vec<Value>, new: Vec<OwnerWord>) -> Vec<Value> {
+    let mut taken = Taken::default();
+    for w in rows.iter().filter_map(OwnerWord::of_row) {
+        taken.take(&w);
+    }
+    rows.extend(new.into_iter().filter(|w| taken.take(w)).map(|w| w.to_json()));
+    rows
+}
+
+/// The transcript bytes a read of `session`'s owner words has yet to take: past the saved read when it still describes
+/// this transcript, else the whole file.
+pub fn unread(global_dir: &Path, session: &str, transcript: &str, meta: &fs::Metadata) -> u64 {
+    if !meta.is_file() {
+        return meta.len();
+    }
+    // fail-open-allow: the harness's own transcript, as capture opens it; unread, the whole file is owed
+    let Ok(mut fh) = File::open(transcript) else { return meta.len() };
+    let offset = resume(&owners_path(global_dir, session), transcript, meta, &mut fh).map_or(0, |(o, _)| o);
+    meta.len().saturating_sub(offset)
+}
+
+/// `cached_owner_words`: the words the last read of this session saved, newest first, with no transcript read.
+pub fn cached(global_dir: &Path, session: &str) -> Vec<OwnerWord> {
+    let Some(doc) = load_owners_doc(&owners_path(global_dir, session)) else { return Vec::new() };
+    if doc.v != Some(OWNERS_V) {
+        return Vec::new();
+    }
+    doc.newest.clone()
+}
+
+/// Locate the byte offset immediately after the last newline at or before `cut` (scanning at most `MAX_ANCHOR_BYTES`).
+fn line_end_at_or_before(fh: &mut File, cut: u64) -> Option<u64> {
+    if cut == 0 {
+        return Some(0);
+    }
+    let mut back = MANIFEST_CUT_BYTES;
+    loop {
+        let start = cut.saturating_sub(back);
+        let len = usize::try_from(cut - start).ok()?;
+        let mut buf = vec![0u8; len];
+        fh.seek(SeekFrom::Start(start)).ok()?;
+        fh.read_exact(&mut buf).ok()?;
+        if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+            return Some(start + pos as u64 + 1);
+        }
+        if start == 0 {
+            return Some(0);
+        }
+        if back >= MAX_ANCHOR_BYTES {
+            return None;
+        }
+        back = back.saturating_mul(4).min(MAX_ANCHOR_BYTES);
+    }
+}
+
+/// The witnessed cut of one fold: the transcript's length at PreCompact, its append cursor and the owner words through it.
+pub struct Snapshot {
+    pub cut: u64,
+    pub cursor: Option<Value>,
+    /// Newest first.
+    pub words: Vec<OwnerWord>,
+}
+
+/// `_capture_manifest_snapshot`: one descriptor reads the owner rows through `cut` (resuming a saved read that stops at or
+/// before it, or proving a slightly-ahead saved read added zero owner words past `cut`), the line-aligned offset and a
+/// digest of the bytes before the cut. A transcript that is not the one the PreCompact record positioned (device, inode,
+/// no shorter) binds no cursor and carries no words.
+pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, u64)>, session: &str, reader: &OwnerReader) -> Snapshot {
+    let empty = |cut| Snapshot { cut, cursor: None, words: Vec::new() };
+    let Some((cut, ino, dev)) = position else { return empty(0) };
+    if !fs::metadata(transcript).is_ok_and(|m| m.is_file()) {
+        return empty(cut);
+    }
+    // fail-open-allow: the harness's own transcript, opened as gen3 opens it (its links followed); unread, it carries nothing
+    let Ok(mut fh) = File::open(transcript) else { return empty(cut) };
+    let Ok(meta) = fh.metadata() else { return empty(cut) };
+    if (meta.dev(), meta.ino()) != (dev, ino) || meta.len() < cut || !meta.is_file() {
+        return empty(cut);
+    }
+    let cache = owners_path(global_dir, session);
+    let resumed = resume(&cache, transcript, &meta, &mut fh);
+    let prior_saved_offset = resumed.as_ref().map(|(o, _)| *o);
+    let (mut offset, rows, reused_ahead) = match resumed {
+        Some((saved_off, saved_rows)) if saved_off <= cut => (saved_off, saved_rows, false),
+        Some((saved_off, saved_rows)) => {
+            // Saved `.owners.json` was advanced past `cut` (e.g. a concurrent prompt/fallback publish).
+            // Prove `[line_cut .. saved_off]` holds zero owner words instead of rescanning from byte 0.
+            let proven = line_end_at_or_before(&mut fh, cut).and_then(|line_cut| {
+                let tail_len = saved_off.checked_sub(line_cut)?;
+                if tail_len > MAX_BACKTRACK_BYTES {
+                    return None;
+                }
+                fh.seek(SeekFrom::Start(line_cut)).ok()?;
+                let (tail_words, tail_used) =
+                    rows_from(&mut BufReader::with_capacity(64 << 10, (&mut fh).take(tail_len)), reader, None);
+                (tail_words.is_empty() && line_cut + tail_used == saved_off).then_some(line_cut)
+            });
+            match proven {
+                Some(line_cut) => (line_cut, saved_rows, true),
+                None => (0, Vec::new(), false),
+            }
+        }
+        None => (0, Vec::new(), false),
+    };
+    let start_off = offset;
+    let (new, used) = if reused_ahead {
+        (Vec::new(), 0u64)
+    } else {
+        if fh.seek(SeekFrom::Start(offset)).is_err() {
+            return empty(cut);
+        }
+        let (new, used) = rows_from(&mut BufReader::with_capacity(1 << 20, (&mut fh).take(cut - offset)), reader, None);
+        offset += used;
+        (new, used)
+    };
+    let start = cut.saturating_sub(MANIFEST_CUT_BYTES).min(offset.saturating_sub(1));
+    let anchor_len = cut.saturating_sub(start);
+    if anchor_len > MAX_ANCHOR_BYTES {
+        return empty(cut);
+    }
+    let mut anchor = vec![0u8; anchor_len as usize];
+    if fh.seek(SeekFrom::Start(start)).is_err() || fh.read_exact(&mut anchor).is_err() {
+        return empty(cut);
+    }
+    if offset != start + anchor.iter().rposition(|b| *b == b'\n').map_or(0, |p| p as u64 + 1) {
+        return empty(cut);
+    }
+    let rows = if new.is_empty() { rows } else { merged(rows, new) };
+    let should_save = !reused_ahead
+        && ((used > 0 || prior_saved_offset.is_none()) && prior_saved_offset.is_none_or(|prev| offset > prev));
+    if should_save {
+        save(&cache, transcript, &meta, session, offset, &mut fh, &rows);
+    }
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES && offset > start_off {
+        fleetd_infra::fs::fadvise_dontneed_range(&fh, start_off, offset - start_off);
+    }
+    drop(fh);
+    let cursor = json!({"offset": offset, "dev": dev, "ino": ino, "anchor": sha256_hex(&anchor)});
+    Snapshot { cut, cursor: Some(cursor), words: newest_first(&rows) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn a_relaunch_first_turn_is_no_owner_word_in_the_carry() {
+        // 12-12 (meta 15273da4): the carry's [CORRECTION] rows were relaunch recipes ("never moved" read as a correction)
+        // this reader took for the owner's words: its own wire list knew no first turn.
+        let dir = std::env::temp_dir().join(format!("pc-owners-recipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let reader = OwnerReader::new(&dir);
+        let (_, template) = fleetd_seats::duty::FIRST_TURN_LINES[0];
+        let recipe: String = template.replace("{purpose}", "").split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = |text: &str| json!({"type": "user", "isSidechain": false, "sessionId": "s", "promptId": "p", "uuid": "u",
+            "timestamp": "2026-12-12T02:27:24.649Z", "origin": {"kind": "human"}, "promptSource": "typed", "turnOrigin": "human",
+            "message": {"role": "user", "content": text}}).to_string();
+        assert_eq!(reader.word(&line(&recipe)), None, "fleet's recipe is no owner word");
+        let his = reader.word(&line("never restart a seat by hand, use the relaunch")).expect("his words are");
+        assert!(his.is_correction);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_reader_caches_settled_resumeturn_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-owners-resumeturn-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let path = state.join("resumeturn.json");
+
+        let mut root = Map::new();
+        for i in 0..120usize {
+            let text = format!("resume-injection-{i:04}-{}", "z".repeat(1800));
+            let digest = sha256_hex(text.as_bytes());
+            let mut history = Map::new();
+            history.insert(
+                format!("gen-{i}"),
+                json!({"generation": format!("gen-{i}"), "text": text, "digest": digest}),
+            );
+            root.insert(format!("seat-{i:03}"), json!({"typed_injections": history}));
+        }
+        let target_text = format!("resume-injection-0005-{}", "z".repeat(1800));
+        std::fs::write(&path, serde_json::to_vec(&Value::Object(root.clone())).unwrap()).unwrap();
+        let clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        // Cold call parses resumeturn.json.
+        let cold = OwnerReader::new(&dir);
+        assert_eq!(cold.fleet_typed(&target_text), Some(true));
+        assert_eq!(cold.fleet_typed("genuine owner prompt"), Some(false));
+
+        // 10 warm calls must NOT re-read 300 KiB resumeturn.json.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..10 {
+            let r = OwnerReader::new(&dir);
+            assert_eq!(r.fleet_typed(&target_text), Some(true));
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            warm_rchar < 4096,
+            "10 warm OwnerReader::new() calls read {warm_rchar}B (expected < 4 KiB; uncached resumeturn.json)"
+        );
+
+        // Atomic replacement of resumeturn.json must invalidate immediately.
+        drop(clk);
+        let new_text = "brand-new-fleet-injection-payload";
+        let new_digest = sha256_hex(new_text.as_bytes());
+        root.insert(
+            "seat-new".into(),
+            json!({"typed_injections": {"gen-new": {"generation": "gen-new", "text": new_text, "digest": new_digest}}}),
+        );
+        fleetd_infra::fs::replace_atomic(
+            &path,
+            &serde_json::to_vec(&Value::Object(root)).unwrap(),
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        )
+        .unwrap();
+        let refreshed = OwnerReader::new(&dir);
+        assert_eq!(refreshed.fleet_typed(new_text), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hardening_w4_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn unread_and_capture_do_not_hang_on_fifo() {
+        let dir = std::env::temp_dir().join(format!("g5-owners-w4-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("transcript.jsonl");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let meta = fs::metadata(&fifo).unwrap();
+        let (ino, dev) = (meta.ino(), meta.dev());
+        let fifo_str = fifo.to_string_lossy().into_owned();
+
+        let (tx1, rx1) = mpsc::channel();
+        let (d1, p1) = (dir.clone(), fifo_str.clone());
+        let h1 = std::thread::spawn(move || {
+            let _ = unread(&d1, "s-fifo", &p1, &meta);
+            let _ = tx1.send(());
+        });
+        if rx1.recv_timeout(Duration::from_secs(2)).is_err() {
+            let _unblock = fs::OpenOptions::new().write(true).open(&fifo);
+            let _ = h1.join();
+            let _ = fs::remove_dir_all(&dir);
+            panic!("owners::unread blocked on a FIFO");
+        }
+        h1.join().unwrap();
+
+        let (tx2, rx2) = mpsc::channel();
+        let (d2, p2) = (dir.clone(), fifo_str);
+        let h2 = std::thread::spawn(move || {
+            let reader = OwnerReader::new(&d2);
+            let snap = capture(&d2, &p2, Some((0, ino, dev)), "s-fifo", &reader);
+            let _ = tx2.send(snap.cursor.is_none());
+        });
+        match rx2.recv_timeout(Duration::from_secs(2)) {
+            Ok(empty) => {
+                h2.join().unwrap();
+                let _ = fs::remove_dir_all(&dir);
+                assert!(empty, "capture on FIFO must produce no cursor");
+            }
+            Err(_) => {
+                let _unblock = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = h2.join();
+                let _ = fs::remove_dir_all(&dir);
+                panic!("owners::capture blocked on a FIFO");
+            }
+        }
+    }
+
+    #[test]
+    fn capture_refuses_unbounded_anchor_allocation_on_huge_partial_line() {
+        let dir = std::env::temp_dir().join(format!("g5-owners-w4-anchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        let mut bytes = json!({ "ok": true }).to_string().into_bytes();
+        bytes.push(b'\n');
+        bytes.extend(std::iter::repeat_n(b'a', 2 * 1024 * 1024));
+        fs::write(&file, &bytes).unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let reader = OwnerReader::new(&dir);
+        let snap = capture(
+            &dir,
+            &file.to_string_lossy(),
+            Some((meta.len(), meta.ino(), meta.dev())),
+            "s-huge-partial",
+            &reader,
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            snap.cursor.is_none(),
+            "capture must refuse binding an unbounded anchor past MAX_ANCHOR_BYTES"
+        );
+    }
+
+    #[test]
+    fn g2_owners_resume_and_cached_zero_reread_on_warm_owners_json() {
+        let dir = std::env::temp_dir().join(format!("g5-g2-pc-owners-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state/powercompact")).unwrap();
+        let tp = dir.join("transcript.jsonl");
+        let tp_str = tp.to_string_lossy().into_owned();
+        let line = json!({"type": "user", "text": "probe anchor line"}).to_string() + "\n";
+        fs::write(&tp, line.repeat(20)).unwrap();
+        let meta = fs::metadata(&tp).unwrap();
+        let mut fh = File::open(&tp).unwrap();
+        let session = "sess-g2-owners";
+        let cache_file = owners_path(&dir, session);
+        let pad = "owner words content ".repeat(20);
+        let rows: Vec<Value> = (0..1800)
+            .map(|i| {
+                json!({
+                    "id": format!("ow-{i:04}"),
+                    "ts": "2026-12-14T00:00:00Z",
+                    "text": format!("{pad} {i}"),
+                    "family": "claude",
+                    "is_correction": false
+                })
+            })
+            .collect();
+        save(&cache_file, &tp_str, &meta, session, meta.len(), &mut fh, &rows);
+        let cache_len = fs::metadata(&cache_file).unwrap().len();
+        assert!(cache_len > 700_000, "owners.json fixture should be >700 KiB, got {cache_len}");
+
+        // Warm cached() and resume().
+        assert_eq!(cached(&dir, session).len(), 1800);
+        assert_eq!(resume(&cache_file, &tp_str, &meta, &mut fh).map(|(o, r)| (o, r.len())), Some((meta.len(), 1800)));
+
+        // At rest: 5 repeat cached() calls must read 0 bytes.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..5 {
+            assert_eq!(cached(&dir, session).len(), 1800);
+        }
+        let cached_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(cached_rchar < 1024, "at-rest owners::cached must read 0 file bytes, got {cached_rchar}");
+
+        // At rest: 5 repeat resume() calls must read only the 512 B transcript probe, never the 700+ KiB owners.json.
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..5 {
+            let (off, got) = resume(&cache_file, &tp_str, &meta, &mut fh).expect("warm resume");
+            assert_eq!(off, meta.len());
+            assert_eq!(got.len(), 1800);
+        }
+        let resume_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        assert!(
+            resume_rchar < 16 << 10,
+            "5 warm owners::resume calls must read < 16 KiB (not 5 * {cache_len} B), got {resume_rchar}"
+        );
+
+        // External modification to owners.json must be picked up immediately.
+        let small_rows = vec![json!({"id": "ow-new", "ts": "2026-12-14T00:05:00Z", "text": "fresh", "family": "claude", "is_correction": false})];
+        let tmp = dir.join(".state/powercompact/replace.tmp");
+        let digest = probe(&mut fh, meta.len()).unwrap();
+        let doc = json!({"v": OWNERS_V, "path": tp_str, "dev": meta.dev(), "ino": meta.ino(), "family": "claude", "sid": session, "offset": meta.len(), "probe": digest, "rows": small_rows});
+        fs::write(&tmp, doc.to_string() + "\n").unwrap();
+        fs::rename(&tmp, &cache_file).unwrap();
+        assert_eq!(cached(&dir, session).len(), 1);
+        assert_eq!(cached(&dir, session)[0].id, "ow-new");
+
+        // Symlink at owners.json must fail closed.
+        let target = dir.join(".state/powercompact/real-owners.json");
+        fs::rename(&cache_file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &cache_file).unwrap();
+        assert!(cached(&dir, session).is_empty());
+        assert!(resume(&cache_file, &tp_str, &meta, &mut fh).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g2_owners_capture_reuses_ahead_cache_without_rescanning_from_zero() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-g2-pc-cap-ahead-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state/powercompact")).unwrap();
+        let tp = dir.join("sess-ahead.jsonl");
+        let tp_str = tp.to_string_lossy().into_owned();
+        let session = "sess-ahead";
+        let owner_row = json!({
+            "type": "user",
+            "sessionId": session,
+            "promptId": "p-1",
+            "timestamp": "2026-12-14T00:00:00Z",
+            "turnOrigin": "human",
+            "origin": {"kind": "human"},
+            "promptSource": "typed",
+            "message": {"role": "user", "content": "keep this exact owner instruction"}
+        });
+        let pad = "a".repeat(1000);
+        {
+            let mut f = fs::File::create(&tp).unwrap();
+            writeln!(f, "{owner_row}").unwrap();
+            for i in 0..2000 {
+                writeln!(f, "{}", json!({"type": "assistant", "seq": i, "pad": pad})).unwrap();
+            }
+        }
+        let cut = fs::metadata(&tp).unwrap().len();
+        assert!(cut > 2_000_000, "fixture should be >2 MiB, got {cut}");
+
+        // Simulate fallback::after_prompt advancing the transcript & .owners.json past PreCompact's cut
+        // with non-owner assistant/progress records before settle_precompact runs owners::capture at `cut`.
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            for i in 0..10 {
+                writeln!(f, "{}", json!({"type": "progress", "n": i, "msg": "post-cut progress"})).unwrap();
+            }
+        }
+        let meta = fs::metadata(&tp).unwrap();
+        let reader = OwnerReader::new(&dir);
+        // Warm .owners.json to meta.len() (> cut).
+        let full_snap = capture(&dir, &tp_str, Some((meta.len(), meta.ino(), meta.dev())), session, &reader);
+        assert_eq!(full_snap.words.len(), 1);
+
+        // Now call capture() at the earlier PreCompact `cut` (< saved_offset):
+        // must verify the small [cut..saved_offset] tail has 0 owner words and reuse saved rows
+        // instead of rescanning the full 2 MiB transcript from byte 0!
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let cut_snap = capture(&dir, &tp_str, Some((cut, meta.ino(), meta.dev())), session, &reader);
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(cut_snap.cursor.is_some(), "cut snapshot must still bind a valid cursor");
+        assert_eq!(cut_snap.words.len(), 1);
+        assert_eq!(cut_snap.words[0].text, "keep this exact owner instruction");
+        assert!(
+            delta < 64 << 10,
+            "owners::capture at cut < saved_offset must read < 64 KiB (not rescan full {cut} B from byte 0), got {delta} B"
+        );
+
+        // Control: when a real owner word DID arrive in [cut..saved_offset], capture(cut) must NOT include it!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "type": "user",
+                    "sessionId": session,
+                    "promptId": "p-2",
+                    "timestamp": "2026-12-14T00:05:00Z",
+                    "turnOrigin": "human",
+                    "origin": {"kind": "human"},
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "post-cut owner word"}
+                })
+            )
+            .unwrap();
+        }
+        let meta2 = fs::metadata(&tp).unwrap();
+        let full2 = capture(&dir, &tp_str, Some((meta2.len(), meta2.ino(), meta2.dev())), session, &reader);
+        assert_eq!(full2.words.len(), 2);
+        let cut_snap2 = capture(&dir, &tp_str, Some((cut, meta2.ino(), meta2.dev())), session, &reader);
+        assert_eq!(cut_snap2.words.len(), 1, "post-cut owner word must not leak into earlier cut");
+        assert_eq!(cut_snap2.words[0].text, "keep this exact owner instruction");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

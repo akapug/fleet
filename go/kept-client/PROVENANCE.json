@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "dir": "go/client",
+  "source_path": "client",
+  "gen3_commit": "b0f0e5a84707898a87b882ee447718ba296e6ab9",
+  "files": 273,
+  "what": "Derived client, not the byte-identical upstream checkout. Three comment or test inputs are neutralized before overlay 460.",
+  "upstream_git_tree": "94c412cebeb7dfb331d7494a53b86eb0d9920ae3",
+  "upstream_client_sha256": "f61058ec21c8c4408469f923c96bbfdac9bd4f2e2c9f82de50543e85e9f360a9",
+  "projected_paths": [
+    "cmd/fleet/chatfacts.go",
+    "cmd/fleet/launchkey_test.go",
+    "cmd/fleet/unitkey_test.go"
+  ],
+  "git_tree": "14f20e71b8ee26fd2364c531fd5578309d78b013",
+  "client_sha256": "3b5073f23940837bc884b9ccd205e262671feeca45f1907a56eb3cacf00d484e",
+  "sums": "git_tree and client_sha256 identify this derived directory before applying the ordered overlays. The upstream fields identify the original directory at gen3_commit."
+}

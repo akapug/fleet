@@ -1,0 +1,757 @@
+//! How a read prints a row: gen3's grammar of `fleet chat read`, function by function (fleetd/chatread/read.py
+//! _fmt, _fmt_acks, ack_ids, ack_runs, run_line, read_prefix, index_rows, quote_of, _day_stamp, display_note,
+//! foreign_note, _transport_tag, empty_room_line, _live_room_state, _dm_lane_hint) and its budget
+//! (fleetd/chatread/budget.py Budget, clip, cut_tail, cut_line). Rows are rendered as gen3 holds them: JSON objects,
+//! so a field this crate's row type does not model still prints as gen3 prints it.
+
+use crate::settings::Settings;
+use crate::store::{dm_room, slug, today_utc_date, ChatStore, DM_PREFIX};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+pub use fleetd_infra::json::truthy_opt as truthy;
+
+pub type Row = Map<String, Value>;
+
+/// read.py ID_SHOWN: the id characters a read prints beside a row's [n].
+pub const ID_SHOWN: usize = 8;
+/// read.py QUOTE_CHARS: a quoted parent's snippet budget.
+const QUOTE_CHARS: usize = 72;
+/// read.py ACK_NOTES_SHOWN.
+const ACK_NOTES_SHOWN: usize = 3;
+/// read.py FIELD_SEP.
+const FIELD_SEP: char = '\u{1e}';
+/// budget.py FULL_BYTES, FULL_LINES, HEAD_BYTES: what a harness shows whole.
+pub const FULL_BYTES: usize = 10 * 1024;
+pub const FULL_LINES: usize = 256;
+pub const HEAD_BYTES: usize = 2 * 1024;
+
+const MONTHS: [&str; 13] = ["???", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// Python truthiness of a row field.
+/// Python's `str(v)` of a JSON value, as gen3's `%s` prints it.
+pub fn py_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => match n.as_f64().filter(|_| n.is_f64()) {
+            Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 => format!("{f:.1}"),
+            Some(f) => format!("{f}"),
+            None => n.to_string(),
+        },
+        Value::Array(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("{}: {}", fleetd_infra::text::repr(k), py_repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+pub fn py_repr(v: &Value) -> String {
+    match v {
+        Value::String(s) => fleetd_infra::text::repr(s),
+        other => py_str(other),
+    }
+}
+
+/// `str(row.get(key) or default)`.
+pub fn field(row: &Row, key: &str, default: &str) -> String {
+    match row.get(key) {
+        v if truthy(v) => py_str(v.unwrap()),
+        _ => default.to_string(),
+    }
+}
+
+// launder (gen3 pk.launder) and its format-character class live in fleetd_infra::text, below this crate and the store.
+pub use fleetd_infra::text::{is_format, launder};
+
+/// redact.py _dsan over `str(value or default)`: a string is laundered, anything else prints as Python prints it.
+fn dsan_field(row: &Row, key: &str, default: &str) -> String {
+    match row.get(key) {
+        Some(Value::String(s)) if !s.is_empty() => launder(s),
+        v if truthy(v) => py_str(v.unwrap()),
+        _ => default.to_string(),
+    }
+}
+
+/// read.py _day_stamp: HH:MMZ for today's rows, "Mmm DD HH:MMZ" for another day, "--:--" when malformed.
+pub fn day_stamp(ts: &str) -> String {
+    let chars: Vec<char> = ts.chars().collect();
+    if chars.len() < 16 {
+        return "--:--".into();
+    }
+    let hhmm: String = chars[11..16].iter().collect();
+    let day: String = chars[..10].iter().collect();
+    if day == today_utc_date() {
+        return format!("{hhmm}Z");
+    }
+    let month = chars[5..7]
+        .iter()
+        .collect::<String>()
+        .parse::<usize>()
+        .ok()
+        .filter(|m| (1..=12).contains(m))
+        .unwrap_or(0);
+    let dd: String = chars[8..10].iter().collect();
+    format!("{} {dd} {hhmm}Z", MONTHS[month])
+}
+
+/// read.py display_note.
+pub fn display_note(row: &Row) -> String {
+    match row.get("display_from") {
+        Some(Value::String(s)) if !s.is_empty() => format!(" [display: {}; advisory]", launder(s)),
+        _ => String::new(),
+    }
+}
+
+/// read.py foreign_note.
+pub fn foreign_note(row: &Row) -> String {
+    let value = row.get("foreign");
+    if value.is_none_or(Value::is_null) && row.get("from").and_then(Value::as_str) != Some("room-relay") {
+        return String::new();
+    }
+    let empty = Map::new();
+    let value = value.and_then(Value::as_object).unwrap_or(&empty);
+    let part = |k: &str, default: &str| launder(&field(value, k, default)).replace(']', ")");
+    let set = |k: &str| value.get(k).is_some_and(|v| !v.is_null());
+    if set("service") || set("channel") || set("remote_id") {
+        let (service, channel, author) = (part("service", "?"), part("channel", "?"), part("author", "?"));
+        let remote = part("remote_id", "");
+        let remote = if remote.is_empty() { String::new() } else { format!(" ({remote})") };
+        return format!(" [foreign: {service}/{author} via {service}/{channel}{remote}; not a seat here]");
+    }
+    let who = format!("{}/{}", launder(&field(value, "fleet", "?")), launder(&field(value, "name", "?")));
+    format!(" [foreign: {} via fab; not a seat here]", who.replace(']', ")"))
+}
+
+/// One read's signature verdicts: the keyring and machine ledger read once (sig.py `reading()`).
+pub struct Verifier<'a> {
+    store: &'a ChatStore,
+    ring: std::collections::BTreeMap<String, String>,
+    machine: Result<std::collections::BTreeMap<String, String>, String>,
+    aliases: std::sync::Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+}
+
+impl<'a> Verifier<'a> {
+    pub fn new(store: &'a ChatStore) -> Self {
+        Self {
+            store,
+            ring: store.load_keyring(),
+            machine: store.load_machine_key_states().map_err(|e| e.to_string()),
+            aliases: crate::roster::load_alias_map(store),
+        }
+    }
+
+    /// sig.py verify: ("VERIFIED"|"UNSIGNED"|"BAD-SIG", detail).
+    pub fn verify(&self, row: &Row) -> (String, Option<String>) {
+        let value = Value::Object(row.clone());
+        match &self.machine {
+            Ok(states) => self.store.verify_row_value(&value, &self.ring, states, &self.aliases),
+            Err(why) => {
+                let (state, detail) = self.store.verify_row_value(&value, &self.ring, &Default::default(), &self.aliases);
+                if state == "BAD-SIG" && detail.as_deref().is_some_and(|d| d.contains("no local profile")) {
+                    let pk = row.get("ksig").and_then(|k| k.get("pk")).and_then(Value::as_str).unwrap_or("");
+                    let short: String = pk.chars().take(16).collect();
+                    return ("BAD-SIG".into(), Some(format!("key {short}: this machine's {why}")));
+                }
+                (state, detail)
+            }
+        }
+    }
+
+    /// read.py _transport_tag.
+    pub fn tag(&self, row: &Row) -> String {
+        let (state, detail) = self.verify(row);
+        if state == "BAD-SIG" {
+            return format!(" [BAD-SIG: {}]", launder(detail.as_deref().unwrap_or("")).replace(']', ")"));
+        }
+        if row.get("chain").is_some_and(|v| !v.is_null()) || state == "VERIFIED" {
+            return String::new();
+        }
+        if (row.get("redacted").is_some_and(Value::is_object) || truthy(row.get("redacted_quote")))
+            && !row.contains_key("ksig")
+        {
+            return String::new();
+        }
+        " [unsigned]".into()
+    }
+}
+
+/// read.py ack_ids: the ids an ack row acks, in its order; empty for a row that is not an ack.
+pub fn ack_ids(row: &Row) -> Vec<String> {
+    let Some(Value::String(one)) = row.get("ack") else { return Vec::new() };
+    if one.is_empty() {
+        return Vec::new();
+    }
+    if let Some(Value::Array(many)) = row.get("acks") {
+        let ids: Option<Vec<String>> =
+            many.iter().map(|a| a.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
+        if let Some(ids) = ids.filter(|ids| ids.first() == Some(one)) {
+            return ids;
+        }
+    }
+    vec![one.clone()]
+}
+
+fn folds(row: &Row) -> bool {
+    !ack_ids(row).is_empty() && field(row, "ackstate", "done").to_lowercase() == "done"
+}
+
+/// read.py ack_runs: consecutive DONE acks from one sender form one run; every other row is a run of one.
+pub fn ack_runs<'r>(pairs: &[(usize, &'r Row)]) -> Vec<Vec<(usize, &'r Row)>> {
+    let mut runs: Vec<Vec<(usize, &Row)>> = Vec::new();
+    let mut prev: Option<&Row> = None;
+    for &(i, m) in pairs {
+        let joins = prev.is_some_and(|p| !runs.is_empty() && folds(m) && folds(p) && p.get("from") == m.get("from"));
+        if joins {
+            runs.last_mut().unwrap().push((i, m));
+        } else {
+            runs.push(vec![(i, m)]);
+        }
+        prev = Some(m);
+    }
+    runs
+}
+
+/// The thread index of a room (read.py index_rows).
+#[derive(Default)]
+pub struct Index<'r> {
+    by_id: HashMap<String, &'r Row>,
+    by_key: HashMap<String, Vec<&'r Row>>,
+    replies: HashMap<String, usize>,
+}
+
+fn rkey(m: &Row) -> String {
+    format!("{}|{}", field(m, "ts", ""), field(m, "from", ""))
+}
+
+fn reply_field(v: &str) -> String {
+    v.replace('\\', "\\\\").replace(FIELD_SEP, "\\x1e")
+}
+
+fn tkey(m: &Row) -> String {
+    if truthy(m.get("id")) {
+        return py_str(&m["id"]);
+    }
+    format!("{}{FIELD_SEP}{}", rkey(m), reply_field(&field(m, "text", "")))
+}
+
+fn is_reply(m: &Row) -> bool {
+    !truthy(m.get("react")) && (truthy(m.get("reply_to")) || truthy(m.get("rts")))
+}
+
+impl<'r> Index<'r> {
+    pub fn of(rows: &[&'r Row]) -> Self {
+        let mut idx = Index::default();
+        for &m in rows {
+            if truthy(m.get("react")) {
+                continue;
+            }
+            if truthy(m.get("id")) {
+                idx.by_id.insert(py_str(&m["id"]), m);
+            }
+            idx.by_key.entry(rkey(m)).or_default().push(m);
+        }
+        for &m in rows {
+            if let Some(p) = idx.parent_of(m) {
+                *idx.replies.entry(tkey(p)).or_insert(0) += 1;
+            }
+        }
+        idx
+    }
+
+    pub(crate) fn sparse(
+        by_id: HashMap<String, &'r Row>,
+        replies: HashMap<String, usize>,
+    ) -> Self {
+        Self { by_id, by_key: HashMap::new(), replies }
+    }
+
+    fn parent_of(&self, m: &Row) -> Option<&'r Row> {
+        if !is_reply(m) {
+            return None;
+        }
+        if truthy(m.get("reply_to")) {
+            return self.by_id.get(&py_str(&m["reply_to"])).copied();
+        }
+        if !truthy(m.get("rts")) || !m.contains_key("rtext") {
+            return None;
+        }
+        let key = format!("{}|{}", field(m, "rts", ""), field(m, "rfrom", ""));
+        let want = m.get("rtext").cloned().unwrap_or(Value::Null);
+        let hits: Vec<&Row> = self
+            .by_key
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|p| Value::String(field(p, "text", "")) == want)
+            .collect();
+        (hits.len() == 1).then(|| hits[0])
+    }
+
+    fn quote_of(&self, m: &Row) -> Option<(String, String)> {
+        if !is_reply(m) {
+            return None;
+        }
+        Some(match self.parent_of(m) {
+            None => (field(m, "rfrom", "?"), "(parent rotated out)".into()),
+            Some(p) => (field(p, "from", "?"), snip(&field(p, "text", ""))),
+        })
+    }
+}
+
+fn snip(text: &str) -> String {
+    let s = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= QUOTE_CHARS {
+        s
+    } else {
+        s.chars().take(QUOTE_CHARS - 1).collect::<String>() + "\u{2026}"
+    }
+}
+
+/// read.py _fmt: one row, rendered. `idx` renders the one-level thread; `body` prints in place of the text.
+pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> String {
+    let stamp = day_stamp(&field(m, "ts", ""));
+    let tag = display_note(m) + &foreign_note(m) + &v.tag(m);
+    if truthy(m.get("react")) {
+        return format!(
+            "{stamp} {} {} {} -> {}@{}{tag}",
+            dsan_field(m, "from", "?"),
+            if truthy(m.get("un")) { "un-reacted" } else { "reacted" },
+            py_str(&m["react"]),
+            dsan_field(m, "tfrom", "?"),
+            day_stamp(&field(m, "tts", "")),
+        );
+    }
+    if truthy(m.get("ack")) {
+        return fmt_acks(&[m], v);
+    }
+    let quote = idx
+        .and_then(|i| i.quote_of(m))
+        .map(|(who, text)| format!(" \u{21b3}{} \"{text}\"", launder(&who)))
+        .unwrap_or_default();
+    let n = idx.and_then(|i| i.replies.get(&tkey(m)).copied()).unwrap_or(0);
+    let thread = if n > 0 { format!(" \u{21a9}{n}") } else { String::new() };
+    let text = body.map(str::to_string).unwrap_or_else(|| field(m, "text", ""));
+    let from = dsan_field(m, "from", "?");
+    if truthy(m.get("dm")) {
+        let to = if truthy(m.get("dm_display")) { dsan_field(m, "dm_display", "") } else { dsan_field(m, "dm", "") };
+        return format!("{stamp} {from}{quote} -> @{to} (dm): {text}{thread}{tag}");
+    }
+    format!("{stamp} {from}{quote}: {text}{thread}{tag}")
+}
+
+/// read.py _fmt_acks: one line for a run of ack rows from one sender.
+pub fn fmt_acks(rows: &[&Row], v: &Verifier) -> String {
+    let m = rows[0];
+    let ids: Vec<String> = rows.iter().flat_map(|r| ack_ids(r)).collect();
+    let stamp = day_stamp(&field(m, "ts", ""));
+    let mut notes: Vec<String> = Vec::new();
+    for r in rows {
+        if truthy(r.get("text")) {
+            let t = py_str(&r["text"]);
+            if !notes.contains(&t) {
+                notes.push(t);
+            }
+        }
+    }
+    let note = if notes.is_empty() {
+        String::new()
+    } else {
+        let more = notes.len().saturating_sub(ACK_NOTES_SHOWN);
+        format!(
+            ": {}{}",
+            notes.iter().take(ACK_NOTES_SHOWN).cloned().collect::<Vec<_>>().join(" | "),
+            if more > 0 { format!(" | +{more} more notes") } else { String::new() }
+        )
+    };
+    let short = |s: &str| s.chars().take(8).collect::<String>();
+    let what = if ids.len() > 1 {
+        format!("{} rows ({} \u{2026} {})", ids.len(), short(&ids[0]), short(ids.last().unwrap()))
+    } else {
+        short(&field(m, "ack", ""))
+    };
+    let mut tags: Vec<String> = Vec::new();
+    for r in rows {
+        let t = v.tag(r);
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    }
+    format!(
+        "{stamp} {} ACK {} -> {what}{note}{}",
+        dsan_field(m, "from", "?"),
+        field(m, "ackstate", "done").to_uppercase(),
+        tags.concat()
+    )
+}
+
+enum PrefixData {
+    Dense { ords: Vec<Option<usize>>, ids: Vec<String> },
+    Sparse { entries: HashMap<usize, (Option<usize>, String)> },
+}
+
+/// read.py read_prefix: the [n] column and the row's id, over a whole room's rows.
+pub struct Prefix {
+    width: usize,
+    data: PrefixData,
+}
+
+/// read.py _ROW_ID: a row id a read prints and a continuation may name.
+pub fn is_row_id(s: &str) -> bool {
+    (ID_SHOWN..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Prefix {
+    pub fn of(rows: &[&Row]) -> Self {
+        let mut n = 0;
+        let mut ords = Vec::with_capacity(rows.len());
+        let mut ids = Vec::with_capacity(rows.len());
+        for m in rows {
+            if truthy(m.get("react")) {
+                ords.push(None);
+                ids.push(String::new());
+            } else {
+                n += 1;
+                ords.push(Some(n));
+                let rid = field(m, "id", "");
+                ids.push(if is_row_id(&rid) { rid.chars().take(ID_SHOWN).collect() } else { String::new() });
+            }
+        }
+        let width = ords.iter().flatten().map(|o| format!("[{o}]").len()).max().unwrap_or(0);
+        Self { width, data: PrefixData::Dense { ords, ids } }
+    }
+
+    pub(crate) fn sparse(width: usize, entries: HashMap<usize, (Option<usize>, String)>) -> Self {
+        Self { width, data: PrefixData::Sparse { entries } }
+    }
+
+    /// The [n] beside row `i`, as `react n` takes it (read.py react_ordinals).
+    pub fn ordinal(&self, i: usize) -> Option<usize> {
+        match &self.data {
+            PrefixData::Dense { ords, .. } => ords.get(i).copied().flatten(),
+            PrefixData::Sparse { entries } => entries.get(&i).and_then(|e| e.0),
+        }
+    }
+
+    pub fn tag(&self, i: usize) -> String {
+        let ord = match self.ordinal(i) {
+            Some(o) => format!("{:>w$}", format!("[{o}]"), w = self.width),
+            None => " ".repeat(self.width),
+        };
+        let id = match &self.data {
+            PrefixData::Dense { ids, .. } => ids.get(i).cloned().unwrap_or_default(),
+            PrefixData::Sparse { entries } => entries.get(&i).map(|e| e.1.clone()).unwrap_or_default(),
+        };
+        format!("{ord} {id:<ID_SHOWN$} ")
+    }
+}
+
+/// read.py run_line: the line a read prints for one run, under its first row's tag.
+pub fn run_line(run: &[(usize, &Row)], prefix: &Prefix, idx: Option<&Index>, v: &Verifier) -> String {
+    let (i, m) = run[0];
+    let body = if run.len() == 1 {
+        fmt(m, v, idx, None)
+    } else {
+        fmt_acks(&run.iter().map(|(_, r)| *r).collect::<Vec<_>>(), v)
+    };
+    prefix.tag(i) + &body
+}
+
+/// A printed line, and whether it shows its row only in part (budget.py Partial: no read delivers it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub text: String,
+    pub partial: bool,
+}
+
+/// budget.py size: (bytes, lines) one printed line costs.
+pub fn size(line: &str) -> (usize, usize) {
+    (line.len() + 1, line.matches('\n').count() + 1)
+}
+
+/// budget.py whole: how many of the printed lines, from the first, a harness shows whole. A None is a row printed in
+/// the line before it.
+pub fn whole(lines: &[Option<&str>]) -> usize {
+    let sizes: Vec<usize> = lines.iter().map(|x| x.map_or(0, |l| l.len() + 1)).collect();
+    let line_count: usize = lines.iter().flatten().map(|l| l.matches('\n').count() + 1).sum();
+    if sizes.iter().sum::<usize>() <= FULL_BYTES && line_count <= FULL_LINES {
+        return lines.len();
+    }
+    let (mut n, mut total) = (0, 0);
+    for s in sizes {
+        total += s;
+        if total > HEAD_BYTES {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// budget.py Budget: the bytes and lines one read may still print.
+pub struct Budget {
+    pub cap: usize,
+    bytes: usize,
+    lines: usize,
+    taken: usize,
+}
+
+impl Budget {
+    pub fn new(settings: &Settings) -> Self {
+        let cap = settings.usize("chat.read_budget_bytes");
+        Self { cap, bytes: cap, lines: FULL_LINES, taken: 0 }
+    }
+
+    pub fn admit(&mut self, line: &str) -> bool {
+        let (b, n) = size(line);
+        if self.taken > 0 && (b > self.bytes || n > self.lines) {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_sub(b);
+        self.lines = self.lines.saturating_sub(n);
+        self.taken += 1;
+        true
+    }
+
+    pub fn more(&self, left: usize, unit: &str, command: &str) -> String {
+        format!(
+            "fleet: {left} {unit}{} not printed (read budget {} KiB, setting chat.read_budget_bytes); nothing past here was read or consumed. Next page: {command}",
+            if left == 1 { "" } else { "s" },
+            self.cap / 1024
+        )
+    }
+}
+
+/// budget.py clip: (kept, dropped, unit) of `text` cut at `chars` characters or `nbytes` UTF-8 bytes.
+pub fn clip(text: &str, chars: Option<usize>, nbytes: Option<usize>) -> (String, usize, &'static str) {
+    if let Some(chars) = chars {
+        let n = text.chars().count();
+        return if n <= chars { (text.into(), 0, "chars") } else { (text.chars().take(chars).collect(), n - chars, "chars") };
+    }
+    let nbytes = nbytes.unwrap_or(usize::MAX);
+    if text.len() <= nbytes {
+        return (text.into(), 0, "bytes");
+    }
+    let mut cut = nbytes;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (text[..cut].into(), text.len() - cut, "bytes")
+}
+
+/// names.py whole_command.
+pub fn whole_command(rid: &str) -> String {
+    format!("fleet chat read --id {rid} --full")
+}
+
+/// budget.py cut_tail.
+pub fn cut_tail(rid: &str, dropped: usize, unit: &str, full: bool, limit: Option<&str>) -> String {
+    let more = if full { String::new() } else { format!("; {} prints it whole", whole_command(rid)) };
+    let setting = if full { limit.unwrap_or("None") } else { "chat.read_row_chars" };
+    format!("\n\u{2026} [+{dropped} {unit} cut at setting {setting}{more}]")
+}
+
+/// budget.py owner_origin.
+fn owner_origin(m: &Row) -> bool {
+    matches!(m.get("origin").and_then(Value::as_str), Some("web" | "tui"))
+}
+
+/// budget.py cut_line, for a read that publishes no recovery artifact: `line` as rendered, unless it is one message
+/// row whose body passes the row cut, then a Partial line printing the body cut there.
+pub fn cut_line(
+    run: &[(usize, &Row)],
+    prefix: &Prefix,
+    idx: Option<&Index>,
+    line: String,
+    full: bool,
+    s: &Settings,
+    v: &Verifier,
+) -> Line {
+    let (i, m) = run[0];
+    if run.len() > 1 || truthy(m.get("react")) || truthy(m.get("ack")) {
+        return Line { text: line, partial: false };
+    }
+    let big = full || owner_origin(m);
+    let text = field(m, "text", "");
+    let (mut body, mut dropped, mut unit) = if big {
+        clip(&text, None, Some(s.usize("chat.read_full_row_bytes")))
+    } else {
+        clip(&text, Some(s.usize("chat.read_row_chars")), None)
+    };
+    if dropped == 0 {
+        return Line { text: line, partial: false };
+    }
+    if full {
+        (body, dropped, unit) = clip(&text, None, Some(s.usize("chat.read_full_row_preview_bytes")));
+    }
+    let rid = field(m, "id", "");
+    let tail = cut_tail(&rid, dropped, unit, big, full.then_some("chat.read_full_row_preview_bytes"));
+    Line { text: prefix.tag(i) + &fmt(m, v, idx, Some(&(body + &tail))), partial: true }
+}
+
+/// budget.py wrap: each line past `cols` characters broken at a space, that space becoming a newline; 0 wraps nothing.
+pub fn wrap(text: &str, cols: usize) -> String {
+    if cols == 0 || (text.chars().count() <= cols && !text.contains('\n')) {
+        return text.to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let mut line: Vec<char> = line.chars().collect();
+        while line.len() > cols {
+            let window = &line[1..(cols + 1).min(line.len())];
+            let cut = match window.iter().rposition(|c| *c == ' ') {
+                Some(p) => p + 1,
+                None => match line[cols + 1..].iter().position(|c| *c == ' ') {
+                    Some(p) => p + cols + 1,
+                    None => break,
+                },
+            };
+            out.push(line[..cut].iter().collect());
+            line = line[cut + 1..].to_vec();
+        }
+        out.push(line.into_iter().collect());
+    }
+    out.join("\n")
+}
+
+/// read.py _live_room_state: ("has"|"empty"|"absent"|"unreadable", detail) for a room's file.
+pub fn live_room_state(store: &ChatStore, room: &str, rows_known: bool) -> (&'static str, String) {
+    let path = store.room_path(room);
+    let st = match std::fs::metadata(&path) {
+        Ok(st) => st,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ("absent", String::new()),
+        Err(e) => return ("unreadable", strerror(&e)),
+    };
+    if st.len() == 0 {
+        return ("empty", String::new());
+    }
+    if rows_known {
+        return ("has", String::new());
+    }
+    let got = crate::rows::read_checked(store, &slug(room));
+    if !got.rows.is_empty() {
+        return ("has", String::new());
+    }
+    if let Some(fault) = &got.fault {
+        return ("unreadable", format!("the lane holds {} bytes that yield no rows ({fault})", st.len()));
+    }
+    match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("absent", String::new()),
+        Err(e) => ("unreadable", strerror(&e)),
+        Ok(_) => ("empty", String::new()),
+    }
+}
+
+/// Python's `exc.strerror`: the C library's sentence for an errno.
+pub fn strerror(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match s.rfind(" (os error") {
+        Some(at) => s[..at].to_string(),
+        None => s,
+    }
+}
+
+/// read.py empty_room_line: what a read that found nothing says, as one of three facts.
+pub fn empty_room_line(store: &ChatStore, room: &str, label: &str, rows_known: bool) -> String {
+    let (state, detail) = live_room_state(store, room, rows_known);
+    match state {
+        "has" | "empty" => format!(
+            "fleet chat [{label}]: no messages \u{2014} post one: fleet chat post <text>{}",
+            if label == "dm" { " (or: fleet chat dm <seat> <text>)" } else { "" }
+        ),
+        "unreadable" => format!(
+            "fleet chat [{label}]: CANNOT SAY \u{2014} the room file for {} could not be read ({detail}), so whether anything was posted here is UNKNOWN, which is a third answer and not the empty one.",
+            slug(room)
+        ),
+        _ => {
+            let restorable = !store.restored_sentinel().exists();
+            format!(
+                "fleet chat [{label}]: NO LIVE ROOM \u{2014} nothing is posted to {} on this host right now, so this is not an empty room.{}{}",
+                slug(room),
+                if restorable {
+                    " This host cannot prove the journal was restored since it came up, so history under this name may exist and return on the next list or post."
+                } else {
+                    ""
+                },
+                dm_lane_hint(store, room)
+            )
+        }
+    }
+}
+
+/// read.py _dm_lane_hint: the lane a DM-shaped name meant, or "".
+fn dm_lane_hint(store: &ChatStore, raw: &str) -> String {
+    if slug(raw) == "dm" {
+        return " DM lanes are keyed by seat identity, not held in a shared room \u{2014} read your own with `fleet chat read --dm`, or the lane a seat owns with `fleet chat dm <seat> --read`.".into();
+    }
+    let seat = if let Some(rest) = raw.strip_prefix('@') {
+        rest.to_string()
+    } else if slug(raw).starts_with(DM_PREFIX) {
+        let b = raw.as_bytes();
+        if b.len() > 3 && b[..2].eq_ignore_ascii_case(b"dm") && matches!(b[2], b'-' | b':' | b'_' | b'/') {
+            raw[3..].to_string()
+        } else {
+            return String::new();
+        }
+    } else {
+        return String::new();
+    };
+    if seat.is_empty() {
+        return String::new();
+    }
+    let Ok(real) = store.resolve_dm_target(&dm_room(&seat)) else { return String::new() };
+    if real.is_empty() || slug(&real) == slug(raw) {
+        return String::new();
+    }
+    let shown = strip_digest(&seat);
+    match live_room_state(store, &real, false) {
+        ("has", _) => format!(" A DM lane is keyed by seat identity, not by the name you type: the lane for seat {shown} HAS messages. Read it with `fleet chat dm {shown} --read`."),
+        ("empty", _) => format!(" A DM lane is keyed by seat identity, not by the name you type: the lane for seat {shown} exists and is empty, so nothing is hiding there."),
+        ("unreadable", d) => format!(" A DM lane is keyed by seat identity, not by the name you type: the lane for seat {shown} could not be read ({d}), so whether anything is there is UNKNOWN."),
+        _ => format!(" A DM lane is keyed by seat identity, not by the name you type: no lane for seat {shown} exists on this host yet, because nothing has been sent to it directly. Send one with `fleet chat dm {shown} TEXT` (one that asks something goes to the pair's standing room, which `fleet chat meld status` lists); your own inbox, rooms included, is `fleet chat read --dm`, and `fleet chat pending` shows what you sent."),
+    }
+}
+
+/// `re.sub(r"-[0-9a-f]{8}\Z", "", seat)`.
+fn strip_digest(seat: &str) -> String {
+    let b = seat.as_bytes();
+    if b.len() >= 9
+        && b[b.len() - 9] == b'-'
+        && b[b.len() - 8..].iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    {
+        seat[..seat.len() - 9].to_string()
+    } else {
+        seat.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launder_drops_what_gen3_drops_and_keeps_tabs() {
+        assert_eq!(launder("a\u{1b}[31mb\u{202e}c\nd\te\u{2028}"), "a[31mbcd\te");
+    }
+
+    #[test]
+    fn day_stamp_matches_gen3_for_another_day_and_garbage() {
+        assert_eq!(day_stamp("2026-01-02T03:04:05Z"), "Jan 02 03:04Z");
+        assert_eq!(day_stamp("short"), "--:--");
+        assert_eq!(day_stamp("2026-13-02T03:04:05Z"), "??? 02 03:04Z");
+    }
+
+    #[test]
+    fn py_str_prints_as_python_does() {
+        assert_eq!(py_str(&serde_json::json!(true)), "True");
+        assert_eq!(py_str(&serde_json::json!(["a", 1])), "['a', 1]");
+        assert_eq!(py_str(&serde_json::json!(1.5)), "1.5");
+        assert_eq!(py_str(&serde_json::json!(2.0)), "2.0");
+    }
+}

@@ -1,0 +1,12 @@
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index 28f3e99..dde1557 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -437,7 +437,6 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fleet reflex":                serveCLI("reflex"),
+ 	"fleet inject":                serveInject,
+ 	"fleet injectbudget":          serveCLI("injectbudget"),
+-	"fleet telegram":              serveCLI("telegram"),
+ 	"fleet notify":                serveCLI("notify"),
+ 	"fleet beacons":               serveCLI("beacons"),
+ 	"fleet proxywatch":            serveCLI("proxywatch"),

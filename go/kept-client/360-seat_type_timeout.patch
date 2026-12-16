@@ -1,0 +1,119 @@
+Gen3 530b66ebc0 (with a1b2c5a7cc route handler): wire `fleet seat type` in routeHandlers, keep its routed
+verb_timeout_ms (120 s) in cliTimeout instead of truncating at the 60 s cliCallTimeout floor, and preserve its
+non-idempotent write classification in route_idem_test.go and gen5_seat_type_timeout_test.go.
+
+diff --git a/cmd/fleet/gen5_seat_type_timeout_test.go b/cmd/fleet/gen5_seat_type_timeout_test.go
+new file mode 100644
+index 0000000..5a3a28b
+--- /dev/null
++++ b/cmd/fleet/gen5_seat_type_timeout_test.go
+@@ -0,0 +1,52 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// Gen3 530b66ebc0: `fleet seat type` waits on a person (100 s budget), so its routed verb_timeout_ms (120 s) must
++// reach cli.run instead of cutting at the 60 s cliCallTimeout default, and it must stay classified as a non-idempotent
++// write so transport drops never replay a typed line into a pane.
++func TestSeatTypeKeepsRoutedTimeoutAndIsWrite(t *testing.T) {
++	if _, ok := routeHandlers["fleet seat type"]; !ok {
++		t.Fatal(`routeHandlers missing "fleet seat type"`)
++	}
++
++	dir := t.TempDir()
++	// Mirror the shipped go/kept-client/routes-client.json entries for fleet seat type.
++	routesClient := `{"domains":{"seats":{"prefix":"fleet seat","reads":["fleet seat list"],"subcommands":true,"writer":"new","written_by":["fleet seat succeed","fleet seat agent-mint","fleet seat type"]}},"routes":{"fleet seat":"new","fleet seat list":"new","fleet seat type":"new"},"services":{"fleetd":{"product":"fleet","socket":"fleetd-front/run/fleetd.sock","timeout_ms":2000,"verb_timeout_ms":{"fleet seat type":120000}}}}`
++	if err := os.WriteFile(filepath.Join(dir, routesProjection), []byte(routesClient), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	table, err := readRoutes(dir)
++	if err != nil {
++		t.Fatalf("readRoutes: %v", err)
++	}
++
++	args := []string{"seat", "type", "peer", "--text", "hi"}
++	verb, route := table.route("fleet", args)
++	if verb != "fleet seat type" || route != routeNew {
++		t.Fatalf("table.route(fleet seat type) = (%q, %q), want (\"fleet seat type\", %q)", verb, route, routeNew)
++	}
++	_, domain := table.domainOf("fleet", args)
++	if idempotent(verb, domain) {
++		t.Fatal("fleet seat type classified idempotent=true; must be a write (no transport-drop replay)")
++	}
++
++	routed := table.Services["fleetd"].timeoutFor(verb, nil)
++	if routed < 110*time.Second {
++		t.Fatalf("fleet seat type routed timeout = %v, want room over the 100 s budget", routed)
++	}
++	if got := cliTimeout(0, routed); got != routed {
++		t.Errorf("cliTimeout(0, %v) = %v, want %v", routed, got, routed)
++	}
++	if got := cliTimeout(0, 2*time.Second); got != cliCallTimeout {
++		t.Errorf("cliTimeout(0, 2s) = %v, want default floor %v", got, cliCallTimeout)
++	}
++	if got := cliTimeout(5000, routed); got != 5*time.Second {
++		t.Errorf("cliTimeout(5000, %v) = %v, want explicit --timeout 5s", routed, got)
++	}
++}
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index a55caf0..4edf670 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -270,6 +270,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fleet seat freeze":      serveCLI("seat", "freeze"),
+ 	"fleet seat thaw":        serveCLI("seat", "thaw"),
+ 	"fleet seat window":      serveCLI("seat", "window"),
++	"fleet seat type":        serveCLI("seat", "type"),
+ 	"fleet seat add":         serveSeatAdd,
+ 	"fleet seat set":         serveCLI("seat", "set"),
+ 	"fleet seat rehome":      serveCLI("seat", "rehome"),
+diff --git a/cmd/fleet/route_idem_test.go b/cmd/fleet/route_idem_test.go
+index ca5e0d9..4f9270c 100644
+--- a/cmd/fleet/route_idem_test.go
++++ b/cmd/fleet/route_idem_test.go
+@@ -53,6 +53,7 @@ func TestTransportDropRetryFollowsTheWritesTable(t *testing.T) {
+ 		{[]string{"seat", "mood", "set"}, false, "set records a check-in"},
+ 		{[]string{"seat", "mood", "kudos", "seat-a", "nice"}, false, "kudos gives a sticker once"},
+ 		{[]string{"seat", "face", "(^_^)"}, false, "face claims a glyph once"},
++		{[]string{"seat", "type", "peer", "--text", "hi"}, false, "type submits a line into a pane once"},
+ 		{[]string{"accounts", "store", "--retire", "--apply"}, false, "--retire --apply renames files"},
+ 		{[]string{"accounts", "short", "add", "a@b.c"}, false, "add writes the shortname table"},
+ 		{[]string{"accounts", "short", "alias", "s", "l"}, false, "alias writes the shortname table"},
+diff --git a/cmd/fleet/seat.go b/cmd/fleet/seat.go
+index ff67a01..95f9f00 100644
+--- a/cmd/fleet/seat.go
++++ b/cmd/fleet/seat.go
+@@ -309,6 +309,16 @@ func scheduledServiceWords(words []string) []string {
+ 	return words
+ }
+ 
++// cliTimeout is one routed cli.run call's bound: --timeout when given, else the routed verb's own (routes.json
++// verb_timeout_ms, which reaches here as call.timeout) when it is longer than the default. A verb that waits on a person
++// (`fleet seat type`) must not be cut at 60 s while fleetd may still be typing.
++func cliTimeout(timeoutMs int, routed time.Duration) time.Duration {
++	if timeoutMs > 0 {
++		return time.Duration(timeoutMs) * time.Millisecond
++	}
++	return max(cliCallTimeout, routed)
++}
++
+ // serveCLIText is serveCLI handing a stdin text the front already read (nil: the verb reads its own, or none).
+ func serveCLIText(text *string, verb ...string) func(args []string, call routeCall) routeOutcome {
+ 	return func(args []string, call routeCall) routeOutcome {
+@@ -333,10 +343,7 @@ func serveCLIText(text *string, verb ...string) func(args []string, call routeCa
+ 			}
+ 			return routeOutcome{}
+ 		}
+-		timeout := cliCallTimeout
+-		if timeoutMs > 0 {
+-			timeout = time.Duration(timeoutMs) * time.Millisecond
+-		}
++		timeout := cliTimeout(timeoutMs, call.timeout)
+ 		all := append(append([]string{}, verb...), forwarded...)
+ 		answer, err := cliCallKey(call.socket, all, readsStdin(all), text, keyPath, timeout)
+ 		if errors.Is(err, errStdinSpent) || errors.Is(err, errStdinNotSent) || errors.Is(err, errStdinTimeout) {

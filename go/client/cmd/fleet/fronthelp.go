@@ -1,0 +1,537 @@
+package main
+
+// Discovery reads the same route table and compiled handler catalog as dispatch
+// and `routes check`. It never connects or loads a key.
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/akapug/fleet/client/internal/commandhelp"
+)
+
+const clientUsage = `usage: fleetc VERB [flags]
+  version | source-tree | ping | hook
+  session-whoami | session-open | identity-add | identity-reconcile | identity-revoke
+  settings | settings-get | settings-get-many | settings-version | settings-set
+  settings-revert | settings-snapshot | settings-effective | settings-explain | settings-stamped
+  events-append | events-tail | records-attest | chat | map | roots | team | pause | cli | owner
+  routes check | which PRODUCT WORD... | help PRODUCT [--all] | handlers | diagnose PRODUCT WORD...
+  routes notyet [--json] | unbuilt [--json]  what a release does not serve, and what it routes but cannot serve
+  routes help-catalog [--uncached]     raw/parser and rendered help census, offline
+
+fleetc is the transport client. fleet, fab, land and lab are product fronts;
+each front's --help lists only its own route catalog. Help does not contact a service.
+Authenticated calls require the caller's own key (--key-file or FLEETD_KEY_FILE).
+`
+
+func rootHelp(args []string) bool {
+	return len(args) == 1 && slices.Contains([]string{"help", "-h", "--help"}, args[0])
+}
+
+// nativeReadHelp selects only bare help for the bundled read client. That client
+// still owns supported leaves, usage and unsupported/mutation refusals. Selectors,
+// flags and literal -- keep their existing route, including the legacy writer.
+func nativeReadHelp(product string, args []string) bool {
+	if product != "fab" || len(args) < 2 || len(args) > 3 ||
+		args[0] != "task" && args[0] != "work" || !rootHelp(args[len(args)-1:]) {
+		return false
+	}
+	return len(args) == 2 || !strings.HasPrefix(args[1], "-")
+}
+
+// Native read help and the census use the existing domain/script owner, not
+// the mere presence of a longer route. Execution availability is unchanged.
+func (table *routeTable) nativeReadHelp(product string, args []string) bool {
+	if !nativeReadHelp(product, args) {
+		return false
+	}
+	verb, _ := table.route(product, args)
+	_, domain := table.domainOf(product, args)
+	_, script := table.Scripts[verb]
+	return !script && (domain.Prefix == "" || domain.Prefix == product+" "+args[0])
+}
+
+// Only an explicitly command-only domain can diagnose an extra word locally.
+// Retired spellings still belong to its native owner: the bundled explanation
+// cache derives their names from that owner's tables, never from typo guesses.
+// A single-binary/older bundle without this provenance keeps the original path.
+func (table *routeTable) unknownSubcommand(release, verb string, args []string) bool {
+	if asksHelp(args) {
+		args = helpless(args)
+	}
+	at := len(strings.Fields(verb)) - 1
+	if verb == "" || table.Routes[verb] != routeNew || len(args) <= at || strings.HasPrefix(args[at], "-") || rootHelp(args[at:]) {
+		return false
+	}
+	for _, domain := range table.Domains {
+		if domain.Prefix != verb || !domain.Subcommands {
+			continue
+		}
+		cache := readHelpCache(release)
+		if cache.Declined == nil {
+			return false
+		}
+		word := verb + " " + args[at]
+		// The parser's accepted help subjects also belong to its owner, even
+		// when execution still uses the registered parent route.
+		return cache.Pages[word] == "" && !slices.Contains(cache.Declined, word)
+	}
+	return false
+}
+
+func compiledHandlers() map[string][]string {
+	out := map[string][]string{"front": {}, "fab": {}, "native": {}}
+	for verb := range routeHandlers {
+		out["front"] = append(out["front"], verb)
+	}
+	for verb := range frontEntrances {
+		out["front"] = append(out["front"], verb)
+	}
+	for verb := range fabVerbs {
+		out["fab"] = append(out["fab"], verb)
+	}
+	for verb := range nativeComputeVerbs {
+		out["native"] = append(out["native"], verb)
+	}
+	for _, verbs := range out {
+		slices.Sort(verbs)
+	}
+	return out
+}
+
+// nativeRoute is a handler reachable by this release, not a claim inferred from
+// a route's "new" label alone. The fab transport must actually be present too.
+func nativeRoute(release, verb string) bool {
+	if frontEntrances[verb] {
+		return true
+	}
+	if _, ok := routeHandlers[verb]; ok {
+		return true
+	}
+	if fabVerbs[verb] || nativeCompute(verb) {
+		info, err := os.Stat(filepath.Join(release, fabcBinary))
+		return err == nil && info.Mode().IsRegular() && info.Mode()&0111 != 0
+	}
+	return false
+}
+
+func routeStatus(table *routeTable, release, verb string) string {
+	if table.Routes[verb] == routeNew && nativeRoute(release, verb) {
+		return "moved"
+	}
+	if table.Routes[verb] == routeNew {
+		return "unmoved: no compiled handler in this build"
+	}
+	return "unmoved: not in fleet 0.1 yet"
+}
+
+// allHelp is `--help --all` (or `help --all`): the whole catalog, unmoved commands included.
+func allHelp(args []string) bool {
+	return len(args) == 2 && rootHelp(args[:1]) && args[1] == "--all"
+}
+
+// catalog is every command routes.json registers for product, with its status: moved or why not, and an alias's target.
+func catalog(table *routeTable, release, product string) map[string]string {
+	rows := map[string]string{}
+	for verb := range table.Routes {
+		if verb == product || strings.HasPrefix(verb, product+" ") {
+			rows[verb] = routeStatus(table, release, verb)
+		}
+	}
+	for spelling := range table.NotYet {
+		if (spelling == product || strings.HasPrefix(spelling, product+" ")) && !strings.Contains(spelling, " -") {
+			rows[spelling] = "unmoved: not in fleet 0.1 yet"
+		}
+	}
+	for spelling := range table.Retired {
+		if (spelling == product || strings.HasPrefix(spelling, product+" ")) && !strings.Contains(spelling, " -") {
+			rows[spelling] = "retired"
+		}
+	}
+	for alias, target := range table.Aliases {
+		if alias != product && !strings.HasPrefix(alias, product+" ") || len(target) == 0 {
+			continue
+		}
+		verb, _ := table.route(target[0], target[1:])
+		rows[alias] = routeStatus(table, release, verb) + "; alias for " + strings.Join(target, " ")
+	}
+	return rows
+}
+
+const helpFooter = "\nMoved means a registered native handler, not that every argument shape has moved.\nUnmoved commands are not in fleet 0.1 yet: each answers so, and `fleetc routes notyet` lists them.\nA command routed here with no handler is a table bug, not a working verb: `fleetc routes unbuilt` lists those.\nUnlisted commands may be typos or unavailable here; they are not claimed as unmoved.\nHelp is local: no daemon, credentials, or provider calls.\n"
+
+// productHelp is `PRODUCT --help`: the commands this build serves, grouped by the word after the product (what they act on), then
+// one line counting the registered commands it does not serve and naming `--help --all`, which lists them. Most of the catalog is
+// unmoved, and listing each one as a peer of a served verb buried the served ones (fleet/naive-r7: about 180 lines on a try copy).
+func productHelp(table *routeTable, release, product string) string {
+	rows := catalog(table, release, product)
+	groups := map[string][]string{}
+	unserved := 0
+	for verb, status := range rows {
+		if !strings.HasPrefix(status, "moved") {
+			unserved++
+			continue
+		}
+		word := strings.TrimPrefix(verb, product)
+		if fields := strings.Fields(word); len(fields) > 0 {
+			word = fields[0]
+		}
+		groups[word] = append(groups[word], verb)
+	}
+	// A word with one command and nothing under it is a verb of its own, not a group: those list together, last.
+	var names, single []string
+	for word, verbs := range groups {
+		if len(verbs) == 1 && (verbs[0] == product+" "+word || verbs[0] == product) {
+			single = append(single, verbs[0])
+			continue
+		}
+		names = append(names, word)
+	}
+	slices.Sort(names)
+	slices.Sort(single)
+	var out strings.Builder
+	fmt.Fprintf(&out, "usage: %s VERB [args]\n%s commands this build serves, by what they act on (routes.json + compiled handlers; each answers --help):\n", product, product)
+	if len(rows) == 0 {
+		out.WriteString("  No commands registered for this product in this build.\n")
+	} else if len(names)+len(single) == 0 {
+		out.WriteString("  None is served in this build.\n")
+	}
+	// Every row here is served, so the page carries no per-row status: a tag on every line said nothing (naive r9). An alias says
+	// what it stands for.
+	row := func(verb string) {
+		if note := strings.TrimPrefix(strings.TrimPrefix(rows[verb], "moved"), "; "); note != "" {
+			fmt.Fprintf(&out, "  %-32s (%s)\n", verb, note)
+			return
+		}
+		fmt.Fprintf(&out, "  %s\n", verb)
+	}
+	for _, word := range names {
+		fmt.Fprintf(&out, " %s:\n", word)
+		slices.Sort(groups[word])
+		for _, verb := range groups[word] {
+			row(verb)
+		}
+	}
+	if len(single) > 0 {
+		if len(names) > 0 {
+			out.WriteString(" other:\n")
+		}
+		for _, verb := range single {
+			row(verb)
+		}
+	}
+	if unserved > 0 {
+		fmt.Fprintf(&out, "%d more registered %s commands are not in fleet 0.1 yet: %s --help --all lists every command with its status.\n",
+			unserved, product, product)
+	}
+	if product == "lab" && table.Routes["lab eval"] == routeNew && nativeRoute(release, "lab eval") {
+		fmt.Fprintln(&out, "\n"+labUsage)
+	}
+	out.WriteString(howTo(table, release, product))
+	out.WriteString(strings.Replace(helpFooter, "\nMoved means a registered native handler,", "\nEach command listed has a registered native handler here,", 1))
+	return out.String()
+}
+
+// productHelpAll is `PRODUCT --help --all`: every registered command, served or not, each with its status.
+func productHelpAll(table *routeTable, release, product string) string {
+	rows := catalog(table, release, product)
+	keys := make([]string, 0, len(rows))
+	for verb := range rows {
+		keys = append(keys, verb)
+	}
+	slices.Sort(keys)
+	var out strings.Builder
+	fmt.Fprintf(&out, "usage: %s VERB [args]\n%s commands in this build, served or not (routes.json + compiled handlers):\n", product, product)
+	if len(keys) == 0 {
+		out.WriteString("  No commands registered for this product in this build.\n")
+	}
+	for _, verb := range keys {
+		fmt.Fprintf(&out, "  %-32s [%s]\n", verb, rows[verb])
+	}
+	out.WriteString(helpFooter)
+	return out.String()
+}
+
+// movedNext is the next command for a spelling that has not moved: the verb's own help when the verb
+// is served here, else the moved verbs under it, else the product's catalog. Never the spelling that failed:
+// a remedy that names the call that just failed sends the reader round (fleet/naive5).
+func movedNext(table *routeTable, release, product, verb, failed string) string {
+	if routeStatus(table, release, verb) == "moved" {
+		for _, next := range []string{verb + " --help", verb} {
+			if next != failed {
+				return verb + " is served here, in other spellings: try " + next + "."
+			}
+		}
+	}
+	under := movedUnder(table, release, verb)
+	if len(under) == 0 {
+		return product + " --help lists what has moved."
+	}
+	return "Moved under it: " + strings.Join(under, ", ") + " (each answers --help)."
+}
+
+// readCommand is the read this domain names: its bare verb (`fleet chat` is `fleet chat read`),
+// else the one read it lists. The moved-domain refusal names that command. A catalog line does not.
+func readCommand(table *routeTable, product string, words []string) string {
+	_, domain := table.domainOf(product, words)
+	if domain.Bare != "" {
+		return domain.Bare
+	}
+	if len(domain.Reads) == 1 {
+		return domain.Reads[0]
+	}
+	return ""
+}
+
+// registeredLine is the refusal for a spelling the table names and this release does not serve.
+// It keeps movedNext's remedy and, when that remedy does not already name it, the domain's read command.
+func registeredLine(table *routeTable, release, product, verb string, words []string) string {
+	body := movedNext(table, release, product, verb, product+" "+strings.Join(words, " "))
+	if read := readCommand(table, product, words); read != "" && !strings.Contains(body, read) {
+		body = "The read command is `" + read + "`. " + body
+	}
+	return fmt.Sprintf("%s: %q is registered but this spelling is not in fleet 0.1 yet. %s Nothing changed.\n",
+		product, strings.Join(words, " "), body)
+}
+
+// movedUnder is every served verb under `verb`, sorted: `fleet store backup` and its siblings under `fleet store`.
+func movedUnder(table *routeTable, release, verb string) []string {
+	var under []string
+	for routed := range table.Routes {
+		if strings.HasPrefix(routed, verb+" ") && routeStatus(table, release, routed) == "moved" {
+			under = append(under, routed)
+		}
+	}
+	slices.Sort(under)
+	return under
+}
+
+// groupHelpFor is the group help a diagnose call prints for an asked-for help: the routed verb when the words
+// name it, or the prefix the words name when no route row covers the group itself. `fleet store` has served
+// verbs but no bare route, so route() answers "" there; the group still deserves its listing (naive r12).
+func groupHelpFor(table *routeTable, release, product string, words []string, verb string) string {
+	if !asksHelp(words) {
+		return ""
+	}
+	asked := product + " " + strings.Join(helpless(words), " ")
+	if verb == asked {
+		return groupHelp(table, release, verb)
+	}
+	if verb == "" {
+		return groupHelp(table, release, asked)
+	}
+	return ""
+}
+
+// groupHelp answers help asked of a group this build does not serve itself but serves verbs under: its usage and those
+// verbs, on stdout, exit 0. `fleet store --help` was refused as "has not moved" while every one of its verbs worked
+// (fleet/naive-r8 task 10). -> "" when nothing under it is served, so the refusal stands.
+func groupHelp(table *routeTable, release, verb string) string {
+	under := movedUnder(table, release, verb)
+	if len(under) == 0 {
+		return ""
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "usage: %s VERB [args]\n%s commands this build serves (each answers --help):\n", verb, verb)
+	for _, routed := range under {
+		fmt.Fprintf(&out, "  %s\n", routed)
+	}
+	fmt.Fprintf(&out, "Any other spelling under %s is not in fleet 0.1 yet.\n", verb)
+	return out.String()
+}
+
+// howTo is the fleet catalog's newcomer moves: asking and the done step, each listed only while its verb is served
+// here, and where tasks live, listed while the table routes `fleet step` at all.
+func howTo(table *routeTable, release, product string) string {
+	if product != "fleet" {
+		return ""
+	}
+	var out strings.Builder
+	if routeStatus(table, release, "fleet chat dm") == "moved" {
+		out.WriteString(askHowTo + "\n")
+	}
+	if routeStatus(table, release, "fleet chat meld") == "moved" {
+		out.WriteString(doneHowTo + "\n")
+	}
+	if _, ok := table.Routes["fleet step"]; ok {
+		out.WriteString(tasksHowTo + "\n")
+	}
+	if out.Len() == 0 {
+		return ""
+	}
+	return "\n" + out.String()
+}
+
+// discovery handles these read-only routes verbs before any service. A directory build can explain itself without being
+// installed.
+func discovery(release string, args []string) bool {
+	if len(args) == 1 && args[0] == "handlers" {
+		json.NewEncoder(os.Stdout).Encode(compiledHandlers())
+		return true
+	}
+	if len(args) < 2 || args[0] != "help" && args[0] != "diagnose" {
+		return false
+	}
+	table, err := readRoutes(release)
+	if err != nil {
+		routeFail("%v", err)
+	}
+	product := args[1]
+	if args[0] == "help" && len(args) == 2 {
+		fmt.Print(productHelp(table, release, product))
+		return true
+	}
+	if args[0] == "help" && len(args) == 3 && args[2] == "--all" {
+		fmt.Print(productHelpAll(table, release, product))
+		return true
+	}
+	if args[0] == "diagnose" {
+		diagnose(table, release, product, args[2:])
+	}
+	return false
+}
+
+// nearestCommand derives command prefixes (including routeless groups) from the
+// same served catalog as help. Keep a known parent fixed; descendants at any
+// depth may identify an unambiguous placement. Compare only command words before
+// flags, never a payload behind -- or arguments beyond a leaf.
+func nearestCommand(table *routeTable, release, product string, args []string) string {
+	words := args
+	if at := slices.IndexFunc(words, func(w string) bool { return w == "" || strings.HasPrefix(w, "-") }); at >= 0 {
+		words = words[:at]
+	}
+	if len(words) == 0 {
+		return ""
+	}
+	prefixes := map[string]bool{}
+	for verb, status := range catalog(table, release, product) {
+		parts := strings.Fields(verb)[1:]
+		// A registered spelling (even an unmoved one) is not a typo.
+		if len(parts) >= len(words) && slices.Equal(parts[:len(words)], words) {
+			return ""
+		}
+		if !strings.HasPrefix(status, "moved") {
+			continue
+		}
+		for n := 1; n <= len(parts); n++ {
+			prefixes[strings.Join(parts[:n], " ")] = true
+		}
+	}
+	known := 0
+	for n := 1; n <= len(words); n++ {
+		if !prefixes[strings.Join(words[:n], " ")] {
+			break
+		}
+		known = n
+	}
+	if known == len(words) {
+		return ""
+	}
+	parent := strings.Join(words[:known], " ")
+	if parent != "" {
+		parent += " "
+	}
+	var candidates []string
+	for prefix := range prefixes {
+		if strings.HasPrefix(prefix, parent) {
+			candidates = append(candidates, strings.TrimPrefix(prefix, parent))
+		}
+	}
+	if next := commandhelp.Nearest(strings.Join(words[known:], " "), candidates); next != "" {
+		return product + " " + parent + next
+	}
+	return ""
+}
+
+func nearestHint(next string) {
+	if next != "" {
+		fmt.Fprintf(os.Stderr, "Did you mean `%s`? Nothing changed; the suggested command was not run.\n", next)
+	}
+}
+
+// diagnose answers a call no handler here takes: an unknown word, or a registered verb whose spelling has no handler. It
+// exits: 0 for registered help, 3 for unknown commands (even with --help) or non-help refusals. A not-yet spelling
+// answers notYetLine, exit 2.
+func diagnose(table *routeTable, release, product string, args []string) {
+	words := table.spelledOut(product, args)
+	commandWords := words
+	if asksHelp(words) {
+		// Help selects usage; it is not a command word, even before a typo.
+		// Keep the original words for the diagnostic and the owner's help ask.
+		commandWords = helpless(words)
+	}
+	verb, route := table.route(product, commandWords)
+	if route == routeNotYet {
+		answerNotYet(verb, words, table.NotYet[verb].Successor)
+	}
+	if route == routeRetired {
+		answerRetired(verb, words, table.Retired[verb].Successor)
+	}
+	if group := groupHelpFor(table, release, product, words, verb); group != "" {
+		fmt.Print(group)
+		os.Exit(0)
+	}
+	next := nearestCommand(table, release, product, commandWords)
+	unknown := verb == "" || next != ""
+	// A registered group is not a catch-all for unknown positional subverbs.
+	// A leaf's arguments and flags keep their existing spelling diagnostic.
+	if at := len(strings.Fields(verb)) - 1; verb != "" && len(commandWords) > at && !strings.HasPrefix(commandWords[at], "-") {
+		rest := commandWords[at:]
+		group := false
+		for registered := range table.Routes {
+			if strings.HasPrefix(registered, verb+" ") {
+				group = true
+				break
+			}
+		}
+		known := false
+		if !group {
+			// Alias spellings register children `routes` does not carry (`fleet q goal`
+			// rides the compat transport): they make the group too, and a child that
+			// completes one is registered, not unknown.
+			for alias := range table.Aliases {
+				if !strings.HasPrefix(alias, verb+" ") {
+					continue
+				}
+				group = true
+				for i := len(rest); i >= 1 && !known; i-- {
+					candidate := verb + " " + strings.Join(rest[:i], " ")
+					if alias == candidate || strings.HasPrefix(alias, candidate+" ") {
+						known = true
+					}
+				}
+			}
+		}
+		if group && !known {
+			unknown = true
+		}
+	}
+	if unknown {
+		fmt.Fprintf(os.Stderr, "%s: unknown command %q (typo or unavailable in this build); %s --help lists its catalog. Nothing changed.\n", product, strings.Join(words, " "), product)
+		nearestHint(next)
+	} else {
+		text := registeredLine(table, release, product, verb, words)
+		if asksHelp(words) {
+			// Asked-for help is not an error: this is the answer the copy has, on stdout, exit 0.
+			fmt.Print(text)
+			os.Exit(0)
+		}
+		fmt.Fprint(os.Stderr, text)
+	}
+	os.Exit(3)
+}
+
+// helpless is words without their help flags: the group a `--help` was asked of.
+func helpless(words []string) []string {
+	var out []string
+	for _, word := range words {
+		if word != "--help" && word != "-h" {
+			out = append(out, word)
+		}
+	}
+	return out
+}

@@ -1,0 +1,248 @@
+//! Whether a seat can take one particular review (gen3 fleetd/seats/review_reason.py `project`, over the availability
+//! snapshot fleetd/compose.py `_availability` builds), read by the meld invite and `chat seats --for`. The availability evidence is the
+//! seat domain's (fleetd-seats: `facts::read` assembled into `state::Facts`, judged by `classify`): a seat the rule reads as
+//! retired, archived, paused, unattended, frozen, cut off, not listening or not running is unreachable, a listening one reachable,
+//! and any other verdict (Unknown included) leaves reachability unknown, which never refuses an invite.
+//!
+//! The roster takes open reviews, contributor chains and owed work from the task duty's borrowed dispatch fold.
+//! Only a successful read proving no matching review allows the meld or bare-tip fallback.
+
+mod dispatch;
+pub use dispatch::{ReadRows, Select};
+mod view;
+pub(crate) use view::view;
+
+use crate::settings::Settings;
+use crate::store::ChatStore;
+use fleetd_seats::facts::{self, Inputs, Loadout, RecordInput};
+use fleetd_seats::{state, Fact, SeatRecord};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// `REASONS`: the one table of reasons a seat can't take a particular review, in precedence order.
+const REASONS: [(&str, &str); 4] = [
+    ("unreachable", "unreachable: no verified wake path for this review"),
+    ("busy", "busy: already taking a turn or holding work"),
+    ("contributor", "helped write this review's change"),
+    ("same-family", "same AI family as this review's author"),
+];
+const SETTING_BLOCKING: &str = "review.blocking_reasons";
+const SETTING_UNPROJECTED: &str = "review.bench_includes_unprojected";
+const DEFAULT_BLOCKING: [&str; 2] = ["unreachable", "contributor"];
+const CAN_TAKE: &str = "can take it";
+const NOT_NOW: &str = "can take it once free, not now";
+
+/// `Availability`: reachable and busy, each true, false or unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Availability {
+    pub reachable: Option<bool>,
+    pub busy: Option<bool>,
+}
+
+/// The review a projection reads: who wrote it, who helped, which reasons block, each seat's availability.
+pub struct Context {
+    pub row_id: String,
+    pub project_id: Option<String>,
+    pub author: Option<String>,
+    pub author_family: Option<String>,
+    pub contributors: Option<BTreeSet<String>>,
+    pub availability: BTreeMap<String, Availability>,
+    pub blocking: Result<BTreeSet<String>, String>,
+}
+
+fn key(seat: &str) -> Option<String> {
+    crate::names::canonical(seat)
+}
+
+fn family_word(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|v| !v.is_empty() && v.to_lowercase() != "unknown").map(str::to_lowercase)
+}
+
+/// `project(seat, family, context, requested_row)`: one seat's {row, state, code, reason}.
+pub fn project(seat: &str, family: Option<&str>, context: &Context, asked: &str) -> Value {
+    let row = &context.row_id;
+    let result = |state: &str, code: &str, reason: String| json!({"row": row, "state": state, "code": code, "reason": reason});
+    let unknown = |code: &str, reason: String| result("UNKNOWN", code, crate::render::launder(&reason).replace('\t', ""));
+    let blocks = match &context.blocking {
+        Ok(b) => b,
+        Err(why) => return unknown("unknown-context", why.clone()),
+    };
+    if context.project_id.as_deref().is_none_or(|p| p.trim().is_empty()) {
+        return unknown("unknown-context", format!("the review context for {asked} names no project"));
+    }
+    let Some(k) = key(seat) else { return unknown("unknown-context", "candidate identity is unknown".into()) };
+    let family = family_word(family);
+    let facts = context.availability.get(&k).copied().unwrap_or_default();
+    let contributes = context.author.as_deref() == Some(k.as_str()) || context.contributors.as_ref().is_some_and(|c| c.contains(&k));
+    let holds = |code: &str| match code {
+        "unreachable" => facts.reachable == Some(false),
+        "busy" => facts.busy == Some(true),
+        "contributor" => contributes,
+        _ => family.is_some() && family == context.author_family,
+    };
+    for (code, sentence) in REASONS {
+        if holds(code) && blocks.contains(code) {
+            return result("unavailable", code, sentence.into());
+        }
+    }
+    let missing_ev = |what: &str| {
+        format!("{what} is unknown: availability evidence is missing, stale or unreadable; `fleet seat state {seat}` shows which fact and why")
+    };
+    let unknowns = [
+        ("contributor", context.author.is_none(), "unknown-author", "review author is unknown".into()),
+        ("contributor", context.contributors.is_none(), "unknown-contributors", "review contributors are unknown".into()),
+        ("same-family", family.is_none() || context.author_family.is_none(), "unknown-family", "candidate or review author family is unknown".into()),
+        ("unreachable", facts.reachable != Some(true), "unknown-reachability", missing_ev("reachability")),
+        ("busy", facts.busy != Some(false), "unknown-busy", missing_ev("busyness")),
+    ];
+    for (block, is_missing, code, reason) in unknowns {
+        if blocks.contains(block) && is_missing {
+            return unknown(code, reason);
+        }
+    }
+    match REASONS.iter().find(|(code, _)| holds(code)) {
+        Some(("busy", sentence)) => result("eligible", "busy", format!("{NOT_NOW}: {sentence}; an invite queues for it (shown, not blocking: {SETTING_BLOCKING})")),
+        Some((code, sentence)) => result("eligible", code, format!("{CAN_TAKE}; {sentence} (shown, not blocking: {SETTING_BLOCKING})")),
+        None => result("eligible", "eligible", format!("{CAN_TAKE} on the supplied evidence; review policy still applies")),
+    }
+}
+
+/// `blocking(setting)`: the blocking codes the setting names, or why it can't be read.
+fn blocking(settings: &Settings) -> Result<BTreeSet<String>, String> {
+    let raw = settings.foreign(SETTING_BLOCKING);
+    let words: Vec<String> = match raw {
+        None => return Ok(DEFAULT_BLOCKING.iter().map(|s| s.to_string()).collect()),
+        Some(Value::String(s)) => s.replace(',', " ").split_whitespace().map(str::to_string).collect(),
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect(),
+        Some(Value::Null) => Vec::new(),
+        Some(other) => vec![other.to_string()],
+    };
+    let codes: Vec<&str> = REASONS.iter().map(|(c, _)| *c).collect();
+    let bad: Vec<String> = words.iter().filter(|w| !codes.contains(&w.as_str())).map(|w| crate::render::py_repr(&json!(w))).collect();
+    if !bad.is_empty() {
+        return Err(format!("{SETTING_BLOCKING} names {}; it takes only {}", bad.join(", "), codes.join(", ")));
+    }
+    Ok(words.into_iter().collect())
+}
+
+/// One seat's availability from the seat domain's facts (compose.py `_availability`).
+fn availability(global_dir: &std::path::Path, seat: &str, record: Option<&SeatRecord>, now: f64) -> Availability {
+    let input = Inputs { seat, record: record.map_or(RecordInput::Absent, RecordInput::Read), row_session: None };
+    let reading = facts::read(&Loadout::new(global_dir), &input, now);
+    from_facts(&reading.facts, &reading.facts.classify())
+}
+
+fn from_facts(facts: &state::Facts, verdict: &state::Verdict) -> Availability {
+    let word = |f: &Fact, w: &str| matches!(f, Fact::Word(x) if x == w);
+    let reachable = if word(&facts.program, state::NOT_RUNNING)
+        || [state::RETIRED, state::ARCHIVED, state::PAUSED, state::UNATTENDED, state::FROZEN, state::CUT_OFF, state::NOT_LISTENING].contains(&verdict.state)
+    {
+        Some(false)
+    } else if verdict.state == state::LISTENING {
+        Some(true)
+    } else {
+        None
+    };
+    let turn = &facts.turn;
+    let busy = if word(turn, state::TURN_MID) || word(turn, state::TURN_JAMMED) {
+        Some(true)
+    } else if state::ENDED_TURNS.iter().any(|t| word(turn, t)) {
+        Some(false)
+    } else {
+        None
+    };
+    Availability { reachable, busy }
+}
+
+fn on_bench(team: Option<&str>, project: Option<&str>, loose: bool) -> bool {
+    team.is_none() || project == team || (loose && project.is_none())
+}
+
+/// The review bench for one asker: each invited peer's eligibility for a tip (the closure `meld::answer` reads).
+pub struct Bench<'a> {
+    pub store: &'a ChatStore,
+    pub settings: &'a Settings,
+    pub asker: String,
+    pub project_id: Option<String>,
+}
+
+impl Bench<'_> {
+    fn record(&self, seat: &str) -> Option<SeatRecord> {
+        let map = fleetd_seats::record::record_read(&self.store.global_dir, seat).ok().flatten()?;
+        SeatRecord::from_bytes(&serde_json::to_vec(&Value::Object(map)).ok()?).ok()
+    }
+
+    fn loose(&self) -> bool {
+        self.settings.foreign(SETTING_UNPROJECTED).is_none_or(|v| crate::render::truthy(Some(&v)))
+    }
+
+    fn context(&self, tip: &str, family: Option<&str>, availability: BTreeMap<String, Availability>) -> Context {
+        let author = key(&self.asker);
+        Context {
+            row_id: tip.to_string(), project_id: self.project_id.clone(), author: author.clone(),
+            author_family: family_word(family), contributors: Some(author.into_iter().collect()),
+            availability, blocking: blocking(self.settings),
+        }
+    }
+
+    /// {peer: {row, state, code, reason}} for an invite of `peers` to review `tip`.
+    pub fn answer(&self, tip: &str, peers: &[String]) -> BTreeMap<String, Value> {
+        fn project_of(rec: Option<&SeatRecord>) -> Option<&str> {
+            rec.and_then(|r| r.project.as_deref()).filter(|p| !p.is_empty())
+        }
+        let now = crate::readop::now_epoch() as f64;
+        let author_record = self.record(&self.asker);
+        let team = project_of(author_record.as_ref());
+        let loose = self.loose();
+        let (mut available, mut records) = (BTreeMap::new(), BTreeMap::new());
+        for peer in peers {
+            let Some(k) = key(peer) else { continue };
+            let record = self.record(peer);
+            let project = project_of(record.as_ref());
+            if record.is_some() && on_bench(team, project, loose) {
+                available.insert(k, availability(&self.store.global_dir, peer, record.as_ref(), now));
+            }
+            records.insert(peer.clone(), record);
+        }
+        let context = self.context(tip, author_record.as_ref().and_then(|r| r.family.as_deref()), available);
+        peers
+            .iter()
+            .map(|p| {
+                let family = records.get(p).and_then(Option::as_ref).and_then(|r| r.family.as_deref());
+                (p.clone(), project(p, family, &context, tip))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(available: &[(&str, Availability)], blocking: &[&str]) -> Context {
+        Context {
+            row_id: "t".into(),
+            project_id: Some("p".into()),
+            author: Some("author".into()),
+            author_family: Some("claude".into()),
+            contributors: Some(["author".to_string()].into()),
+            availability: available.iter().map(|(s, a)| (s.to_string(), *a)).collect(),
+            blocking: Ok(blocking.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn the_first_blocking_reason_wins_and_unknown_never_refuses() {
+        let down = Availability { reachable: Some(false), busy: None };
+        let up = Availability { reachable: Some(true), busy: Some(true) };
+        let c = context(&[("gone", down), ("free", up)], &DEFAULT_BLOCKING);
+        assert_eq!(project("gone", None, &c, "t")["state"], "unavailable");
+        assert_eq!(project("author", None, &c, "t")["code"], "contributor");
+        assert_eq!(project("nobody", None, &c, "t")["code"], "unknown-reachability");
+        let free = project("free", Some("Claude"), &c, "t");
+        assert_eq!(free["code"], "busy", "{free}");
+        assert!(free["reason"].as_str().unwrap().starts_with(NOT_NOW));
+        let fam = context(&[("free", Availability { reachable: Some(true), busy: Some(false) })], &DEFAULT_BLOCKING);
+        assert_eq!(project("free", Some("claude"), &fam, "t")["reason"], "can take it; same AI family as this review's author (shown, not blocking: review.blocking_reasons)");
+    }
+}

@@ -1,0 +1,81 @@
+package main
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// The same dispatch-derived subjects serve the build cache and the inert walk.
+// Alternatives in `get|wait|log` are separate subverbs, not just the first word.
+func helpSubjects(name, page string) []string {
+	subjects := []string{name}
+	pattern := regexp.MustCompile(`(?m)^(?:usage: |[ \t]+)fab ` + regexp.QuoteMeta(name) + ` ([a-z][a-z-]*(?:\|[a-z][a-z-]*)*)\b`)
+	for _, match := range pattern.FindAllStringSubmatch(page, -1) {
+		for _, sub := range strings.Split(match[1], "|") {
+			subjects = append(subjects, name+" "+sub)
+		}
+	}
+	// Read usage also writes `show ID | list ...` and an indented `report`
+	// continuation. Ask the read owner's existing predicate, not another verb
+	// list, before deriving these pages; its full scope/refusal text must win
+	// over a broader resident usage for the same registered leaf.
+	for _, line := range strings.Split(page, "\n") {
+		for _, alternative := range strings.Split(line, " | ") {
+			words := strings.Fields(alternative)
+			if len(words) > 0 && supportedReadVerb(name, words[0]) {
+				subjects = append(subjects, name+" "+words[0])
+			}
+		}
+	}
+	slices.Sort(subjects)
+	return slices.Compact(subjects)
+}
+
+func parserHelpPages() map[string]string {
+	pages := map[string]string{}
+	for name, verb := range verbs {
+		if verb.help == nil {
+			continue
+		}
+		page, _ := verb.help([]string{"--help"})
+		for _, subject := range helpSubjects(name, page) {
+			args := append(strings.Fields(strings.TrimPrefix(subject, name)), "--help")
+			if answer, ok := verb.help(args); ok {
+				pages["fab "+subject] = answer
+			}
+		}
+	}
+	return pages
+}
+
+// These verbs used to answer every help ask with the entire root page. The
+// existing root usage already owns their grammar; select its own line and any
+// continuation instead of keeping a second list of command spellings.
+func scopedSharedHelp(name string) string {
+	if name == "sleep" || name == "down" || name == "up" {
+		return "usage: fab " + name + " HOST (down also accepts --no-poweroff; drain/kill/firmware flags are not served here)\n"
+	}
+	var lines []string
+	keeping := false
+	for _, line := range strings.Split(helpText, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "fab ") {
+			fields := strings.Fields(trimmed)
+			keeping = slices.Contains(strings.Split(fields[1], "|"), name)
+		} else if !strings.HasPrefix(line, " ") {
+			keeping = false
+		}
+		if keeping {
+			lines = append(lines, trimmed)
+		}
+	}
+	if len(lines) == 0 {
+		return "usage: fab " + name + " [args]\n"
+	}
+	page := "usage: " + strings.Join(lines, "\n       ") + "\n"
+	if name == "jest" || name == "vitest" || name == "js" {
+		page += "\n" + jobTree + "\n" + jobFlags
+	}
+	return page
+}

@@ -1,0 +1,1206 @@
+//! The hub layer's machine readings (gen3 fleetd/bones/stack.py `sample_hub` and `hub_items`, residents.py `sample_calls`):
+//! load5 per core, cpu and memory pressure, memory available, disk and inodes free, the hook host's p99 over its
+//! recent-call ring, and the call scopes' CPU counters the residents' `call scopes cpu` item folds. The stack look takes
+//! one reading per `stack.look_s` (look.rs); a value that does not read is None with its why, so its item reads
+//! unmeasured, never ok. Every bar is a setting read at each look (settings.rs, gen3's keys and defaults).
+
+use super::look::{text, Roots};
+use super::{fmt_g, p99, FabSettings, LayerState, StackItem, P99_MIN_SAMPLES};
+use crate::settings::value;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The hook host's recent-call ring (gen3 policy.py `recent_age`, `recent_calls`): (seconds since it started, [(seconds
+/// after its start the call was answered, wall ms)]). The composition binds duty 6's ring; unbound, `hook p99` says so.
+pub type HookCalls = Arc<dyn Fn() -> (f64, Vec<(f64, f64)>) + Send + Sync>;
+
+/// Every bar and reader setting of the stack's layers, read at each look.
+#[derive(Clone, Debug)]
+pub struct Bars {
+    pub load_per_core: f64,
+    pub psi_cpu_pct: f64,
+    pub psi_memory_pct: f64,
+    pub mem_available_min_pct: f64,
+    pub disk_free_min_pct: f64,
+    pub inodes_free_min_pct: f64,
+    pub hook_p99_ms: f64,
+    pub disk_paths: Vec<String>,
+    pub hook_start_grace_s: f64,
+    pub hook_min_calls: usize,
+    /// `sensors.hook_recent_s` (gen3 stack.py `sample_hub` reads it through `kernel.setting`): the hook p99 sensor's
+    /// second method's window, beside the ring's last calls by count.
+    pub hook_recent_s: f64,
+    pub call_walk: bool,
+    pub pass_stale_multiple: f64,
+    pub page_p50_ms: f64,
+    pub page_p95_ms: f64,
+    pub page_min_draws: usize,
+    pub fab: FabSettings,
+    pub land_red_max_min: f64,
+    pub land_p50_max_min: f64,
+    pub live_max_behind_min: f64,
+    pub routes_max_old: u64,
+    /// The bars and readers of the layers above the hub the layers look reads (layers.rs).
+    pub layers: super::layers::LayerSettings,
+}
+
+impl Bars {
+    pub fn read(values: &Map<String, Value>) -> Result<Bars, String> {
+        let num = |key: &str| value(values, key).map(|v| v.as_f64().unwrap_or_default());
+        Ok(Bars {
+            load_per_core: num("stack.hub.load_per_core")?,
+            psi_cpu_pct: num("stack.hub.psi_cpu_pct")?,
+            psi_memory_pct: num("stack.hub.psi_memory_pct")?,
+            mem_available_min_pct: num("stack.hub.mem_available_min_pct")?,
+            disk_free_min_pct: num("stack.hub.disk_free_min_pct")?,
+            inodes_free_min_pct: num("stack.hub.inodes_free_min_pct")?,
+            hook_p99_ms: num("stack.hub.hook_p99_ms")?,
+            disk_paths: value(values, "stack.hub.disk_paths")?
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default(),
+            hook_start_grace_s: num("stack.hub.hook_start_grace_s")?,
+            hook_min_calls: num("stack.hub.hook_min_calls")? as usize,
+            hook_recent_s: num("sensors.hook_recent_s")?,
+            call_walk: value(values, "stack.hub.call_walk")?.as_bool().unwrap_or_default(),
+            pass_stale_multiple: num("stack.hub.pass_stale_multiple")?,
+            page_p50_ms: num("stack.hub.page_p50_ms")?,
+            page_p95_ms: num("stack.hub.page_p95_ms")?,
+            page_min_draws: num("stack.hub.page_min_draws")? as usize,
+            fab: FabSettings {
+                queue_wait_max_min: num("stack.fab.queue_wait_max_min")?,
+                max_age_s: num("stack.fab_max_age_s")?,
+                min_up_pct: num("stack.fab.min_up_pct")?,
+                disk_fill_max_pct: num("stack.fab.disk_fill_max_pct")?,
+                infra_fail_max_pct: num("stack.fab.infra_fail_max_pct")?,
+            },
+            land_red_max_min: num("stack.land.red_max_min")?,
+            land_p50_max_min: num("stack.land.p50_max_min")?,
+            live_max_behind_min: num("stack.live.max_behind_min")?,
+            routes_max_old: num("stack.routes.max_old")? as u64,
+            layers: super::layers::LayerSettings::read(values)?,
+        })
+    }
+}
+
+/// One look's reading of the hub (gen3 `sample_hub`'s dict): each value None where it did not read, with its why.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HubReading {
+    /// The dead-trigger guard's verdicts, when a caller read them (a test injects a fixture); None reads none.
+    pub dead_triggers: Option<Result<Vec<crate::dead_trigger::TriggerVerdict>, String>>,
+    pub cores: Option<usize>,
+    pub load5: Option<f64>,
+    pub load_per_core: Option<f64>,
+    pub psi_cpu: Option<f64>,
+    pub psi_memory: Option<f64>,
+    pub mem_available_pct: Option<f64>,
+    /// The fullest filesystem of `stack.hub.disk_paths` by free blocks, and by free inodes, with the path it read.
+    pub disk_free_pct: Option<(f64, String)>,
+    pub inodes_free_pct: Option<(f64, String)>,
+    /// Calls past `stack.hub.hook_start_grace_s` of the hook host's start, and their p99 at `stack.hub.hook_min_calls`
+    /// or more; the warm-up's calls and p99 beside them, kept out of the bar.
+    pub hook_calls: usize,
+    pub hook_p99_ms: Option<f64>,
+    pub hook_start_calls: usize,
+    pub hook_start_p99_ms: Option<f64>,
+    /// The same percentile a second way, for the sensor's cross-check (gen3 `hook_recent_calls`/`hook_recent_p99_ms`,
+    /// sensors.py `check_hook_p99`): the calls of the last `sensors.hook_recent_s` by their own times, under the same
+    /// floor as the ring's p99; the ring above is the last 512 calls by count, so on a quiet host it carries calls of an
+    /// hour ago.
+    pub hook_recent_calls: usize,
+    pub hook_recent_p99_ms: Option<f64>,
+    pub why: BTreeMap<&'static str, String>,
+}
+
+/// The cores online (`/sys/devices/system/cpu/online`, the list `sysconf(_SC_NPROCESSORS_ONLN)` counts): "0-23" or "0,2-5".
+fn cores(sys: &Path) -> Option<usize> {
+    let raw = text(&sys.join("devices/system/cpu/online"))?;
+    raw.trim().split(',').try_fold(0usize, |n, part| {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (usize, usize) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+        let span = b.checked_sub(a)?.checked_add(1)?;
+        n.checked_add(span)
+    })
+}
+
+/// gen3 `_psi`: the `some` line's avg60.
+fn psi(raw: &str) -> Option<f64> {
+    raw.lines()
+        .filter(|l| l.starts_with("some "))
+        .flat_map(str::split_whitespace)
+        .find_map(|w| w.strip_prefix("avg60="))?
+        .parse()
+        .ok()
+}
+
+fn meminfo_pct(raw: &str) -> Option<f64> {
+    let kb = |key: &str| -> Option<f64> {
+        raw.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let (total, avail) = (kb("MemTotal")?, kb("MemAvailable")?);
+    (total > 0.0).then(|| 100.0 * avail / total)
+}
+
+/// One reading of the hub under `roots`, its hook calls from `hook` (gen3 `sample_hub`).
+pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubReading {
+    let mut r = HubReading { cores: cores(&roots.sys), ..HubReading::default() };
+    match text(&roots.proc.join("loadavg")).and_then(|t| t.split_whitespace().nth(1)?.parse::<f64>().ok()) {
+        None => {
+            r.why.insert("load_per_core", "loadavg unreadable".into());
+        }
+        Some(load5) => {
+            r.load5 = Some(load5);
+            match r.cores.filter(|c| *c > 0) {
+                Some(c) => r.load_per_core = Some(load5 / c as f64),
+                None => {
+                    r.why.insert("load_per_core", "the cores online do not read (cpu/online)".into());
+                }
+            }
+        }
+    }
+    for (kind, key) in [("cpu", "psi_cpu"), ("memory", "psi_memory")] {
+        let got = text(&roots.proc.join("pressure").join(kind)).as_deref().and_then(psi);
+        if got.is_none() {
+            r.why.insert(key, format!("no PSI {kind}: pressure/{kind} does not read a some avg60"));
+        }
+        *(if kind == "cpu" { &mut r.psi_cpu } else { &mut r.psi_memory }) = got;
+    }
+    r.mem_available_pct = text(&roots.proc.join("meminfo")).as_deref().and_then(meminfo_pct);
+    if r.mem_available_pct.is_none() {
+        r.why.insert("mem_available_pct", "meminfo unreadable".into());
+    }
+    for path in &bars.disk_paths {
+        let at = match path.strip_prefix('~') {
+            Some(rest) => match std::env::var_os("HOME") {
+                Some(home) => PathBuf::from(home).join(rest.trim_start_matches('/')),
+                None => {
+                    r.why.insert("disk_free_pct", format!("statvfs {path}: HOME is not set"));
+                    continue;
+                }
+            },
+            None => PathBuf::from(path),
+        };
+        let space = match fleetd_infra::fs::statvfs(&at) {
+            Ok(s) => s,
+            Err(e) => {
+                r.why.insert("disk_free_pct", format!("statvfs {path}: {:?}", e.kind()));
+                continue;
+            }
+        };
+        let pct = |free: u64, all: u64| (all > 0).then(|| 100.0 * free as f64 / all as f64);
+        for (got, slot) in [
+            (pct(space.avail, space.total), &mut r.disk_free_pct),
+            (pct(space.files_avail, space.files), &mut r.inodes_free_pct),
+        ] {
+            if let Some(g) = got.filter(|g| slot.as_ref().is_none_or(|(least, _)| g < least)) {
+                *slot = Some((g, path.clone()));
+            }
+        }
+    }
+    let Some(hook) = hook else {
+        r.why.insert("hook_p99_ms", "no hook host is bound to the stack look on this front".into());
+        return r;
+    };
+    // A restart's warm-up is its own reading: calls answered in the first stack.hub.hook_start_grace_s of the host are
+    // kept out of the p99 and named beside it (gen3 HOOK_START_GRACE_S, 11-17).
+    let (age_now, calls) = hook();
+    let grace = bars.hook_start_grace_s;
+    let walls: Vec<f64> = calls.iter().filter(|(age, _)| *age >= grace).map(|(_, w)| *w).collect();
+    let warm: Vec<f64> = calls.iter().filter(|(age, _)| *age < grace).map(|(_, w)| *w).collect();
+    (r.hook_start_calls, r.hook_start_p99_ms) = (warm.len(), p99(&warm));
+    r.hook_calls = walls.len();
+    // Below 100 calls a nearest-rank p99 IS the worst call (11-14): the setting may raise the floor, never lower it.
+    let need = bars.hook_min_calls.max(P99_MIN_SAMPLES);
+    if walls.len() >= need {
+        r.hook_p99_ms = p99(&walls);
+    } else {
+        r.why.insert("hook_p99_ms", format!("{} hook calls timed since fleetd started (needs {need})", walls.len()));
+    }
+    // gen3 stack.py `hook_recent_*`: the calls of the last `sensors.hook_recent_s` by their own times (an answered call's
+    // offset against the host's age now), past the same start grace and under the same floor.
+    let recent: Vec<f64> =
+        calls.iter().filter(|(at, _)| *at >= grace && age_now - *at <= bars.hook_recent_s).map(|(_, w)| *w).collect();
+    r.hook_recent_calls = recent.len();
+    if recent.len() >= need {
+        r.hook_recent_p99_ms = p99(&recent);
+    }
+    r
+}
+
+/// Every seat's call scope under the user manager's agents.slice and its cpu.stat `usage_usec` (gen3 residents.py
+/// `sample_calls`): slices are walked three deep; None with no agents.slice here (no item then).
+pub fn sample_calls(manager: &Path) -> Option<BTreeMap<String, u64>> {
+    let agents = manager.join("agents.slice");
+    if !agents.is_dir() {
+        return None;
+    }
+    let mut usec = BTreeMap::new();
+    let mut stack = vec![(agents, 0)];
+    while let Some((at, depth)) = stack.pop() {
+        let Ok(dir) = std::fs::read_dir(&at) else { continue };
+        for entry in dir.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("fleet-call-") && name.ends_with(".scope") {
+                let used = text(&entry.path().join("cpu.stat")).and_then(|t| {
+                    t.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse::<u64>().ok())
+                });
+                if let Some(n) = used {
+                    usec.insert(entry.path().to_string_lossy().into_owned(), n);
+                }
+            } else if name.ends_with(".slice") && depth < 3 {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    Some(usec)
+}
+
+/// One row of gen3 `hub_items`' table: (value, its why key, item, bar, worse high, decimals, unit).
+type Row<'a> = (Option<f64>, &'a str, &'a str, f64, bool, usize, &'a str);
+
+/// The machine's items, each against its bar (gen3 `hub_items`' table and its hook p99 notes).
+pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
+    let rows: [Row; 7] = [
+        (r.load_per_core, "load_per_core", "load5 per core", bars.load_per_core, true, 2, ""),
+        (r.psi_cpu, "psi_cpu", "cpu pressure avg60", bars.psi_cpu_pct, true, 1, "%"),
+        (r.psi_memory, "psi_memory", "memory pressure avg60", bars.psi_memory_pct, true, 1, "%"),
+        (r.mem_available_pct, "mem_available_pct", "memory available", bars.mem_available_min_pct, false, 0, "%"),
+        (r.disk_free_pct.as_ref().map(|d| d.0), "disk_free_pct", "disk free", bars.disk_free_min_pct, false, 0, "%"),
+        (r.inodes_free_pct.as_ref().map(|d| d.0), "inodes_free_pct", "inodes free", bars.inodes_free_min_pct, false, 0, "%"),
+        (r.hook_p99_ms, "hook_p99_ms", "hook p99", bars.hook_p99_ms, true, 0, "ms"),
+    ];
+    let mut items: Vec<StackItem> = rows
+        .iter()
+        .map(|&(got, key, name, bar, high, places, unit)| {
+            let bar_text = format!("{}{}{unit}", if high { "< " } else { ">= " }, fmt_g(bar));
+            match got {
+                None => StackItem::new(
+                    name,
+                    LayerState::Unmeasured,
+                    r.why.get(key).cloned().unwrap_or_else(|| "unread".into()),
+                    bar_text,
+                ),
+                Some(x) => {
+                    let broken = if high { x >= bar } else { x < bar };
+                    let state = if broken { LayerState::Broken } else { LayerState::Ok };
+                    StackItem::new(name, state, format!("{x:.places$}{unit}"), bar_text)
+                }
+            }
+        })
+        .collect();
+    let hook = items.last_mut().expect("the hook p99 row");
+    if r.hook_start_calls > 0 {
+        hook.reading.push_str(&format!(
+            " (start warm-up kept out: {} calls in the first {}s, p99 {:.0}ms)",
+            r.hook_start_calls,
+            fmt_g(bars.hook_start_grace_s),
+            r.hook_start_p99_ms.unwrap_or_default()
+        ));
+    }
+    // A percentile with no count beside it cannot be read (11-14): the reading names the calls it was taken over.
+    if r.hook_p99_ms.is_some() && r.hook_calls > 0 {
+        hook.reading.push_str(&format!(" over {} calls", r.hook_calls));
+    }
+    // THE DEAD-TRIGGER GUARD (12-13): an enabled .path/.timer whose target is masked, missing or has no ExecStart does
+    // nothing and read as healthy since the 12-09 cutover. Populated when a live front or fixture reader is bound.
+    if let Some(item) = dead_triggers(r) {
+        items.push(item);
+    }
+    items
+}
+
+/// The dead-trigger guard's item: OK when every enabled trigger's target is live (or ignored via
+/// `hub.dead_trigger_ignore`), Broken naming trigger -> target for each dead one, Unmeasured when the unit listing or
+/// show batch did not read, and None when no dead-trigger reader is bound (such as pure/test looks).
+fn dead_triggers(r: &HubReading) -> Option<StackItem> {
+    let verdicts = match &r.dead_triggers {
+        Some(Ok(v)) => v,
+        Some(Err(why)) => return Some(StackItem::new("dead triggers", LayerState::Unmeasured, why.clone(), "every enabled trigger's target is live")),
+        None => return None,
+    };
+    let reds = crate::dead_trigger::red_lines(verdicts);
+    let bar = "every enabled trigger's target is live";
+    if reds.is_empty() {
+        let ignored = verdicts.iter().filter(|v| v.state == "ignored").count();
+        let reading = if ignored == 0 {
+            format!("{} enabled trigger(s), all live", verdicts.len())
+        } else {
+            format!("{} enabled trigger(s), {} live, {} ignored", verdicts.len(), verdicts.len() - ignored, ignored)
+        };
+        return Some(StackItem::new("dead triggers", LayerState::Ok, reading, bar));
+    }
+    Some(StackItem::new("dead triggers", LayerState::Broken, reds.join("; "), bar))
+}
+
+// -- The bones clock's own cost (gen3 stack.py `clock_items`, kernel.py `cost_window`) ------------------------------
+
+/// Each job's CPU seconds and calls so far: (job, (cpu_s, calls)), as `fleet q clock` names the jobs.
+pub type Totals = BTreeMap<String, (f64, u64)>;
+
+/// The clock's cost over about the last window: what `clock_items` judges (gen3 kernel `cost_window`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CostWindow {
+    pub elapsed_s: f64,
+    pub cpu_s: f64,
+    pub share_pct: f64,
+    /// Jobs that ran inside the window: (cpu_s, calls) spent in it.
+    pub jobs: BTreeMap<String, (f64, u64)>,
+}
+
+/// What the hub look reads the clock's cost through: `(now, window_s)` to the window, None before a mark exists.
+pub type CostRead = Arc<dyn Fn(f64, f64) -> Option<CostWindow> + Send + Sync>;
+
+/// gen3 keeps one cost mark a minute, at most this many (a deque's maxlen).
+const MARKS_MAX: usize = 1500;
+
+/// The marks a cost window is read between: (at, the clock's whole job CPU, each job's totals), one a minute at most.
+#[derive(Default)]
+pub struct CostMarks {
+    marks: VecDeque<(f64, f64, Totals)>,
+}
+
+impl CostMarks {
+    /// Keep a mark at `at` unless one is under a minute old.
+    pub fn mark(&mut self, at: f64, totals: &Totals) {
+        if self.marks.back().is_none_or(|m| at - m.0 >= 60.0) {
+            let cpu = totals.values().map(|(c, _)| c).sum();
+            self.marks.push_back((at, cpu, totals.clone()));
+            while self.marks.len() > MARKS_MAX {
+                self.marks.pop_front();
+            }
+        }
+    }
+
+    /// The cost from the newest mark at least `window_s` old (else the oldest held) to `now`'s totals.
+    pub fn window(&self, window_s: f64, now: f64, totals: &Totals) -> Option<CostWindow> {
+        let base = self.marks.iter().rev().find(|m| now - m.0 >= window_s).or_else(|| self.marks.front())?;
+        let elapsed_s = now - base.0;
+        if elapsed_s <= 0.0 {
+            return None;
+        }
+        let cpu_s = totals.values().map(|(c, _)| c).sum::<f64>() - base.1;
+        let jobs = totals
+            .iter()
+            .filter_map(|(job, (cpu, calls))| {
+                let (was_cpu, was_calls) = base.2.get(job).copied().unwrap_or((0.0, 0));
+                (*calls > was_calls).then(|| (job.clone(), (cpu - was_cpu, calls - was_calls)))
+            })
+            .collect();
+        Some(CostWindow { elapsed_s, cpu_s, share_pct: 100.0 * cpu_s / elapsed_s, jobs })
+    }
+}
+
+/// The clock's cost read off its own book (`Bones::job_costs`), marked once a minute at most.
+pub fn clock_cost(book: impl Fn() -> Totals + Send + Sync + 'static) -> CostRead {
+    let marks = std::sync::Mutex::new(CostMarks::default());
+    Arc::new(move |now, window_s| {
+        let totals = book();
+        let mut marks = crate::clock::hold(&marks);
+        let got = marks.window(window_s, now, &totals);
+        marks.mark(now, &totals);
+        got
+    })
+}
+
+/// `bones.cost.window_s`, `bones.cost.share_pct` and `bones.cost.tick_ms`, read at each look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostSettings {
+    pub window_s: f64,
+    pub share_pct: f64,
+    /// CPU ms a call by job, `*` for the rest (gen3's shipped default `{"*": 250}`).
+    pub tick_ms: BTreeMap<String, f64>,
+    /// Calls an obligation family needs inside the window before its cost per call is judged (`bones.cost.family_calls`).
+    pub family_calls: u64,
+}
+
+impl CostSettings {
+    pub fn read(values: &Map<String, Value>) -> Result<CostSettings, String> {
+        let num = |key: &str| value(values, key).map(|v| v.as_f64().unwrap_or_default());
+        let tick_ms = match values.get("bones.cost.tick_ms").and_then(Value::as_object) {
+            Some(m) if !m.is_empty() => m.iter().filter_map(|(k, v)| v.as_f64().map(|v| (k.clone(), v))).collect(),
+            _ => BTreeMap::from([("*".to_owned(), 250.0)]),
+        };
+        Ok(CostSettings { window_s: num("bones.cost.window_s")?, share_pct: num("bones.cost.share_pct")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
+    }
+
+    /// A job's CPU ms a call: the budget its gen5 id (an obligation's family) names, else the one gen3's `fleet q clock` name names
+    /// ([`gen3_job`]), else `*` (gen3 `budgets.get(job, budgets.get("*", 250))`).
+    pub fn tick_budget(&self, job: &str) -> f64 {
+        let star = self.tick_ms.get("*").copied().unwrap_or(250.0);
+        self.tick_ms
+            .get(job)
+            .or_else(|| gen3_job(job).and_then(|named| self.tick_ms.get(&named)))
+            .or_else(|| obligation_family(job).and_then(|_| self.tick_ms.get("obligations")))
+            .copied()
+            .unwrap_or(star)
+    }
+}
+
+/// The name gen3's `fleet q clock` gave the job gen5 registers as `id` (gen3 fleetd/bones/kernel.py `_spent`): a tick,
+/// file tail or deferred source `timer:kernel:<tick|tail|deferred>:<name>` was `source:<name>`, a subscription
+/// `timer:kernel:sub:<name>` was `sub:<name>`; anything else has no gen3 name. So a `bones.cost.tick_ms` written for gen3
+/// still budgets the gen5 job it named (docs/duty5-bones.md, "bones.cost.tick_ms job names").
+pub fn gen3_job(id: &str) -> Option<String> {
+    let (kind, name) = id.strip_prefix("timer:kernel:")?.split_once(':')?;
+    match kind {
+        "tick" | "tail" | "deferred" => Some(format!("source:{name}")),
+        "sub" => Some(format!("sub:{name}")),
+        _ => None,
+    }
+}
+
+/// The family an obligation's job is counted in: `obligation:relaunch/<seat>@<pid>` is `obligation:relaunch`. gen3 charged
+/// every obligation to the one job `obligations` (kernel.py:526), so its calls added up; gen5 books a job per obligation id,
+/// each called once or twice ever, so no budget could name one and a single slow call read as a slow job (12-15: one relaunch,
+/// 938 ms, broken for ten minutes). None for a job that is no obligation.
+fn obligation_family(job: &str) -> Option<&str> {
+    job.starts_with("obligation:").then(|| job.split_once('/').map_or(job, |(family, _)| family))
+}
+
+/// The bones clock's own cost as hub items (gen3 stack.py `clock_items`): its CPU share of a core over the window, and the
+/// job whose CPU per call is furthest past its budget, named. Under a minute marked is no item yet.
+pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<StackItem> {
+    let Some(got) = got.filter(|g| g.elapsed_s >= 60.0) else { return Vec::new() };
+    let mut named: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
+    for (job, (cpu, calls)) in &got.jobs {
+        let sum = named.entry(obligation_family(job).unwrap_or(job)).or_default();
+        *sum = (sum.0 + cpu, sum.1 + calls);
+    }
+    let mut jobs: Vec<(&str, (f64, u64))> = named.into_iter().collect();
+    jobs.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+    let top = jobs.iter().take(3).map(|(job, (cpu, _))| format!("{job} {cpu:.1}s")).collect::<Vec<_>>().join(", ");
+    let share = StackItem::new(
+        "bones clock cpu",
+        if got.share_pct >= settings.share_pct { LayerState::Broken } else { LayerState::Ok },
+        format!(
+            "{:.1}% of a core over {} ({:.1} CPU-s; top: {})",
+            got.share_pct,
+            fleetd_infra::time::pk_span(got.elapsed_s),
+            got.cpu_s,
+            if top.is_empty() { "no job ran" } else { &top }
+        ),
+        format!("< {}% of a core", fmt_g(settings.share_pct)),
+    );
+    let mut worst: Option<(&str, f64, u64, f64, f64)> = None;
+    for (job, (cpu, calls)) in jobs {
+        // One act of an obligation is no rate: its cost per call is judged once the family has acted often enough. The share
+        // above counts every call.
+        if obligation_family(job).is_some() && calls < settings.family_calls {
+            continue;
+        }
+        let bar = settings.tick_budget(job);
+        let ms = 1000.0 * cpu / calls as f64;
+        let over = if bar != 0.0 { ms / bar } else { f64::INFINITY };
+        if worst.is_none_or(|w| over > w.4) {
+            worst = Some((job, ms, calls, bar, over));
+        }
+    }
+    let Some((job, ms, calls, bar, over)) = worst else { return vec![share] };
+    vec![
+        share,
+        StackItem::new(
+            "bones clock job",
+            if over > 1.0 { LayerState::Broken } else { LayerState::Ok },
+            format!("{job} {ms:.0}ms per call over {calls} calls"),
+            format!("< {}ms per call ({job})", fmt_g(bar)),
+        ),
+    ]
+}
+
+// -- Fleet service slice class, timed passes, phone door, console pages ----------------------------------------------
+
+/// One look's reading of the fleet service slice (`stack.hub.resident_slice`, default `fleet.slice`):
+/// its `cpu.idle` and `cpu.weight` under the user manager (gen3 stack.py `fleet service slice class`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceSliceReading {
+    pub slice: String,
+    pub cpu_idle: Option<u64>,
+    pub cpu_weight: Option<u64>,
+    pub why: Option<String>,
+}
+
+/// Hub item `fleet service slice class`: `Ok` when `cpu.idle == 0` and `cpu.weight == want_weight`,
+/// `Broken` when off-class, fail-closed `Unmeasured` when cgroup files are unreadable.
+pub fn service_slice_item(want_weight: u64, r: &ServiceSliceReading) -> StackItem {
+    let bar = format!("cpu.idle 0, cpu.weight {want_weight}");
+    let slice = if r.slice.is_empty() { "fleet.slice" } else { &r.slice };
+    let idle_off = r.cpu_idle.is_some_and(|v| v != 0);
+    let weight_off = r.cpu_weight.is_some_and(|v| v != want_weight);
+    if idle_off || weight_off {
+        let show = |v: Option<u64>| v.map_or_else(|| "unread".into(), |n| n.to_string());
+        return StackItem::new(
+            "fleet service slice class",
+            LayerState::Broken,
+            format!(
+                "{slice} cpu.idle {} cpu.weight {} (wants cpu.idle 0, cpu.weight {want_weight})",
+                show(r.cpu_idle),
+                show(r.cpu_weight)
+            ),
+            bar,
+        );
+    }
+    if r.cpu_idle == Some(0) && r.cpu_weight == Some(want_weight) {
+        return StackItem::new(
+            "fleet service slice class",
+            LayerState::Ok,
+            format!("{slice} cpu.idle 0 cpu.weight {want_weight}"),
+            bar,
+        );
+    }
+    StackItem::new(
+        "fleet service slice class",
+        LayerState::Unmeasured,
+        r.why.clone().unwrap_or_else(|| format!("{slice} cgroup files unreadable")),
+        bar,
+    )
+}
+
+/// One mounted periodic pass on the bones clock (`Bones::timed_passes`; gen3 passclock.py / stack.py `pass_items`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimedPass {
+    pub id: String,
+    pub last_at: Option<f64>,
+    pub started_at: Option<f64>,
+    /// `Some(why)` when the last run's outcome was `Outcome::Failed(why)`.
+    pub failed: Option<String>,
+    pub period_s: f64,
+}
+
+/// Reader for mounted periodic passes off the bones clock book.
+pub type TimedPassesRead = Arc<dyn Fn() -> Vec<TimedPass> + Send + Sync>;
+
+fn join_few(rows: &[String]) -> String {
+    let head = rows.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+    if rows.len() > 5 {
+        format!("{head} and {} more", rows.len() - 5)
+    } else {
+        head
+    }
+}
+
+/// Hub item `timed passes`: `Ok` when all mounted periodic passes ran within `pass_stale_multiple * period_s`
+/// without failing, `Broken` naming stale/failed passes, `Unmeasured` when unbound or in initial startup grace.
+pub fn timed_passes_item(bars: &Bars, passes: Option<&[TimedPass]>, at: f64) -> StackItem {
+    let mult = bars.pass_stale_multiple;
+    let bar = format!("each timed pass within {}x its interval", fmt_g(mult));
+    let Some(list) = passes else {
+        return StackItem::new("timed passes", LayerState::Unmeasured, "no timed-passes reader is bound on this front", bar);
+    };
+    if list.is_empty() {
+        return StackItem::new("timed passes", LayerState::Unmeasured, "no mounted periodic passes yet", bar);
+    }
+    let mut bad = Vec::new();
+    for p in list {
+        let name = p
+            .id
+            .strip_prefix("timer:pass:")
+            .or_else(|| p.id.strip_prefix("timer:kernel:tick:"))
+            .or_else(|| p.id.strip_prefix("timer:"))
+            .unwrap_or(&p.id);
+        if let Some(why) = &p.failed {
+            bad.push(format!("{name} failed: {why}"));
+            continue;
+        }
+        let max_age = mult * p.period_s;
+        if let Some(last) = p.last_at {
+            let age = at - last;
+            if age > max_age {
+                bad.push(format!(
+                    "{name} stale ({} ago, interval {})",
+                    fleetd_infra::time::ago_words(age),
+                    fleetd_infra::time::ago_words(p.period_s)
+                ));
+            }
+        } else if let Some(started) = p.started_at {
+            let age = at - started;
+            if age > max_age {
+                bad.push(format!(
+                    "{name} never completed since start {} ago (interval {})",
+                    fleetd_infra::time::ago_words(age),
+                    fleetd_infra::time::ago_words(p.period_s)
+                ));
+            }
+        }
+    }
+    if !bad.is_empty() {
+        return StackItem::new("timed passes", LayerState::Broken, join_few(&bad), bar);
+    }
+    let completed = list.iter().filter(|p| p.last_at.is_some()).count();
+    if completed == 0 {
+        return StackItem::new(
+            "timed passes",
+            LayerState::Unmeasured,
+            format!("{} periodic pass(es) in initial grace (awaiting first run)", list.len()),
+            bar,
+        );
+    }
+    let reading = if completed < list.len() {
+        format!(
+            "{completed}/{} passes within {}x interval ({} awaiting first run)",
+            list.len(),
+            fmt_g(mult),
+            list.len() - completed
+        )
+    } else {
+        format!("{} pass(es) within {}x interval", list.len(), fmt_g(mult))
+    };
+    StackItem::new("timed passes", LayerState::Ok, reading, bar)
+}
+
+/// Status of the console's optional tailnet ("phone") listener (`console.tailnet_bind`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhoneDoorStatus {
+    /// `console.tailnet_bind` is empty (or `console.enabled` is false): no tailnet listener configured.
+    Off,
+    /// Tailnet listener bound and serving.
+    Bound { addr: String, peers: usize },
+    /// `console.tailnet_bind` was configured (or invalid) and failed or was refused to bind.
+    Failed { addr: String, why: String },
+}
+
+/// Late-bound reader for the console's tailnet ("phone") listener status.
+pub type PhoneDoorRead = Arc<dyn Fn() -> Option<PhoneDoorStatus> + Send + Sync>;
+
+/// Hub item `phone door`: `Ok` when bound or cleanly unconfigured, `Broken` when configured and refused/failed,
+/// `Unmeasured` when unbound.
+pub fn phone_door_item(status: Option<&PhoneDoorStatus>) -> StackItem {
+    let bar = "bound when console.tailnet_bind is set";
+    match status {
+        None => StackItem::new("phone door", LayerState::Unmeasured, "no phone door status bound on this front", bar),
+        Some(PhoneDoorStatus::Off) => {
+            StackItem::new("phone door", LayerState::Ok, "off (console.tailnet_bind empty)", bar)
+        }
+        Some(PhoneDoorStatus::Bound { addr, peers }) => {
+            StackItem::new("phone door", LayerState::Ok, format!("bound {addr} ({peers} peer(s))"), bar)
+        }
+        Some(PhoneDoorStatus::Failed { addr, why }) => {
+            let reading = if addr.is_empty() { why.clone() } else { format!("{addr}: {why}") };
+            StackItem::new("phone door", LayerState::Broken, reading, bar)
+        }
+    }
+}
+
+/// One console page's warm draw timings and any budget overruns (`fleetd-console` `PageMetrics::page_times` + `overweight`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsolePageSample {
+    pub page: String,
+    pub draws: usize,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    /// Budget overrun descriptions, e.g. `"bytes 300000 > 262144"`, empty when within budget.
+    pub overweight: Vec<String>,
+}
+
+/// Late-bound reader for console page timings and budget overruns.
+pub type ConsolePagesRead = Arc<dyn Fn() -> Option<Vec<ConsolePageSample>> + Send + Sync>;
+
+/// Hub item `console pages`: `Ok` when warm draws meet bar (or `< page_min_draws` warm-up),
+/// `Broken` naming slow or overweight pages, `Unmeasured` when unbound.
+pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> StackItem {
+    let bar = format!(
+        "p50 < {}ms, p95 < {}ms (min {} warm draws)",
+        fmt_g(bars.page_p50_ms),
+        fmt_g(bars.page_p95_ms),
+        bars.page_min_draws
+    );
+    let Some(list) = pages else {
+        return StackItem::new("console pages", LayerState::Unmeasured, "no console page metrics bound on this front", bar);
+    };
+    let mut bad = Vec::new();
+    let mut judged: Vec<&ConsolePageSample> = Vec::new();
+    for p in list {
+        if !p.overweight.is_empty() {
+            bad.push(format!("{} overweight ({})", p.page, p.overweight.join(", ")));
+        }
+        if p.draws >= bars.page_min_draws {
+            let slow_p50 = p.p50_ms.is_some_and(|v| v >= bars.page_p50_ms);
+            let slow_p95 = p.p95_ms.is_some_and(|v| v >= bars.page_p95_ms);
+            if slow_p50 || slow_p95 {
+                bad.push(format!(
+                    "{} p50 {:.0}ms p95 {:.0}ms over {} warm draws",
+                    p.page,
+                    p.p50_ms.unwrap_or_default(),
+                    p.p95_ms.unwrap_or_default(),
+                    p.draws
+                ));
+            }
+            judged.push(p);
+        }
+    }
+    if !bad.is_empty() {
+        return StackItem::new("console pages", LayerState::Broken, join_few(&bad), bar);
+    }
+    if let Some(worst) = judged.iter().copied().max_by(|a, b| {
+        a.p95_ms
+            .unwrap_or(0.0)
+            .total_cmp(&b.p95_ms.unwrap_or(0.0))
+            .then_with(|| a.p50_ms.unwrap_or(0.0).total_cmp(&b.p50_ms.unwrap_or(0.0)))
+            .then_with(|| a.page.cmp(&b.page))
+    }) {
+        return StackItem::new(
+            "console pages",
+            LayerState::Ok,
+            format!(
+                "{} page(s) within bar (slowest {}: p50 {:.0}ms, p95 {:.0}ms over {} warm draws)",
+                judged.len(),
+                worst.page,
+                worst.p50_ms.unwrap_or_default(),
+                worst.p95_ms.unwrap_or_default(),
+                worst.draws
+            ),
+            bar,
+        );
+    }
+    let max_draws = list.iter().map(|p| p.draws).max().unwrap_or(0);
+    let reading = if list.is_empty() {
+        format!("warm-up: 0 warm draws (needs {} per page)", bars.page_min_draws)
+    } else {
+        format!(
+            "warm-up: max {max_draws} warm draws across {} page(s) (needs {})",
+            list.len(),
+            bars.page_min_draws
+        )
+    };
+    StackItem::new("console pages", LayerState::Ok, reading, bar)
+}
+
+// -- Discard/fstrim guard (gen3 fleetd/bones/discards.py; work_passes/checks.rs) --------------------------------------
+
+/// One read-only probe of `fstrim.service` (gen3 `discards.py:fstrim_status`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FstrimStatus {
+    pub state: Option<String>,
+    pub started: Option<String>,
+    pub why: Option<String>,
+}
+
+/// Bound fstrim probe taking `stack.hub.discard_probe_timeout_s` (bound only on live resident or tests).
+pub type DiscardProbe = Arc<dyn Fn(u64) -> FstrimStatus + Send + Sync>;
+
+/// One read-only system service probe, called on the hub tick at most once per `stack.look_s` (gen3 `discards.py`).
+pub fn fstrim_status(timeout_s: u64) -> FstrimStatus {
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["show", "fstrim.service", "-p", "ActiveState", "-p", "ExecMainStartTimestamp"])
+        .env("LC_ALL", "C");
+    match fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(timeout_s.max(1))) {
+        Ok(b) if b.ok() => {
+            let mut state = None;
+            let mut started = None;
+            for line in b.out_text().lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k {
+                        "ActiveState" => state = Some(v.to_owned()),
+                        "ExecMainStartTimestamp" => started = Some(v.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            FstrimStatus { state, started, why: None }
+        }
+        Ok(b) if !b.finished() => FstrimStatus {
+            why: Some(format!("fstrim state unread: timed out after {}s", timeout_s.max(1))),
+            ..FstrimStatus::default()
+        },
+        Ok(b) => {
+            let said: String = b.err_text().trim().chars().take(160).collect();
+            FstrimStatus {
+                why: Some(format!("systemctl exited {}: {said}", b.code().unwrap_or(-1))),
+                ..FstrimStatus::default()
+            }
+        }
+        Err(e) => FstrimStatus {
+            why: Some(format!("fstrim state unread: {e}")),
+            ..FstrimStatus::default()
+        },
+    }
+}
+
+/// Sample `/sys/block/*/stat`, `/proc/pressure/io`, and the bound fstrim probe (gen3 `discards.py:sample`).
+pub fn sample_discards(
+    roots: &Roots,
+    at: f64,
+    probe: Option<&DiscardProbe>,
+    timeout_s: u64,
+) -> crate::work_passes::checks::DiscardSample {
+    use crate::work_passes::checks::{parse_block_stat, parse_psi_io, DiscardSample};
+    let mut names = Vec::new();
+    let supported = match std::fs::read_dir(roots.sys.join("block")) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            true
+        }
+        Err(_) => false,
+    };
+    let mut devices = BTreeMap::new();
+    let mut why = BTreeMap::new();
+    for name in names {
+        let stat_path = roots.sys.join("block").join(&name).join("stat");
+        match fleetd_infra::fs::read_no_follow(&stat_path, 4096, false) {
+            Ok((bytes, _)) => {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(row) = parse_block_stat(&text) {
+                    devices.insert(name, row);
+                }
+            }
+            Err(e) => {
+                why.insert(name, e.kind().to_string());
+            }
+        }
+    }
+    let psi_io = match super::look::read(&roots.proc.join("pressure/io")) {
+        Ok(raw) => match parse_psi_io(&raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                why.insert("psi_io".into(), e);
+                None
+            }
+        },
+        Err(e) => {
+            why.insert("psi_io".into(), e.kind().to_string());
+            None
+        }
+    };
+    let fstrim = if !supported {
+        FstrimStatus::default()
+    } else if let Some(p) = probe {
+        p(timeout_s)
+    } else {
+        FstrimStatus { why: Some("not configured".into()), ..FstrimStatus::default() }
+    };
+    DiscardSample {
+        at,
+        supported,
+        devices,
+        psi_io,
+        fstrim_state: fstrim.state,
+        fstrim_started: fstrim.started,
+        fstrim_why: fstrim.why,
+        why,
+        storm_since: None,
+    }
+}
+
+/// Hub item `discard/fstrim activity`: omitted when `stack.hub.discard_guard_enabled` is false (node resident)
+/// or on synthetic trees without `/sys/block`; fail-closed `Unmeasured` when enabled and unbound or unreadable.
+pub fn discard_guard_item(
+    enabled: bool,
+    cfg: &crate::work_passes::checks::DiscardConfig,
+    sample: Option<&crate::work_passes::checks::DiscardSample>,
+    verdict: Option<&crate::work_passes::checks::DiscardVerdict>,
+) -> Option<StackItem> {
+    if !enabled {
+        return None;
+    }
+    if let Some(v) = verdict {
+        let state = match v.state.as_str() {
+            "ok" => LayerState::Ok,
+            "broken" => LayerState::Broken,
+            _ => LayerState::Unmeasured,
+        };
+        return Some(StackItem::new(v.item.clone(), state, v.reading.clone(), v.bar.clone()));
+    }
+    if sample.is_some_and(|s| !s.supported) {
+        return None;
+    }
+    Some(StackItem::new(
+        "discard/fstrim activity",
+        LayerState::Unmeasured,
+        "no discard guard probe bound on this front",
+        crate::work_passes::checks::discard_bar(cfg),
+    ))
+}
+
+// -- Selected-culture skills coverage (gen3 fleetd/skillhub.py `health` + stack.py `skills_items`) --------------------
+
+pub const SKILLS_BAR: &str = "all skills the selected culture ships present";
+
+const CULTURE_KINDS: [&str; 8] = [
+    "rules",
+    "skills",
+    "roles",
+    "seat_guides",
+    "store",
+    "hooks",
+    "templates",
+    "settings",
+];
+
+/// Selected-culture skills coverage reading (gen3 `skillhub.py:health`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillsHealth {
+    pub culture: String,
+    pub expected: Option<usize>,
+    pub present: Option<usize>,
+    pub missing: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl SkillsHealth {
+    pub fn error(culture: impl Into<String>, err: impl Into<String>) -> Self {
+        Self {
+            culture: culture.into(),
+            expected: None,
+            present: None,
+            missing: Vec::new(),
+            error: Some(err.into()),
+        }
+    }
+}
+
+/// Held skills coverage reading stamped with the look instant (`now`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillsSnapshot {
+    pub at: f64,
+    pub reading: SkillsHealth,
+}
+
+/// Late-bound reader for selected-culture skills coverage, called once per hub look (never per query).
+pub type SkillsRead = Arc<dyn Fn() -> SkillsHealth + Send + Sync>;
+
+fn is_valid_culture_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_safe_culture_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.contains('\\')
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn manifest_faults(dir: &Path, doc: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    if doc.get("name").and_then(Value::as_str) != Some(dir_name) {
+        out.push(format!(
+            "manifest name {:?} is not the directory's name {:?}",
+            doc.get("name"),
+            dir_name
+        ));
+    }
+    if doc.get("version").and_then(Value::as_str).is_none_or(str::is_empty) {
+        out.push("manifest version is not a string".into());
+    }
+    let Some(carries) = doc.get("carries").and_then(Value::as_object) else {
+        out.push("manifest carries is not an object".into());
+        return out;
+    };
+    let mut keys: Vec<&String> = carries.keys().collect();
+    keys.sort();
+    for kind in keys {
+        if !CULTURE_KINDS.contains(&kind.as_str()) {
+            out.push(format!(
+                "manifest carries an unknown kind {:?} (known: {})",
+                kind,
+                CULTURE_KINDS.join(", ")
+            ));
+            continue;
+        }
+        let val = &carries[kind];
+        if val.is_null() {
+            continue;
+        }
+        let Some(rel) = val.as_str() else {
+            out.push(format!("manifest part {kind} is not a path inside the culture: {val}"));
+            continue;
+        };
+        if !is_safe_culture_rel(rel) {
+            out.push(format!("manifest part {kind} is not a path inside the culture: {rel:?}"));
+            continue;
+        }
+        if !dir.join(rel).exists() {
+            out.push(format!("manifest part {kind} names {rel}, which is not there"));
+        }
+    }
+    out
+}
+
+/// Measure selected-culture skills coverage against `skills_hub` (gen3 `skillhub.py:health`):
+/// shallow directory read + stat only (never reads `SKILL.md` contents), fail-closed on missing/invalid manifest or hub.
+pub fn sample_skills_health(
+    culture: &str,
+    global_dir: &Path,
+    installed_dir: Option<&str>,
+    release_root: Option<&Path>,
+    skills_hub: Result<Option<PathBuf>, String>,
+) -> SkillsHealth {
+    let culture = culture.trim();
+    if !is_valid_culture_name(culture) {
+        return SkillsHealth::error(
+            culture,
+            format!("fleet.culture is not a culture directory name: {culture:?}"),
+        );
+    }
+    let installed = installed_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "." | "..") && !s.contains(['/', '\\']))
+        .unwrap_or("cultures");
+    // Gen3 culturepaths.py:culture_dir order: <release>/culture/<c>, then <global>/<installed>/<c>, then <release>/contrib/cultures/<c>.
+    let dir = release_root
+        .map(|r| r.join("culture").join(culture))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let p = global_dir.join(installed).join(culture);
+            p.is_dir().then_some(p)
+        })
+        .or_else(|| {
+            (culture != "plain")
+                .then(|| release_root.map(|r| r.join("contrib/cultures").join(culture)))
+                .flatten()
+                .filter(|p| p.is_dir())
+        });
+    let Some(dir) = dir else {
+        return SkillsHealth::error(culture, format!("culture manifest is missing: {culture}"));
+    };
+    let manifest_path = dir.join("culture.json");
+    let raw = match fleetd_infra::fs::read_no_follow(&manifest_path, 256 << 10, false) {
+        Ok((bytes, _)) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return SkillsHealth::error(culture, format!("culture manifest is missing: {}", dir.display()));
+        }
+        Err(e) => {
+            return SkillsHealth::error(culture, format!("culture.json does not read: {e}"));
+        }
+    };
+    let doc: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => return SkillsHealth::error(culture, format!("culture.json does not read: {e}")),
+    };
+    let Some(obj) = doc.as_object() else {
+        return SkillsHealth::error(culture, "culture.json is not an object");
+    };
+    let faults = manifest_faults(&dir, obj);
+    if !faults.is_empty() {
+        return SkillsHealth::error(culture, faults.join("; "));
+    }
+    let mut expected = Vec::new();
+    if let Some(rel) = obj
+        .get("carries")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("skills"))
+        .and_then(Value::as_str)
+    {
+        let base = dir.join(rel);
+        let rd = match std::fs::read_dir(&base) {
+            Ok(rd) => rd,
+            Err(e) => return SkillsHealth::error(culture, format!("skills part unreadable: {e}")),
+        };
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => return SkillsHealth::error(culture, format!("skills part entry unreadable: {e}")),
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && base.join(&name).join("SKILL.md").is_file() {
+                expected.push(name);
+            }
+        }
+        expected.sort();
+    }
+    let hub_dir = match skills_hub {
+        Ok(Some(p)) if p.is_dir() => p,
+        Ok(_) => return SkillsHealth::error(culture, "skills hub is absent or not configured"),
+        Err(e) => return SkillsHealth::error(culture, e),
+    };
+    let missing: Vec<String> = expected
+        .iter()
+        .filter(|name| !hub_dir.join(name).join("SKILL.md").is_file())
+        .cloned()
+        .collect();
+    let total = expected.len();
+    SkillsHealth {
+        culture: culture.to_owned(),
+        expected: Some(total),
+        present: Some(total - missing.len()),
+        missing,
+        error: None,
+    }
+}
+
+/// Hub item `skills` (gen3 `stack.py:skills_items`): `Ok` when all expected culture skills are present in the hub,
+/// `Broken` listing missing skills (up to 8 + overflow count), `Unmeasured` when unbound, stale, or unread.
+pub fn skills_item(look_s: f64, got: Option<&SkillsSnapshot>, now: f64) -> StackItem {
+    let Some(got) = got else {
+        return StackItem::new(
+            "skills",
+            LayerState::Unmeasured,
+            "no skills coverage reader bound on this front",
+            SKILLS_BAR,
+        );
+    };
+    if now - got.at > 4.0 * look_s {
+        return StackItem::new(
+            "skills",
+            LayerState::Unmeasured,
+            format!("last read {} ago", fleetd_infra::time::ago_words(now - got.at)),
+            SKILLS_BAR,
+        );
+    }
+    let r = &got.reading;
+    if let Some(err) = &r.error {
+        return StackItem::new(
+            "skills",
+            LayerState::Unmeasured,
+            format!("culture {}: {err}", r.culture),
+            SKILLS_BAR,
+        );
+    }
+    let (Some(present), Some(expected)) = (r.present, r.expected) else {
+        return StackItem::new(
+            "skills",
+            LayerState::Unmeasured,
+            format!("culture {}: skills counts unread", r.culture),
+            SKILLS_BAR,
+        );
+    };
+    let mut text = format!("culture {}: {present}/{expected} skills present", r.culture);
+    if !r.missing.is_empty() {
+        let shown: Vec<&str> = r.missing.iter().take(8).map(String::as_str).collect();
+        text.push_str("; missing: ");
+        text.push_str(&shown.join(", "));
+        if r.missing.len() > 8 {
+            text.push_str(&format!(" and {} more", r.missing.len() - 8));
+        }
+        StackItem::new("skills", LayerState::Broken, text, SKILLS_BAR)
+    } else {
+        StackItem::new("skills", LayerState::Ok, text, SKILLS_BAR)
+    }
+}
+
+#[cfg(test)]
+mod hardening_w2_tests {
+    use super::*;
+
+    #[test]
+    fn sample_hub_does_not_panic_on_overflowing_cpu_online_range() {
+        let dir = std::env::temp_dir().join(format!("g5-hub-cores-ovf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cpu_dir = dir.join("sys/devices/system/cpu");
+        std::fs::create_dir_all(&cpu_dir).unwrap();
+        std::fs::write(cpu_dir.join("online"), format!("0-{}\n", usize::MAX)).unwrap();
+        let roots = Roots { proc: dir.join("proc"), sys: dir.join("sys") };
+        let bars = Bars::read(&Map::new()).unwrap();
+        let reading = sample_hub(&roots, &bars, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(reading.cores, None);
+    }
+}

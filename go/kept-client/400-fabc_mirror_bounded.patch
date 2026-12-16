@@ -1,0 +1,783 @@
+Gen3 798199d793 + 8a2cc258ff: unchanged mirror refreshes skip git fetch, config writes, and HEAD rewrites;
+every mirror network call is bounded by fab.store.refresh_timeout_s (refresh) or fab.store.git_timeout_s (create),
+carries http.lowSpeedLimit/http.lowSpeedTime from fab.store.low_speed_*, kills its process group on timeout,
+and reports a stalled/unreachable origin as DEGRADED in --all instead of failing the run unless all fail.
+Falls back to _global/settings.json and shipped defaults (120, 1000, 60) when the catalog does not yet ship
+the three newer keys (e.g. minimal fixture catalogs or before shipped_fab.json carries them).
+
+diff --git a/cmd/fabc/gen5_mirror_bounded_test.go b/cmd/fabc/gen5_mirror_bounded_test.go
+new file mode 100644
+index 0000000..e30f16e
+--- /dev/null
++++ b/cmd/fabc/gen5_mirror_bounded_test.go
+@@ -0,0 +1,327 @@
++package main
++
++import (
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/fabsettings"
++)
++
++func mirrorTestCatalog(full bool) string {
++	extra := ""
++	if full {
++		extra = `,
++  "fab.store.refresh_timeout_s": {"type": "int", "default": 120, "min": 1, "max": 7200},
++  "fab.store.low_speed_limit_bytes": {"type": "int", "default": 1000, "min": 0, "max": 1000000000},
++  "fab.store.low_speed_time_s": {"type": "int", "default": 60, "min": 0, "max": 3600}`
++	}
++	return `{"keys": {
++  "fab.store.root": {"type": "text", "default": "{state}/store"},
++  "fab.store.lane_prefix": {"type": "text", "default": "refs/heads/lane/"},
++  "fab.store.git_timeout_s": {"type": "int", "default": 900, "min": 10, "max": 7200},
++  "fab.store.ref_max_age_days": {"type": "int", "default": 7, "min": 0, "max": 3650},
++  "fab.store.ship_grace_min": {"type": "int", "default": 60, "min": 0, "max": 10080}` + extra + `
++}}`
++}
++
++func setupMirrorTestEnv(t *testing.T, fullCatalog bool, settingsJSON string) (tree, fabHome, store string) {
++	t.Helper()
++	base := t.TempDir()
++	tree = filepath.Join(base, "release")
++	fabHome = filepath.Join(base, "fab")
++	store = filepath.Join(base, "store")
++	if err := os.MkdirAll(filepath.Join(tree, "fleetd"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(tree, "fleetd", "fab-defaults.json"), []byte(mirrorTestCatalog(fullCatalog)), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.MkdirAll(filepath.Join(fabHome, "_global"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if settingsJSON == "" {
++		settingsJSON = fmt.Sprintf(`{"fab.store.root": %q}`, store)
++	}
++	if err := os.WriteFile(filepath.Join(fabHome, "_global", "settings.json"), []byte(settingsJSON), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	return tree, fabHome, store
++}
++
++func makeBareOrigin(t *testing.T, name string) (bare, work string) {
++	t.Helper()
++	base := t.TempDir()
++	work = filepath.Join(base, name+"-work")
++	bare = filepath.Join(base, name+".git")
++	runGit := func(dir string, args ...string) {
++		cmd := exec.Command("git", args...)
++		cmd.Dir = dir
++		cmd.Env = append(os.Environ(),
++			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
++			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
++			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
++		)
++		if out, err := cmd.CombinedOutput(); err != nil {
++			t.Fatalf("git %v: %v\n%s", args, err, out)
++		}
++	}
++	if err := os.MkdirAll(work, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	runGit(work, "init", "-q", "-b", "main")
++	if err := os.WriteFile(filepath.Join(work, "f.txt"), []byte("v1\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	runGit(work, "add", "f.txt")
++	runGit(work, "commit", "-q", "-m", "v1")
++	runGit(base, "clone", "-q", "--bare", work, bare)
++	runGit(work, "remote", "add", "origin", bare)
++	return bare, work
++}
++
++func captureStdoutStderr(t *testing.T, fn func() int) (int, string, string) {
++	t.Helper()
++	oldOut, oldErr := os.Stdout, os.Stderr
++	outR, outW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	errR, errW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stdout, os.Stderr = outW, errW
++	defer func() { os.Stdout, os.Stderr = oldOut, oldErr }()
++	rc := fn()
++	outW.Close()
++	errW.Close()
++	outBytes, _ := io.ReadAll(outR)
++	errBytes, _ := io.ReadAll(errR)
++	outR.Close()
++	errR.Close()
++	return rc, string(outBytes), string(errBytes)
++}
++
++func TestMirrorUnchangedRefreshSkipsFetchConfigAndHead(t *testing.T) {
++	realGit, err := exec.LookPath("git")
++	if err != nil {
++		t.Fatalf("git not found: %v", err)
++	}
++	bare, work := makeBareOrigin(t, "repo-noop")
++	tree, fabHome, _ := setupMirrorTestEnv(t, true, "")
++
++	logFile := filepath.Join(t.TempDir(), "git.log")
++	binDir := t.TempDir()
++	wrapper := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec %q \"$@\"\n", logFile, realGit)
++	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
++
++	m := &mirrorPass{fabHome: fabHome, settings: fabsettings.New(tree, fabHome)}
++	target := "file://" + bare
++	rc, lines, where, unreachable := m.ensure(&target)
++	if rc != 0 || unreachable || where == nil {
++		t.Fatalf("initial ensure failed: rc=%d unreachable=%v lines=%v", rc, unreachable, lines)
++	}
++	firstLog, _ := os.ReadFile(logFile)
++	if !strings.Contains(string(firstLog), "fetch --quiet") {
++		t.Fatalf("initial create should fetch; log:\n%s", firstLog)
++	}
++	if !strings.Contains(string(firstLog), "http.lowSpeedLimit=1000") || !strings.Contains(string(firstLog), "http.lowSpeedTime=60") {
++		t.Fatalf("network call missing http.lowSpeed* -c options; log:\n%s", firstLog)
++	}
++
++	// Second ensure with unchanged origin: must not fetch, must not write config keys, must not rewrite HEAD.
++	if err := os.WriteFile(logFile, nil, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	rc, lines, _, unreachable = m.ensure(&target)
++	if rc != 0 || unreachable {
++		t.Fatalf("unchanged refresh failed: rc=%d unreachable=%v lines=%v", rc, unreachable, lines)
++	}
++	noopLog := string(mustReadFile(t, logFile))
++	if !strings.Contains(noopLog, "config --local --list") {
++		t.Fatalf("unchanged refresh should read local config once; log:\n%s", noopLog)
++	}
++	if !strings.Contains(noopLog, "ls-remote --symref") {
++		t.Fatalf("unchanged refresh should run ls-remote; log:\n%s", noopLog)
++	}
++	for _, forbidden := range []string{"fetch --quiet", "symbolic-ref HEAD", "config gc.pruneExpire", "config remote.origin.url"} {
++		if strings.Contains(noopLog, forbidden) {
++			t.Fatalf("unchanged refresh ran %q unexpectedly; log:\n%s", forbidden, noopLog)
++		}
++	}
++
++	// Advance origin by one commit and verify the next refresh DOES fetch.
++	if err := os.WriteFile(filepath.Join(work, "f.txt"), []byte("v2\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	for _, args := range [][]string{{"add", "f.txt"}, {"commit", "-q", "-m", "v2"}, {"push", "-q", "origin", "main"}} {
++		cmd := exec.Command(realGit, args...)
++		cmd.Dir = work
++		cmd.Env = append(os.Environ(),
++			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
++			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
++			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
++		)
++		if out, err := cmd.CombinedOutput(); err != nil {
++			t.Fatalf("git %v: %v\n%s", args, err, out)
++		}
++	}
++	if err := os.WriteFile(logFile, nil, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	rc, lines, _, unreachable = m.ensure(&target)
++	if rc != 0 || unreachable {
++		t.Fatalf("changed refresh failed: rc=%d unreachable=%v lines=%v", rc, unreachable, lines)
++	}
++	changedLog := string(mustReadFile(t, logFile))
++	if !strings.Contains(changedLog, "fetch --quiet") {
++		t.Fatalf("changed refresh did not fetch new origin commit; log:\n%s", changedLog)
++	}
++	if strings.Contains(changedLog, "symbolic-ref HEAD") {
++		t.Fatalf("HEAD did not change and should not be rewritten; log:\n%s", changedLog)
++	}
++}
++
++func TestMirrorRefreshStalledOriginBoundedAndDegradedInAll(t *testing.T) {
++	realGit, err := exec.LookPath("git")
++	if err != nil {
++		t.Fatalf("git not found: %v", err)
++	}
++	goodBare, _ := makeBareOrigin(t, "good")
++	stallBare, _ := makeBareOrigin(t, "stall")
++	base := t.TempDir()
++	store := filepath.Join(base, "store")
++	settings := fmt.Sprintf(`{
++		"fab.store.root": %q,
++		"fab.store.refresh_timeout_s": 1,
++		"fab.store.low_speed_limit_bytes": 500,
++		"fab.store.low_speed_time_s": 15
++	}`, store)
++	tree, fabHome, _ := setupMirrorTestEnv(t, true, settings)
++
++	// Create both mirrors cleanly first.
++	m := &mirrorPass{fabHome: fabHome, settings: fabsettings.New(tree, fabHome)}
++	goodURL := "file://" + goodBare
++	stallURL := "file://" + stallBare
++	if rc, lines, _, _ := m.ensure(&goodURL); rc != 0 {
++		t.Fatalf("seed good mirror: rc=%d lines=%v", rc, lines)
++	}
++	rc, lines, stallWhere, _ := m.ensure(&stallURL)
++	if rc != 0 || stallWhere == nil {
++		t.Fatalf("seed stall mirror: rc=%d lines=%v", rc, lines)
++	}
++
++	// Wrap git so ls-remote on the stalled mirror spawns a child sleep and stalls past refresh_timeout_s (1s).
++	childPIDFile := filepath.Join(base, "child.pid")
++	binDir := t.TempDir()
++	wrapper := fmt.Sprintf(`#!/bin/sh
++case "$*" in
++  *"--git-dir=%s"*"ls-remote"*)
++    sleep 30 &
++    printf '%%s\n' "$!" > %q
++    wait
++    exit 0
++    ;;
++esac
++exec %q "$@"
++`, stallWhere.path, childPIDFile, realGit)
++	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
++	t.Setenv("GIT_HTTP_LOW_SPEED_LIMIT", "999999")
++	t.Setenv("GIT_HTTP_LOW_SPEED_TIME", "999")
++
++	// Verify mirrorGitEnv strips inherited low-speed overrides.
++	for _, kv := range mirrorGitEnv() {
++		if strings.HasPrefix(kv, "GIT_HTTP_LOW_SPEED_LIMIT=") || strings.HasPrefix(kv, "GIT_HTTP_LOW_SPEED_TIME=") {
++			t.Fatalf("mirrorGitEnv leaked inherited %s", kv)
++		}
++	}
++
++	savedNew := newMirrorPassFn
++	newMirrorPassFn = func() (*mirrorPass, error) {
++		return &mirrorPass{fabHome: fabHome, settings: fabsettings.New(tree, fabHome)}, nil
++	}
++	t.Cleanup(func() { newMirrorPassFn = savedNew })
++
++	// --all with one stalled mirror and one healthy mirror: exits 0, reports DEGRADED with refresh_timeout_s.
++	rc, stdout, stderr := captureStdoutStderr(t, func() int {
++		return mirrorEnsureVerb([]string{"--all"})
++	})
++	if rc != 0 {
++		t.Fatalf("ensure --all with 1/2 stalled exited %d, want 0; stdout=%q stderr=%q", rc, stdout, stderr)
++	}
++	if !strings.Contains(stdout, "fab mirror: DEGRADED "+stallWhere.name+": ") {
++		t.Fatalf("stdout missing DEGRADED line for %s:\n%s", stallWhere.name, stdout)
++	}
++	if !strings.Contains(stdout, "timed out after 1s (fab.store.refresh_timeout_s)") {
++		t.Fatalf("stdout missing bounded refresh_timeout_s timeout:\n%s", stdout)
++	}
++	if !strings.Contains(stdout, "fab mirror: refreshed ") {
++		t.Fatalf("stdout missing healthy mirror refresh:\n%s", stdout)
++	}
++
++	// Verify the child sleep in the timed-out git process group was killed.
++	if rawPID, err := os.ReadFile(childPIDFile); err == nil {
++		if pid, perr := strconv.Atoi(strings.TrimSpace(string(rawPID))); perr == nil && pid > 0 {
++			time.Sleep(100 * time.Millisecond)
++			if killErr := syscall.Kill(pid, 0); killErr == nil {
++				_ = syscall.Kill(pid, syscall.SIGKILL)
++				t.Fatalf("timed-out mirror git child pid %d survived process-group kill", pid)
++			}
++		}
++	}
++
++	// Remove the healthy mirror so ALL mirrors stall: --all must exit 1.
++	goodName := mirrorName(goodURL)
++	if err := os.RemoveAll(filepath.Join(store, goodName+mirrorSuffix)); err != nil {
++		t.Fatal(err)
++	}
++	rc, stdout, stderr = captureStdoutStderr(t, func() int {
++		return mirrorEnsureVerb([]string{"--all"})
++	})
++	if rc != 1 {
++		t.Fatalf("ensure --all when every mirror stalled exited %d, want 1; stdout=%q stderr=%q", rc, stdout, stderr)
++	}
++	if !strings.Contains(stderr, "fab mirror: DEGRADED "+stallWhere.name+": ") {
++		t.Fatalf("stderr missing DEGRADED line when all mirrors stalled:\n%s", stderr)
++	}
++}
++
++func TestMirrorBudgetFallbackWhenCatalogOmitsNewKeys(t *testing.T) {
++	base := t.TempDir()
++	store := filepath.Join(base, "store")
++	tree, fabHome, _ := setupMirrorTestEnv(t, false, fmt.Sprintf(`{"fab.store.root": %q, "fab.store.refresh_timeout_s": 45}`, store))
++	m := &mirrorPass{fabHome: fabHome, settings: fabsettings.New(tree, fabHome)}
++	b, err := m.budget(false)
++	if err != nil {
++		t.Fatalf("budget(false) on minimal catalog failed: %v", err)
++	}
++	if b.key != "fab.store.refresh_timeout_s" || b.seconds != 45 {
++		t.Fatalf("budget = %+v, want key=fab.store.refresh_timeout_s seconds=45", b)
++	}
++	if strings.Join(b.config, " ") != "-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60" {
++		t.Fatalf("budget.config = %q", strings.Join(b.config, " "))
++	}
++}
++
++func mustReadFile(t *testing.T, path string) []byte {
++	t.Helper()
++	b, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatalf("read %s: %v", path, err)
++	}
++	return b
++}
+diff --git a/cmd/fabc/mirror.go b/cmd/fabc/mirror.go
+index 026fde6..b201a69 100644
+--- a/cmd/fabc/mirror.go
++++ b/cmd/fabc/mirror.go
+@@ -4,7 +4,8 @@ package main
+ // (mirror_refresh.argv: entry-points/fab mirror ensure --all) and fab work clone --view (scripts/workclone.py, through
+ // --json) all write here, and none starts Python. fabd/mirror.py keeps only readers (fab mirror status|timer, fab src).
+ // The mirror owner operates on the caller's local disk, never the fabd host's. Every bound is a fab setting, read
+-// through client/internal/fabsettings (fab.store.root, lane_prefix, git_timeout_s, ref_max_age_days, ship_grace_min).
++// through client/internal/fabsettings (fab.store.root, lane_prefix, git_timeout_s, refresh_timeout_s,
++// low_speed_limit_bytes, low_speed_time_s, ref_max_age_days, ship_grace_min).
+ // Ported from fabd/mirror.py's ensure (12-02), held equal to it case by case until that writer was deleted (12-03);
+ // tests/fabd/test_mirror_native.py keeps those cases on this writer alone.
+ //
+@@ -22,6 +23,14 @@ package main
+ // those go absent while the ref still cites them, and git aborts ref enumeration on it. So it is dropped once unshipped
+ // past fab.store.ref_max_age_days (its loose ref file's mtime, else packed-refs'), never inside fab.store.ship_grace_min,
+ // and never when the record owns it. Both drops go as one compare-and-swap update-ref batch; objects are never pruned.
++//
++// ONE ORIGIN THAT STALLS IS ITS MIRROR'S, NEVER THE RUN'S (12-06). Creating a mirror copies its origin's whole history,
++// so its network calls get fab.store.git_timeout_s; refreshing one that exists gets fab.store.refresh_timeout_s, and
++// every network call carries git's own stall abort (http.lowSpeedLimit/lowSpeedTime from fab.store.low_speed_*). In
++// --all, a mirror whose origin could not be read (ls-remote or fetch failed or timed out) is reported DEGRADED and the
++// others still refresh; the run fails only when every mirror failed or the local store itself refused. The incident:
++// arc's GitHub origin took ls-remote and sent nothing at 12-06 01:07 PT, the timer's run waited 900 s on it and exited 1
++// though every other mirror refreshed; the next run, 5 min later, refreshed all of them in 8 s.
+ 
+ import (
+ 	"bytes"
+@@ -109,7 +118,7 @@ func mirrorEnsureVerb(rest []string) int {
+ 		fmt.Fprintf(os.Stderr, "fab mirror ensure: unexpected %s (%s)\n", said, mirrorUsage)
+ 		return 2
+ 	}
+-	m, err := newMirrorPass()
++	m, err := newMirrorPassFn()
+ 	if err != nil {
+ 		fmt.Fprintln(os.Stderr, "fab mirror: "+err.Error())
+ 		return 1
+@@ -122,9 +131,23 @@ func mirrorEnsureVerb(rest []string) int {
+ 			fmt.Fprintln(os.Stderr, "fab mirror: "+err.Error())
+ 			return 1
+ 		}
++		failed := 0
+ 		for _, name := range have.names {
+-			one, out, _ := m.ensure(&name)
+-			rc, lines = max(rc, one), append(lines, out...)
++			one, out, _, unreachable := m.ensure(&name)
++			if one != 0 {
++				failed++
++			}
++			if one != 0 && unreachable {
++				for i, line := range out {
++					out[i] = "fab mirror: DEGRADED " + name + ": " + strings.TrimPrefix(line, "fab mirror: ")
++				}
++			} else {
++				rc = max(rc, one)
++			}
++			lines = append(lines, out...)
++		}
++		if failed > 0 && failed == len(have.names) {
++			rc = 1
+ 		}
+ 		if len(lines) == 0 {
+ 			root, err := m.root()
+@@ -136,7 +159,7 @@ func mirrorEnsureVerb(rest []string) int {
+ 		}
+ 	} else {
+ 		var where *mirrorWhere
+-		rc, lines, where = m.ensure(target)
++		rc, lines, where, _ = m.ensure(target)
+ 		if asJSON {
+ 			return mirrorEnsureJSON(rc, lines, where)
+ 		}
+@@ -188,6 +211,8 @@ type mirrorPass struct {
+ 	settings *fabsettings.Reader
+ }
+ 
++var newMirrorPassFn = newMirrorPass
++
+ func newMirrorPass() (*mirrorPass, error) {
+ 	tree, err := releaseTree()
+ 	if err != nil {
+@@ -226,6 +251,44 @@ func (m *mirrorPass) whole(key string) (int64, bool, error) {
+ 	return v, err == nil, nil
+ }
+ 
++// wholeOrDefault reads key through fabsettings; if the staged catalog does not yet ship key (e.g. before
++// shipped_fab.json carries the newer stall-bound keys, or a minimal test catalog), it honors an explicit
++// _global/settings.json override and otherwise returns fallback.
++func (m *mirrorPass) wholeOrDefault(key string, fallback int64) (int64, bool, error) {
++	v, ok, err := m.whole(key)
++	if err == nil || !strings.Contains(err.Error(), " ships no "+key) {
++		return v, ok, err
++	}
++	path := filepath.Join(m.fabHome, envhome.Global, "settings.json")
++	raw, readErr := os.ReadFile(path)
++	if errors.Is(readErr, os.ErrNotExist) {
++		return fallback, true, nil
++	}
++	if readErr != nil {
++		return 0, false, fmt.Errorf("fab setting %s: %s did not read: %v", key, path, readErr)
++	}
++	dec := json.NewDecoder(bytes.NewReader(raw))
++	dec.UseNumber()
++	var doc any
++	if decErr := dec.Decode(&doc); decErr != nil {
++		return 0, false, fmt.Errorf("fab setting %s: %s did not read: %v", key, path, decErr)
++	}
++	obj, isObj := doc.(map[string]any)
++	if !isObj {
++		return 0, false, fmt.Errorf("fab setting %s: %s is not a JSON object", key, path)
++	}
++	val, named := obj[key]
++	if !named {
++		return fallback, true, nil
++	}
++	n, isNumber := val.(json.Number)
++	if !isNumber || strings.ContainsAny(n.String(), ".eE") {
++		return 0, false, nil
++	}
++	parsed, perr := n.Int64()
++	return parsed, perr == nil, nil
++}
++
+ // root is mirror.py root(): fab.store.root with {state} (<fab home>/_global/.state) and ~ expanded, made absolute.
+ func (m *mirrorPass) root() (string, error) {
+ 	value, err := m.text("fab.store.root")
+@@ -294,7 +357,8 @@ func mirrorGitEnv() []string {
+ 	env := []string{}
+ 	for _, kv := range os.Environ() {
+ 		name, _, _ := strings.Cut(kv, "=")
+-		drop := name == "GIT_TERMINAL_PROMPT"
++		// The prompt is off, and git's stall abort is the fab.store.low_speed_* settings, never an inherited override.
++		drop := name == "GIT_TERMINAL_PROMPT" || name == "GIT_HTTP_LOW_SPEED_LIMIT" || name == "GIT_HTTP_LOW_SPEED_TIME"
+ 		for _, d := range mirrorGitDrop {
+ 			drop = drop || name == d
+ 		}
+@@ -306,7 +370,8 @@ func mirrorGitEnv() []string {
+ }
+ 
+ // mirrorGit is mirror.py _git: git [--git-dir=D] ARGS in cwd; a run past timeoutS (0: none) answers rc 124, as
+-// subprocess's TimeoutExpired arm does. stdin carries input when one is given (update-ref --stdin, cat-file).
++// subprocess's TimeoutExpired arm does, its whole process group killed (git-remote-https and ssh with it, so none
++// outlives the call holding its pipes). stdin carries input when one is given (update-ref --stdin, cat-file).
+ func mirrorGit(args []string, gitDir, cwd string, timeoutS int64, input string) mirrorGitOut {
+ 	argv := args
+ 	if gitDir != "" {
+@@ -322,6 +387,10 @@ func mirrorGit(args []string, gitDir, cwd string, timeoutS int64, input string)
+ 	cmd.Dir = cwd
+ 	cmd.Env = mirrorGitEnv()
+ 	cmd.WaitDelay = 5 * time.Second
++	if timeoutS > 0 {
++		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
++		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
++	}
+ 	if input != "" {
+ 		cmd.Stdin = strings.NewReader(input)
+ 	}
+@@ -329,7 +398,7 @@ func mirrorGit(args []string, gitDir, cwd string, timeoutS int64, input string)
+ 	cmd.Stdout, cmd.Stderr = &out, &errb
+ 	err := cmd.Run()
+ 	if timeoutS > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+-		return mirrorGitOut{124, "", fmt.Sprintf("timed out after %ds (fab.store.git_timeout_s)", timeoutS)}
++		return mirrorGitOut{124, "", fmt.Sprintf("timed out after %ds", timeoutS)}
+ 	}
+ 	rc := 0
+ 	if err != nil {
+@@ -496,6 +565,16 @@ func mirrorShellQuote(s string) string {
+ // mirrorConfigure sets the four config keys and the hook, each step idempotent. shown is the path the
+ // hook's refusal and core.hooksPath name (the final one while a new mirror is still made under a temporary name).
+ func mirrorConfigure(path, url, prefix, shown string) string {
++	// One read of what the config already says, a write only for a key that differs: a refresh of a mirror whose config
++	// is as it should be spawns one git, not four (12-04, the fab-mirror-refresh timer's every-5-min pass).
++	have := map[string]string{}
++	if listed := mirrorGit([]string{"config", "--local", "--list"}, path, "", 0, ""); listed.rc == 0 {
++		for _, line := range strings.Split(listed.stdout, "\n") {
++			if key, value, ok := strings.Cut(line, "="); ok {
++				have[strings.ToLower(key)] = value
++			}
++		}
++	}
+ 	for _, kv := range [][2]string{
+ 		// Shared readers must never lose objects to gc: they resolve shas learned minutes ago.
+ 		{"gc.pruneExpire", "never"},
+@@ -504,6 +583,9 @@ func mirrorConfigure(path, url, prefix, shown string) string {
+ 		{"core.hooksPath", filepath.Join(shown, "hooks")},
+ 		{"remote.origin.url", url},
+ 	} {
++		if value, ok := have[strings.ToLower(kv[0])]; ok && value == kv[1] {
++			continue
++		}
+ 		if got := mirrorGit([]string{"config", kv[0], kv[1]}, path, "", 0, ""); got.rc != 0 {
+ 			return fmt.Sprintf("git config %s failed: %s", kv[0], mirrorStrip(got.stderr))
+ 		}
+@@ -541,6 +623,22 @@ func mirrorRefs(path string) map[string]string {
+ 	return refs
+ }
+ 
++// mirrorHolds is whether local already holds every ref of remote at remote's sha: a fetch would change nothing.
++func mirrorHolds(local, remote map[string]string) bool {
++	for ref, sha := range remote {
++		if local[ref] != sha {
++			return false
++		}
++	}
++	return true
++}
++
++// mirrorHeadIs is whether the mirror's HEAD file already names head (refs/heads/...); an unread HEAD is no.
++func mirrorHeadIs(path, head string) bool {
++	raw, err := os.ReadFile(filepath.Join(path, "HEAD"))
++	return err == nil && strings.TrimSpace(string(raw)) == "ref: "+head
++}
++
+ // mirrorShipTimes is each ref's loose file mtime (the write a push makes), else packed-refs'
+ // mtime for a ref only packed. A ref whose time does not read is absent, so it is never aged on a guess.
+ func mirrorShipTimes(path string, local map[string]string) map[string]int64 {
+@@ -619,16 +717,74 @@ func mirrorSorted(m map[string]string) []string {
+ 
+ type mirrorStats struct{ refs, origin, pruned, aged int }
+ 
++// mirrorBudget bounds one refresh's network git calls: the deadline and the setting it came from, and git's own stall
++// abort as -c options.
++type mirrorBudget struct {
++	key     string
++	seconds int64
++	config  []string
++}
++
++// budget is a new mirror's (fab.store.git_timeout_s: the first fetch copies the whole history) or an existing one's
++// (fab.store.refresh_timeout_s), each with fab.store.low_speed_limit_bytes/low_speed_time_s as http.lowSpeedLimit/Time
++// (0 in either turns git's abort off).
++func (m *mirrorPass) budget(made bool) (mirrorBudget, error) {
++	key := "fab.store.refresh_timeout_s"
++	if made {
++		key = "fab.store.git_timeout_s"
++	}
++	b := mirrorBudget{key: key}
++	defaults := map[string]int64{
++		"fab.store.refresh_timeout_s":     120,
++		"fab.store.low_speed_limit_bytes": 1000,
++		"fab.store.low_speed_time_s":      60,
++	}
++	values := map[string]int64{}
++	for _, k := range []string{key, "fab.store.low_speed_limit_bytes", "fab.store.low_speed_time_s"} {
++		var (
++			v   int64
++			ok  bool
++			err error
++		)
++		if fallback, hasFallback := defaults[k]; hasFallback {
++			v, ok, err = m.wholeOrDefault(k, fallback)
++		} else {
++			v, ok, err = m.whole(k)
++		}
++		if err != nil {
++			return b, err
++		}
++		if !ok || v < 0 {
++			return b, fmt.Errorf("fab setting %s is not a whole number of zero or more", k)
++		}
++		values[k] = v
++	}
++	b.seconds = values[key]
++	b.config = []string{"-c", fmt.Sprintf("http.lowSpeedLimit=%d", values["fab.store.low_speed_limit_bytes"]),
++		"-c", fmt.Sprintf("http.lowSpeedTime=%d", values["fab.store.low_speed_time_s"])}
++	return b, nil
++}
++
++// net is one network git call to origin under the budget; a timeout names the setting that bounded it.
++func (b mirrorBudget) net(path string, args ...string) mirrorGitOut {
++	got := mirrorGit(append(append([]string{}, b.config...), args...), path, "", b.seconds, "")
++	if got.rc == 124 {
++		got.stderr += " (" + b.key + ")"
++	}
++	return got
++}
++
+ // refresh fetches origin's heads and tags, keeps its default branch as HEAD, prunes only the refs the record says
+-// origin gave, ages out the unowned ones, and writes the record. A why is the refusal, never a panic.
+-func (m *mirrorPass) refresh(path string) (*mirrorStats, string, error) {
+-	timeout, _, err := m.whole("fab.store.git_timeout_s")
++// origin gave, ages out the unowned ones, and writes the record. A why is the refusal, never a panic; unreachable says
++// the why is origin's (its ls-remote or fetch failed or timed out), not this host's store.
++func (m *mirrorPass) refresh(path string, made bool) (stats *mirrorStats, why string, unreachable bool, err error) {
++	budget, err := m.budget(made)
+ 	if err != nil {
+-		return nil, "", err
++		return nil, "", false, err
+ 	}
+-	listed := mirrorGit([]string{"ls-remote", "--symref", "origin", "HEAD", "refs/heads/*", "refs/tags/*"}, path, "", timeout, "")
++	listed := budget.net(path, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/*", "refs/tags/*")
+ 	if listed.rc != 0 {
+-		return nil, "ls-remote origin failed: " + mirrorStrip(listed.stderr), nil
++		return nil, "ls-remote origin failed: " + mirrorStrip(listed.stderr), true, nil
+ 	}
+ 	remote := map[string]string{}
+ 	head := ""
+@@ -644,15 +800,22 @@ func (m *mirrorPass) refresh(path string) (*mirrorStats, string, error) {
+ 			head = value[5:]
+ 		}
+ 	}
+-	got := mirrorGit([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+-		"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"}, path, "", timeout, "")
+-	if got.rc != 0 {
+-		return nil, "fetch origin failed: " + mirrorStrip(got.stderr), nil
++	// A mirror that already holds every head and tag origin advertises, at origin's sha, has nothing to fetch: the
++	// fetch (its transport, its negotiation) runs only when a ref moved, appeared, or is missing here (12-04: the
++	// fab-mirror-refresh timer fetched every mirror every 5 min whether or not origin had moved).
++	local := mirrorRefs(path)
++	if !mirrorHolds(local, remote) {
++		got := budget.net(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
++			"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
++		if got.rc != 0 {
++			return nil, "fetch origin failed: " + mirrorStrip(got.stderr), true, nil
++		}
++		local = mirrorRefs(path)
+ 	}
+ 	// git init's default branch is not origin's: HEAD and HEAD~1 must resolve as origin's default in this mirror.
+-	if head != "" {
++	if head != "" && !mirrorHeadIs(path, head) {
+ 		if got := mirrorGit([]string{"symbolic-ref", "HEAD", head}, path, "", 0, ""); got.rc != 0 {
+-			return nil, "setting origin HEAD failed: " + mirrorStrip(got.stderr), nil
++			return nil, "setting origin HEAD failed: " + mirrorStrip(got.stderr), false, nil
+ 		}
+ 	}
+ 	rec := mirrorReadRecord(path)
+@@ -660,7 +823,6 @@ func (m *mirrorPass) refresh(path string) (*mirrorStats, string, error) {
+ 	if before == nil {
+ 		before = pyval.NewObj()
+ 	}
+-	local := mirrorRefs(path)
+ 	keys := append([]string(nil), before.Keys...)
+ 	sort.Strings(keys)
+ 	gone := []string{}
+@@ -675,7 +837,7 @@ func (m *mirrorPass) refresh(path string) (*mirrorStats, string, error) {
+ 	now := float64(time.Now().UnixNano()) / 1e9
+ 	aged, err := m.aged(path, before, remote, local, now)
+ 	if err != nil {
+-		return nil, "", err
++		return nil, "", false, err
+ 	}
+ 	if len(gone)+len(aged) > 0 {
+ 		var batch strings.Builder
+@@ -683,7 +845,7 @@ func (m *mirrorPass) refresh(path string) (*mirrorStats, string, error) {
+ 			fmt.Fprintf(&batch, "delete %s %s\n", r, local[r])
+ 		}
+ 		if dropped := mirrorGit([]string{"update-ref", "--stdin"}, path, "", 0, batch.String()); dropped.rc != 0 {
+-			return nil, "pruning refs failed: " + mirrorStrip(dropped.stderr), nil
++			return nil, "pruning refs failed: " + mirrorStrip(dropped.stderr), false, nil
+ 		}
+ 		local = mirrorRefs(path)
+ 	}
+@@ -699,38 +861,39 @@ func (m *mirrorPass) refresh(path string) (*mirrorStats, string, error) {
+ 	rec.Set("pruned", pyval.Int{V: big.NewInt(int64(len(gone)))})
+ 	rec.Set("aged", pyval.Int{V: big.NewInt(int64(len(aged)))})
+ 	if err := mirrorWriteRecord(path, rec); err != nil {
+-		return nil, "", err
++		return nil, "", false, err
+ 	}
+-	return &mirrorStats{len(local), len(remote), len(gone), len(aged)}, "", nil
++	return &mirrorStats{len(local), len(remote), len(gone), len(aged)}, "", false, nil
+ }
+ 
+ // ------------------------------------------------------------------------------------------------------ ensure
+ 
+ // ensure creates the target's mirror (under a temporary name, renamed in only once it is whole) or refreshes it, under
+-// its own flock beside it: (rc, lines, the mirror the target names, nil when it names none).
+-func (m *mirrorPass) ensure(target *string) (int, []string, *mirrorWhere) {
++// its own flock beside it: (rc, lines, the mirror the target names, nil when it names none, whether a failure was
++// origin's network call rather than this host's store).
++func (m *mirrorPass) ensure(target *string) (int, []string, *mirrorWhere, bool) {
+ 	where, why, err := m.resolve(target)
+ 	if err != nil {
+-		return 1, []string{"fab mirror: " + err.Error()}, nil
++		return 1, []string{"fab mirror: " + err.Error()}, nil, false
+ 	}
+ 	if why != "" {
+-		return 1, []string{"fab mirror: " + why}, nil
++		return 1, []string{"fab mirror: " + why}, nil, false
+ 	}
+-	rc, lines := m.ensureAt(where)
+-	return rc, lines, where
++	rc, lines, unreachable := m.ensureAt(where)
++	return rc, lines, where, unreachable
+ }
+ 
+-func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string) {
+-	fail := func(err error) (int, []string) { return 1, []string{"fab mirror: " + err.Error()} }
++func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string, bool) {
++	fail := func(err error) (int, []string, bool) { return 1, []string{"fab mirror: " + err.Error()}, false }
+ 	prefix, err := m.text("fab.store.lane_prefix")
+ 	if err != nil {
+ 		return fail(err)
+ 	}
+ 	if !mirrorRefPrefix.MatchString(prefix) {
+-		return 1, []string{"fab mirror: fab.store.lane_prefix " + pyval.ReprString(prefix) + " is not a ref prefix like refs/heads/lane/"}
++		return 1, []string{"fab mirror: fab.store.lane_prefix " + pyval.ReprString(prefix) + " is not a ref prefix like refs/heads/lane/"}, false
+ 	}
+ 	if where.url == "" {
+-		return 1, []string{"fab mirror: " + where.path + " records no origin url; recreate it from a checkout: fab mirror ensure --repo PATH"}
++		return 1, []string{"fab mirror: " + where.path + " records no origin url; recreate it from a checkout: fab mirror ensure --repo PATH"}, false
+ 	}
+ 	root, err := m.root()
+ 	if err != nil {
+@@ -754,7 +917,7 @@ func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string) {
+ 		work = fmt.Sprintf("%s.tmp-%d", path, os.Getpid())
+ 		_ = os.RemoveAll(work)
+ 		if init := mirrorGit([]string{"init", "--quiet", "--bare", work}, "", "", 0, ""); init.rc != 0 {
+-			return 1, []string{"fab mirror: git init failed: " + mirrorStrip(init.stderr)}
++			return 1, []string{"fab mirror: git init failed: " + mirrorStrip(init.stderr)}, false
+ 		}
+ 		first := pyval.NewObj()
+ 		first.Set("url", where.url)
+@@ -764,8 +927,9 @@ func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string) {
+ 	}
+ 	why := mirrorConfigure(work, where.url, prefix, path)
+ 	var stats *mirrorStats
++	unreachable := false
+ 	if why == "" {
+-		if stats, why, err = m.refresh(work); err != nil {
++		if stats, why, unreachable, err = m.refresh(work, made); err != nil {
+ 			why = err.Error()
+ 		}
+ 	}
+@@ -775,7 +939,7 @@ func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string) {
+ 			doing = "creating"
+ 			_ = os.RemoveAll(work)
+ 		}
+-		return 1, []string{fmt.Sprintf("fab mirror: %s %s: %s", doing, path, why)}
++		return 1, []string{fmt.Sprintf("fab mirror: %s %s: %s", doing, path, why)}, unreachable
+ 	}
+ 	rec := mirrorReadRecord(work)
+ 	rec.Set("url", where.url)
+@@ -793,7 +957,7 @@ func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string) {
+ 		}
+ 	}
+ 	return 0, []string{fmt.Sprintf("fab mirror: %s %s (%d refs, %d from origin, %d pruned)", done, path, stats.refs,
+-		stats.origin, stats.pruned)}
++		stats.origin, stats.pruned)}, false
+ }
+ 
+ // mirrorFlock is fleetd/pk.py flock_ex: LOCK_EX polled until mirrorLockWait, then the same timeout words.

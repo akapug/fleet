@@ -1,0 +1,19 @@
+[package]
+name = "fleetd-housekeeping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "Gen5 Duty 13: GC, health, diagnostics, watchers, and operational housekeeping."
+
+[dependencies]
+fleetd-bones = { path = "../fleetd-bones" }
+fleetd-chat = { path = "../fleetd-chat" }
+fleetd-infra = { path = "../fleetd-infra" }
+fleetd-seats = { path = "../fleetd-seats" }
+# the store doctor and the sensor-bound rules check walk the store's own roots (fleetd_store::store_model::scoped_roots).
+fleetd-store = { path = "../fleetd-store" }
+# ledger-verify rehashes the task and Follow ledgers through duty 8's one chain verifier (fleetd_tasks::chain::verify).
+fleetd-tasks = { path = "../fleetd-tasks" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"

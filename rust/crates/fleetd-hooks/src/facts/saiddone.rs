@@ -1,0 +1,575 @@
+//! said-done's world-state reads (rules/said_done.ts, gen3 rust/crates/fleetd-rulehost/src/saiddone_facts.rs at 53b388d0,
+//! the hosted fleetd/bones/saiddone.py `at_stop`).
+//!
+//! - `saiddone.turn` ({path, scan_bytes, whole?}) is the turn that just ended, read from the transcript's tail (gen3
+//!   `r1_facts::tail_lines`, then fleetd/hooks/promises.py `turn`), or null when no turn opens in it. A Claude Code
+//!   transcript's turn is the main chain's: a sidechain record, a meta record or a tool result never opens it, and a
+//!   sidechain record adds nothing to it. It is answered as structure only (which record opens the turn, which blocks are
+//!   the assistant's, each tool result's text): `{prompt_id, prompt, parts, results}`. Keep every tool call, its
+//!   consumed `[key, value]` pairs in transcript order, and the text after the last call (`said_done.ts` `acts` and
+//!   `finalOf`). An agy transcript (`promises._agy`) is answered as `{agy: rows}`: its records from the newest USER_INPUT on
+//!   (every record when it holds none).
+//!   It carries only what said_done.ts judges a promise against ([`Acts`]): no input of a call that is no act, a tool's
+//!   long text cut to its head and the words past it that can name a task or a seat ([`act_text`]), of a result only the
+//!   words that can name a task, and an agy transcript from the record that opens its turn. `whole` keeps every record and
+//!   result as hub_load_guard.ts reads them.
+//! - `saiddone.state` (seat) is `<global>/.state/said-done/<seat>.json` as `pk.read_json(path, default={}) or {}` reads
+//!   it: the document, or {} when it is absent, unreadable or not JSON.
+//!
+//! Both read through fleetd-infra's no-follow open (checks/failopen.go): a link or a FIFO in place of the file reads as
+//! nothing there, as an unreadable file does in gen3.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_infra::shell::is_py_space;
+use serde_json::{Map, Value};
+
+use super::LiveFactContext;
+use fleetd_infra::pyjson::truthy_opt as truthy;
+
+/// `promises.RESULT_CHARS`: how much of one tool result a turn keeps.
+const RESULT_CHARS: usize = 4000;
+const AGY_TYPES: [&str; 4] = ["USER_INPUT", "SYSTEM_MESSAGE", "PLANNER_RESPONSE", "GENERIC"];
+/// The most of a seat's state file read (the fact's own answer cap, facts/mod.rs).
+const STATE_MAX_BYTES: u64 = 1 << 20;
+
+/// `saiddone.seat_path`: `<global>/.state/said-done/<seat>.json`.
+pub fn seat_path(global_dir: &Path, seat: &str) -> PathBuf {
+    global_dir.join(".state").join("said-done").join(format!("{seat}.json"))
+}
+
+/// A seat name a file under `.state/said-done/` can carry and stay there: the state read and the `saiddone_record`
+/// writer (crate::settle::saiddone) refuse the same names.
+pub fn seat_file_name(seat: &str) -> bool {
+    !seat.is_empty() && seat != "." && seat != ".." && !seat.contains(['/', '\0'])
+}
+
+/// What said_done.ts `acts` and `match` read of a turn, by the settings they read: the tools that are acts beside Bash,
+/// and how many leading characters of an act's text give its words.
+struct Acts {
+    tools: Vec<String>,
+    chars: usize,
+}
+
+impl Acts {
+    fn of(settings: &BTreeMap<String, Value>) -> Self {
+        let tools = ["saiddone.delegate_tools", "saiddone.do_tools"].iter().filter_map(|key| settings.get(*key)?.as_array())
+            .flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let chars = settings.get("saiddone.act_chars").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+        Self { tools, chars: chars.unwrap_or(usize::MAX) }
+    }
+}
+
+/// `saiddone.turn`.
+pub(super) fn read_turn(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let want = "saiddone.turn wants {path, scan_bytes, whole?}";
+    let (Some(path), Some(scan)) = (args.get("path").and_then(Value::as_str), args.get("scan_bytes").and_then(Value::as_i64)) else {
+        return Err(want.into());
+    };
+    let acts = (args.get("whole") != Some(&Value::Bool(true))).then(|| Acts::of(&ctx.settings));
+    let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), scan.max(0) as u64, &ctx.settings) else { return Ok(Value::Null) };
+    let lines = tail_slices(tail.as_slice(), tail.truncated);
+    Ok(if is_agy(&lines) { agy_turn(&lines, acts.as_ref()) } else { claude_turn(&lines, acts.as_ref()) })
+}
+
+/// `saiddone.state`.
+pub(super) fn read_state(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let seat = args.as_str().ok_or("saiddone.state wants one seat name")?;
+    if !seat_file_name(seat) { return Err(format!("saiddone.state: a seat name no file can carry: {seat:?}")); }
+    Ok(match read_state_doc(&ctx.global_dir, seat) {
+        Some(Value::Null) | Some(Value::Bool(false)) | None => Value::Object(Map::new()),
+        Some(doc) => doc,
+    })
+}
+
+/// The seat's state document as it stands, or none when it is absent, unreadable or not JSON.
+pub(crate) fn read_state_doc(global_dir: &Path, seat: &str) -> Option<Value> {
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(&seat_path(global_dir, seat), STATE_MAX_BYTES, false).ok()?;
+    fleetd_infra::json::decode::<Value>(&bytes).ok()
+}
+
+/// gen3 `r1_facts::tail_lines`: borrowed line slices from the tail buffer, dropping the first line when cut mid-file
+/// and any trailing partial line with no newline.
+fn tail_slices(raw: &[u8], cut: bool) -> Vec<&[u8]> {
+    let body = if cut {
+        let Some(nl) = raw.iter().position(|&b| b == b'\n') else { return Vec::new() };
+        &raw[nl + 1..]
+    } else { raw };
+    let Some(nl) = body.iter().rposition(|&b| b == b'\n') else { return Vec::new() };
+    body[..nl].split(|&b| b == b'\n').collect()
+}
+
+// Per thread, not per process: libtest runs fleetd-hooks unit tests in parallel, so a sibling test's
+// saiddone.turn reads must not inflate or zero another test's pyjson load count.
+#[cfg(test)]
+thread_local! {
+    static TEST_PYJSON_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_take_pyjson_loads() -> usize {
+    TEST_PYJSON_LOADS.with(|c| c.replace(0))
+}
+
+/// `promises._load`: one line as a dict, or none.
+fn load(raw: &[u8]) -> Option<PyJson> {
+    #[cfg(test)]
+    TEST_PYJSON_LOADS.with(|c| c.set(c.get() + 1));
+    match pyjson::loads(std::str::from_utf8(raw).ok()?)? { d @ PyJson::Object(_) => Some(d), _ => None }
+}
+
+fn contains(raw: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || raw.windows(needle.len()).any(|w| w == needle)
+}
+
+fn has_agy_type_bytes(raw: &[u8]) -> bool {
+    [b"\"USER_INPUT\"".as_slice(), b"\"SYSTEM_MESSAGE\"", b"\"PLANNER_RESPONSE\"", b"\"GENERIC\""]
+        .iter().any(|n| contains(raw, n))
+}
+
+/// Python truthiness of a parsed value.
+fn type_is(d: &PyJson, want: &str) -> bool { d.get("type").and_then(PyJson::as_str) == Some(want) }
+
+/// A parsed value as the rule receives it; an integer too wide for JSON's number is its digits as a float.
+fn to_json(v: &PyJson) -> Value {
+    match v {
+        PyJson::Null => Value::Null,
+        PyJson::Bool(b) => Value::Bool(*b),
+        PyJson::Int(d) => d.parse::<i64>().map(Value::from).or_else(|_| d.parse::<u64>().map(Value::from))
+            .unwrap_or_else(|_| d.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number)),
+        PyJson::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        PyJson::Str(s) => Value::String(s.clone()),
+        PyJson::Array(items) => Value::Array(items.iter().map(to_json).collect()),
+        PyJson::Object(pairs) => Value::Object(pairs.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()),
+    }
+}
+
+fn json(v: Option<&PyJson>) -> Value { v.map_or(Value::Null, to_json) }
+
+/// `acts` joins string values in written order, except Bash, which reads only `command`.
+/// `agyPart` replaces remapped calls' inputs with just the named arguments below, coercing even non-strings.
+/// Under `acts`, a call that is no act has no input. A `to` is read by name, so it stays whole, and so does an agy
+/// argument, which is JSON the rule decodes.
+fn pairs(call: &PyJson, agy: bool, acts: Option<&Acts>) -> Value {
+    let Some(PyJson::Object(items)) = call.get(if agy { "args" } else { "input" }) else {
+        return if agy { Value::Array(Vec::new()) } else { Value::Null };
+    };
+    let name = call.get("name").and_then(PyJson::as_str).unwrap_or_default();
+    Value::Array(items.iter().filter(|(k, v)| match (agy, name) {
+        (_, "Bash") => k == "command",
+        (true, "run_command") => k == "CommandLine",
+        (true, "edit_file" | "write_file") => k == "Path",
+        (true, "send_message") => k == "Recipient" || k == "Message",
+        (true, "invoke_subagent") => k == "Prompt",
+        (true, "post_message") => k == "text",
+        _ => matches!(v, PyJson::Str(_)) && acts.is_none_or(|a| a.tools.iter().any(|t| t == name)),
+    }).map(|(k, v)| Value::Array(vec![Value::String(k.clone()), match (acts, v) {
+        (Some(a), PyJson::Str(s)) if !agy && name != "Bash" && k != "to" => Value::String(act_text(s, a.chars)),
+        _ => to_json(v),
+    }])).collect())
+}
+
+/// A long text as said_done.ts `acts` and `match` read it: the first `chars` characters, to the end of the word they stop
+/// in, then every word past them that its TASK or ADDRESSED pattern can match in, each run on a line of its own.
+/// Neither pattern can tell this from the whole text. A `task/N` or an `@name` holds no space, so it lies in one word; the
+/// handoff spelling is `fab task handoff` with single spaces and the two words after it. The rule joins a call's texts with
+/// one space, so the first and last four words stay too: a spelling that runs from one text into the next is still there.
+fn act_text(s: &str, chars: usize) -> String {
+    let Some((cut, _)) = s.char_indices().nth(chars) else { return s.to_string() };
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut from = None;
+    for (i, c) in s.char_indices() {
+        match (is_py_space(c), from) {
+            (true, Some(a)) => { words.push((a, i)); from = None; }
+            (false, None) => from = Some(i),
+            _ => {}
+        }
+    }
+    words.extend(from.map(|a| (a, s.len())));
+    let (n, read) = (words.len(), words.partition_point(|w| w.0 < cut));
+    let mut keep: Vec<bool> = words.iter().enumerate()
+        .map(|(k, &(a, b))| k < read.max(4) || k + 4 >= n || s[a..b].contains('@') || s[a..b].contains("task/")).collect();
+    for k in 0..n {
+        if s[..words[k].1].ends_with("fab") && s[words[k].1..].starts_with(" task handoff") {
+            keep[k..n.min(k + 5)].fill(true);
+        }
+    }
+    let head = read.checked_sub(1).map_or(cut, |k| words[k].1.max(cut));
+    let mut out = s[..head].to_string();
+    let (mut end, mut last) = (head, read);
+    for k in (read..n).filter(|&k| keep[k]) {
+        if k == last { out.push_str(&s[end..words[k].0]); } else { out.push('\n'); }
+        out.push_str(&s[words[k].0..words[k].1]);
+        (end, last) = (words[k].1, k + 1);
+    }
+    out.push_str(if last == n { &s[end..] } else { "" });
+    out
+}
+
+/// The words of a result that can name a task, all said_done.ts `acts` looks for in one.
+fn task_words(s: &str) -> String {
+    s.split(is_py_space).filter(|w| w.contains("task/")).collect::<Vec<_>>().join("\n")
+}
+
+/// `str[:n]` over code points.
+fn head(s: &str, n: usize) -> String { s.chars().take(n).collect() }
+
+/// `promises._text`: a content's text, the text blocks of a list joined by newlines.
+fn content_text(content: Option<&PyJson>) -> String {
+    match content {
+        Some(PyJson::Str(s)) => s.clone(),
+        Some(PyJson::Array(items)) => items.iter()
+            .filter(|p| matches!(p, PyJson::Object(_)) && type_is(p, "text"))
+            .map(|p| py_str_or_empty(p.get("text"))).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// `str(value or "")` for the string and empty cases; another kind is spelled as its JSON.
+fn py_str_or_empty(v: Option<&PyJson>) -> String {
+    match v {
+        _ if !truthy(v) => String::new(),
+        Some(PyJson::Str(s)) => s.clone(),
+        Some(other) => pyjson::dumps(other),
+        None => String::new(),
+    }
+}
+
+/// `promises._opens_turn`: a main-chain user record that is not meta and carries no tool result.
+fn opens_turn(d: &PyJson) -> bool {
+    if !type_is(d, "user") || truthy(d.get("isSidechain")) || truthy(d.get("isMeta")) { return false; }
+    let content = d.get("message").and_then(|m| m.get("content"));
+    if let Some(PyJson::Array(items)) = content {
+        if items.iter().any(|p| matches!(p, PyJson::Object(_)) && type_is(p, "tool_result")) { return false; }
+    }
+    truthy(d.get("turnOrigin")) || matches!(content, Some(PyJson::Str(_)))
+}
+
+/// `promises._agy`: any record that parses carries one of agy's own record types.
+fn is_agy(lines: &[&[u8]]) -> bool {
+    lines.iter().any(|raw| contains(raw, b"\"step_index\"") && has_agy_type_bytes(raw)
+        && load(raw).is_some_and(|d| AGY_TYPES.iter().any(|t| type_is(&d, t))))
+}
+
+/// said_done.ts `agyOpens`: the record opens a turn, given the record before it.
+fn agy_opens(d: &PyJson, prev: Option<&PyJson>) -> bool {
+    // Its AGY_DELIVERED pattern, `\[Message\]\s+timestamp=`.
+    let delivered = |text: &str| text.split("[Message]").skip(1).any(|rest| {
+        let at = rest.trim_start_matches(is_py_space);
+        at.len() < rest.len() && at.starts_with("timestamp=")
+    });
+    type_is(d, "USER_INPUT") || type_is(d, "SYSTEM_MESSAGE") && delivered(&py_str_or_empty(d.get("content")))
+        && prev.is_none_or(|p| type_is(p, "PLANNER_RESPONSE") && !truthy(p.get("tool_calls")))
+}
+
+fn agy_row(d: &PyJson, acts: Option<&Acts>, opens: bool) -> Value {
+    let calls: Vec<Value> = match d.get("tool_calls") {
+        Some(PyJson::Array(items)) => items.iter().map(|call| match call {
+            PyJson::Object(_) => Value::Object(Map::from_iter([
+                ("name".into(), json(call.get("name"))), ("id".into(), json(call.get("id"))),
+                ("args".into(), pairs(call, true, acts)),
+            ])),
+            _ => Value::Null,
+        }).collect(),
+        _ => Vec::new(),
+    };
+    // Of the records after the opener the rule reads a reply's words and a result's tasks, and of a notice nothing.
+    let content = match acts {
+        Some(_) if !opens && type_is(d, "GENERIC") => Value::String(task_words(&head(&py_str_or_empty(d.get("content")), RESULT_CHARS))),
+        Some(_) if !opens && type_is(d, "SYSTEM_MESSAGE") => Value::Null,
+        _ => json(d.get("content")),
+    };
+    Value::Object(Map::from_iter([
+        ("type".into(), json(d.get("type"))), ("content".into(), content),
+        ("step_index".into(), json(d.get("step_index"))), ("created_at".into(), json(d.get("created_at"))),
+        ("tool_calls".into(), Value::Array(calls)), ("has_tools".into(), Value::Bool(truthy(d.get("tool_calls")))),
+    ]))
+}
+
+/// The agy records the rule reads its turn from: from the newest USER_INPUT on, or all of them when none is there. Under
+/// `acts`, from the newest record that opens a turn on, and none when none opens.
+fn agy_turn(lines: &[&[u8]], acts: Option<&Acts>) -> Value {
+    let start = lines.iter().enumerate().rev().find_map(|(i, raw)| {
+        contains(raw, b"\"USER_INPUT\"").then(|| load(raw)).flatten().filter(|d| type_is(d, "USER_INPUT")).map(|d| (i, d))
+    });
+    let (mut out, mut prev, mut opened) = (Vec::new(), None, false);
+    let mut take = |d: PyJson| {
+        let opens = acts.is_some() && agy_opens(&d, prev.as_ref());
+        if opens { out.clear(); opened = true; }
+        if opened || acts.is_none() { out.push(agy_row(&d, acts, opens)); }
+        prev = Some(d);
+    };
+    let tail = match start { Some((i, first)) => { take(first); &lines[i + 1..] } None => lines };
+    for raw in tail {
+        if has_agy_type_bytes(raw) {
+            if let Some(d) = load(raw).filter(|d| AGY_TYPES.iter().any(|t| type_is(d, t))) { take(d); }
+        }
+    }
+    Value::Object(Map::from_iter([("agy".into(), Value::Array(out))]))
+}
+
+/// The newest main-chain Claude Code turn in `lines` (`promises.turn` without its `final`, which the rule reads from
+/// the parts).
+fn claude_turn(lines: &[&[u8]], acts: Option<&Acts>) -> Value {
+    // Non-opener lines parsed during the backward opener scan (e.g. huge `tool_result` records carrying `"type":"user"`),
+    // kept in descending index order so the forward turn walk reuses them instead of double-parsing.
+    let (mut parsed_suffix, mut start) = (Vec::<(usize, Option<PyJson>)>::new(), None);
+    for (i, raw) in lines.iter().enumerate().rev() {
+        if !contains(raw, b"\"user\"") { continue; }
+        let Some(d) = load(raw) else { parsed_suffix.push((i, None)); continue; };
+        if opens_turn(&d) { start = Some((i, d)); break; }
+        let keep = !truthy(d.get("isSidechain")) && (type_is(&d, "assistant") || type_is(&d, "user"));
+        parsed_suffix.push((i, keep.then_some(d)));
+    }
+    let Some((i, opener)) = start else { return Value::Null };
+    let (mut parts, mut results) = (Vec::new(), Map::new());
+    let mut text_start = 0;
+    for (idx, raw) in lines.iter().enumerate().skip(i + 1) {
+        let d = if parsed_suffix.last().is_some_and(|(k, _)| *k == idx) {
+            let Some(cached) = parsed_suffix.pop().and_then(|(_, d)| d) else { continue };
+            cached
+        } else {
+            if !contains(raw, b"\"assistant\"") && !contains(raw, b"\"tool_result\"") { continue; }
+            let Some(d) = load(raw) else { continue };
+            if truthy(d.get("isSidechain")) || !(type_is(&d, "assistant") || type_is(&d, "user")) { continue; }
+            d
+        };
+        let Some(PyJson::Array(content)) = d.get("message").and_then(|m| m.get("content")) else { continue };
+        if type_is(&d, "assistant") {
+            for p in content {
+                if type_is(p, "text") {
+                    parts.push(Value::Object(Map::from_iter([
+                        ("type".into(), "text".into()), ("text".into(), json(p.get("text"))),
+                    ])));
+                } else if type_is(p, "tool_use") {
+                    // Preserve text positions, but `finalOf` ignores everything before this call.
+                    for part in &mut parts[text_start..] {
+                        if let Value::Object(fields) = part { fields.remove("text"); }
+                    }
+                    parts.push(Value::Object(Map::from_iter([
+                        ("type".into(), "tool_use".into()), ("id".into(), json(p.get("id"))),
+                        ("name".into(), json(p.get("name"))), ("input".into(), pairs(p, false, acts)),
+                    ])));
+                    text_start = parts.len();
+                }
+            }
+            continue;
+        }
+        for p in content {
+            if !(matches!(p, PyJson::Object(_)) && type_is(p, "tool_result") && truthy(p.get("tool_use_id"))) { continue; }
+            let Some(id) = p.get("tool_use_id").and_then(PyJson::as_str) else { continue };
+            let result = head(&content_text(p.get("content")), RESULT_CHARS);
+            results.insert(id.to_string(), Value::String(if acts.is_some() { task_words(&result) } else { result }));
+        }
+    }
+    let prompt_id = if truthy(opener.get("promptId")) { opener.get("promptId") } else { opener.get("uuid") };
+    let prompt = content_text(opener.get("message").and_then(|m| m.get("content")));
+    Value::Object(Map::from_iter([
+        ("prompt_id".into(), json(prompt_id)), ("prompt".into(), Value::String(prompt)),
+        ("parts".into(), Value::Array(parts)), ("results".into(), Value::Object(results)),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines<'a>(rows: &[&'a str]) -> Vec<&'a [u8]> {
+        rows.iter().map(|r| r.as_bytes()).collect()
+    }
+
+    #[test]
+    fn a_claude_turn_is_the_main_chain_with_its_inputs_as_written() {
+        let t = claude_turn(&lines(&[
+            r#"{"type":"user","promptId":"p0","message":{"content":"old"}}"#,
+            r#"{"type":"user","promptId":"p1","message":{"content":"do the thing"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"on it"},{"type":"tool_use","id":"t1","name":"Edit","input":{"zeta":"z","alpha":"a"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"done task/7"}]}]}}"#,
+            r#"{"type":"user","isSidechain":true,"message":{"content":"a subagent's prompt"}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"side"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"I'll land it."}]}}"#,
+        ]), None);
+        assert_eq!(t["prompt_id"], "p1");
+        assert_eq!(t["prompt"], "do the thing");
+        let parts = t["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 3, "the sidechain's text is not the turn's");
+        let keys: Vec<&str> = parts[1]["input"].as_array().unwrap().iter().map(|p| p[0].as_str().unwrap()).collect();
+        assert_eq!(keys, ["zeta", "alpha"], "the input's keys in the order written");
+        assert_eq!(t["results"]["t1"], "done task/7");
+    }
+
+    #[test]
+    fn turn_projection_keeps_every_call_and_only_the_final_text_suffix() {
+        let pad = "x".repeat(256 * 1024);
+        // PyJson::obj preserves the transcript's deliberately nonalphabetical argument order.
+        let text = |s: &str| PyJson::obj([("type", PyJson::str("text")), ("text", PyJson::str(s))]);
+        let call = |name: &str, input| PyJson::obj([
+            ("type", PyJson::str("tool_use")), ("id", PyJson::str("x")), ("name", PyJson::str(name)), ("input", input),
+        ]);
+        let content = PyJson::Array(vec![
+            text(&pad),
+            call("Bash", PyJson::obj([("description", PyJson::str(&pad)), ("command", PyJson::str("print task/4"))])),
+            text("between"),
+            call("SendMessage", PyJson::obj([
+                ("z", PyJson::str("first")), ("data", PyJson::Array(vec![PyJson::obj([("k", PyJson::str(&pad))])])),
+                ("to", PyJson::str("peer")), ("a", PyJson::str("last")),
+            ])),
+            text("  final "), PyJson::obj([("type", PyJson::str("thinking")), ("text", PyJson::Str(pad))]),
+        ]);
+        let assistant = pyjson::dumps(&PyJson::obj([
+            ("type", PyJson::str("assistant")), ("message", PyJson::obj([("content", content)])),
+        ]));
+        let rows = [
+            r#"{"type":"user","uuid":"turn-1","message":{"content":"prompt"}}"#,
+            &assistant,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"task/4"},{"type":"tool_result","tool_use_id":"other","content":"figures"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":""},{"type":"text","text":"second"}]}}"#,
+        ];
+        let turn = claude_turn(&lines(&rows), None);
+        let bytes = serde_json::to_vec(&turn).unwrap().len();
+        eprintln!("turn projection: input={} fact={bytes} bytes", rows.iter().map(|r| r.len() + 1).sum::<usize>());
+        assert!(bytes < 1024, "unused inputs reached the rule VM: {bytes} bytes");
+        assert_eq!(turn["prompt_id"], "turn-1");
+        assert_eq!(turn["prompt"], "prompt");
+        assert_eq!(turn["results"], serde_json::json!({"x":"task/4", "other":"figures"}));
+        let parts = turn["parts"].as_array().unwrap();
+        let calls: Vec<_> = parts.iter().filter(|p| p["type"] == "tool_use").collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["name"], "Bash");
+        assert_eq!(calls[0]["id"], "x");
+        assert_eq!(calls[0]["input"], serde_json::json!([["command", "print task/4"]]));
+        assert_eq!(calls[1]["name"], "SendMessage");
+        assert_eq!(calls[1]["id"], "x");
+        assert_eq!(calls[1]["input"], serde_json::json!([["z", "first"], ["to", "peer"], ["a", "last"]]));
+        let last = parts.iter().rposition(|p| p["type"] == "tool_use").unwrap();
+        let suffix: Vec<_> = parts[last + 1..].iter().filter(|p| p["type"] == "text").map(|p| &p["text"]).collect();
+        assert_eq!(suffix, ["  final ", "", "second"]);
+    }
+
+    #[test]
+    fn turn_projection_does_not_clip_consumed_fields_or_coerce_them_in_rust() {
+        let long = "detail ".repeat(2000) + "task/42";
+        let assistant = serde_json::json!({"type":"assistant", "message":{"content":[
+            {"type":"tool_use", "name":"Bash", "input":{"command":long}},
+            {"type":"tool_use", "name":"Bash", "input":{"command":["task/43"]}},
+            {"type":"tool_use", "name":"Write", "input":{"content":long}},
+            {"type":"tool_use", "name":"Edit", "input":{"new_string":long}},
+            {"type":"text", "text":long}
+        ]}}).to_string();
+        let turn = claude_turn(&lines(&[r#"{"type":"user","message":{"content":"prompt"}}"#, &assistant]), None);
+        let parts = &turn["parts"];
+        assert_eq!(parts[0]["input"][0][1], long);
+        assert_eq!(parts[1]["input"][0][1], serde_json::json!(["task/43"]));
+        assert_eq!(parts[2]["input"][0][1], long);
+        assert_eq!(parts[3]["input"][0][1], long);
+        assert_eq!(parts[4]["text"], long);
+    }
+
+    #[test]
+    fn a_cut_act_text_keeps_its_head_and_every_word_that_can_name_a_task_or_a_seat() {
+        let gap = "plain words here ".repeat(20);
+        for (text, want) in [
+            // The head runs to the end of the word it stops in, and the last four words stay.
+            (format!("one twothree {gap}a b c d"), "one twothree plain words\na b c d".to_string()),
+            (format!("one two {gap}(task/42), {gap}<@far-seat>: {gap}a b c d"), "one two plain words\n(task/42),\n<@far-seat>:\na b c d".into()),
+            (format!("one two {gap}x;fab task handoff  9\n\tfar-seat {gap}a b c d"),
+                "one two plain words\nx;fab task handoff  9\n\tfar-seat\na b c d".into()),
+            // Two spaces are not the handoff spelling.
+            (format!("one two {gap}fab  task handoff 9 far {gap}a b c d"), "one two plain words\na b c d".into()),
+            (format!("one two {gap}a b c fab task handoff 9 "), "one two plain words\nfab task handoff 9 ".into()),
+            ("one two".into(), "one two".into()),
+            (" ".repeat(20), " ".repeat(20)),
+        ] {
+            assert_eq!(act_text(&text, 8), want, "{text:?}");
+        }
+        let face = "\u{1F600}".repeat(4);
+        assert_eq!(act_text(&format!("{face} b c d e x f g h i"), 12), format!("{face} b c d e\nf g h i"), "characters, not bytes");
+    }
+
+    #[test]
+    fn turn_projection_keeps_only_named_arguments_for_remapped_agy_calls() {
+        let pad = "x".repeat(200_000);
+        let planner = serde_json::json!({"type":"PLANNER_RESPONSE","step_index":1,"tool_calls":[
+            {"name":"edit_file", "args":{"Path":"one", "NewText":pad}},
+            {"name":"write_file", "args":{"Path":"two", "Content":pad}},
+            {"name":"send_message", "args":{"Message":"note", "Recipient":"peer", "extra":pad}},
+            {"name":"invoke_subagent", "args":{"Prompt":"request", "extra":pad}},
+            {"name":"post_message", "args":{"text":"body", "extra":pad}}
+        ]}).to_string();
+        let rows = [r#"{"type":"USER_INPUT","step_index":0,"content":"prompt"}"#, &planner];
+        let turn = agy_turn(&lines(&rows), None);
+        let bytes = serde_json::to_vec(&turn).unwrap().len();
+        eprintln!("agy projection: input={} fact={bytes} bytes", rows.iter().map(|r| r.len() + 1).sum::<usize>());
+        assert!(bytes < 1024, "unused agy bodies reached the rule VM: {bytes} bytes");
+        let calls = turn["agy"][1]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[0]["args"], serde_json::json!([["Path", "one"]]));
+        assert_eq!(calls[1]["args"], serde_json::json!([["Path", "two"]]));
+        assert_eq!(calls[2]["args"], serde_json::json!([["Message", "note"], ["Recipient", "peer"]]));
+        assert_eq!(calls[3]["args"], serde_json::json!([["Prompt", "request"]]));
+        assert_eq!(calls[4]["args"], serde_json::json!([["text", "body"]]));
+    }
+
+    #[test]
+    fn turn_projection_preserves_agy_rows_call_positions_and_coerced_arguments() {
+        let content = "evidence".repeat(1000);
+        let result = serde_json::json!({"step_index":3, "type":"GENERIC", "content":content}).to_string();
+        let turn = agy_turn(&lines(&[
+            r#"{"type":"USER_INPUT","step_index":0,"content":"prompt"}"#,
+            r#"{"type":"SYSTEM_MESSAGE","step_index":1,"content":"notice"}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":2,"content":"None","tool_calls":[null,{"name":"run_command","args":{"CommandLine":"\"print task/4\"","other":"ignored"}},{"name":"send_message","id":"y","args":{"Recipient":"peer","Message":{"task":4}}},{"name":"custom","args":{"z":"first","nested":[1],"a":"last"}}]}"#,
+            &result,
+            r#"{"type":"PLANNER_RESPONSE","step_index":4,"content":"final"}"#,
+        ]), None);
+        let rows = turn["agy"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["step_index"], 0);
+        assert_eq!(rows[0]["content"], "prompt");
+        assert_eq!(rows[1]["content"], "notice");
+        assert_eq!(rows[2]["step_index"], 2);
+        assert_eq!(rows[2]["has_tools"], true);
+        let calls = rows[2]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0], Value::Null);
+        assert_eq!(calls[1]["args"], serde_json::json!([["CommandLine", "\"print task/4\""]]));
+        assert_eq!(calls[2]["id"], "y");
+        assert_eq!(calls[2]["args"], serde_json::json!([["Recipient", "peer"], ["Message", {"task":4}]]));
+        assert_eq!(calls[3]["args"], serde_json::json!([["z", "first"], ["a", "last"]]));
+        assert_eq!(rows[3]["content"], content);
+        assert_eq!(rows[4]["content"], "final");
+        assert_eq!(rows[4]["has_tools"], false);
+    }
+
+    #[test]
+    fn a_tool_result_record_does_not_open_a_turn_and_no_opener_is_null() {
+        let t = claude_turn(&lines(&[
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"r"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#,
+        ]), None);
+        assert_eq!(t, Value::Null);
+    }
+
+    #[test]
+    fn an_agy_transcript_is_answered_from_its_newest_user_input() {
+        let l = lines(&[
+            r#"{"step_index":1,"type":"USER_INPUT","content":"first"}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","content":"None","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\""}}]}"#,
+            r#"{"step_index":3,"type":"USER_INPUT","content":"<USER_REQUEST>second</USER_REQUEST>"}"#,
+            r#"{"step_index":4,"type":"CHECKPOINT"}"#,
+        ]);
+        assert!(is_agy(&l));
+        let rows = agy_turn(&l, None)["agy"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["step_index"], 3);
+    }
+
+    #[test]
+    fn a_seat_no_state_file_can_carry_is_refused() {
+        for seat in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(!seat_file_name(seat), "{seat:?} is refused");
+        }
+        assert!(seat_file_name("sd-seat"));
+    }
+}

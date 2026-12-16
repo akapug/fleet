@@ -1,0 +1,1965 @@
+//! The custody verbs the front serves: gen3 `fleetd/compat_verbs.py`'s dispatch over `queue_pull`, `custody_live`
+//! and `lane_advisor`, backed by the gen3 custody actuator (`crate::actuator::Actuator`, the gen5 port of gen3
+//! fleetd/custody.py, landed 647f58f0).
+//!
+//! The client spells each verb `q compat fleet <verb>` (gen3 routes.json's compat aliases ride the `fleet q`
+//! transport), so the words router hands this duty `q compat fleet run-next`, `q compat fleet queue-pull`,
+//! `q compat fleet park-handoff` and `q compat fleet advisor` (ledger/duty8.jsonl). gen3's `_match` also takes the
+//! bare `fleet <verb>` and `q compat <verb>` spellings; this dispatch strips the same prefixes, so a direct `cli.run`
+//! of the bare words answers the same way.
+//!
+//! What is bound, and from where (gen3 compose.py's `custody_live.build` ports):
+//!
+//! - `reading`: the complete dated projection. Rows are the routed task union's view (`union`/`record`, the same fold
+//!   `queue_pull.read_tasks` reads); each row carries `id`, `project`, `native_rev` and `source_rev` as gen3
+//!   `task_reading` derives them. Seats are the register's names over the live records tree
+//!   (`<state root>/seats`, the old `<global>/seats` tree beside it read for import only), each body the
+//!   `_seat_reading` port: the free-slots memo (`<global>/.state/stopguard-slots-<seat>.json`,
+//!   `capacity.slots_memo_state`'s freshness law), the rest record (`lifecycle::read_rest`), the wall-park episode
+//!   (`lifecycle::episode`), the down mark (`lifecycle::down_of`), finished rows from the same fold, and
+//!   `source_rev` over gen3's field set. `requests` is never proven here (the claims table is unbound, so gen3's
+//!   `claims == set()` leg cannot run) — exactly gen3's "native claims unread" estate.
+//! - `effect`: gen3 `custody_live.effect`. `notice` posts a keyed machine row through
+//!   `fleetd_chat::post::machine_row` into the seat's DM room. `wake` does the same under the seat's custody fence
+//!   (`fleetd_seats::record::enter_custody`, gen3 `seatfence.enter`) after the `_admit` recheck — here the recheck
+//!   runs immediately before the post rather than inside the room's append lock (named divergence: gen3's
+//!   check-then-append is atomic, this one is not). The fleet-arrival hold (`arrivals.guard`/`fleet_held`) has no
+//!   gen5 port and is unbound (named divergence). `park` has no bound owner — gen5 has no `wall_lifecycle.park`
+//!   port — so the effect answers UNKNOWN naming it and the receipt stays pending for `retry_pending`; the act
+//!   itself is still recorded, which is the tooth.
+//! - `record`: unbound on purpose. gen3's engine note is duty 14's resident actuator; unbound, acts record into the
+//!   custody store's own `ledger` table (`Actuator::record_act`'s designed fallback).
+//!
+//! What is NOT bound, each degrading to gen3's own UNKNOWN rather than a guess: the lane-end ledger
+//! (`execution_rows` UNKNOWN, `running_rows` empty), the process census (`program_alive` absent), native claims
+//! (`native_claims` null, `handoff_blocker` "native claims unread"), `project_key`'s checkout-label leg (registry
+//! names and room prefixes only), `declared_width`'s subagent-cap reading (the seat body's `width` is the memo's
+//! `effective`, else the family default table, else null — `lane_advisor.width` then reads UNKNOWN exactly as
+//! gen3's does when `declared_width` answers none), the Antigravity live-driver legs, the reliability reader
+//! (every handoff candidate scores the neutral value an unread record gets, so candidates order by
+//! running/width then name), the friction-tax ordering leg (`tax_key` constant — every row takes the non-fast
+//! slot), the feedback lift (the `feedback` control is not read; `ordered` degrades exactly as gen3's does with
+//! the ranking off), the override/`--force` door (`override.ask`/`force_by` are unported: `--force`/`--reason`
+//! refuse by name), `fleet plan`'s planner read-out (duty 10 serves the verb, fleetd-planner plan.rs, without main's planner join), and burnread's deep pool
+//! validation (the even-pace record is read raw under gen3's `ts`/`fresh_until` freshness bound; a malformed pool
+//! row degrades its own headroom to UNKNOWN).
+//!
+//! `policy_rev` divergence, deliberate: gen3's is the sha256 hex of the policy document; this build's verbs take
+//! `policy_rev` as the actuator's u64 fence (`policy_fence` compares `num(snap["policy_rev"])`), so the reading
+//! emits the first eight digest bytes as a u64 — still a pure function of the same policy document, still moved
+//! by every policy change the revision covers.
+
+use crate::actuator::Actuator;
+use crate::record;
+use crate::settings::Settings;
+use crate::union;
+use crate::{archive, clock};
+use fleetd_infra::duty::CliAnswer;
+use fleetd_infra::json;
+use fleetd_seats::lifecycle;
+use fleetd_seats::record::Register;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use fleetd_infra::json::truthy;
+
+/// gen3 custody_live.POLICY_KEYS: the settings a custody reading binds with it; their whole revision is `policy_rev`.
+const POLICY_KEYS: [&str; 14] = [
+    "actuators.enabled",
+    "subagent_cap.default",
+    "subagent_cap.by_family",
+    "seats.native_family",
+    "capacity.provider_families",
+    "vendorread.antigravity_model_groups",
+    "stopguard.slots_memo_s",
+    "evenpace.snapshot_name",
+    "seats.wall_park_enabled",
+    "custody.headroom_floor_pct",
+    "plan.reliability_low",
+    "plan.reliability_window_s",
+    "plan.reliability_weights",
+    "plan.reliability_floor",
+];
+
+/// gen3 custody_live.CLAIM_KEYS: read for the claims that read them, in no whole revision.
+const CLAIM_KEYS: [&str; 1] = ["custody.any_project_seats"];
+
+/// gen3 capacity.SLOTS_MEMO_VERSION.
+const SLOTS_MEMO_VERSION: u64 = 1;
+
+/// gen3 lane_advisor.WIDTHS: the family fallback `declared_width` ends at when no cap word reads.
+const WIDTHS: [(&str, u64); 7] = [
+    ("kimi", 1),
+    ("k31", 1),
+    ("flash", 12),
+    ("deepseek", 12),
+    ("codex", 6),
+    ("claude", 6),
+    ("anthropic", 6),
+];
+
+/// The seat-domain paths the front's composition knows (`duties_at`'s `state_root` and chat dir): where gen3's
+/// seat records, rest records and the chat store live. Without it every custody verb answers UNKNOWN naming the
+/// missing domain — never an empty estate.
+#[derive(Clone, Debug)]
+pub struct Domain {
+    /// `<state root>` (`<global>/fleetd-front`): `seats/` holds this tree's seat records.
+    pub state_root: PathBuf,
+    /// The chat store directory (`<state root>/<fleetd.chat_dir>`), for the wake/notice effects.
+    pub chat_dir: PathBuf,
+}
+
+/// What the reading and effect ports share: the estate's paths and the task folds (`crate::Folds`): the duty's own,
+/// shared through an `Arc` so the Actuator's 'static ports never borrow the duty and never keep a second copy of the
+/// task estate (12-07: a second union and record over the same ledgers).
+struct Estate {
+    /// The fleet global dir (`Tasks::root`): `settings.json`, `.state/` (memos, rest, freeze, even-pace), `seats/`
+    /// (the old records tree the register imports from), `custody.json` (the store, via `Actuator::open`).
+    root: PathBuf,
+    domain: Domain,
+    folds: Arc<crate::Folds>,
+}
+
+impl Estate {
+    fn new(root: &Path, domain: Domain, folds: Arc<crate::Folds>) -> Estate {
+        Estate { root: root.to_path_buf(), domain, folds }
+    }
+
+    /// `queue_pull.read_tasks`' row source over this estate's own union reader: the routed union's view with the
+    /// native record's rows laid over (the same fold `Tasks::task_rows` answers).
+    fn task_view(&self, st: &Settings) -> Result<Arc<union::View>, String> {
+        // The duty's own reads save the checkpoint (Tasks::union_rows/task_union); the actuator's never do.
+        self.folds.task_union(&self.root, st, false).map(|(view, _)| view)
+    }
+}
+
+#[derive(Default)]
+struct OutboxHold { snap: Option<Value>, fp: Option<(usize, usize, usize, usize)>, cursor: Option<String> }
+
+/// The bound custody owner: the Actuator with this estate's ports, plus the estate itself for planning reads.
+pub struct Custody { actuator: Actuator, estate: Arc<Estate>, outbox: Mutex<OutboxHold> }
+
+impl Custody {
+    /// Bind the actuator over `root` (the fleet global dir) with `domain`'s seat/chat paths, over task folds of its own.
+    pub fn open(root: &Path, domain: &Domain, st: &Settings) -> Custody {
+        Custody::over(root, domain, st, Arc::new(crate::Folds::default()))
+    }
+
+    /// Bind the actuator over `root` reading the task folds `folds`: the duty's own (`Tasks::with_custody`).
+    pub(crate) fn over(root: &Path, domain: &Domain, st: &Settings, folds: Arc<crate::Folds>) -> Custody {
+        let estate = Arc::new(Estate::new(root, domain.clone(), folds));
+        let (read_estate, effect_estate) = (Arc::clone(&estate), Arc::clone(&estate));
+        Custody {
+            actuator: Actuator::open(root, st)
+                .reading(move || reading(&read_estate))
+                .effect(move |key, body| effect_inner(&effect_estate, key, body)),
+            estate,
+            outbox: Mutex::new(OutboxHold::default()),
+        }
+    }
+
+    /// The bound actuator, for the override door's force machinery (`verbs::claim_forced`): gen3's `Follow.overrides`
+    /// is this same custody owner.
+    pub(crate) fn actuator(&self) -> &Actuator {
+        &self.actuator
+    }
+
+    fn snap(&self) -> Value { self.actuator.snapshot() }
+
+    fn held_or_snap(&self, now: f64) -> Value {
+        let fp = self.actuator.fingerprint().ok();
+        {
+            let hold = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(c), Some(s), Some(saved)) = (fp, hold.fp, hold.snap.as_ref()) {
+                if c == s && saved["state"].as_str() == Some("OK") { return Self::redate_snap(saved, now); }
+            }
+        }
+        let fresh = self.snap();
+        let mut hold = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        (hold.snap, hold.fp) = if fresh["state"].as_str() == Some("OK") { (Some(fresh.clone()), self.actuator.fingerprint().ok()) } else { (None, None) };
+        fresh
+    }
+
+    fn refresh_hold_fp(&self) {
+        let mut hold = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        if hold.snap.is_some() {
+            match self.actuator.fingerprint() { Ok(fp) => hold.fp = Some(fp), Err(_) => { hold.snap = None; hold.fp = None; } }
+        }
+    }
+
+    /// One pass of gen3 `queue_pull.py`'s `custody-outbox` tick (`recover`).
+    pub fn outbox_tick(&self, now: f64) -> Value {
+        let _ = self.actuator.retry_pending(16);
+        let snapshot = self.held_or_snap(now);
+        let (mut picked, mut refilled) = (None, Value::Null);
+        if snapshot["state"].as_str() == Some("OK") {
+            let _ = self.actuator.expire_leases(Some(&snapshot), None, false);
+            let mut candidates: Vec<String> = snapshot["seats"].as_object().into_iter().flat_map(|m| m.iter())
+                .filter(|(_, s)| s["running"].as_u64() == Some(0) && !truthy(&s["parked"]) && s.get("program_alive") != Some(&Value::Bool(false)))
+                .map(|(n, _)| n.clone()).collect();
+            candidates.sort();
+            if !candidates.is_empty() {
+                let seat = {
+                    let mut hold = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = candidates.iter().find(|n| hold.cursor.as_ref().is_none_or(|c| n.as_str() > c.as_str())).unwrap_or(&candidates[0]).clone();
+                    hold.cursor = Some(next.clone());
+                    next
+                };
+                refilled = self.refill_on(&seat, &snapshot, false, None);
+                picked = Some(seat);
+            }
+        }
+        self.refresh_hold_fp();
+        json!({"state": snapshot["state"], "seat": picked, "refill": refilled})
+    }
+
+    /// gen3 `Custody.digest`: the newest receipts (queue_pull `digest_read`).
+    pub fn digest(&self, limit: usize) -> Value {
+        self.actuator.digest(limit)
+    }
+
+    /// gen3 `queue_pull.pull`: the board-ordered open rows, owner requests first within each rank. A read: it
+    /// claims nothing.
+    pub fn pull(&self, project: Option<&str>, limit: Option<usize>) -> Value {
+        let st = match Settings::load(&self.estate.root) {
+            Ok(st) => st,
+            Err(e) => {
+                return json!({"state": "UNKNOWN", "why": format!("task settings unread: {e}"), "items": Value::Null})
+            }
+        };
+        let view = match self.estate.task_view(&st) {
+            Ok(view) => view,
+            Err(why) => {
+                return json!({"state": "UNKNOWN", "why": why, "items": Value::Null})
+            }
+        };
+        let mut items: Vec<Value> = Vec::new();
+        for (rid, row) in view.iter() {
+            if row.get("status").and_then(Value::as_str) != Some("open") {
+                continue;
+            }
+            if let Some(project) = project {
+                if row.get("project").and_then(Value::as_str) != Some(project) {
+                    continue;
+                }
+            }
+            let mut item = (**row).clone();
+            item.insert("id".into(), Value::String(rid.clone()));
+            items.push(Value::Object(item));
+        }
+        let items = ordered(board_order(items, &st), &st);
+        let items = match limit {
+            Some(limit) => items.into_iter().take(limit).collect(),
+            None => items,
+        };
+        json!({"state": "ok", "items": items})
+    }
+
+    /// gen3 `queue_pull.refill`: claim one existing unclaimed row in board priority order for `seat`; empty stays
+    /// empty. `approve` is the caller's `--apply`, not an authority of its own — `custody.trust` still decides
+    /// propose vs act inside the actuator. Propose-mode refills (`approve == false`, the outbox tick's path)
+    /// reuse the held snapshot while the custody fingerprint is unchanged so unchanged ticks acquire nothing.
+    pub fn refill(&self, seat: &str, approve: bool, actor: Option<&str>) -> Value {
+        if approve {
+            let state = self.snap();
+            return self.refill_on(seat, &state, true, actor);
+        }
+        let state = self.held_or_snap(clock::now());
+        let got = self.refill_on(seat, &state, false, actor);
+        self.refresh_hold_fp();
+        got
+    }
+
+    fn refill_on(&self, seat: &str, state: &Value, approve: bool, actor: Option<&str>) -> Value {
+        if state["state"].as_str() != Some("OK") {
+            return state.clone();
+        }
+        let Some(target) = state["seats"].get(seat).cloned() else {
+            return json!({"state": "UNKNOWN", "why": "seat absent from custody reading"});
+        };
+        let live = match self.actuator.live() {
+            Ok(live) => live,
+            Err(e) => {
+                return json!({"state": "UNKNOWN", "why": format!("custody settings unread: {e}")})
+            }
+        };
+        // `serving = dict(target, name=seat)`; the folded seat body already carries `name`.
+        let serving = target.clone();
+        let st = match Settings::load(&self.estate.root) {
+            Ok(st) => st,
+            Err(e) => {
+                return json!({"state": "UNKNOWN", "why": format!("task settings unread: {e}")})
+            }
+        };
+        let candidates: Vec<Value> = state["rows"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|row| {
+                !truthy(&row["owner"])
+                    && row["status"].as_str() == Some("open")
+                    && crate::actuator::serves_of(&serving, row, &live.any_project)
+            })
+            .cloned()
+            .collect();
+        let rows = ordered(board_order(candidates, &st), &st);
+        let mut reasons: Vec<Value> = Vec::new();
+        for row in rows {
+            if truthy(&row["owner"])
+                || row["status"].as_str() != Some("open")
+                || !crate::actuator::serves_of(&serving, &row, &live.any_project)
+            {
+                continue;
+            }
+            let advice = self
+                .actuator
+                .advise_doc(&row, &target, state, false);
+            if advice["state"].as_str() == Some("OK") {
+                let row_rev = row["rev"].as_u64().unwrap_or(0);
+                let seat_rev = target["rev"].as_u64().unwrap_or(0);
+                let policy_rev = state["policy_rev"].as_u64().unwrap_or(0);
+                return self.actuator.claim(
+                    row["id"].as_str().unwrap_or(""),
+                    seat,
+                    row_rev,
+                    seat_rev,
+                    policy_rev,
+                    approve,
+                    Actuator::claim_policy(state, &row, &target),
+                    actor,
+                );
+            }
+            reasons.push(advice);
+        }
+        let any_unknown = reasons
+            .iter()
+            .any(|r| r["state"].as_str() == Some("UNKNOWN"));
+        let why = reasons
+            .iter()
+            .filter_map(|r| r["why"].as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        json!({
+            "state": if any_unknown { "UNKNOWN" } else { "ok" },
+            "why": if why.is_empty() { "no eligible queued work".to_owned() } else { why },
+            "items": [],
+        })
+    }
+
+    /// gen3 `queue_pull.wall_handoff`: park first (one step per call, exactly as gen3's early return), then offer
+    /// each held row to the best measured same-project seat. `force` is unported — the caller refuses it before
+    /// this runs.
+    pub fn wall_handoff(&self, seat: &str, approve: bool, actor: Option<&str>) -> Value {
+        let snap = self.snap();
+        if snap["state"].as_str() != Some("OK") {
+            return snap;
+        }
+        let Some(source) = snap["seats"].get(seat).cloned() else {
+            return json!({"state": "UNKNOWN", "why": "source seat unread"});
+        };
+        // `revs`: the CAS revisions an acted receipt carried forward within this pass (gen3's `_WALL_PASS.revs`).
+        let mut revs: BTreeMap<(String, String), u64> = BTreeMap::new();
+        let blocked = truthy(&source["native_claims"]);
+        let parked = source["parked"] == Value::Bool(true);
+        let requests_zero = source["requests"].as_u64() == Some(0);
+        let running_zero = source["running"].as_u64() == Some(0);
+        if !blocked && !(parked && requests_zero && running_zero) {
+            let seat_rev = source["rev"].as_u64().unwrap_or(0);
+            let got = self.actuator.park(seat, seat_rev, approve);
+            if got["state"].as_str() == Some("acted") {
+                if let Some(rid) = got["receipt_id"].as_str() {
+                    carry_versions(&self.actuator, rid, &mut revs);
+                }
+            }
+            return got;
+        }
+        // Reliability orders only candidates; with no reliability reader bound every seat scores the neutral
+        // value, so the order is (running/width, name) — gen3's key with the score leg tied.
+        let mut candidates: Vec<Value> = snap["seats"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|s| s["name"].as_str() != Some(seat))
+            .cloned()
+            .collect();
+        candidates.sort_by(|a, b| {
+            let load = |s: &Value| {
+                let running = s["running"].as_f64().unwrap_or(0.0);
+                let width = crate::actuator::width_of(s)
+                    .map(|w| w as f64)
+                    .unwrap_or(1.0);
+                (running / width, s["name"].as_str().unwrap_or("").to_owned())
+            };
+            load(a).partial_cmp(&load(b)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut moves: Vec<Value> = Vec::new();
+        let active: Vec<Value> = snap["active"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for lease in active {
+            if lease["seat"].as_str() != Some(seat) {
+                continue;
+            }
+            let row_id = lease["row_id"].as_str().unwrap_or("");
+            let Some(row) = snap["rows"].get(row_id).cloned() else {
+                moves.push(json!({"state": "UNKNOWN", "why": "held row unread"}));
+                continue;
+            };
+            let mut moved = false;
+            for target in &candidates {
+                let advice = self.actuator.advise_doc(&row, target, &snap, true);
+                if advice["state"].as_str() != Some("OK") {
+                    continue;
+                }
+                let target_name = target["name"].as_str().unwrap_or("");
+                let row_rev = revs
+                    .get(&("row".to_owned(), row["id"].as_str().unwrap_or("").to_owned()))
+                    .copied()
+                    .or_else(|| row["rev"].as_u64())
+                    .unwrap_or(0);
+                let source_rev = revs
+                    .get(&("seat".to_owned(), seat.to_owned()))
+                    .copied()
+                    .or_else(|| source["rev"].as_u64())
+                    .unwrap_or(0);
+                let target_rev = revs
+                    .get(&("seat".to_owned(), target_name.to_owned()))
+                    .copied()
+                    .or_else(|| target["rev"].as_u64())
+                    .unwrap_or(0);
+                let policy_rev = snap["policy_rev"].as_u64().unwrap_or(0);
+                let got = self.actuator.handoff(
+                    row["id"].as_str().unwrap_or(""),
+                    seat,
+                    target_name,
+                    row_rev,
+                    source_rev,
+                    target_rev,
+                    policy_rev,
+                    approve && !blocked,
+                    blocked,
+                    Actuator::claim_policy(&snap, &row, target),
+                    actor,
+                );
+                if got["state"].as_str() == Some("acted") {
+                    if let Some(rid) = got["receipt_id"].as_str() {
+                        carry_versions(&self.actuator, rid, &mut revs);
+                    }
+                }
+                moves.push(got);
+                moved = true;
+                break;
+            }
+            if !moved {
+                moves.push(json!({
+                    "state": "UNKNOWN",
+                    "why": "no eligible same-project seat with measured headroom",
+                    "row_id": row["id"].clone(),
+                }));
+            }
+        }
+        json!({
+            "state": if blocked && !moves.is_empty() { "proposed" } else { "ok" },
+            "items": moves,
+            "why": if blocked { source["handoff_blocker"].clone() } else { Value::Null },
+        })
+    }
+
+        fn redate_snap(saved: &Value, now: f64) -> Value {
+        let mut out = saved.clone();
+        if let Value::Object(m) = &mut out {
+            m.insert("at".into(), Value::from(now));
+            m.insert("valid_until".into(), Value::from(now + 30.0));
+            if let Some(Value::Array(pools)) = m.get_mut("pools") {
+                for pool in pools.iter_mut() { if let Value::Object(pm) = pool { pm.insert("valid_until".into(), Value::from(now + 30.0)); } }
+            }
+        }
+        out
+    }
+
+/// gen3 `queue_pull.custody_status`: `_CUSTODY.status(seat, limit=limit)`.
+    pub fn status(&self, seat: &str, limit: Option<u64>) -> Value {
+        self.actuator.status(seat, limit)
+    }
+
+    /// gen3 `advisor`: `lane_advisor.advise(row, seat, custody_read(), now=...)`.
+    pub fn advise(&self, seat: &str, row_id: &str) -> Value {
+        let snap = self.snap();
+        let row = snap["rows"].get(row_id).cloned().unwrap_or(Value::Null);
+        let seat = snap["seats"].get(seat).cloned().unwrap_or(Value::Null);
+        self.actuator.advise_doc(&row, &seat, &snap, false)
+    }
+}
+
+/// gen3 `versions()`' carried revisions into the pass's `revs` map.
+fn carry_versions(actuator: &Actuator, receipt_id: &str, revs: &mut BTreeMap<(String, String), u64>) {
+    let Some(versions) = actuator.versions(receipt_id) else {
+        return;
+    };
+    if let Value::Object(kinds) = versions {
+        for (kind, entries) in kinds {
+            if let Value::Object(entries) = entries {
+                for (ident, rev) in entries {
+                    if let Some(rev) = rev.as_u64() {
+                        revs.insert((kind.clone(), ident.clone()), rev);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -- the reading ----------------------------------------------------------------------------------------------------
+
+/// The flat settings document (`<root>/settings.json`), for the policy keys and memo/pool bounds the typed
+/// `Settings` does not carry. `home.setting`'s source for those; absent reads Null (the catalog default is the
+/// same "no override" answer for the revision's purposes — it moves when the standing value does).
+fn settings_doc(root: &Path) -> Result<Map<String, Value>, String> {
+    let path = root.join("settings.json");
+    // A failed or partial read is not evidence that the default rest directory is in use.
+    match fleetd_infra::fs::read_no_follow(&path, 16 * 1024 * 1024, false) {
+        Ok((_, true)) => Err("custody settings.json exceeds the reading bound".into()),
+        Ok((bytes, false)) => json::decode(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// One dotted settings key's value: the typed `Settings` field where this build carries it (its catalog default
+/// included), else the flat document's, else Null.
+fn setting_value(st: &Settings, doc: &Map<String, Value>, key: &str) -> Value {
+    let typed = match key {
+        "actuators.enabled" => Some(Value::Bool(st.actuators_enabled)),
+        "capacity.provider_families" => Some(Value::Array(
+            st.capacity_provider_families
+                .iter()
+                .map(|w| Value::String(w.clone()))
+                .collect(),
+        )),
+        "custody.headroom_floor_pct" => Some(Value::from(st.custody_headroom_floor_pct)),
+        "custody.any_project_seats" => Some(Value::Array(
+            st.custody_any_project_seats
+                .iter()
+                .map(|s| Value::String(s.clone()))
+                .collect(),
+        )),
+        _ => None,
+    };
+    typed
+        .or_else(|| doc.get(key).cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// gen3 custody_live.revision: sha256 of `json.dumps(value, sort_keys=True, separators=(",", ":"))`, emitted as the
+/// first eight digest bytes (u64) — see the module doc's `policy_rev` divergence note. Every revision this module
+/// computes goes through this one function, so the fences stay self-consistent.
+fn revision(value: &Value) -> Value {
+    let hex = fleetd_infra::crypto::sha256_hex(
+        json::encode_compact_sorted(value)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    let head = &hex[..16.min(hex.len())];
+    Value::from(u64::from_str_radix(head, 16).unwrap_or(0))
+}
+
+/// gen3 taskrows.origin_of over the flat reading: the closed set {"owner","agent"}, anything else UNKNOWN (None).
+fn origin_of(row: &Value) -> Option<&str> {
+    row.get("origin")
+        .and_then(Value::as_str)
+        .filter(|o| *o == "owner" || *o == "agent")
+}
+
+/// gen3 taskrows.filed_epoch: `stamp_epoch(row.ts)` — archive.rs's port of the one timestamp parser.
+pub fn filed_epoch(row: &Value) -> Option<f64> {
+    archive::stamp(row.get("ts"))
+}
+
+/// A board row's sort key: (rank, tax slot, filed flag+epoch, sort key).
+type BoardKey = (i64, (u8, f64), (u8, f64), (u8, String, u64, String));
+
+/// gen3 taskrows.board_key over a reading row: (rank, tax slot, filed flag+epoch, sort key). The friction-tax leg
+/// (`tax_key`/`fast_tax_cut`) is unported, so every row takes the constant non-fast slot and the order inside a
+/// rank is filed-age then the numbering, exactly as gen3's is for every row that is not a fast cut.
+fn board_key(row: &Value, st: &Settings) -> BoardKey {
+    let map: Map<String, Value> = row.as_object().cloned().unwrap_or_default();
+    let (rank, sort) = record::rank_key(&map, &st.priorities, &st.rank);
+    let filed = filed_epoch(row);
+    let filed_part = match filed {
+        Some(at) => (0u8, at),
+        None => (1u8, 0.0),
+    };
+    (rank, (1u8, 0.0), filed_part, sort)
+}
+
+/// gen3 taskrows.board_order: the rows as a list in board order (Python's stable sort keeps input order inside
+/// equal keys; the index tie-break does the same).
+fn board_order(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
+    let mut keyed: Vec<(BoardOrd, usize, Value)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| (board_key(&r, st), i, r))
+        .collect();
+    keyed.sort_by(|a, b| board_cmp(&a.0, &b.0).then(a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, _, r)| r).collect()
+}
+
+type BoardOrd = (i64, (u8, f64), (u8, f64), (u8, String, u64, String));
+
+/// The board key's order: f64 has no `Ord`, so the epochs compare with `partial_cmp` (equal on NaN — a NaN epoch
+/// sorts with its peers rather than panicking, matching Python's total order on the same values).
+fn board_cmp(a: &BoardOrd, b: &BoardOrd) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let epoch = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+    a.0.cmp(&b.0)
+        .then(a.1.0.cmp(&b.1.0))
+        .then(epoch(a.1.1, b.1.1))
+        .then(a.2.0.cmp(&b.2.0))
+        .then(epoch(a.2.1, b.2.1))
+        .then(a.3.cmp(&b.3))
+}
+
+/// gen3 queue_pull.ordered with the feedback ranking off: owner requests first within each rank, then the (empty)
+/// pain lift — a stable sort, so board order survives inside equal keys.
+fn ordered(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
+    let mut keyed: Vec<((i64, bool), usize, Value)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let map: Map<String, Value> = r.as_object().cloned().unwrap_or_default();
+            (
+                (
+                    record::rank_key(&map, &st.priorities, &st.rank).0,
+                    origin_of(&r) != Some("owner"),
+                ),
+                i,
+                r,
+            )
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, _, r)| r).collect()
+}
+
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+type StampedEntry<T> = (PathBuf, FileStamp, std::sync::Arc<T>);
+
+fn settled_regular_stamp(path: &Path) -> Option<(FileStamp, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {
+            let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+            let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+            let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+            Some((stamp, now - changed >= 2.0))
+        }
+        _ => None,
+    }
+}
+
+struct ProjectEntry {
+    retired: bool,
+    successor: Option<String>,
+    aliases: Vec<String>,
+    path: Option<String>,
+    cwd_prefixes: Vec<String>,
+}
+
+struct ProjectIndex {
+    entries: BTreeMap<String, ProjectEntry>,
+    aliases: BTreeMap<String, Option<String>>,
+    basenames: BTreeMap<String, Option<String>>,
+    prefixes: Vec<(String, u8, String)>,
+}
+
+fn parse_project_entry(rec: &Value) -> ProjectEntry {
+    let retired = rec.get("retired").is_some_and(truthy);
+    let successor = rec
+        .get("successor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let aliases = rec
+        .get("aliases")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let path = rec
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| p.starts_with('/'))
+        .map(str::to_owned);
+    let cwd_prefixes = rec
+        .get("cv_scope")
+        .and_then(|s| s.get("cwd_prefixes"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|p| p.starts_with('/'))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    ProjectEntry { retired, successor, aliases, path, cwd_prefixes }
+}
+
+fn follow_successor(entries: &BTreeMap<String, ProjectEntry>, start: &str) -> Option<String> {
+    let mut cur = start;
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(cur);
+    while let Some(next) = entries.get(cur).and_then(|e| e.successor.as_deref()) {
+        if !entries.contains_key(next) {
+            break;
+        }
+        if !seen.insert(next) {
+            return None;
+        }
+        cur = next;
+    }
+    Some(cur.to_owned())
+}
+
+fn insert_unique_target(map: &mut BTreeMap<String, Option<String>>, key: String, target: &str) {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(key, Some(target.to_owned()));
+        }
+        Some(slot) if slot.as_deref() != Some(target) => {
+            *slot = None;
+        }
+        Some(_) => {}
+    }
+}
+
+impl ProjectIndex {
+    fn build(entries: BTreeMap<String, ProjectEntry>) -> ProjectIndex {
+        let mut aliases: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut basenames: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut prefixes: Vec<(String, u8, String)> = Vec::new();
+        for (key, entry) in &entries {
+            if entry.retired {
+                continue;
+            }
+            let Some(target) = follow_successor(&entries, key) else {
+                continue;
+            };
+            for alias in &entry.aliases {
+                insert_unique_target(&mut aliases, alias.clone(), &target);
+            }
+            if let Some(path) = &entry.path {
+                let trimmed = path.trim_end_matches('/');
+                if let Some(base) = Path::new(trimmed)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|b| !b.is_empty())
+                {
+                    insert_unique_target(&mut basenames, base.to_owned(), &target);
+                }
+                if !trimmed.is_empty() {
+                    prefixes.push((trimmed.to_owned(), 2, target.clone()));
+                    prefixes.push((format!("{trimmed}-wt"), 0, target.clone()));
+                }
+            }
+            for prefix in &entry.cwd_prefixes {
+                let trimmed = prefix.trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    prefixes.push((trimmed.to_owned(), 1, target.clone()));
+                    prefixes.push((format!("{trimmed}-wt"), 0, target.clone()));
+                }
+            }
+        }
+        prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(b.1.cmp(&a.1)));
+        ProjectIndex { entries, aliases, basenames, prefixes }
+    }
+
+    fn resolve(&self, label: &str) -> Option<String> {
+        if label.starts_with('/') {
+            let trimmed = label.trim_end_matches('/');
+            let norm = if trimmed.is_empty() { "/" } else { trimmed };
+            let mut best: Option<(usize, u8, &str)> = None;
+            for (prefix, rank, target) in &self.prefixes {
+                let matched = norm == prefix.as_str()
+                    || norm
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if !matched {
+                    continue;
+                }
+                match best {
+                    None => best = Some((prefix.len(), *rank, target.as_str())),
+                    Some((blen, brank, btgt)) if (prefix.len(), *rank) == (blen, brank) && btgt != target.as_str() => {
+                        return None;
+                    }
+                    Some((blen, brank, _)) if (prefix.len(), *rank) == (blen, brank) => {}
+                    Some(_) => break,
+                }
+            }
+            return best.map(|(_, _, t)| t.to_owned());
+        }
+        if self.entries.get(label).is_some_and(|e| !e.retired || e.successor.is_some()) {
+            return follow_successor(&self.entries, label);
+        }
+        if let Some(slot) = self.aliases.get(label) {
+            return slot.clone();
+        }
+        if self.entries.contains_key(label) {
+            return Some(label.to_owned());
+        }
+        if let Some(slot) = self.basenames.get(label) {
+            return slot.clone();
+        }
+        let mut active_best: Option<(usize, Option<String>)> = None;
+        let mut retired_best: Option<(usize, Option<String>)> = None;
+        let consider = |slot: &mut Option<(usize, Option<String>)>, prefix: &str, target: Option<String>| {
+            if !label.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('-')) {
+                return;
+            }
+            let len = prefix.len();
+            match slot {
+                None => *slot = Some((len, target)),
+                Some((best_len, _)) if len > *best_len => *slot = Some((len, target)),
+                Some((best_len, best_tgt)) if len == *best_len && *best_tgt != target => {
+                    *best_tgt = None;
+                }
+                Some(_) => {}
+            }
+        };
+        for (key, entry) in &self.entries {
+            if !entry.retired || entry.successor.is_some() {
+                consider(&mut active_best, key, follow_successor(&self.entries, key));
+            } else {
+                consider(&mut retired_best, key, Some(key.clone()));
+            }
+        }
+        for (alias, target) in &self.aliases {
+            consider(&mut active_best, alias, target.clone());
+        }
+        for (base, target) in &self.basenames {
+            consider(&mut active_best, base, target.clone());
+        }
+        if let Some((_, target)) = active_best {
+            return target;
+        }
+        retired_best.and_then(|(_, target)| target)
+    }
+}
+
+fn load_project_index(registry: &Path, authored: Option<&Path>) -> Option<ProjectIndex> {
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(registry, 16 * 1024 * 1024, false).ok()?;
+    let doc = json::decode::<Value>(&bytes).ok()?;
+    let mut entries: BTreeMap<String, ProjectEntry> = BTreeMap::new();
+    if let Some(projects) = doc["projects"].as_object() {
+        for (key, rec) in projects {
+            entries.insert(key.clone(), parse_project_entry(rec));
+        }
+    }
+    if let Some(projects) = authored
+        .and_then(|p| fleetd_infra::fs::read_no_follow(p, 16 * 1024 * 1024, false).ok())
+        .and_then(|(b, _)| json::decode::<Value>(&b).ok())
+        .and_then(|d| d.get("projects").and_then(Value::as_object).cloned())
+    {
+        for (key, rec) in &projects {
+            let parsed = parse_project_entry(rec);
+            if let Some(existing) = entries.get_mut(key) {
+                if parsed.retired {
+                    existing.retired = true;
+                }
+                if existing.successor.is_none() {
+                    existing.successor = parsed.successor;
+                }
+                for alias in parsed.aliases {
+                    if !existing.aliases.contains(&alias) {
+                        existing.aliases.push(alias);
+                    }
+                }
+                if existing.path.is_none() {
+                    existing.path = parsed.path;
+                }
+            } else if parsed.retired && parsed.successor.is_some() {
+                entries.insert(key.clone(), parsed);
+            }
+        }
+    }
+    Some(ProjectIndex::build(entries))
+}
+
+type ProjectCacheEntry = (PathBuf, FileStamp, Option<FileStamp>, std::sync::Arc<ProjectIndex>);
+
+/// Whether `<root>/registry.json` (or the shared regular file it links to) is present.
+pub(crate) fn has_registry(root: &Path) -> bool {
+    fleetd_infra::fs::shared_target(&root.join("registry.json"))
+        .ok()
+        .is_some_and(|p| std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()))
+}
+
+/// Resolve a project label, alias, retired successor, checkout path/worktree, or unique checkout directory basename to
+/// its canonical registered project id over `<root>/registry.json` (plus sibling `registry-authored.json` when present).
+/// Ambiguous aliases, basenames, path prefixes, or successor cycles fail closed (`None`), never guessing. A front's root
+/// carries the registry as gen3's file link (`fleetd_infra::fs::shared_target`).
+pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ProjectCacheEntry>>> =
+        std::sync::OnceLock::new();
+    let label = label?.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let Ok(registry) = fleetd_infra::fs::shared_target(&root.join("registry.json")) else {
+        return None;
+    };
+    let authored = registry
+        .parent()
+        .map(|dir| dir.join("registry-authored.json"))
+        .and_then(|p| fleetd_infra::fs::shared_target(&p).ok());
+    let reg_stat = settled_regular_stamp(&registry);
+    let auth_stat = match authored.as_deref() {
+        None => Some((None, true)),
+        Some(p) => match std::fs::symlink_metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((None, true)),
+            _ => settled_regular_stamp(p).map(|(s, settled)| (Some(s), settled)),
+        },
+    };
+    let cache = CACHE.get_or_init(Default::default);
+    let cached = if let (Some((r_stamp, true)), Some((a_stamp, true))) = (reg_stat, auth_stat) {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held
+            .iter()
+            .position(|(p, rs, as_, _)| p == &registry && *rs == r_stamp && *as_ == a_stamp)
+        {
+            let v = std::sync::Arc::clone(&held[pos].3);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            Some(v)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let index = match cached {
+        Some(v) => v,
+        None => {
+            let parsed = std::sync::Arc::new(load_project_index(&registry, authored.as_deref())?);
+            if let (Some((r_stamp, true)), Some((a_stamp, true))) = (reg_stat, auth_stat) {
+                let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+                held.retain(|(p, _, _, _)| p != &registry);
+                while held.len() >= 16 {
+                    held.remove(0);
+                }
+                held.push((registry, r_stamp, a_stamp, std::sync::Arc::clone(&parsed)));
+            }
+            parsed
+        }
+    };
+    index.resolve(label)
+}
+
+/// gen3 capacity.slots_memo_state: (memo, why, state) — "fresh" only inside `stopguard.slots_memo_s` of `at`, the
+/// doc a v1 object naming this seat.
+pub fn slots_memo(
+    root: &Path,
+    seat: &str,
+    now: f64,
+    memo_s: f64,
+) -> (Option<Value>, Option<String>, &'static str) {
+    if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
+        return (
+            None,
+            Some(format!("the resident slots memo for {seat} did not read")),
+            "other",
+        );
+    }
+    let path = root
+        .join(".state")
+        .join(format!("stopguard-slots-{seat}.json"));
+    let doc: Option<Value> = fleetd_infra::fs::read_no_follow(&path, 65536, false)
+        .ok()
+        .and_then(|(bytes, _)| json::decode(&bytes).ok());
+    let Some(doc) = doc.filter(|d| d.is_object()) else {
+        return if std::fs::symlink_metadata(&path).is_ok() {
+            (
+                None,
+                Some(format!("the resident slots memo for {seat} did not read")),
+                "other",
+            )
+        } else {
+            (
+                None,
+                Some(format!("no resident slots memo for {seat}")),
+                "missing",
+            )
+        };
+    };
+    let named = doc["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat));
+    if !named {
+        return (
+            None,
+            Some(format!(
+                "the resident slots memo for {seat} names another seat"
+            )),
+            "other",
+        );
+    }
+    let at = if fleetd_infra::json::py_eq_int(doc.get("v"), SLOTS_MEMO_VERSION as i64) {
+        doc["at"].as_f64()
+    } else {
+        None
+    };
+    match at {
+        Some(at) if at >= 0.0 && now - at >= 0.0 && now - at < memo_s => (Some(doc), None, "fresh"),
+        _ => (
+            None,
+            Some(format!("the resident slots memo for {seat} is stale")),
+            "stale",
+        ),
+    }
+}
+
+/// gen3 burnread.publication's freshness bound over the raw even-pace record: fresh iff it names `ts` and
+/// `fresh_until` and `now <= fresh_until` (the planner port's rule; burnread's deeper pool/family validation is the
+/// named divergence — a malformed row degrades its own headroom to UNKNOWN). Each pool row gets `valid_until`
+/// stamped from the publication's `fresh_until`, as gen3's `dict(p, valid_until=until)` does.
+pub fn pools_reading(root: &Path, now: f64, snapshot_name: &str) -> (Vec<Value>, Option<String>) {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<StampedEntry<Value>>>> =
+        std::sync::OnceLock::new();
+    if snapshot_name.is_empty()
+        || snapshot_name == "."
+        || snapshot_name == ".."
+        || snapshot_name.contains(['/', '\\', '\0'])
+    {
+        return (
+            Vec::new(),
+            Some(format!("invalid pool snapshot name: {snapshot_name}")),
+        );
+    }
+    let path = root.join(".state").join(snapshot_name);
+    let stat = settled_regular_stamp(&path);
+    let cache = CACHE.get_or_init(Default::default);
+    let cached = if let Some((stamp, true)) = stat {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
+            let v = std::sync::Arc::clone(&held[pos].2);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            Some(v)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let doc: std::sync::Arc<Value> = match cached {
+        Some(v) => v,
+        None => match fleetd_infra::fs::read_no_follow(&path, 16 * 1024 * 1024, false) {
+            Ok((bytes, _)) => match json::decode::<Value>(&bytes) {
+                Ok(doc) => {
+                    let doc = std::sync::Arc::new(doc);
+                    if let Some((stamp, true)) = stat {
+                        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        held.retain(|(p, _, _)| p != &path);
+                        while held.len() >= 16 {
+                            held.remove(0);
+                        }
+                        held.push((path.clone(), stamp, std::sync::Arc::clone(&doc)));
+                    }
+                    doc
+                }
+                Err(_) => {
+                    return (
+                        Vec::new(),
+                        Some(if std::fs::symlink_metadata(&path).is_ok() {
+                            "common cache unreadable/malformed".to_owned()
+                        } else {
+                            "common cache absent".to_owned()
+                        }),
+                    )
+                }
+            },
+            Err(_) => {
+                return (
+                    Vec::new(),
+                    Some(if std::fs::symlink_metadata(&path).is_ok() {
+                        "common cache unreadable/malformed".to_owned()
+                    } else {
+                        "common cache absent".to_owned()
+                    }),
+                )
+            }
+        },
+    };
+    let ts = doc["ts"].as_f64();
+    let fresh = doc["fresh_until"].as_f64();
+    let stale = match (ts, fresh) {
+        (Some(_), Some(f)) if now <= f => None,
+        (Some(t), _) => Some(format!(
+            "the capacity record is {}s old, past its fresh_until",
+            (now - t).max(0.0)
+        )),
+        _ => Some("the capacity record names no ts or fresh_until".to_owned()),
+    };
+    if let Some(why) = stale {
+        return (Vec::new(), Some(why));
+    }
+    let until = fresh.unwrap_or(now);
+    let pools: Vec<Value> = doc["pools"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|p| p.is_object())
+                .map(|p| {
+                    let mut row = p.clone();
+                    if let Value::Object(m) = &mut row {
+                        m.insert("valid_until".into(), Value::from(until));
+                    }
+                    row
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (pools, None)
+}
+
+/// gen3 `_execution_fence`: the fence fields custody compares, display ages stripped.
+fn execution_fence(rows: &Value) -> Value {
+    match rows {
+        Value::Null => Value::Null,
+        Value::Array(list) => Value::Array(
+            list.iter()
+                .map(|row| {
+                    if !row.is_object() {
+                        return row.clone();
+                    }
+                    let mut out = Map::new();
+                    for key in ["agent", "row", "lane", "running"] {
+                        if let Some(v) = row.get(key) {
+                            out.insert(key.to_owned(), v.clone());
+                        }
+                    }
+                    if let Some(shells) = row.get("shells").and_then(Value::as_array) {
+                        out.insert(
+                            "shells".into(),
+                            Value::Array(
+                                shells
+                                    .iter()
+                                    .map(|shell| {
+                                        let mut s = shell.clone();
+                                        if let Value::Object(m) = &mut s {
+                                            m.remove("age_s");
+                                        }
+                                        s
+                                    })
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    Value::Object(out)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// gen3 `lane_advisor.declared_width`'s readable legs: the memo's `effective` when a fresh memo carries it, else
+/// the family default table (`WIDTHS`), else the `subagent_cap.default` setting, else None with a why. The
+/// subagent-cap rung's own words (seat/family/pool/provider caps and budget shares) are unported — named in the
+/// module doc; the memo's effective is the resident's own measured answer and beats a stale family default.
+fn declared_width(
+    doc: &Map<String, Value>,
+    memo: Option<&Value>,
+    family: Option<&str>,
+) -> (Option<u64>, Option<String>) {
+    if let Some(w) = memo
+        .and_then(|m| m["effective"].as_u64())
+        .filter(|w| *w > 0)
+    {
+        return (Some(w), None);
+    }
+    if let Some(w) = family.and_then(|f| WIDTHS.iter().find(|(k, _)| *k == f).map(|(_, w)| *w)) {
+        return (Some(w), None);
+    }
+    if let Some(w) = doc
+        .get("subagent_cap.default")
+        .and_then(Value::as_u64)
+        .filter(|w| *w > 0)
+    {
+        return (Some(w), None);
+    }
+    (
+        None,
+        Some("declared width unread: no memo effective, family width or subagent_cap.default".to_owned()),
+    )
+}
+
+/// One seat's `_seat_reading` row (custody_live.py:164-232), over the sources this build binds.
+#[allow(clippy::too_many_arguments)]
+fn seat_reading(
+    estate: &Estate,
+    rest_dir: &Path,
+    doc: &Map<String, Value>,
+    register: &Register,
+    name: &str,
+    record: &Value,
+    finished: &BTreeMap<String, Vec<String>>,
+    now: f64,
+) -> Result<Value, String> {
+    let root = &estate.root;
+    let memo_s = doc
+        .get("stopguard.slots_memo_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(300.0);
+    let (memo, memo_why, _state) = slots_memo(root, name, now, memo_s);
+    let rest: lifecycle::RestReading = fleetd_seats::wake::read::rest_record_in(rest_dir, name).into();
+    let held = rest.standing(now).cloned();
+    let rest_why = match &rest {
+        lifecycle::RestReading::Unreadable(why) => Some(why.clone()),
+        _ => None,
+    };
+    let episode = lifecycle::episode(record).map_err(|e| format!("seat record unread: {name} ({e})"))?;
+    let episode_parked = episode
+        .as_ref()
+        .is_some_and(|e| !lifecycle::PARK_TERMINAL.contains(&e.phase.as_str()));
+    let seat_record = register
+        .get(name)
+        .map_err(|e| format!("seat record unread: {name} ({e})"))?
+        .ok_or_else(|| format!("seat record unread: {name}"))?;
+    // resting: a live rest not over, or the record's own down mark (gen3 rest.down_of).
+    let resting = held.is_some() || lifecycle::down_of(&seat_record).is_some();
+    let label = memo
+        .as_ref()
+        .and_then(|m| m["project"].as_str())
+        .or_else(|| record.get("room").and_then(Value::as_str));
+    let project = project_key(root, label);
+    let family = memo
+        .as_ref()
+        .and_then(|m| m["family"].as_str())
+        .or_else(|| record.get("family").and_then(Value::as_str));
+    // No lane custody ledger is bound in this build (gen3's `execution_rows` UNKNOWN leg).
+    let execution_rows = Value::Null;
+    let execution_why = "no lane custody ledger is bound here";
+    let execution_fence = execution_fence(&execution_rows);
+    // No lane-end reader and no process census are bound: running_rows stays empty, program_alive absent.
+    let lanes_why = "no lane-end reader is bound here";
+    let (width, width_why) = declared_width(doc, memo.as_ref(), family);
+    let mut why = rest_why.clone().or(memo_why);
+    if why.is_none() {
+        why = width_why.clone();
+    }
+    let mut seat = Map::new();
+    seat.insert("name".into(), Value::String(name.to_owned()));
+    seat.insert(
+        "project".into(),
+        project.map(Value::String).unwrap_or(Value::Null),
+    );
+    seat.insert(
+        "family".into(),
+        family.map(|f| Value::String(f.to_owned())).unwrap_or(Value::Null),
+    );
+    seat.insert(
+        "running".into(),
+        memo.as_ref()
+            .map(|m| m["running"].clone())
+            .unwrap_or(Value::Null),
+    );
+    seat.insert("width".into(), width.map(Value::from).unwrap_or(Value::Null));
+    seat.insert(
+        "parked".into(),
+        Value::Bool(episode_parked || resting || rest_why.is_some()),
+    );
+    seat.insert("walled".into(), Value::Bool(episode_parked));
+    seat.insert("running_rows".into(), json!([]));
+    seat.insert("execution_rows".into(), execution_rows);
+    seat.insert("execution_why".into(), Value::String(execution_why.into()));
+    seat.insert("lanes_why".into(), Value::String(lanes_why.into()));
+    seat.insert(
+        "why".into(),
+        why.map(Value::String).unwrap_or(Value::Null),
+    );
+    seat.insert(
+        "finished_rows".into(),
+        Value::Array(
+            finished
+                .get(name)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    seat.insert("live_at".into(), Value::from(now));
+    // Native claims are unbound: null, and handoff_blocker says so (gen3's unread leg).
+    seat.insert("native_claims".into(), Value::Null);
+    seat.insert(
+        "handoff_blocker".into(),
+        Value::String("native claims unread".into()),
+    );
+    // `requests` is never proven in this build: gen3 sets it only inside the `claims == set()` leg, and an
+    // unread claims table is None, never the empty set — so the key stays absent exactly as gen3's does here.
+    // source_rev over gen3's field set; unbound legs carry their gen3 absent values.
+    let memo_for_rev: Map<String, Value> = memo
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| k.as_str() != "at")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rest_json = held
+        .as_ref()
+        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    let source_rev = revision(&json!({
+        "record": Value::Object(record.as_object().cloned().unwrap_or_default()),
+        "memo": Value::Object(memo_for_rev),
+        "rest": rest_json,
+        "rest_why": rest_why,
+        "live_lanes": Vec::<Value>::new(),
+        "execution_rows": execution_fence,
+        "execution_why": execution_why,
+        "native_claims": Value::Null,
+        "requests": Value::Null,
+        "antigravity_group": Value::Null,
+        "width": seat.get("width").cloned().unwrap_or(Value::Null),
+        "program_alive": Value::Null,
+    }));
+    seat.insert("source_rev".into(), source_rev);
+    Ok(Value::Object(seat))
+}
+
+/// gen3 `LiveCustody._read`'s complete dated projection (custody_live.py:99-160), over the bound sources.
+fn reading(estate: &Estate) -> Result<Value, String> {
+    let st = Settings::load(&estate.root)?;
+    let doc = settings_doc(&estate.root)?;
+    let now = clock::now();
+    let view = estate.task_view(&st)?;
+    // gen3 task_reading: id/project/native_rev folded in, source_rev over the exact value.
+    let mut rows = Map::new();
+    let mut finished: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rid, row) in view.iter() {
+        let mut value = (**row).clone();
+        let project = value
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        value.insert("id".into(), Value::String(rid.clone()));
+        if let Some(p) = &project {
+            value.insert("project".into(), Value::String(p.clone()));
+        }
+        let native_rev = if value.get("state").is_some_and(|s| !s.is_null())
+            && value
+                .get("native_revision")
+                .is_some_and(|r| !r.is_null())
+        {
+            value.get("native_revision").cloned().unwrap_or(Value::Null)
+        } else {
+            revision(&Value::Object(value.clone()))
+        };
+        value.insert("native_rev".into(), native_rev);
+        let source_rev = revision(&Value::Object(value.clone()));
+        value.insert("source_rev".into(), source_rev);
+        let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+        if matches!(status, "closed" | "done" | "cancelled") {
+            if let Some(owner) = value.get("owner").and_then(Value::as_str) {
+                finished.entry(owner.to_owned()).or_default().push(rid.clone());
+            }
+        }
+        rows.insert(rid.clone(), Value::Object(value));
+    }
+    // Seats: the register's names over the live records tree (old tree read for import only).
+    let register = Register::new(
+        estate.domain.state_root.join("seats"),
+        estate.root.join("seats"),
+    )
+    .with_global_dir(estate.root.clone())
+    .with_chat(Some(estate.domain.chat_dir.clone()));
+    let names = register
+        .names()
+        .map_err(|e| format!("seat register unread: {e}"))?;
+    // Resolve the effective directory once: read_rest would reopen a recently changed
+    // settings file for every seat. The individual rest records still need fresh reads.
+    let setting = fleetd_infra::settings_until::over(&doc, lifecycle::REST_DIR_KEY, now);
+    let rest_dir = lifecycle::rest_dir_at(&estate.root, setting.and_then(Value::as_str));
+    let mut seats = Map::new();
+    for name in names {
+        let record_map = register
+            .get_map(&name)
+            .map_err(|e| format!("seat record unread: {name} ({e})"))?
+            .ok_or_else(|| format!("seat record unread: {name}"))?;
+        let record_value = Value::Object(record_map);
+        let body = seat_reading(
+            estate,
+            &rest_dir,
+            &doc,
+            &register,
+            &name,
+            &record_value,
+            &finished,
+            now,
+        )?;
+        seats.insert(name, body);
+    }
+    let snapshot_name = doc
+        .get("evenpace.snapshot_name")
+        .and_then(Value::as_str)
+        .unwrap_or("even-pace.json")
+        .to_owned();
+    let (pools, pools_why) = pools_reading(&estate.root, now, &snapshot_name);
+    let mut policy = Map::new();
+    for key in POLICY_KEYS.iter().chain(CLAIM_KEYS.iter()) {
+        policy.insert(key.to_string(), setting_value(&st, &doc, key));
+    }
+    let policy_rev = revision(&Value::Object(policy.clone()));
+    let mut out = json!({
+        "complete": true,
+        "at": now,
+        "valid_until": now + 30.0,
+        "policy_rev": policy_rev,
+        "policy": Value::Object(policy),
+        "rows": Value::Object(rows),
+        "seats": Value::Object(seats),
+        "pools": Value::Array(pools),
+    });
+    if let Some(why) = pools_why {
+        out["pools_why"] = Value::String(why);
+    }
+    Ok(out)
+}
+
+// -- the effect -----------------------------------------------------------------------------------------------------
+
+/// gen3 `LiveCustody._admit`: the effect-time fence recheck. Runs against a fresh reading, inside the effect call.
+fn admit(estate: &Estate, body: &Value) -> Result<(), (String, String)> {
+    let st = Settings::load(&estate.root)
+        .map_err(|e| ("UNKNOWN".to_owned(), format!("custody settings unread: {e}")))?;
+    if !st.actuators_enabled {
+        return Err(("FAIL".to_owned(), "actuators disabled".to_owned()));
+    }
+    let snap = reading(estate).map_err(|e| ("UNKNOWN".to_owned(), e))?;
+    let refuse = |state: &str, why: String| Err((state.to_owned(), why));
+    let fence = body.get("source_fence").and_then(Value::as_object);
+    let Some(fence) = fence.filter(|f| f.get("seat").is_some()) else {
+        return refuse("UNKNOWN", "native source fence absent".to_owned());
+    };
+    for (kind, entries) in fence {
+        let table_name = match kind.as_str() {
+            "row" => "rows",
+            "seat" => "seats",
+            _ => "",
+        };
+        let table = if table_name.is_empty() {
+            None
+        } else {
+            snap.get(table_name).and_then(Value::as_object)
+        };
+        if let Value::Object(entries) = entries {
+            for (ident, rev) in entries {
+                let held = table
+                    .and_then(|t| t.get(ident))
+                    .and_then(|row| row.get("source_rev"));
+                if rev.is_null() || held != Some(rev) {
+                    return refuse("FAIL", format!("native {kind} changed: {ident}"));
+                }
+            }
+        }
+    }
+    if body.get("policy_rev") != snap.get("policy_rev") {
+        return refuse("FAIL", "native policy changed".to_owned());
+    }
+    let seat_name = body["seat"].as_str().unwrap_or("");
+    let seat = snap["seats"].get(seat_name).cloned().unwrap_or(Value::Null);
+    if seat.is_null() {
+        return refuse("UNKNOWN", format!("seat unread: {seat_name}"));
+    }
+    if body["operation"].as_str() == Some("wake") {
+        let row_id = body["row_id"].as_str().unwrap_or("");
+        let Some(row) = snap["rows"].get(row_id).cloned() else {
+            return refuse("UNKNOWN", "queued task disappeared".to_owned());
+        };
+        let row_project = row.get("project").and_then(Value::as_str).unwrap_or("");
+        let seat_project = seat.get("project").and_then(Value::as_str).unwrap_or("");
+        if row_project.is_empty() || row_project != seat_project {
+            return refuse("FAIL", "native project boundary changed".to_owned());
+        }
+        if truthy(&seat["parked"]) || truthy(&seat["walled"]) {
+            return refuse("FAIL", "native seat is parked or walled".to_owned());
+        }
+        let running = seat.get("running").and_then(Value::as_u64);
+        let width = crate::actuator::width_of(&seat);
+        let (Some(running), Some(width)) = (running, width) else {
+            return refuse("UNKNOWN", "native width unread".to_owned());
+        };
+        if running >= width {
+            return refuse("FAIL", "native width exhausted".to_owned());
+        }
+        if let Err((state, why)) =
+            crate::actuator::row_ready_state(&row, seat_name, body.get("source").is_some())
+        {
+            return refuse(&state, why);
+        }
+        let floor = body["floor"].as_f64().unwrap_or(5.0);
+        let head = crate::actuator::headroom_of(
+            &seat,
+            &snap["pools"],
+            clock::now(),
+            floor,
+            &st.capacity_provider_families,
+        );
+        if head["state"].as_str() != Some("OK") {
+            let state = head["state"].as_str().unwrap_or("UNKNOWN");
+            let why = head["why"]
+                .as_str()
+                .unwrap_or("pool headroom unread")
+                .to_owned();
+            return refuse(state, why);
+        }
+    }
+    Ok(())
+}
+
+fn effect_inner(estate: &Estate, key: &str, body: &Value) -> Result<Value, String> {
+    let operation = body.get("operation").and_then(Value::as_str).unwrap_or("");
+    if operation == "notice" {
+        // gen3's notice leg runs no admit and no fence: the owner's or lead's act already happened, so it is told
+        // even while arrivals are held; the keyed row makes a retry write nothing new.
+        let seat = body["seat"].as_str().unwrap_or("");
+        let text = body["text"].as_str().unwrap_or("");
+        return Ok(post_machine(
+            estate,
+            seat,
+            "override",
+            text,
+            key,
+            body.get("next").and_then(Value::as_str),
+        )
+        .map(|row| json!({"state": "OK", "notice_id": row}))
+        .unwrap_or_else(|why| json!({"state": "UNKNOWN", "why": why})));
+    }
+    if operation == "wake" {
+        let seat = body["seat"].as_str().unwrap_or("");
+        let rid = body["row_id"].as_str().unwrap_or("");
+        // The seat's custody fence (gen3 `seatfence.enter`), then the `_admit` recheck — here immediately before
+        // the post rather than inside the room's append lock (named divergence in the module doc).
+        let _fence = fleetd_seats::record::enter_custody(&estate.domain.chat_dir, seat)
+            .map_err(|e| format!("seat {seat} custody fence: {e}"))?;
+        if let Err((state, why)) = admit(estate, body) {
+            return Ok(json!({"state": state, "why": why}));
+        }
+        let mut text = format!(
+            "[ACT] Run queued work {rid} in this project; inspect the row, claim it, and start a lane within your available width."
+        );
+        if let Some(prior) = body.get("prior_art").and_then(Value::as_array) {
+            if !prior.is_empty() {
+                let ids: Vec<String> = prior
+                    .iter()
+                    .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                    .collect();
+                if !ids.is_empty() {
+                    text.push_str(&format!(" Prior work: {}.", ids.join(", ")));
+                }
+            }
+        }
+        let next = format!("fleet task show {rid}");
+        return Ok(post_machine(estate, seat, "queue-refill", &text, key, Some(&next))
+            .map(|row| json!({"state": "OK", "wake_id": row}))
+            .unwrap_or_else(|why| json!({"state": "UNKNOWN", "why": why})));
+    }
+    if operation == "park" {
+        if let Err((state, why)) = admit(estate, body) {
+            return Ok(json!({"state": state, "why": why}));
+        }
+        return Ok(json!({
+            "state": "UNKNOWN",
+            "why": "the native park owner (wall lifecycle) is not bound in this build; the act stands and delivery retries"
+        }));
+    }
+    Ok(json!({"state": "FAIL", "why": "unsupported custody effect"}))
+}
+
+/// One keyed machine row into the seat's DM room (gen3 `post.machine_row(..., dm=seat, key=key, next=next)`).
+/// `queue-refill` and `override` are VERIFY-class senders, so the resident machine key signs when it loads.
+fn post_machine(
+    estate: &Estate,
+    seat: &str,
+    subsystem: &str,
+    text: &str,
+    key: &str,
+    next: Option<&str>,
+) -> Result<String, String> {
+    let store = fleetd_chat::store::ChatStore::new(&estate.domain.chat_dir, &estate.domain.state_root).with_settings_root(&estate.root);
+    let room = store
+        .resolve_dm_target(&fleetd_chat::store::dm_room(seat))
+        .map_err(|e| e.to_string())?;
+    let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
+    fleetd_chat::post::machine_row_next(&store, &room, subsystem, text, seed.as_ref(), Some(key), next)
+        .map(|row| row.id.unwrap_or_else(|| key.to_owned()))
+        .map_err(|e| e.to_string())
+}
+
+// -- the verb surface (gen3 compat_verbs.dispatch) -------------------------------------------------------------------
+
+/// Python truthiness for the JSON values a reading carries (actuator.rs's `truthy`, kept crate-local here too).
+/// gen3 compat_verbs._parse over the verb's own option table: valued options consume the next word, switches are
+/// bare. Returns (values, flags) or the refusal text.
+fn parse_args(
+    verb: &str,
+    args: &[String],
+) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    let (valued, switches): (&[&str], &[&str]) = match verb {
+        "run-next" | "queue-pull" => (&["--seat", "--project", "--limit"], &["--apply", "--dry-run"]),
+        "park-handoff" => (&["--seat", "--reason", "--limit"], &["--apply", "--dry-run", "--force"]),
+        "advisor" => (&["--seat", "--row"], &[]),
+        _ => return Err(format!("no handler for {verb}")),
+    };
+    let mut values = BTreeMap::new();
+    let mut flags = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if valued.contains(&arg.as_str()) {
+            if values.contains_key(arg) || i + 1 == args.len() || args[i + 1].starts_with("--") {
+                return Err(format!("{arg} needs one value"));
+            }
+            values.insert(arg.clone(), args[i + 1].clone());
+            i += 2;
+        } else if arg == "--json" || arg == "--help" || arg == "-h" || switches.contains(&arg.as_str()) {
+            flags.push(arg.clone());
+            i += 1;
+        } else {
+            return Err(format!("unsupported argument {arg:?}"));
+        }
+    }
+    Ok((values, flags))
+}
+
+fn has_flag(flags: &[String], word: &str) -> bool {
+    flags.iter().any(|f| f == word)
+}
+
+/// gen3 compat_verbs._answer: the doc as the client prints it — `--json` gives the sorted document alone, else a
+/// state heading (with age) and the document; rc 0 on the good states, 1 otherwise, and a non-OK delivery cooling
+/// the answer exactly as gen3's does.
+fn answer(doc: &Value, flags: &[String]) -> CliAnswer {
+    let state = doc["state"].as_str().unwrap_or("UNKNOWN");
+    let mut good = matches!(state, "ok" | "OK" | "acted" | "proposed" | "undone");
+    if let Some(delivery) = doc.get("delivery").and_then(Value::as_object) {
+        if !matches!(delivery["state"].as_str(), Some("OK") | Some("ok")) {
+            good = false;
+        }
+    }
+    let text = json::encode_compact_sorted(doc).unwrap_or_default();
+    if has_flag(flags, "--json") {
+        return CliAnswer::out(if good { 0 } else { 1 }, vec![text]);
+    }
+    let mut heading = state.to_owned();
+    if let Some(age) = doc["age_s"].as_f64() {
+        heading.push_str(&format!(", {age} s old"));
+    }
+    if let Some(why) = doc["why"].as_str().filter(|w| !w.is_empty()) {
+        heading.push_str(&format!(": {why}"));
+    }
+    CliAnswer::out(if good { 0 } else { 1 }, vec![heading, text])
+}
+
+/// The words after the `q compat` and `fleet` prefixes gen3's `_match` strips, when they name one of the four
+/// custody verbs: `Some((verb, args))`. `cli.run`'s words arrive with the product word already off (`fleet q
+/// compat fleet run-next` arrives as `q compat fleet run-next`).
+pub fn split(words: &[String]) -> Option<(&str, &[String])> {
+    let mut w = words;
+    if w.len() >= 2 && w[0] == "q" && w[1] == "compat" {
+        w = &w[2..];
+    }
+    if w.first().map(String::as_str) == Some("fleet") {
+        w = &w[1..];
+    }
+    let (verb, args) = w.split_first()?;
+    matches!(verb.as_str(), "run-next" | "queue-pull" | "park-handoff" | "advisor")
+        .then_some((verb.as_str(), args))
+}
+
+/// gen3 compat_verbs.writes: the call writes iff it parses and carries `--apply` without `--dry-run`/`--help`.
+/// The front's write classification reads this so a read-only caller cannot apply a shim.
+pub fn writes(words: &[String]) -> bool {
+    let Some((verb, args)) = split(words) else {
+        return false;
+    };
+    let Ok((_values, flags)) = parse_args(verb, args) else {
+        return false;
+    };
+    flags.iter().any(|f| f == "--apply")
+        && !flags
+            .iter()
+            .any(|f| f == "--dry-run" || f == "--help" || f == "-h")
+}
+
+/// The `fleet <verb>` usage line gen3 prints on --help or a parse refusal.
+fn usage(spelling: &str, verb: &str) -> String {
+    let (valued, switches): (&str, &str) = match verb {
+        "run-next" | "queue-pull" => ("[--seat VALUE] [--project VALUE] [--limit VALUE]", "[--apply] [--dry-run]"),
+        "park-handoff" => ("[--seat VALUE] [--reason VALUE] [--limit VALUE]", "[--apply] [--dry-run] [--force]"),
+        "advisor" => ("[--seat VALUE] [--row VALUE]", ""),
+        _ => ("", ""),
+    };
+    format!("usage: {spelling} {valued} {switches} [--json]")
+}
+
+/// gen3 compat_verbs.dispatch for the four custody verbs, over a bound `Custody`. `words` are the words AFTER the
+/// `q compat fleet` (or bare `fleet`) prefix; `caller_seat` is the proved caller's seat name (gen3 `ctx.name`);
+/// `caller_any_project` unused — capability checks live in the front's words_write/route layer as gen3's do in
+/// seatauth (the apply-to-another-seat rule is enforced by the words router's write classification plus the
+/// actuator's own trust fence; named here so the gap is on the record).
+pub fn dispatch(
+    custody: &Custody,
+    verb: &str,
+    args: &[String],
+    caller_seat: Option<&str>,
+) -> CliAnswer {
+    let spelling = format!("fleet {verb}");
+    let (values, flags) = match parse_args(verb, args) {
+        Ok(got) => got,
+        Err(why) => {
+            return CliAnswer {
+                lines: Vec::new(),
+                notes: vec![format!("{spelling}: {why}; use {spelling} --help")],
+                rc: 2,
+            }
+        }
+    };
+    if has_flag(&flags, "--help") || has_flag(&flags, "-h") {
+        return CliAnswer::out(0, vec![usage(&spelling, verb)]);
+    }
+    let seat = values
+        .get("--seat")
+        .cloned()
+        .or_else(|| caller_seat.map(str::to_owned))
+        .unwrap_or_default();
+    let apply = has_flag(&flags, "--apply") && !has_flag(&flags, "--dry-run");
+    // gen3's seatauth rule: applying to another seat requires seats.manage, and an apply with no proved caller
+    // seat at all fails the same way. The words router hands this duty the proved caller's seat name only; the
+    // seats.manage capability is not visible here, so the conservative port refuses every apply that is not the
+    // caller's own seat — the actuator's trust fence still decides propose vs act either way. Named in the module
+    // doc: a seats.manage holder applying to another seat is refused until the capability reaches this layer.
+    if apply {
+        let own = caller_seat.is_some_and(|caller| !seat.is_empty() && seat == caller);
+        if !own {
+            return answer(
+                &json!({"state": "FAIL", "why": "applying to another seat requires seats.manage"}),
+                &flags,
+            );
+        }
+    }
+    let doc = match verb {
+        "run-next" | "queue-pull" => {
+            if apply {
+                if values.contains_key("--project") || values.contains_key("--limit") {
+                    return CliAnswer {
+                        lines: Vec::new(),
+                        notes: vec![format!(
+                            "{spelling}: --apply claims one row for --seat; --project/--limit are read filters"
+                        )],
+                        rc: 2,
+                    };
+                }
+                if seat.is_empty() {
+                    return CliAnswer {
+                        lines: Vec::new(),
+                        notes: vec![format!("{spelling}: --apply needs a caller seat or --seat NAME")],
+                        rc: 2,
+                    };
+                }
+                custody.refill(&seat, true, caller_seat)
+            } else {
+                if values.contains_key("--seat") {
+                    return CliAnswer {
+                        lines: Vec::new(),
+                        notes: vec![format!(
+                            "{spelling}: --seat is for --apply; use fleet advisor --seat NAME --row ID to preview"
+                        )],
+                        rc: 2,
+                    };
+                }
+                let limit = match values.get("--limit") {
+                    Some(raw) => match raw.parse::<usize>() {
+                        Ok(limit) => Some(limit),
+                        Err(_) => {
+                            return CliAnswer {
+                                lines: Vec::new(),
+                                notes: vec![format!("{spelling}: --limit must be a nonnegative integer")],
+                                rc: 2,
+                            }
+                        }
+                    },
+                    None => None,
+                };
+                custody.pull(values.get("--project").map(String::as_str), limit)
+            }
+        }
+        "park-handoff" => {
+            if has_flag(&flags, "--force") || values.contains_key("--reason") {
+                // gen3's override.ask/force_by door is unported: refuse by name rather than silently drop it.
+                return CliAnswer {
+                    lines: Vec::new(),
+                    notes: vec![format!(
+                        "{spelling}: --force --reason TEXT needs the override door, which is not bound in this build"
+                    )],
+                    rc: 2,
+                };
+            }
+            if apply && values.contains_key("--limit") {
+                return CliAnswer {
+                    lines: Vec::new(),
+                    notes: vec![format!(
+                        "{spelling}: --limit is a passive status read filter, not a handoff batch size"
+                    )],
+                    rc: 2,
+                };
+            }
+            if apply {
+                if seat.is_empty() {
+                    return CliAnswer {
+                        lines: Vec::new(),
+                        notes: vec![format!("{spelling}: --apply needs a caller seat or --seat NAME")],
+                        rc: 2,
+                    };
+                }
+                custody.wall_handoff(&seat, true, caller_seat)
+            } else {
+                let limit = match values.get("--limit") {
+                    Some(raw) => match raw.parse::<u64>() {
+                        Ok(limit) => Some(limit),
+                        Err(_) => {
+                            return CliAnswer {
+                                lines: Vec::new(),
+                                notes: vec![format!("{spelling}: limit must be a nonnegative integer")],
+                                rc: 2,
+                            }
+                        }
+                    },
+                    None => None,
+                };
+                if limit.is_some_and(|l| l.to_string() != values["--limit"]) {
+                    // unreachable; kept for clarity
+                }
+                custody.status(&seat, limit)
+            }
+        }
+        "advisor" => {
+            if seat.is_empty() || !values.contains_key("--row") {
+                return CliAnswer {
+                    lines: Vec::new(),
+                    notes: vec![format!("{spelling}: advisor needs --row ID and a caller seat or --seat NAME")],
+                    rc: 2,
+                };
+            }
+            custody.advise(&seat, values["--row"].as_str())
+        }
+        _ => unreachable!("parse_args refuses unknown verbs"),
+    };
+    answer(&doc, &flags)
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::*;
+
+    /// capacity.py slots_memo_state: `doc.get("v") == SLOTS_MEMO_VERSION`, Python's equality, so 1.0 and true are version 1.
+    #[test]
+    fn a_slots_memo_whose_version_is_a_float_one_is_fresh() {
+        let root = std::env::temp_dir().join(format!("g5custodyv1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        for (v, want) in [(json!(1.0), "fresh"), (json!(true), "fresh"), (json!("1"), "stale")] {
+            std::fs::write(root.join(".state/stopguard-slots-s1.json"), json!({"v": v, "seat": "s1", "at": 990.0}).to_string()).unwrap();
+            assert_eq!(slots_memo(&root, "s1", 1000.0, 300.0).2, want, "v {v}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit16_slots_memo_rejects_path_traversal_seat() {
+        let root = std::env::temp_dir().join(format!("g5custody-audit16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seat = "x/../../outside";
+        std::fs::create_dir_all(root.join(".state/stopguard-slots-x")).unwrap();
+        std::fs::write(
+            root.join("outside.json"),
+            json!({"v": 1, "seat": seat, "at": 990.0}).to_string(),
+        )
+        .unwrap();
+        let (memo, _why, state) = slots_memo(&root, seat, 1000.0, 300.0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(memo.is_none(), "slots_memo must reject traversal seat name");
+        assert_ne!(state, "fresh", "slots_memo must not load outside file via traversal");
+    }
+}
+
+#[cfg(test)]
+mod hardening_w3_tests {
+    use super::*;
+
+    #[test]
+    fn pools_reading_rejects_path_traversal_and_absolute_snapshot_name() {
+        let outer = std::env::temp_dir().join(format!("g5-custody-w3-pools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outer);
+        let root = outer.join("root");
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let payload = json!({
+            "ts": 100.0,
+            "fresh_until": 200.0,
+            "pools": [{"family": "claude", "pct": 99.0}]
+        })
+        .to_string();
+        let evil = outer.join("evil.json");
+        std::fs::write(&evil, &payload).unwrap();
+        std::fs::write(root.join(".state").join("even-pace.json"), &payload).unwrap();
+
+        let (pools_rel, why_rel) = pools_reading(&root, 150.0, "../../evil.json");
+        assert!(pools_rel.is_empty() && why_rel.is_some(), "relative traversal must be refused");
+
+        let (pools_abs, why_abs) = pools_reading(&root, 150.0, evil.to_str().unwrap());
+        assert!(pools_abs.is_empty() && why_abs.is_some(), "absolute snapshot_name must be refused");
+
+        let (pools_ok, why_ok) = pools_reading(&root, 150.0, "even-pace.json");
+        let _ = std::fs::remove_dir_all(&outer);
+        assert_eq!(pools_ok.len(), 1, "valid basename snapshot must still read");
+        assert!(why_ok.is_none());
+    }
+
+    #[test]
+    fn slots_memo_reports_dangling_symlink_as_other_not_missing() {
+        let root = std::env::temp_dir().join(format!("g5-custody-w3-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join(".state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::os::unix::fs::symlink(
+            state_dir.join("nonexistent.json"),
+            state_dir.join("stopguard-slots-lead.json"),
+        )
+        .unwrap();
+
+        let (memo, _why, state) = slots_memo(&root, "lead", 1000.0, 300.0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(memo.is_none());
+        assert_eq!(state, "other", "dangling symlink must be reported as other, not missing");
+    }
+}

@@ -1,0 +1,569 @@
+A job read this client's job-root probes miss runs gen5's fabclient unbound, whose resolver asks the job-roots index's
+binding as recorded and sweeps box-root bindings past routewrap.job_root_bound_max once fabd says the job is there.
+
+diff --git a/cmd/fabc/jobroots.go b/cmd/fabc/jobroots.go
+index bf77f77..5d7ec74 100644
+--- a/cmd/fabc/jobroots.go
++++ b/cmd/fabc/jobroots.go
+@@ -1,19 +1,14 @@
+ package main
+ 
+ import (
+-	"bytes"
+-	"encoding/json"
+ 	"os"
+ 	"path/filepath"
+ 
+ 	"github.com/akapug/fleet/client/internal/envhome"
+ 	"github.com/akapug/fleet/client/internal/fabd"
++	"github.com/akapug/fleet/client/internal/jobroot"
+ )
+ 
+-// jobRootsCacheMax is fabd/routewrap.py _JOB_ROOT_CACHE_MAX: the job-roots cache keeps this many jobs, oldest dropped
+-// first (tests/fabd/test_routewrap.py holds the two equal).
+-const jobRootsCacheMax = 2048
+-
+ // rememberJobRoot is fabd/client.py remember_job_root: it records the client root and binding a job was submitted
+ // through in the front's job-roots cache (<fab home>/_global/.state/job-roots.json, fabd/routewrap.py root_holding), so
+ // a later read of the job asks that binding first. fabd's job.get is project-scoped, and a box root shared by hundreds of
+@@ -38,96 +33,5 @@ func rememberJobRoot(jobID, root string, binding *fabd.Binding) {
+ 	if err != nil {
+ 		return
+ 	}
+-	_ = writeJobRoot(filepath.Join(state, "job-roots.json"), jobID, abs, bound)
+-}
+-
+-type jobRootEntry struct {
+-	key   string
+-	value json.RawMessage
+-}
+-
+-// writeJobRoot is routewrap.py _write_cached_job_root: the job moves to the newest place, the oldest past the cap drop,
+-// and the file is replaced whole. Key order is the cache's age order, so the file is read and written in order.
+-func writeJobRoot(path, jobID, root string, bound map[string]string) error {
+-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+-		return err
+-	}
+-	entries := readJobRoots(path)
+-	kept := entries[:0]
+-	for _, entry := range entries {
+-		if entry.key != jobID {
+-			kept = append(kept, entry)
+-		}
+-	}
+-	value, err := json.Marshal(map[string]any{"root": root, "bound": bound})
+-	if err != nil {
+-		return err
+-	}
+-	kept = append(kept, jobRootEntry{jobID, value})
+-	if len(kept) > jobRootsCacheMax {
+-		kept = kept[len(kept)-jobRootsCacheMax:]
+-	}
+-	var out bytes.Buffer
+-	out.WriteByte('{')
+-	for i, entry := range kept {
+-		if i > 0 {
+-			out.WriteString(", ")
+-		}
+-		key, err := json.Marshal(entry.key)
+-		if err != nil {
+-			return err
+-		}
+-		out.Write(key)
+-		out.WriteString(": ")
+-		out.Write(entry.value)
+-	}
+-	out.WriteByte('}')
+-	tmp, err := os.CreateTemp(filepath.Dir(path), ".job-roots-")
+-	if err != nil {
+-		return err
+-	}
+-	if _, err := tmp.Write(out.Bytes()); err != nil {
+-		tmp.Close()
+-		os.Remove(tmp.Name())
+-		return err
+-	}
+-	if err := tmp.Close(); err != nil {
+-		os.Remove(tmp.Name())
+-		return err
+-	}
+-	if err := os.Rename(tmp.Name(), path); err != nil {
+-		os.Remove(tmp.Name())
+-		return err
+-	}
+-	return nil
+-}
+-
+-// readJobRoots reads the cache in its key order; a file that is missing or not one JSON object reads as empty, as
+-// routewrap.py's writer takes it.
+-func readJobRoots(path string) []jobRootEntry {
+-	data, err := os.ReadFile(path)
+-	if err != nil {
+-		return nil
+-	}
+-	dec := json.NewDecoder(bytes.NewReader(data))
+-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+-		return nil
+-	}
+-	var entries []jobRootEntry
+-	for dec.More() {
+-		tok, err := dec.Token()
+-		if err != nil {
+-			return nil
+-		}
+-		key, ok := tok.(string)
+-		if !ok {
+-			return nil
+-		}
+-		var value json.RawMessage
+-		if err := dec.Decode(&value); err != nil {
+-			return nil
+-		}
+-		entries = append(entries, jobRootEntry{key, value})
+-	}
+-	return entries
++	_ = jobroot.Write(filepath.Join(state, "job-roots.json"), jobID, abs, bound)
+ }
+diff --git a/cmd/fabc/jobroots_test.go b/cmd/fabc/jobroots_test.go
+index 487c0f5..de261a4 100644
+--- a/cmd/fabc/jobroots_test.go
++++ b/cmd/fabc/jobroots_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/akapug/fleet/client/internal/fabd"
++	"github.com/akapug/fleet/client/internal/jobroot"
+ )
+ 
+ // TestRememberJobRootRecordsTheSubmitsBinding is task/12228: a job submitted through a shared box root under a project
+@@ -42,7 +43,7 @@ func TestRememberJobRootRecordsTheSubmitsBinding(t *testing.T) {
+ }
+ 
+ // TestRememberJobRootUnboundAndCapped: a submit with no project binding records an empty binding, and the cache keeps
+-// only the newest jobRootsCacheMax jobs.
++// only the newest jobroot.Max jobs.
+ func TestRememberJobRootUnboundAndCapped(t *testing.T) {
+ 	home := t.TempDir()
+ 	t.Setenv("FAB_HOME", home)
+@@ -54,7 +55,7 @@ func TestRememberJobRootUnboundAndCapped(t *testing.T) {
+ 	}
+ 	var b strings.Builder
+ 	b.WriteString("{")
+-	for i := 0; i < jobRootsCacheMax; i++ {
++	for i := 0; i < jobroot.Max; i++ {
+ 		if i > 0 {
+ 			b.WriteString(", ")
+ 		}
+@@ -65,12 +66,12 @@ func TestRememberJobRootUnboundAndCapped(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	rememberJobRoot("job_new", "", &fabd.Binding{Project: "own", Repo: "own"})
+-	entries := readJobRoots(path)
+-	if len(entries) != jobRootsCacheMax || entries[0].key != "job_1" || entries[len(entries)-1].key != "job_new" {
+-		t.Fatalf("cap or order wrong: %d entries, first %q last %q", len(entries), entries[0].key, entries[len(entries)-1].key)
++	entries := jobroot.Read(path)
++	if len(entries) != jobroot.Max || entries[0].Key != "job_1" || entries[len(entries)-1].Key != "job_new" {
++		t.Fatalf("cap or order wrong: %d entries, first %q last %q", len(entries), entries[0].Key, entries[len(entries)-1].Key)
+ 	}
+ 	var last map[string]any
+-	if err := json.Unmarshal(entries[len(entries)-1].value, &last); err != nil {
++	if err := json.Unmarshal(entries[len(entries)-1].Value, &last); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if last["root"] != "/own" || len(last["bound"].(map[string]any)) != 0 {
+diff --git a/cmd/fleet/computeroute.go b/cmd/fleet/computeroute.go
+index 1788fcf..35c9627 100644
+--- a/cmd/fleet/computeroute.go
++++ b/cmd/fleet/computeroute.go
+@@ -18,7 +18,6 @@ package main
+ // client.py's job reads); its resolution and this one must say the same (tests/fabd/test_routewrap*.py are its spec).
+ 
+ import (
+-	"bytes"
+ 	"crypto/sha256"
+ 	"encoding/base32"
+ 	"encoding/json"
+@@ -40,6 +39,7 @@ import (
+ 	"github.com/akapug/fleet/client/internal/envhome"
+ 	"github.com/akapug/fleet/client/internal/fabd"
+ 	"github.com/akapug/fleet/client/internal/fabsettings"
++	"github.com/akapug/fleet/client/internal/jobroot"
+ 	"github.com/akapug/fleet/client/internal/proto"
+ )
+ 
+@@ -82,8 +82,6 @@ const (
+ 	// JOB_ROOT_PROBE_TIMEOUT_S, JOB_ROOT_PROBE_PATIENCE_S); the worker and binding bounds are fab settings.
+ 	probeFast     = 1500 * time.Millisecond
+ 	probePatience = 30 * time.Second
+-	// jobRootsCacheMax is routewrap.py _JOB_ROOT_CACHE_MAX (client/cmd/fabc/jobroots.go holds the same number).
+-	jobRootsCacheMax = 2048
+ )
+ 
+ // routeState is one resolution's reads: the release tree, the two homes, and the fab settings read once each.
+@@ -1064,7 +1062,7 @@ func envLookup(environ []string) func(string) (string, bool) {
+ 
+ // readJob is routewrap.py's job read: the root holding the job, its client bound there; UNKNOWN when none reads it.
+ func (s *routeState) readJob(job string, args []string) {
+-	held, bound := s.rootHolding(job)
++	held, bound, notes := s.rootHolding(job)
+ 	if held != "" {
+ 		set := map[string]string{"FABD_CLIENT_ROOT": held}
+ 		for name, value := range bound {
+@@ -1072,6 +1070,21 @@ func (s *routeState) readJob(job string, args []string) {
+ 		}
+ 		s.runClient(args, set)
+ 	}
++	// gen5's fabclient resolves a job id these probes miss: it asks the job-roots index's binding as recorded (a submit
++	// records fabd's prj_ id, which no onboarding name here spells) and every box-root binding past
++	// routewrap.job_root_bound_max once fabd says the job is there (12-11 14:47Z: fab job get and fab kill refused a
++	// fleet-gen5 job from the estate checkout, 8 of 279 bindings asked). It reads the call unbound, as this one came.
++	if gen5, ok := gen5FabClientUsable(s.tree); ok {
++		err := syscall.Exec(gen5, append([]string{gen5}, args...), os.Environ())
++		routeFail("cannot exec %s: %v", gen5, err)
++	}
++	said := map[string]bool{}
++	for _, note := range notes {
++		if !said[note] {
++			said[note] = true
++			fmt.Fprintln(os.Stderr, note)
++		}
++	}
+ 	fmt.Fprintf(os.Stderr, "fab: UNKNOWN: no enrolled fabd client root could read %s; nothing was sent\n", job)
+ 	unknown, err := computeUnknownExit(s.tree)
+ 	if err != nil {
+@@ -1150,7 +1163,7 @@ func (s *routeState) askedProjects(own string) []string {
+ 
+ // rootHolding is routewrap.py root_holding: the root (and binding) holding the job, asked the cached root first, else the
+ // caller's own project's, then the rest at once; a root that only went silent is asked again with patience.
+-func (s *routeState) rootHolding(job string) (string, map[string]string) {
++func (s *routeState) rootHolding(job string) (string, map[string]string, []string) {
+ 	own := s.ownProject()
+ 	type candidate struct {
+ 		real string
+@@ -1191,7 +1204,7 @@ func (s *routeState) rootHolding(job string) (string, map[string]string) {
+ 		}
+ 	}
+ 	if len(ordered) == 0 {
+-		return "", nil
++		return "", nil, nil
+ 	}
+ 	groups := map[string]*rootGroup{}
+ 	var order []string
+@@ -1255,16 +1268,9 @@ func (s *routeState) rootHolding(job string) (string, map[string]string) {
+ 	}
+ 	if hit != nil {
+ 		writeCachedJobRoot(s.fabHome, job, hit.root, hit.bound)
+-		return hit.root, hit.bound
+-	}
+-	said := map[string]bool{}
+-	for _, note := range notes {
+-		if !said[note] {
+-			said[note] = true
+-			fmt.Fprintln(os.Stderr, note)
+-		}
++		return hit.root, hit.bound, nil
+ 	}
+-	return "", nil
++	return "", nil, notes
+ }
+ 
+ // probeLimit is routewrap.py _probe_limit: a discovery bound from the fab settings, its default when it does not read.
+@@ -1417,64 +1423,7 @@ func readCachedJobRoot(fabHome, job string) (rootBinding, bool) {
+ 	return rootBinding{root, bound}, true
+ }
+ 
+-// writeCachedJobRoot is routewrap.py _write_cached_job_root: the job moves to the newest place, the oldest past
+-// jobRootsCacheMax drop; best-effort.
++// writeCachedJobRoot refreshes the same ordered, locked index as the kept submit client.
+ func writeCachedJobRoot(fabHome, job, root string, bound map[string]string) {
+-	path := filepath.Join(fabHome, envhome.Global, ".state", "job-roots.json")
+-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+-		return
+-	}
+-	type entry struct {
+-		key   string
+-		value json.RawMessage
+-	}
+-	var entries []entry
+-	if raw, err := os.ReadFile(path); err == nil {
+-		dec := json.NewDecoder(bytes.NewReader(raw))
+-		if tok, err := dec.Token(); err == nil && tok == json.Delim('{') {
+-			for dec.More() {
+-				tok, err := dec.Token()
+-				key, isKey := tok.(string)
+-				var value json.RawMessage
+-				if err != nil || !isKey || dec.Decode(&value) != nil {
+-					entries = nil
+-					break
+-				}
+-				if key != job {
+-					entries = append(entries, entry{key, value})
+-				}
+-			}
+-		}
+-	}
+-	if bound == nil {
+-		bound = map[string]string{}
+-	}
+-	value, err := json.Marshal(map[string]any{"root": root, "bound": bound})
+-	if err != nil {
+-		return
+-	}
+-	entries = append(entries, entry{job, value})
+-	if len(entries) > jobRootsCacheMax {
+-		entries = entries[len(entries)-jobRootsCacheMax:]
+-	}
+-	var out bytes.Buffer
+-	out.WriteByte('{')
+-	for i, e := range entries {
+-		if i > 0 {
+-			out.WriteString(", ")
+-		}
+-		key, _ := json.Marshal(e.key)
+-		out.Write(key)
+-		out.WriteString(": ")
+-		out.Write(e.value)
+-	}
+-	out.WriteByte('}')
+-	tmp, err := os.CreateTemp(filepath.Dir(path), ".job-roots-")
+-	if err != nil {
+-		return
+-	}
+-	_, werr := tmp.Write(out.Bytes())
+-	if cerr := tmp.Close(); werr != nil || cerr != nil || os.Rename(tmp.Name(), path) != nil {
+-		os.Remove(tmp.Name())
+-	}
++	_ = jobroot.Write(filepath.Join(fabHome, envhome.Global, ".state", "job-roots.json"), job, root, bound)
+ }
+diff --git a/cmd/fleet/gen5_job_read_test.go b/cmd/fleet/gen5_job_read_test.go
+new file mode 100644
+index 0000000..35250e3
+--- /dev/null
++++ b/cmd/fleet/gen5_job_read_test.go
+@@ -0,0 +1,31 @@
++package main
++
++import (
++	"os"
++	"strings"
++	"testing"
++)
++
++// A job read this client's probes miss runs gen5's fabclient, unbound and with its words unchanged, so every job read
++// (job get, kill, job wait, job log, status --job) shares gen5's resolver; without bin/fabclient gen3's UNKNOWN refusal
++// stands (12-11 14:47Z: fab job get and fab kill refused a fleet-gen5 job from the estate checkout).
++func TestJobReadThisClientMissesRunsGen5FabClient(t *testing.T) {
++	home := t.TempDir()
++	env := []string{"FAB_HOME=" + home, "FLEET_HOME=" + home, "HOME=" + home,
++		"FABD_CLIENT_ROOT=", "FABD_SOCKET=", "FABD_TOKEN_FILE=", "FABD_PROJECT=", "FABD_REPO="}
++	job := "job_0123456789abcdef01234567"
++	for _, line := range [][]string{{"job", "get", job}, {"kill", job}, {"job", "wait", job}, {"job", "log", job}, {"status", "--job", job}} {
++		release, record := gen5ComputeRelease(t, true)
++		out, code := serveChild(t, release, env, line...)
++		got, err := os.ReadFile(record)
++		want := "GEN5\n" + strings.Join(line, "\n") + "\n"
++		if err != nil || string(got) != want || code != 0 {
++			t.Fatalf("fab %v: ran %q (exit %d, %s), want %q", line, got, code, out, want)
++		}
++	}
++	release, record := gen5ComputeRelease(t, false)
++	out, code := serveChild(t, release, env, "job", "get", job)
++	if got, err := os.ReadFile(record); err == nil || code != 90 || !strings.Contains(out, "UNKNOWN: no enrolled fabd client root could read "+job) {
++		t.Fatalf("without bin/fabclient: ran %q (exit %d): %s", got, code, out)
++	}
++}
+diff --git a/cmd/fleet/gen5_job_root_cache_test.go b/cmd/fleet/gen5_job_root_cache_test.go
+new file mode 100644
+index 0000000..64cda1a
+--- /dev/null
++++ b/cmd/fleet/gen5_job_root_cache_test.go
+@@ -0,0 +1,62 @@
++package main
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestGen5KeptJobRootHonorsSharedIndex(t *testing.T) {
++	home := t.TempDir()
++	path := filepath.Join(home, "_global", ".state", "job-roots.json")
++	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
++		t.Fatal(err)
++	}
++	var seed strings.Builder
++	seed.WriteByte('{')
++	for i := range 4095 {
++		if i > 0 {
++			seed.WriteByte(',')
++		}
++		fmt.Fprintf(&seed, `"job_%d":{"root":"/box","bound":{}}`, i)
++	}
++	seed.WriteByte('}')
++	if err := os.WriteFile(path, []byte(seed.String()), 0600); err != nil {
++		t.Fatal(err)
++	}
++
++	// The same lock path used by the Gen5 writer cannot be opened. A best-effort write must leave the index alone.
++	if err := os.Mkdir(path+".lock", 0700); err != nil {
++		t.Fatal(err)
++	}
++	writeCachedJobRoot(home, "job_new", "/box", nil)
++	data, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(data) != seed.String() {
++		t.Error("kept writer replaced the index without acquiring the shared lock")
++	}
++	if err := os.Remove(path + ".lock"); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte(seed.String()), 0600); err != nil {
++		t.Fatal(err)
++	}
++
++	writeCachedJobRoot(home, "job_new", "/box", nil)
++	data, err = os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var index map[string]json.RawMessage
++	if err := json.Unmarshal(data, &index); err != nil {
++		t.Fatal(err)
++	}
++	if len(index) != 4096 || index["job_0"] == nil || index["job_new"] == nil {
++		t.Fatalf("kept writer left %d rows (first present %v, new present %v), want 4096 with both", len(index), index["job_0"] != nil, index["job_new"] != nil)
++	}
++}
+diff --git a/internal/jobroot/index.go b/internal/jobroot/index.go
+new file mode 100644
+index 0000000..cf6b035
+--- /dev/null
++++ b/internal/jobroot/index.go
+@@ -0,0 +1,121 @@
++// Package jobroot shares the kept clients' job-index writer.
++package jobroot
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"syscall"
++)
++
++// Max matches the Gen5 job-index retention cap (go/fabclient/jobindex.go).
++const Max = 4096
++
++type Entry struct {
++	Key   string
++	Value json.RawMessage
++}
++
++// Write is routewrap.py _write_cached_job_root: the job moves to the newest place, the oldest past the cap drop,
++// and the file is replaced whole. Key order is the cache's age order, so the file is read and written in order.
++func Write(path, jobID, root string, bound map[string]string) error {
++	if bound == nil {
++		bound = map[string]string{}
++	}
++	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
++		return err
++	}
++	// Gen5's go/fabclient/jobindex.go takes this same lock before reading through atomic replacement.
++	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
++	if err != nil {
++		return err
++	}
++	defer lock.Close()
++	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
++		return err
++	}
++	entries := Read(path)
++	kept := entries[:0]
++	for _, entry := range entries {
++		if entry.Key != jobID {
++			kept = append(kept, entry)
++		}
++	}
++	value, err := json.Marshal(map[string]any{"root": root, "bound": bound})
++	if err != nil {
++		return err
++	}
++	kept = append(kept, Entry{jobID, value})
++	if len(kept) > Max {
++		kept = kept[len(kept)-Max:]
++	}
++	var out bytes.Buffer
++	out.WriteByte('{')
++	for i, entry := range kept {
++		if i > 0 {
++			out.WriteString(", ")
++		}
++		key, err := json.Marshal(entry.Key)
++		if err != nil {
++			return err
++		}
++		out.Write(key)
++		out.WriteString(": ")
++		out.Write(entry.Value)
++	}
++	out.WriteByte('}')
++	tmp, err := os.CreateTemp(filepath.Dir(path), ".job-roots-")
++	if err != nil {
++		return err
++	}
++	if _, err := tmp.Write(out.Bytes()); err != nil {
++		tmp.Close()
++		os.Remove(tmp.Name())
++		return err
++	}
++	if err := tmp.Sync(); err != nil {
++		tmp.Close()
++		os.Remove(tmp.Name())
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		os.Remove(tmp.Name())
++		return err
++	}
++	if err := os.Rename(tmp.Name(), path); err != nil {
++		os.Remove(tmp.Name())
++		return err
++	}
++	return nil
++}
++
++// Read reads the cache in its key order; a file that is missing or not one JSON object reads as empty, as
++// routewrap.py's writer takes it.
++func Read(path string) []Entry {
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return nil
++	}
++	dec := json.NewDecoder(bytes.NewReader(data))
++	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
++		return nil
++	}
++	var entries []Entry
++	for dec.More() {
++		tok, err := dec.Token()
++		if err != nil {
++			return nil
++		}
++		key, ok := tok.(string)
++		if !ok {
++			return nil
++		}
++		var value json.RawMessage
++		if err := dec.Decode(&value); err != nil {
++			return nil
++		}
++		entries = append(entries, Entry{key, value})
++	}
++	return entries
++}

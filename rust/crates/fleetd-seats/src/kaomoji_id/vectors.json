@@ -1,0 +1,1420 @@
+{
+ "unicode_version": "16.0.0",
+ "vectors": [
+  {
+   "name": "abc",
+   "why": "the published sha256 test vector for 'abc'",
+   "input": [
+    97,
+    98,
+    99
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     97,
+     98,
+     99
+    ],
+    "hash": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+   }
+  },
+  {
+   "name": "the face",
+   "why": "the face both products' tests claim",
+   "input": [
+    10214,
+    9684,
+    7447,
+    9684,
+    10215
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     10214,
+     9684,
+     7447,
+     9684,
+     10215
+    ],
+    "hash": "a017cf317d962b52368befe28ee2a4ea507b32f36a87b4ea8adef23540b01735"
+   }
+  },
+  {
+   "name": "trim spaces",
+   "why": "spaces around a face are trimmed",
+   "input": [
+    32,
+    32,
+    10214,
+    9684,
+    7447,
+    9684,
+    10215,
+    32,
+    32
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     10214,
+     9684,
+     7447,
+     9684,
+     10215
+    ],
+    "hash": "a017cf317d962b52368befe28ee2a4ea507b32f36a87b4ea8adef23540b01735"
+   }
+  },
+  {
+   "name": "only spaces",
+   "why": "a face of spaces is empty",
+   "input": [
+    32,
+    32,
+    32
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_empty"
+   }
+  },
+  {
+   "name": "not a string",
+   "why": "a non-string value is refused",
+   "input": {
+    "json": 42
+   },
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_must_be_string"
+   }
+  },
+  {
+   "name": "48 ascii",
+   "why": "the default limit is inclusive",
+   "input": [
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120,
+     120
+    ],
+    "hash": "23b3634e2751a892cddd80e42c0027949226cffdb231c42cba9361fce2a3021e"
+   }
+  },
+  {
+   "name": "49 ascii",
+   "why": "one past the default limit",
+   "input": [
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_too_long"
+   }
+  },
+  {
+   "name": "inner newline",
+   "why": "a control character inside a face",
+   "input": [
+    97,
+    10,
+    98
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "zero width space",
+   "why": "codex seq72 spoof: FACE + U+200B",
+   "input": [
+    10214,
+    9684,
+    7447,
+    9684,
+    10215,
+    8203
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "variation selector",
+   "why": "FACE + U+FE0F",
+   "input": [
+    10214,
+    9684,
+    7447,
+    9684,
+    10215,
+    65039
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "combining grapheme joiner",
+   "why": "codex seq73: FACE + U+034F",
+   "input": [
+    10214,
+    9684,
+    7447,
+    9684,
+    10215,
+    847
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "mongolian fvs",
+   "why": "codex seq73: FACE + U+180B",
+   "input": [
+    10214,
+    9684,
+    7447,
+    9684,
+    10215,
+    6155
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "fullwidth A",
+   "why": "NFKC spoof: U+FF21 is the face A",
+   "input": [
+    65313
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     65
+    ],
+    "hash": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+   }
+  },
+  {
+   "name": "ascii A",
+   "why": "the face U+FF21 collapses to",
+   "input": [
+    65
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     65
+    ],
+    "hash": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+   }
+  },
+  {
+   "name": "arabic letter mark",
+   "why": "U+061C, Cf and default ignorable",
+   "input": [
+    40,
+    1564,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "bidi isolate",
+   "why": "U+2066, Cf",
+   "input": [
+    40,
+    8294,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "hangul filler",
+   "why": "U+115F, default ignorable but Lo",
+   "input": [
+    40,
+    4447,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "tag character",
+   "why": "U+E0001, Cf",
+   "input": [
+    40,
+    917505,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "inner line separator",
+   "why": "U+2028 inside a face is Zl",
+   "input": [
+    40,
+    8232,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "fullwidth parens",
+   "why": "NFKC folds fullwidth forms",
+   "input": [
+    65288,
+    65313,
+    65289
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     65,
+     41
+    ],
+    "hash": "2e5b320c4307603615d67098d9e1459ea7b6705b7d553049197d1f1e3a750840"
+   }
+  },
+  {
+   "name": "combining acute",
+   "why": "e + U+0301 composes to U+00E9",
+   "input": [
+    40,
+    101,
+    769,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     233,
+     41
+    ],
+    "hash": "d66cb492182e065bcaef326aab13783f1d669c80903a9bd79a09eb2b91d29322"
+   }
+  },
+  {
+   "name": "precomposed acute",
+   "why": "the same face as 'combining acute'",
+   "input": [
+    40,
+    233,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     233,
+     41
+    ],
+    "hash": "d66cb492182e065bcaef326aab13783f1d669c80903a9bd79a09eb2b91d29322"
+   }
+  },
+  {
+   "name": "combining diaeresis",
+   "why": "o + U+0308 composes to U+00F6",
+   "input": [
+    40,
+    111,
+    776,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     246,
+     41
+    ],
+    "hash": "dba37cce3f5d49ea378b4b9dd2bd12192b7b0b6ff6b6a1dc5297e0360118c601"
+   }
+  },
+  {
+   "name": "hangul jamo",
+   "why": "U+1100 U+1161 compose to U+AC00",
+   "input": [
+    4352,
+    4449
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     44032
+    ],
+    "hash": "64ee5293d31bc58b72d76ae9a86a902e90442428e29f24f4ecb257ba841cdd36"
+   }
+  },
+  {
+   "name": "ohm sign",
+   "why": "U+2126 is U+03A9 under NFKC",
+   "input": [
+    40,
+    8486,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     937,
+     41
+    ],
+    "hash": "d383ab2328144b117c24a57cf4a7ea43fca1a6b0ab7e98a0efb5d65d43e4f2fc"
+   }
+  },
+  {
+   "name": "unicode 16 outlined digit",
+   "why": "U+1CCF0 (new in 16.0) is '0' under NFKC: the runtime must know 16.0",
+   "input": [
+    40,
+    118000,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     48,
+     41
+    ],
+    "hash": "03ea2408abaa672c9d9bb9f7403ff81bfd3584ab83d62d0557de3a75a23158db"
+   }
+  },
+  {
+   "name": "ligature expands to 36",
+   "why": "two U+FDFA expand to 36 code points",
+   "input": [
+    65018,
+    65018
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     1589,
+     1604,
+     1609,
+     32,
+     1575,
+     1604,
+     1604,
+     1607,
+     32,
+     1593,
+     1604,
+     1610,
+     1607,
+     32,
+     1608,
+     1587,
+     1604,
+     1605,
+     1589,
+     1604,
+     1609,
+     32,
+     1575,
+     1604,
+     1604,
+     1607,
+     32,
+     1593,
+     1604,
+     1610,
+     1607,
+     32,
+     1608,
+     1587,
+     1604,
+     1605
+    ],
+    "hash": "52c0a194e5d4d683f8b359a052475774e1bf0b5e9338d20f5956e98e3de2e3a6"
+   }
+  },
+  {
+   "name": "ligature expands past 48",
+   "why": "the limit counts the canonical form",
+   "input": [
+    65018,
+    65018,
+    65018
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_too_long"
+   }
+  },
+  {
+   "name": "combining a + 47 acute",
+   "why": "48 code points, nothing composes past the first",
+   "input": [
+    97,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769,
+    769
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     225,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769,
+     769
+    ],
+    "hash": "5b0fa7187e080ded0a6136ca7f1f39e5f3503f833da9b2d7bf0869125bd47198"
+   }
+  },
+  {
+   "name": "astral 26",
+   "why": "26 code points, 50 UTF-16 units: builders refused it, the rule accepts",
+   "input": [
+    40,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     41
+    ],
+    "hash": "38640f21479fc1a149e6ffbc3b071f8fb603b7300ec0b1787e4fc7c0004787fc"
+   }
+  },
+  {
+   "name": "astral 48",
+   "why": "48 code points, 96 UTF-16 units",
+   "input": [
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512,
+     128512
+    ],
+    "hash": "36b1562e7ac9489b2c94d4e9581f7292554e998126773a962a6dc470b46770a5"
+   }
+  },
+  {
+   "name": "astral 49",
+   "why": "one past the limit in code points",
+   "input": [
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512,
+    128512
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_too_long"
+   }
+  },
+  {
+   "name": "limit is a setting",
+   "why": "max_chars 5 accepts 5",
+   "input": [
+    40,
+    111,
+    95,
+    111,
+    41
+   ],
+   "max_chars": 5,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     111,
+     95,
+     111,
+     41
+    ],
+    "hash": "9dc628bef68eabb2229b7766f619eb31099ee831dc786c0a3263568638e8b83d"
+   }
+  },
+  {
+   "name": "limit is a setting, refused",
+   "why": "max_chars 5 refuses 6",
+   "input": [
+    40,
+    111,
+    95,
+    111,
+    41,
+    33
+   ],
+   "max_chars": 5,
+   "expect": {
+    "error": "kaomoji_too_long"
+   }
+  },
+  {
+   "name": "ideographic space edges",
+   "why": "U+3000 is trimmed (NFKC makes it a space)",
+   "input": [
+    12288,
+    40,
+    120,
+    41,
+    12288
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     120,
+     41
+    ],
+    "hash": "ec84ac67768312115554ab2ce62babb31be64d20af9eba87cf4c8a06f5a215d0"
+   }
+  },
+  {
+   "name": "ogham space edges",
+   "why": "U+1680 is trimmed",
+   "input": [
+    5760,
+    40,
+    120,
+    41,
+    5760
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     120,
+     41
+    ],
+    "hash": "ec84ac67768312115554ab2ce62babb31be64d20af9eba87cf4c8a06f5a215d0"
+   }
+  },
+  {
+   "name": "line separator edge",
+   "why": "U+2028 at an edge is trimmed",
+   "input": [
+    40,
+    120,
+    41,
+    8232
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     120,
+     41
+    ],
+    "hash": "ec84ac67768312115554ab2ce62babb31be64d20af9eba87cf4c8a06f5a215d0"
+   }
+  },
+  {
+   "name": "tab edges",
+   "why": "U+0009 at an edge is trimmed",
+   "input": [
+    9,
+    40,
+    120,
+    41,
+    9
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     120,
+     41
+    ],
+    "hash": "ec84ac67768312115554ab2ce62babb31be64d20af9eba87cf4c8a06f5a215d0"
+   }
+  },
+  {
+   "name": "BOM leading",
+   "why": "U+FEFF is not trimmed: JS trimmed it, Python refused it",
+   "input": [
+    65279,
+    40,
+    120,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "BOM alone",
+   "why": "U+FEFF alone: builders said empty, fleet said invisible",
+   "input": [
+    65279
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "file separator leading",
+   "why": "U+001C is not trimmed: Python stripped it, JS refused it",
+   "input": [
+    28,
+    40,
+    120,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "unit separator alone",
+   "why": "U+001F alone: fleet said empty, builders said invisible",
+   "input": [
+    31
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "next line trailing",
+   "why": "U+0085 is not trimmed: Python stripped it, JS refused it",
+   "input": [
+    40,
+    120,
+    41,
+    133
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "mongolian vowel separator",
+   "why": "U+180E is Cf, never trimmed",
+   "input": [
+    40,
+    120,
+    41,
+    6158
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_invisible_chars"
+   }
+  },
+  {
+   "name": "lone high surrogate",
+   "why": "builders hashed it as U+FFFD, fleet crashed",
+   "input": [
+    40,
+    55296,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_lone_surrogate"
+   }
+  },
+  {
+   "name": "lone low surrogate alone",
+   "why": "U+DFFF alone",
+   "input": [
+    57343
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_lone_surrogate"
+   }
+  },
+  {
+   "name": "replacement character",
+   "why": "U+FFFD is a real character and keeps its own id",
+   "input": [
+    40,
+    65533,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     65533,
+     41
+    ],
+    "hash": "1a989eb7650debd90979d38fec016eaa025248e9e75a72b470fa8c2a506a4cbe"
+   }
+  },
+  {
+   "name": "unassigned U+0378",
+   "why": "never assigned",
+   "input": [
+    40,
+    888,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_unassigned"
+   }
+  },
+  {
+   "name": "unassigned in 16, assigned in 17",
+   "why": "U+A7F1 is NFKC 'S' in 17.0 and itself in 16.0",
+   "input": [
+    40,
+    42993,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_unassigned"
+   }
+  },
+  {
+   "name": "noncharacter",
+   "why": "U+FDD0 is Cn",
+   "input": [
+    40,
+    64976,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_unassigned"
+   }
+  },
+  {
+   "name": "reserved default ignorable",
+   "why": "U+E0080 is unassigned and default ignorable; unassigned is checked first",
+   "input": [
+    40,
+    917632,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_unassigned"
+   }
+  },
+  {
+   "name": "private use",
+   "why": "U+E000 is assigned (Co) and allowed",
+   "input": [
+    40,
+    57344,
+    41
+   ],
+   "max_chars": 48,
+   "expect": {
+    "ok": true,
+    "canonical": [
+     40,
+     57344,
+     41
+    ],
+    "hash": "6345c31ffeade7bbe2cd1eba5c4810396972954642188056a61a38a34fcda5d4"
+   }
+  },
+  {
+   "name": "unassigned beats too long",
+   "why": "steps 2 and 3 run before NFKC and the length check",
+   "input": [
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    888
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_unassigned"
+   }
+  },
+  {
+   "name": "too long beats invisible",
+   "why": "length is checked before characters",
+   "input": [
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    120,
+    8203
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_too_long"
+   }
+  },
+  {
+   "name": "surrogate beats invisible",
+   "why": "lone surrogate is checked before invisible",
+   "input": [
+    55296,
+    8203
+   ],
+   "max_chars": 48,
+   "expect": {
+    "error": "kaomoji_lone_surrogate"
+   }
+  }
+ ]
+}

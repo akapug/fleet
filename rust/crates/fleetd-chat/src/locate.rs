@@ -1,0 +1,115 @@
+//! The one chat row each bare id names, across every live lane, read once for all the ids
+//! (fleetd/chatread/pendingview.py _locate_rows, _resolve_row, _all_lanes). Exact id wins; an unambiguous prefix of at
+//! least 4 characters resolves too; a string of digits shorter than the id a read prints is a row NUMBER and matches
+//! only exactly. Ambiguous or unknown is a sentence, never a guess, and a lane that could not be read withdraws the
+//! prefix shortcut and any claim of absence.
+
+use crate::readop::{py_exc_name, rooms};
+use crate::render::ID_SHOWN;
+use crate::rows::read_checked;
+use crate::store::ChatStore;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// pendingview.py NO_MATCH.
+fn no_match(tid: &str) -> String {
+    format!("no message matches id {}", py_quote(tid))
+}
+
+/// Python's `%r` of a str.
+pub fn py_quote(s: &str) -> String {
+    crate::render::py_str(&Value::Array(vec![Value::String(s.into())])).trim_start_matches('[').trim_end_matches(']').to_string()
+}
+
+fn is_row_number(t: &str) -> bool {
+    t.bytes().all(|b| b.is_ascii_digit()) && t.len() < ID_SHOWN
+}
+
+/// (row id, room) or the refusal sentence, one per id in order.
+pub fn locate_rows(store: &ChatStore, ids: &[String], verb: &str) -> Vec<Result<(String, String), String>> {
+    let tids: Vec<String> = ids.iter().map(|t| t.trim().to_string()).collect();
+    let (hits, faults) = scan(store, &tids, false);
+    tids.iter().map(|t| resolve(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)).collect()
+}
+
+/// A directive slug can be all digits. Prove that no chat id starts with it, even then;
+/// ordinary locate still treats short numbers as row numbers, not prefixes.
+pub(crate) fn prefix_absent(store: &ChatStore, prefix: &str) -> bool {
+    let (hits, faults) = scan(store, &[prefix.to_string()], true);
+    faults.is_empty() && hits.get(prefix).is_some_and(Vec::is_empty)
+}
+
+type Hits = BTreeMap<String, Vec<(String, String, bool)>>;
+
+fn scan(store: &ChatStore, tids: &[String], numeric_prefixes: bool) -> (Hits, BTreeSet<String>) {
+    let mut hits: Hits = tids.iter().filter(|t| !t.is_empty()).map(|t| (t.clone(), Vec::new())).collect();
+    let mut faults: BTreeSet<String> = BTreeSet::new();
+    if !hits.is_empty() {
+        let mut lanes = Vec::new();
+        for (dm, kind) in [(false, "room-namespace"), (true, "dm-namespace")] {
+            match rooms(store, dm) {
+                Ok(mut got) => lanes.append(&mut got),
+                Err(e) => {
+                    let _ = py_exc_name(&e);
+                    faults.insert(kind.into());
+                }
+            }
+        }
+        let prefixes: Vec<String> = hits.keys().filter(|t| t.len() >= 4 && (numeric_prefixes || !is_row_number(t))).cloned().collect();
+        let asked: BTreeSet<String> = hits.keys().cloned().collect();
+        for room in lanes {
+            // The row-id index answers which lane holds each id (rowindex.rs; gen3 roomindex.locate);
+            // a lane it cannot name falls back to the whole-lane read, which also (re)builds the index.
+            match crate::rowindex::scan_room(store, &room, &asked, &prefixes) {
+                crate::rowindex::RoomScan::Covered { found, fault } => {
+                    faults.extend(fault);
+                    for (tid, rid, exact) in found {
+                        if let Some(list) = hits.get_mut(&tid) {
+                            list.push((rid, room.clone(), exact));
+                        }
+                    }
+                }
+                crate::rowindex::RoomScan::Suspect => {
+                    let got = read_checked(store, &room);
+                    faults.extend(got.fault.clone());
+                    crate::rowindex::build(store, &room, &got);
+                    for rid in got.rows.iter().filter_map(|m| m.get("id").map(crate::render::py_str).filter(|s| !s.is_empty() && s != "None")) {
+                        if let Some(list) = hits.get_mut(&rid) {
+                            list.push((rid.clone(), room.clone(), true));
+                        }
+                        for t in prefixes.iter().filter(|t| t.as_str() != rid.as_str() && rid.starts_with(t.as_str())) {
+                            hits.get_mut(t).unwrap().push((rid.clone(), room.clone(), false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (hits, faults)
+}
+
+fn resolve(tid: &str, hits: &[(String, String, bool)], faults: &BTreeSet<String>, verb: &str) -> Result<(String, String), String> {
+    if tid.is_empty() {
+        return Err(format!("{verb} needs a message id (fleet chat read shows ids)"));
+    }
+    let exact: Vec<&(String, String, bool)> = hits.iter().filter(|h| h.2).collect();
+    if is_row_number(tid) && exact.is_empty() {
+        return Err(format!("{} is a row number, not a message id \u{2014} {verb} takes the id `fleet chat read` prints beside the row's [n] ({ID_SHOWN} characters)", py_quote(tid)));
+    }
+    let kinds = || faults.iter().cloned().collect::<Vec<_>>().join(", ");
+    if exact.is_empty() && !hits.is_empty() && !faults.is_empty() {
+        return Err(format!("{} resolves by PREFIX and uniqueness cannot be proven \u{2014} {} could not be read, which is where a second match would hide. Use the full id, or repair that and retry", py_quote(tid), kinds()));
+    }
+    let chosen: Vec<&(String, String, bool)> = if exact.is_empty() { hits.iter().collect() } else { exact };
+    if chosen.is_empty() {
+        return Err(if faults.is_empty() {
+            no_match(tid)
+        } else {
+            format!("cannot prove {} is absent \u{2014} {} could not be read; repair that and retry rather than re-typing the id", py_quote(tid), kinds())
+        });
+    }
+    if chosen.iter().map(|h| &h.0).collect::<BTreeSet<_>>().len() > 1 {
+        return Err(format!("id {} is ambiguous \u{2014} use more of it", py_quote(tid)));
+    }
+    Ok((chosen[0].0.clone(), chosen[0].1.clone()))
+}

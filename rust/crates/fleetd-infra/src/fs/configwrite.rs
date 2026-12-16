@@ -1,0 +1,803 @@
+//! fleet 0.1's config-file writer (gen3 `fleetd/configwrite.py` `read`/`write`/`expand_path`): the
+//! compare-and-swap save a seat's vendor trust file goes through, with its backup and its one
+//! recovery exchange.
+//!
+//! A save: the file's revision (sha256 over its device, inode, size, mtime, mode, owner and bytes,
+//! gen3 `_revision`) must be the one the caller read, else nothing is written (`conflict`). The bytes
+//! it replaces are backed up first, in gen3's format (`<stamp>-<ns>__<tag>` and a `.orig` sidecar
+//! naming the file). The new bytes keep the file's encoding (UTF-8, with or without a BOM) and
+//! newline style, and a JSON or TOML file must still parse. The new file is staged beside the old
+//! one with its mode and owner, and exchanged in (renameat2 RENAME_EXCHANGE); the file it displaced
+//! is compared with the one checked. A writer outside this lock that landed in that instant is
+//! detected there: its file is put back once, re-proved first, and whatever cannot be proved is kept
+//! under its temporary name and said (`publication-conflict`), never deleted.
+//!
+//! Every write takes an exclusive flock on `<backups dir>/.write.lock` for its whole compare,
+//! backup and publication ([`super::LockGuard`]), the same lock gen3's `_Lock` takes, so two writers
+//! of this release can never interleave. A holder past [`LOCK_WAIT`] is a `busy` answer, never a
+//! wait without end.
+//!
+//! Deviation from gen3, stated: `_snapshot_at` opens the leaf `O_NOFOLLOW` and compares the
+//! descriptor's fstat before and after the read rather than lstat-then-open. A rename that swaps
+//! the inode between the open and the read is still caught — the publish re-snapshots under the
+//! lock and the revision compare refuses — and a symlink is refused by `O_NOFOLLOW` exactly as
+//! gen3's lstat refused it.
+
+use super::at::{exchange, fchown, linkat, openat, unlinkat};
+use super::{open_child, open_directory, LockGuard};
+use crate::crypto::{hex_encode, random_bytes, sha256_hex};
+use crate::time::UtcTimestamp;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The revision a missing file reads as (gen3 `MISSING`).
+pub const MISSING: &str = "missing";
+/// The editor's size limit (gen3 `MAX_BYTES`).
+pub const MAX_BYTES: u64 = 1_000_000;
+/// How long a save waits for the lock another save holds (gen3 `LOCK_WAIT_S`).
+pub const LOCK_WAIT: Duration = Duration::from_secs(10);
+const LOCK_POLL: Duration = Duration::from_millis(50);
+const LOCK_NAME: &str = ".write.lock";
+
+/// A failed save or read: gen3's `{"error", "code"}` plus the publication facts a caller needs
+/// (`published`, `backup`, `retained`, `rolled_back`).
+#[derive(Debug)]
+pub struct CwError {
+    /// gen3's `code`: `conflict` is the retryable one, `busy` a held lock, `publication-conflict`
+    /// an unproved exchange.
+    pub code: &'static str,
+    /// gen3's `error` message.
+    pub message: String,
+    /// The new bytes may be public although the write did not finish cleanly.
+    pub published: bool,
+    /// The backup configwrite made, when it got that far.
+    pub backup: Option<PathBuf>,
+    /// Files kept under their temporary names when a publication could not be proved.
+    pub retained: Vec<PathBuf>,
+    /// A raced write was rolled back (the save still reports `conflict`).
+    pub rolled_back: bool,
+}
+
+impl CwError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            published: false,
+            backup: None,
+            retained: Vec::new(),
+            rolled_back: false,
+        }
+    }
+
+    /// Whether this is the retryable `conflict` answer (gen3 `written.get("code") == "conflict"`).
+    pub fn is_conflict(&self) -> bool {
+        self.code == "conflict"
+    }
+}
+
+impl std::fmt::Display for CwError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for CwError {}
+
+/// `configwrite.read`'s answer: `{path, exists, content, revision, newline}`.
+#[derive(Debug)]
+pub struct Read {
+    /// The file read.
+    pub path: PathBuf,
+    /// Whether the file exists (a missing file reads as empty content and [`MISSING`]).
+    pub exists: bool,
+    /// The decoded content.
+    pub content: String,
+    /// The revision a [`write`] must name to replace it.
+    pub revision: String,
+    /// The file's newline style.
+    pub newline: Newline,
+}
+
+/// What a successful [`write`] reports: `{ok, path, revision, backup, created}`.
+#[derive(Debug)]
+pub struct Written {
+    /// The file written.
+    pub path: PathBuf,
+    /// The revision of the bytes now public.
+    pub revision: String,
+    /// The backup of the displaced bytes, when the file existed.
+    pub backup: Option<PathBuf>,
+    /// Whether the file was created (it did not exist at the checked revision).
+    pub created: bool,
+}
+
+/// A file's newline style (gen3 `_newline_style`). `Mixed` is read-only: `_encode` refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Newline {
+    /// No line break at all.
+    None,
+    /// `\n` only.
+    Lf,
+    /// `\r\n` only.
+    Crlf,
+    /// `\r` only.
+    Cr,
+    /// More than one style present; a file with mixed newlines is read only.
+    Mixed,
+}
+
+/// `configwrite.expand_path`: expand a configured path against the bound user's home, not the
+/// writer process's home. `~` and `~/...` resolve in `user_home`; anything else is returned as
+/// spelled (gen3 falls through to `os.path.expanduser`, which leaves an unknown `~name` unchanged).
+pub fn expand_path(word: &str, user_home: Option<&Path>) -> PathBuf {
+    let home = user_home
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
+    match home {
+        Some(home) if word == "~" => home,
+        Some(home) if word.starts_with("~/") => home.join(&word[2..]),
+        _ => PathBuf::from(word),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The snapshot: one regular leaf, opened without following it
+// ---------------------------------------------------------------------------------------------
+
+/// `{data, stat, revision}` of one regular leaf (gen3 `_snapshot_at`).
+struct Snapshot {
+    data: Vec<u8>,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    /// `st_mtime` and `st_mtime_nsec` (gen3 compares `st_mtime_ns`; the pair is the same fact).
+    mtime: i64,
+    mtime_nsec: i64,
+    /// `stat.S_IMODE(st_mode)`.
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    revision: String,
+}
+
+impl Snapshot {
+    /// gen3 `_same`: the displaced inode is the checked one — identity, bytes, mtime, mode and
+    /// owner (ctime moves on every rename, so it is not compared).
+    fn same(&self, other: &Snapshot) -> bool {
+        self.data == other.data
+            && self.dev == other.dev
+            && self.ino == other.ino
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.mtime_nsec == other.mtime_nsec
+            && self.mode == other.mode
+            && self.uid == other.uid
+            && self.gid == other.gid
+    }
+}
+
+/// gen3 `_revision`: sha256 over `dev:ino:size:mtime_ns:mode:uid:gid:` then the bytes.
+fn revision_of(md: &fs::Metadata, data: &[u8]) -> String {
+    let mtime_ns = i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec());
+    let head = format!(
+        "{}:{}:{}:{}:{}:{}:{}:",
+        md.dev(),
+        md.ino(),
+        md.size(),
+        mtime_ns,
+        md.mode() & 0o7777,
+        md.uid(),
+        md.gid()
+    );
+    sha256_hex(&[head.as_bytes(), data].concat())
+}
+
+fn snapshot_from(md: &fs::Metadata, data: Vec<u8>) -> Snapshot {
+    Snapshot {
+        revision: revision_of(md, &data),
+        data,
+        dev: md.dev(),
+        ino: md.ino(),
+        size: md.size(),
+        mtime: md.mtime(),
+        mtime_nsec: md.mtime_nsec(),
+        mode: md.mode() & 0o7777,
+        uid: md.uid(),
+        gid: md.gid(),
+    }
+}
+
+/// `_snapshot_at(dfd, name)`: `Ok(None)` when there is none. The leaf is opened `O_RDONLY |
+/// O_NONBLOCK | O_NOFOLLOW` beneath the held parent; a symlink is `not-regular` exactly as gen3's
+/// lstat answered, and the fstat before and after the bounded read must agree.
+fn snapshot_at(dfd: &File, name: &OsStr) -> Result<Option<Snapshot>, CwError> {
+    let file = match open_child(dfd, name, libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CwError::new(
+                "not-regular",
+                "the config entry is not a regular file",
+            ))
+        }
+        Err(_) => {
+            return Err(CwError::new(
+                "open",
+                "the config file could not be opened safely",
+            ))
+        }
+    };
+    let opened = file
+        .metadata()
+        .map_err(|_| CwError::new("open", "the config file could not be inspected"))?;
+    if !opened.is_file() {
+        return Err(CwError::new(
+            "not-regular",
+            "the config entry is not a regular file",
+        ));
+    }
+    let mut data = Vec::new();
+    let mut limited = (&file).take(MAX_BYTES + 1);
+    limited
+        .read_to_end(&mut data)
+        .map_err(|_| CwError::new("io", "the config file could not be read"))?;
+    if data.len() as u64 > MAX_BYTES {
+        return Err(CwError::new(
+            "too-large",
+            "the config file exceeds the editor's size limit",
+        ));
+    }
+    let after = file
+        .metadata()
+        .map_err(|_| CwError::new("io", "the config file could not be inspected"))?;
+    if (
+        opened.size(),
+        opened.mtime(),
+        opened.mtime_nsec(),
+        opened.ctime(),
+        opened.ctime_nsec(),
+    ) != (
+        after.size(),
+        after.mtime(),
+        after.mtime_nsec(),
+        after.ctime(),
+        after.ctime_nsec(),
+    ) {
+        return Err(CwError::new(
+            "conflict",
+            "the config file changed concurrently",
+        ));
+    }
+    Ok(Some(snapshot_from(&after, data)))
+}
+
+/// `_open_parent(path)`: the parent held open without following it; a missing parent is `parent`.
+fn open_parent(path: &Path) -> Result<File, CwError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    open_directory(parent).map_err(|err| {
+        let message = if err.kind() == io::ErrorKind::NotFound {
+            "the config file's folder does not exist"
+        } else {
+            "the config file's folder could not be opened safely"
+        };
+        CwError::new("parent", format!("{message} ({err})"))
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encoding and newline style (gen3 `_decode`, `_newline_style`, `_encode`, `_validate`)
+// ---------------------------------------------------------------------------------------------
+
+/// The file's encoding tag: `utf-8` or `utf-8-sig` (a leading BOM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Utf8,
+    Utf8Sig,
+}
+
+/// gen3 `_decode`: UTF-8, honouring a BOM. Anything else is `encoding`.
+fn decode(data: &[u8]) -> Result<(String, Encoding), CwError> {
+    let (encoding, body) = if data.starts_with(b"\xef\xbb\xbf") {
+        (Encoding::Utf8Sig, &data[3..])
+    } else {
+        (Encoding::Utf8, data)
+    };
+    let text = std::str::from_utf8(body)
+        .map_err(|_| CwError::new("encoding", "the config file is not valid UTF-8"))?;
+    Ok((text.to_owned(), encoding))
+}
+
+/// gen3 `_newline_style`.
+fn newline_style(content: &str) -> Newline {
+    let crlf = content.matches("\r\n").count();
+    let rest = content.replace("\r\n", "");
+    let (lf, cr) = (rest.matches('\n').count(), rest.matches('\r').count());
+    if [crlf, lf, cr].into_iter().filter(|n| *n > 0).count() > 1 {
+        Newline::Mixed
+    } else if crlf > 0 {
+        Newline::Crlf
+    } else if lf > 0 {
+        Newline::Lf
+    } else if cr > 0 {
+        Newline::Cr
+    } else {
+        Newline::None
+    }
+}
+
+/// gen3 `_encode`: normalize to `\n`, then write the file's own style back. A `Mixed` file is
+/// read only.
+fn encode(content: &str, encoding: Encoding, newline: Newline) -> Result<Vec<u8>, CwError> {
+    if newline == Newline::Mixed {
+        return Err(CwError::new(
+            "newline",
+            "a file with mixed newline styles is read only",
+        ));
+    }
+    let mut text = content.replace("\r\n", "\n").replace('\r', "\n");
+    match newline {
+        Newline::Crlf => text = text.replace('\n', "\r\n"),
+        Newline::Cr => text = text.replace('\n', "\r"),
+        _ => {}
+    }
+    let mut out = Vec::new();
+    if encoding == Encoding::Utf8Sig {
+        out.extend_from_slice(b"\xef\xbb\xbf");
+    }
+    out.extend_from_slice(text.as_bytes());
+    Ok(out)
+}
+
+/// gen3 `_validate`: the saved bytes must still parse as the file's type.
+fn validate(typ: &str, content: &str) -> Result<(), CwError> {
+    match typ {
+        "json" => serde_json::from_str::<serde_json::Value>(content)
+            .map(|_| ())
+            .map_err(|err| {
+                CwError::new(
+                    "validation",
+                    format!(
+                        "invalid JSON at line {} column {}; nothing was written",
+                        err.line(),
+                        err.column()
+                    ),
+                )
+            })?,
+        "toml" => toml::from_str::<toml::Table>(content)
+            .map(|_| ())
+            .map_err(|err| {
+                CwError::new(
+                    "validation",
+                    format!("invalid TOML ({err}); nothing was written"),
+                )
+            })?,
+        _ => {}
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The backup (gen3 `_backup`): the bytes about to be displaced, in gen 1's format
+// ---------------------------------------------------------------------------------------------
+
+/// gen3 `_remove_quiet`: unlink, answering whether it is gone.
+fn remove_quiet(dir: &File, name: &OsStr) -> bool {
+    match unlinkat(dir, name) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn io_err(context: &str) -> CwError {
+    CwError::new("io", format!("{context}; nothing was written"))
+}
+
+/// gen3's `os.makedirs(backups_dir, mode=0o700, exist_ok=True)`: the folder it makes is private.
+fn ensure_backups_dir(backups_dir: &Path) -> Result<(), CwError> {
+    let existed = backups_dir.exists();
+    fs::create_dir_all(backups_dir)
+        .map_err(|err| io_err(&format!("the backups folder cannot be made ({err})")))?;
+    if !existed {
+        let _ = fs::set_permissions(backups_dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// The UTC stamp gen3's `time.strftime("%Y%m%dT%H%M%S")` + `-%09d` ns makes, from [`UtcTimestamp`].
+fn backup_stamp(now: UtcTimestamp) -> String {
+    let compact: String = now
+        .format_utc_seconds()
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == 'T')
+        .collect();
+    format!("{}-{:09}", compact, now.unix_parts().1)
+}
+
+/// gen3 `_backup`: the bytes about to be displaced, durably, in gen 1's backup format
+/// (`<stamp>-<ns>__<sha256(path)[:20]>` plus a `.orig` sidecar). -> the backup's path.
+fn backup(
+    backups_dir: &Path,
+    path: &Path,
+    snap: &Snapshot,
+    encoding: Encoding,
+    newline: Newline,
+) -> Result<PathBuf, CwError> {
+    ensure_backups_dir(backups_dir)?;
+    let dir = open_directory(backups_dir).map_err(|err| {
+        io_err(&format!(
+            "the backups folder could not be opened safely ({err})"
+        ))
+    })?;
+    let now = UtcTimestamp::now().ok_or_else(|| io_err("the clock did not answer"))?;
+    let tag = sha256_hex(path.as_os_str().as_bytes());
+    let name = format!("{}__{}", backup_stamp(now), &tag[..20]);
+    let orig = path
+        .to_str()
+        .ok_or_else(|| io_err("the config path is not UTF-8, so no backup can name it"))?;
+    let meta = serde_json::json!({
+        "orig": orig,
+        "at": now.as_unix_f64(),
+        "encoding": match encoding { Encoding::Utf8 => "utf-8", Encoding::Utf8Sig => "utf-8-sig" },
+        "newline": match newline {
+            Newline::None => "none",
+            Newline::Lf => "lf",
+            Newline::Crlf => "crlf",
+            Newline::Cr => "cr",
+            Newline::Mixed => "mixed",
+        },
+    })
+    .to_string()
+    .into_bytes();
+    for (leaf, data) in [
+        (name.clone(), snap.data.as_slice()),
+        (format!("{name}.orig"), meta.as_slice()),
+    ] {
+        let leaf_os = OsStr::new(&leaf);
+        let mut file = openat(
+            &dir,
+            leaf_os,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .map_err(|err| io_err(&format!("the backup could not be written ({err})")))?;
+        file.write_all(data)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| io_err(&format!("the backup could not be written ({err})")))?;
+    }
+    dir.sync_all()
+        .map_err(|err| io_err(&format!("the backup's folder could not be synced ({err})")))?;
+    Ok(backups_dir.join(name))
+}
+
+// ---------------------------------------------------------------------------------------------
+// read / write
+// ---------------------------------------------------------------------------------------------
+
+/// `configwrite.read(path)`: `{path, exists, content, revision, newline}` or a coded error.
+pub fn read(path: &Path) -> Result<Read, CwError> {
+    let Some(name) = path.file_name() else {
+        return Err(CwError::new("refused", "the config path names no file"));
+    };
+    let dfd = open_parent(path)?;
+    let snap = snapshot_at(&dfd, name)?;
+    let Some(snap) = snap else {
+        return Ok(Read {
+            path: path.to_path_buf(),
+            exists: false,
+            content: String::new(),
+            revision: MISSING.to_owned(),
+            newline: Newline::None,
+        });
+    };
+    let (content, _encoding) = decode(&snap.data)?;
+    let newline = newline_style(&content);
+    Ok(Read {
+        path: path.to_path_buf(),
+        exists: true,
+        content,
+        revision: snap.revision,
+        newline,
+    })
+}
+
+/// `configwrite.write(path, content, expected_revision, typ, backups_dir)`: save `content` over
+/// `path` only if it is still at `expected_revision`, under the writer's lock. The encoding and
+/// newline style are the file's own (gen3's `encoding=None, newline=None` defaults).
+pub fn write(
+    path: &Path,
+    content: &str,
+    expected_revision: &str,
+    typ: &str,
+    backups_dir: &Path,
+) -> Result<Written, CwError> {
+    if !path.is_absolute() || expected_revision.is_empty() {
+        return Err(CwError::new(
+            "refused",
+            "a full path and the revision it was opened at are required",
+        ));
+    }
+    validate(typ, content)?;
+    // gen3 `_Lock`: the one exclusive flock every write here holds, beside the backups it makes.
+    ensure_backups_dir(backups_dir)?;
+    let lock_path = backups_dir.join(LOCK_NAME);
+    let deadline = Instant::now() + LOCK_WAIT;
+    let _lock = LockGuard::exclusive_until(&lock_path, deadline, LOCK_POLL).map_err(|err| {
+        if err.kind() == io::ErrorKind::TimedOut {
+            CwError::new(
+                "busy",
+                "another save of a config file is still running; nothing was written. Press again.",
+            )
+        } else {
+            io_err(&format!("the writer could not take its lock ({err})"))
+        }
+    })?;
+    publish(path, content, expected_revision, backups_dir)
+}
+
+/// gen3 `_publish`: compare, encode, back up, stage, exchange (or link), verify the displaced
+/// inode, and put the folder's durability on the record.
+fn publish(
+    path: &Path,
+    content: &str,
+    expected_revision: &str,
+    backups_dir: &Path,
+) -> Result<Written, CwError> {
+    let Some(name) = path.file_name() else {
+        return Err(CwError::new("refused", "the config path names no file"));
+    };
+    let name = name.to_os_string();
+    let dfd = open_parent(path)?;
+    let tmp = OsStr::new(&format!(
+        ".fleet-config-{}-{}",
+        std::process::id(),
+        hex_encode(
+            &random_bytes::<8>().map_err(|err| io_err(&format!("no staging name ({err})")))?
+        )
+    ))
+    .to_os_string();
+    let current = snapshot_at(&dfd, &name)?;
+    let current_rev = current
+        .as_ref()
+        .map(|s| s.revision.as_str())
+        .unwrap_or(MISSING);
+    if current_rev != expected_revision {
+        return Err(CwError::new(
+            "conflict",
+            "it changed since this form opened; reload it and make the change again. Nothing was saved.",
+        ));
+    }
+    let (was_encoding, was_newline) = match &current {
+        Some(snap) => {
+            let (text, encoding) = decode(&snap.data)?;
+            (encoding, newline_style(&text))
+        }
+        None => (Encoding::Utf8, Newline::Lf),
+    };
+    let data = encode(content, was_encoding, was_newline)?;
+    if data.len() as u64 > MAX_BYTES {
+        return Err(CwError::new(
+            "too-large",
+            "the content exceeds the editor's size limit",
+        ));
+    }
+    let backup_path = match &current {
+        Some(snap) => Some(backup(backups_dir, path, snap, was_encoding, was_newline)?),
+        None => None,
+    };
+    let stage_err = |message: &str| -> CwError {
+        let mut err = CwError::new("stage", format!("{message}; nothing was written"));
+        err.backup = backup_path.clone();
+        err
+    };
+    let mode = current.as_ref().map(|s| s.mode).unwrap_or(0o600);
+    let mut file = match openat(
+        &dfd,
+        &tmp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        mode,
+    ) {
+        Ok(file) => file,
+        Err(_) => return Err(stage_err("the new content could not be staged")),
+    };
+    let staged_md = (|| -> io::Result<fs::Metadata> {
+        if let Some(snap) = &current {
+            fchown(&file, snap.uid, snap.gid)?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        file.metadata()
+    })();
+    let staged_md = match staged_md {
+        Ok(md) => md,
+        Err(_) => {
+            drop(file);
+            remove_quiet(&dfd, &tmp);
+            return Err(stage_err("the new content could not be staged"));
+        }
+    };
+    drop(file);
+    let staged = snapshot_from(&staged_md, data);
+    if current.is_none() {
+        match linkat(&dfd, &tmp, &dfd, &name) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                remove_quiet(&dfd, &tmp);
+                return Err(CwError::new(
+                    "conflict",
+                    "the file appeared since this form opened; reload it. Nothing was saved.",
+                ));
+            }
+            Err(_) => {
+                remove_quiet(&dfd, &tmp);
+                return Err(CwError::new(
+                    "atomic",
+                    "the new file could not be created atomically; nothing was written",
+                ));
+            }
+        }
+    } else {
+        if exchange(&dfd, &tmp, &name).is_err() {
+            remove_quiet(&dfd, &tmp);
+            let mut err = CwError::new(
+                "atomic",
+                "the atomic exchange is not available here; nothing was written",
+            );
+            err.backup = backup_path.clone();
+            return Err(err);
+        }
+        let displaced = snapshot_at(&dfd, &tmp).ok().flatten();
+        let raced = current
+            .as_ref()
+            .is_some_and(|c| displaced.as_ref().is_none_or(|d| !d.same(c)));
+        if raced {
+            return Err(recover(
+                &dfd,
+                &tmp,
+                &name,
+                path,
+                &staged,
+                displaced.as_ref(),
+                backup_path,
+            ));
+        }
+    }
+    // The new bytes are public; now the folder's durability and the staged name's cleanup.
+    let durability = |err: io::Error| -> CwError {
+        let mut e = CwError::new(
+            "durability",
+            format!(
+                "the new content is public, but its folder's durability or cleanup was not confirmed ({err})"
+            ),
+        );
+        e.published = true;
+        e.backup = backup_path.clone();
+        e
+    };
+    if let Err(err) = dfd.sync_all() {
+        return Err(durability(err));
+    }
+    if let Err(err) = unlinkat(&dfd, &tmp) {
+        return Err(durability(err));
+    }
+    if let Err(err) = dfd.sync_all() {
+        return Err(durability(err));
+    }
+    Ok(Written {
+        path: path.to_path_buf(),
+        revision: staged.revision,
+        backup: backup_path,
+        created: current.is_none(),
+    })
+}
+
+/// gen3 `_recover`: a writer outside this lock replaced the file between the check and the
+/// exchange — put its file back once, re-proved first. Whatever cannot be proved is left where it
+/// is, under its own name or the temporary one, and said; nothing is deleted but this writer's own
+/// staged bytes.
+fn recover(
+    dfd: &File,
+    tmp: &OsStr,
+    name: &OsStr,
+    path: &Path,
+    staged: &Snapshot,
+    displaced: Option<&Snapshot>,
+    backup_path: Option<PathBuf>,
+) -> CwError {
+    let kept = path
+        .parent()
+        .map(|p| p.join(tmp))
+        .unwrap_or_else(|| PathBuf::from(tmp));
+    let rollback = |backup_path: Option<PathBuf>| -> CwError {
+        let mut err = CwError::new(
+            "publication-conflict",
+            format!(
+                "another program wrote the file at the same instant; which version is public is UNKNOWN, and the other one is kept at {}. Look before pressing again.",
+                kept.display()
+            ),
+        );
+        err.published = true;
+        err.backup = backup_path;
+        err.retained = vec![kept.clone()];
+        err
+    };
+    let proved = (|| -> bool {
+        let Some(displaced) = displaced else {
+            return false;
+        };
+        let Ok(Some(live)) = snapshot_at(dfd, name) else {
+            return false;
+        };
+        let Ok(Some(held)) = snapshot_at(dfd, tmp) else {
+            return false;
+        };
+        live.same(staged) && held.same(displaced) && exchange(dfd, tmp, name).is_ok()
+    })();
+    if !proved {
+        return rollback(backup_path);
+    }
+    let back = snapshot_at(dfd, tmp).ok().flatten();
+    if !back.as_ref().is_some_and(|back| back.same(staged)) || dfd.sync_all().is_err() {
+        return rollback(backup_path);
+    }
+    remove_quiet(dfd, tmp);
+    let mut err = CwError::new(
+        "conflict",
+        "it changed since this form opened; reload it and make the change again. Nothing was saved.",
+    );
+    err.backup = backup_path;
+    err.rolled_back = true;
+    err
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::time::SystemTime;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("g5cw-hard-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_handles_far_future_mtime_without_i64_overflow() {
+        let dir = Scratch::new();
+        let path = dir.0.join("cfg.json");
+        fs::write(&path, "{}\n").unwrap();
+        let far_future = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(far_future)
+            .unwrap();
+        let got = read(&path).expect("far-future mtime must not overflow i64");
+        assert!(got.exists);
+        assert_eq!(got.content, "{}\n");
+        assert!(!got.revision.is_empty());
+    }
+}

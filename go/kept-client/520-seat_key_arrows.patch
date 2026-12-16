@@ -1,0 +1,14 @@
+`fleet seat key <seat> up|down` moves a menu's cursor one row (fleetd-seats host.rs keys::KEYS). The handler table names each key
+beside `fleet seat key`, so it names these two; the call itself routes by the `fleet seat key` row, whose writes are in routes.json.
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -308,6 +308,8 @@
+ 	"fleet seat key esc":          serveCLI("seat", "key"),
+ 	"fleet seat key esc-esc":      serveCLI("seat", "key"),
+ 	"fleet seat key enter":        serveCLI("seat", "key"),
++	"fleet seat key up":           serveCLI("seat", "key"),
++	"fleet seat key down":         serveCLI("seat", "key"),
+ 	"fleet seat autocompact":      serveCLI("seat", "autocompact"),
+ 	"fleet seat boot-brief":       serveCLI("seat", "boot-brief"),
+ 	"fleet seat resume-turn":      serveCLI("seat", "resume-turn"),

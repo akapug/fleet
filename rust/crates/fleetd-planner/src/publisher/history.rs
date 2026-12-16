@@ -1,0 +1,549 @@
+//! The producer's incremental reads (gen3 fleetd/pacefacts.py `Window` over fleetd/ledgerfile.py `Fold`, and
+//! fleetd/proxyusage.py `RequestIndex`): each byte of a history is read once, and a production costs what moved since the
+//! last one, never a whole history.
+//!
+//! A `Window` is one append-only history the producer paces from (the Codex budget history, the money history's Devin and
+//! Kimi rows, the pane host's history, the native usage history). Duty 5's clock hands the body the whole lines appended
+//! to it since its last run (`Input::Ledger`, `Ctx::deltas`), and the window keeps the rows newer than `retain_s` before
+//! the newest row it read, each cut to the fields the producer reads, and each account's newest row whatever its age. A
+//! replaced or cut file starts the window over.
+//!
+//! `Requests` is the proxy-usage ledger's request instants by provider (gen3 `RequestIndex`): too large to fold whole (1.8
+//! GB on 12-03) and appended on every request, so it is no clock input (gen3's stamp never watched it). A production asks
+//! it for its pace windows; a cold read, a replaced or shortened ledger or a wider window seeks by bisection to the window's
+//! start less `SEEK_SLACK_S`, and every later read takes only the bytes appended since.
+
+use fleetd_infra::tail::Delta;
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+/// gen3 proxyusage `SEEK_SLACK_S`: how far before a window's start a cold read seeks.
+pub const SEEK_SLACK_S: f64 = 900.0;
+/// gen3 proxyusage `seek_offset_stream`'s grain and `_ts_after`'s probe.
+const SEEK_GRAIN: u64 = 65536;
+const SEEK_PROBE: usize = 64;
+
+/// A row's instant and account, or None for a row this window does not hold.
+pub type Pick = fn(&Value) -> Option<(f64, String)>;
+/// A held row cut to the fields the producer reads.
+pub type Cut = fn(&Value) -> Value;
+
+/// One history's retained rows (gen3 `Window`).
+pub struct Window {
+    pick: Pick,
+    cut: Cut,
+    prefilter: Option<fn(&[u8]) -> bool>,
+    retain_s: f64,
+    /// (sequence, instant, row), in file order; a row leaves the front when it is older than `retain_s` before `newest`.
+    rows: VecDeque<(u64, f64, Value)>,
+    newest: Option<f64>,
+    /// Each account's newest row read, by sequence.
+    last: BTreeMap<String, (u64, Value)>,
+    seq: u64,
+}
+
+impl Window {
+    pub fn new(pick: Pick, cut: Cut, retain_s: f64) -> Window {
+        Window { pick, cut, prefilter: None, retain_s, rows: VecDeque::new(), newest: None, last: BTreeMap::new(), seq: 0 }
+    }
+
+    /// Cheap raw-byte prefilter applied before JSON decoding a line: must return true whenever `pick` could return Some.
+    pub fn with_prefilter(mut self, prefilter: fn(&[u8]) -> bool) -> Window {
+        self.prefilter = Some(prefilter);
+        self
+    }
+
+    /// Fold the whole lines the clock handed this run; a reset starts the window over.
+    pub fn feed(&mut self, delta: &Delta) {
+        if delta.reset {
+            let prefilter = self.prefilter;
+            *self = Window::new(self.pick, self.cut, self.retain_s);
+            self.prefilter = prefilter;
+        }
+        for line in delta.bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            if self.prefilter.is_some_and(|f| !f(line)) {
+                continue;
+            }
+            if let Ok(row) = fleetd_infra::json::decode::<Value>(line) {
+                self.apply(&row);
+            }
+        }
+    }
+
+    /// Fold one decoded row (a caller that reads more than the window from each row hands it here).
+    pub fn apply(&mut self, row: &Value) {
+        let Some((at, account)) = (self.pick)(row) else { return };
+        if !at.is_finite() {
+            return;
+        }
+        let row = (self.cut)(row);
+        self.seq += 1;
+        if !account.is_empty() {
+            self.last.insert(account, (self.seq, row.clone()));
+        }
+        self.rows.push_back((self.seq, at, row));
+        let newest = self.newest.map_or(at, |n| n.max(at));
+        self.newest = Some(newest);
+        while self.rows.front().is_some_and(|r| r.1 < newest - self.retain_s) {
+            self.rows.pop_front();
+        }
+    }
+
+    /// gen3 `Window.read`'s `stale + kept`: each account's newest row not among the retained ones, then the retained rows
+    /// in file order.
+    pub fn rows(&self) -> Vec<Value> {
+        let head = self.rows.front().map_or(u64::MAX, |r| r.0);
+        let mut stale: Vec<&(u64, Value)> = self.last.values().filter(|(seq, _)| *seq < head).collect();
+        stale.sort_by_key(|(seq, _)| *seq);
+        stale.into_iter().map(|(_, r)| r.clone()).chain(self.rows.iter().map(|r| r.2.clone())).collect()
+    }
+
+    /// The retained rows alone, with their instants.
+    pub fn kept(&self) -> impl Iterator<Item = (f64, &Value)> {
+        self.rows.iter().map(|r| (r.1, &r.2))
+    }
+}
+
+/// The native usage history the creds probes append (gen3 fleetd/burnfold.py, `capacity.native_history`): the retained
+/// rows the Claude adapter paces from (a `Window` whose rows name no account, so it keeps none past its span, as burnfold's
+/// `rows` from `head`), and each read home's newest identity (`homes`: realpath -> (instant, the address it answered as,
+/// or None for none or two at one instant)). A row of another provider or naming no account leaves both as they were.
+pub struct Native {
+    window: Window,
+    homes: BTreeMap<String, (f64, Option<String>)>,
+}
+
+impl Native {
+    pub fn new(pick: Pick, cut: Cut, retain_s: f64) -> Native {
+        Native { window: Window::new(pick, cut, retain_s), homes: BTreeMap::new() }
+    }
+
+    pub fn with_prefilter(mut self, prefilter: fn(&[u8]) -> bool) -> Native {
+        self.window = self.window.with_prefilter(prefilter);
+        self
+    }
+
+    /// Fold the whole lines the clock handed this run; a reset starts both over.
+    pub fn feed(&mut self, delta: &Delta) {
+        if delta.reset {
+            let prefilter = self.window.prefilter;
+            *self = Native::new(self.window.pick, self.window.cut, self.window.retain_s);
+            self.window.prefilter = prefilter;
+        }
+        // Memoize `canonicalize` per feed batch: a 4 MiB startup chunk carries thousands of rows naming the same ~6 homes.
+        let mut canon: HashMap<String, String> = HashMap::new();
+        for line in delta.bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            if self.window.prefilter.is_some_and(|f| !f(line)) {
+                continue;
+            }
+            let Ok(row) = fleetd_infra::json::decode::<Value>(line) else { continue };
+            let Some((at, _)) = (self.window.pick)(&row) else { continue };
+            self.window.apply(&row);
+            let Some(path) = row["read_home"].as_str().filter(|p| !p.is_empty()) else { continue };
+            let real = if let Some(hit) = canon.get(path) {
+                hit.clone()
+            } else {
+                let resolved = std::fs::canonicalize(path)
+                    .map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned());
+                canon.insert(path.to_owned(), resolved.clone());
+                resolved
+            };
+            let answer = row["answers_as"].as_str().filter(|a| a.contains('@')).map(|a| a.trim().to_lowercase());
+            match self.homes.get(&real) {
+                Some((held, _)) if at < *held => {}
+                Some((held, said)) if at == *held => {
+                    if *said != answer {
+                        self.homes.insert(real, (at, None));
+                    }
+                }
+                _ => {
+                    self.homes.insert(real, (at, answer));
+                }
+            }
+        }
+    }
+
+    /// gen3 burnfold `recent`: the retained rows, in file order.
+    pub fn rows(&self) -> Vec<Value> {
+        self.window.rows()
+    }
+
+    /// gen3 burnfold `home_identities`: {home realpath: the address its newest reading answered as, or None}.
+    pub fn homes(&self) -> BTreeMap<String, Option<String>> {
+        self.homes.iter().map(|(k, (_, a))| (k.clone(), a.clone())).collect()
+    }
+}
+
+/// Exact zero-DOM deserializers for `proxy-usage.jsonl` rows: skip the 30+ unused fields (`token_breakdown`, `tokens`,
+/// etc.) via `IgnoredAny` without allocating a `serde_json::Value` DOM.
+#[derive(Default)]
+struct NumField(Option<f64>);
+
+impl<'de> Deserialize<'de> for NumField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NumField;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
+            fn visit_i64<E>(self, v: i64) -> Result<NumField, E> { Ok(NumField(Some(v as f64))) }
+            fn visit_u64<E>(self, v: u64) -> Result<NumField, E> { Ok(NumField(Some(v as f64))) }
+            fn visit_f64<E>(self, v: f64) -> Result<NumField, E> { Ok(NumField(Some(v))) }
+            fn visit_bool<E>(self, _: bool) -> Result<NumField, E> { Ok(NumField(None)) }
+            fn visit_str<E>(self, _: &str) -> Result<NumField, E> { Ok(NumField(None)) }
+            fn visit_unit<E>(self) -> Result<NumField, E> { Ok(NumField(None)) }
+            fn visit_none<E>(self) -> Result<NumField, E> { Ok(NumField(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NumField, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NumField(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NumField, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(NumField(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Matches `ev["v"] == 1` in `serde_json::Value` (integer 1 only, never float 1.0 or bool true).
+#[derive(Default)]
+struct VIsOne(bool);
+
+impl<'de> Deserialize<'de> for VIsOne {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = VIsOne;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
+            fn visit_i64<E>(self, v: i64) -> Result<VIsOne, E> { Ok(VIsOne(v == 1)) }
+            fn visit_u64<E>(self, v: u64) -> Result<VIsOne, E> { Ok(VIsOne(v == 1)) }
+            fn visit_f64<E>(self, _: f64) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
+            fn visit_bool<E>(self, _: bool) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
+            fn visit_str<E>(self, _: &str) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
+            fn visit_unit<E>(self) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
+            fn visit_none<E>(self) -> Result<VIsOne, E> { Ok(VIsOne(false)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<VIsOne, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(VIsOne(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<VIsOne, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(VIsOne(false))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Exact zero-alloc match for `fleetd_infra::json::truthy(&Value)`.
+#[derive(Default)]
+struct TruthyField(bool);
+
+impl<'de> Deserialize<'de> for TruthyField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TruthyField;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
+            fn visit_bool<E>(self, v: bool) -> Result<TruthyField, E> { Ok(TruthyField(v)) }
+            fn visit_i64<E>(self, v: i64) -> Result<TruthyField, E> { Ok(TruthyField(v != 0)) }
+            fn visit_u64<E>(self, v: u64) -> Result<TruthyField, E> { Ok(TruthyField(v != 0)) }
+            fn visit_f64<E>(self, v: f64) -> Result<TruthyField, E> { Ok(TruthyField(v != 0.0)) }
+            fn visit_str<E>(self, v: &str) -> Result<TruthyField, E> { Ok(TruthyField(!v.is_empty())) }
+            fn visit_unit<E>(self) -> Result<TruthyField, E> { Ok(TruthyField(false)) }
+            fn visit_none<E>(self) -> Result<TruthyField, E> { Ok(TruthyField(false)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TruthyField, A::Error> {
+                let mut any = false;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    any = true;
+                }
+                Ok(TruthyField(any))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TruthyField, A::Error> {
+                let mut any = false;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                    any = true;
+                }
+                Ok(TruthyField(any))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct StrField<'a>(Option<Cow<'a, str>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for StrField<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrField<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("any json value") }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<StrField<'de>, E> { Ok(StrField(Some(Cow::Borrowed(v)))) }
+            fn visit_str<E>(self, v: &str) -> Result<StrField<'de>, E> { Ok(StrField(Some(Cow::Owned(v.to_owned())))) }
+            fn visit_string<E>(self, v: String) -> Result<StrField<'de>, E> { Ok(StrField(Some(Cow::Owned(v)))) }
+            fn visit_bool<E>(self, _: bool) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
+            fn visit_i64<E>(self, _: i64) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
+            fn visit_u64<E>(self, _: u64) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
+            fn visit_f64<E>(self, _: f64) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
+            fn visit_unit<E>(self) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
+            fn visit_none<E>(self) -> Result<StrField<'de>, E> { Ok(StrField(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StrField<'de>, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(StrField(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StrField<'de>, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(StrField(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RequestRow<'a> {
+    #[serde(default)]
+    v: VIsOne,
+    #[serde(default, borrow)]
+    kind: StrField<'a>,
+    #[serde(default, borrow)]
+    provider: StrField<'a>,
+    #[serde(default)]
+    at: NumField,
+    #[serde(default)]
+    ts: NumField,
+    #[serde(default)]
+    failed: TruthyField,
+}
+
+#[derive(serde::Deserialize)]
+struct TsRow {
+    #[serde(default)]
+    ts: NumField,
+}
+
+/// Fast byte prefilter for `kind == "request"` lines: rejects `kind == "read"` rows that carry `"unattributed_requests":0`
+/// (~92% of live `proxy-usage.jsonl`), while allowing any `\u` unicode escape through to the JSON parser.
+fn maybe_request_line(raw: &[u8]) -> bool {
+    let len = raw.len();
+    let mut i = 0;
+    while i < len {
+        match raw[i] {
+            b'q' if i >= 3 && i + 6 <= len && &raw[i - 3..i + 6] == b"\"request\"" => return true,
+            b'\\' if i + 1 < len && raw[i + 1] == b'u' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A raw line's `ts` (gen3 `_ts_after`'s probe).
+fn ts_of(raw: &[u8]) -> Option<f64> {
+    let row: TsRow = serde_json::from_slice(raw).ok()?;
+    row.ts.0
+}
+
+/// The proxy-usage ledger's request instants by provider (gen3 `RequestIndex`).
+#[derive(Default)]
+pub struct Requests {
+    /// (dev, ino, size, mtime ns) when last read to `size`.
+    key: Option<(u64, u64, u64, i128)>,
+    since: f64,
+    /// A torn last line, kept until an append completes it.
+    tail: Vec<u8>,
+    by_provider: BTreeMap<String, Vec<f64>>,
+}
+
+impl Requests {
+    fn forget(&mut self) {
+        *self = Requests::default();
+    }
+
+    fn update(&mut self, path: &Path, since: f64) -> std::io::Result<()> {
+        let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "proxy-usage ledger is not a regular file"));
+        }
+        let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        let key = (meta.dev(), meta.ino(), meta.size(), mtime_ns);
+        let reset = match self.key {
+            None => true,
+            Some(old) => since < self.since || (key.0, key.1) != (old.0, old.1) || key.2 < old.2 || (key.2 == old.2 && key != old),
+        };
+        let (start, mut pending): (u64, Vec<u8>) = if reset {
+            let at = fleetd_infra::tail::seek_since(&mut file, key.2, since - SEEK_SLACK_S, SEEK_GRAIN, SEEK_PROBE, ts_of)?;
+            (at, Vec::new())
+        } else {
+            (self.key.map_or(0, |k| k.2), std::mem::take(&mut self.tail))
+        };
+        let remaining = key.2.saturating_sub(start);
+        let mut added: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        let tail = if !reset && remaining == 0 {
+            pending
+        } else {
+            // Streamed a line at a time: a cold read after the seek covers the widest window (a day of a busy ledger).
+            file.seek(SeekFrom::Start(start))?;
+            let buf_cap = remaining.clamp(8192, 1 << 20) as usize;
+            let mut lines = std::io::BufReader::with_capacity(buf_cap, file.by_ref().take(remaining));
+            let mut raw = std::mem::take(&mut pending);
+            loop {
+                if lines.read_until(b'\n', &mut raw)? == 0 || !raw.ends_with(b"\n") {
+                    break;
+                }
+                let line = &raw[..raw.len() - 1];
+                if maybe_request_line(line) {
+                    if let Ok(ev) = serde_json::from_slice::<RequestRow<'_>>(line) {
+                        if ev.v.0 && ev.kind.0.as_deref() == Some("request") && !ev.failed.0 {
+                            let at = ev.at.0.or(ev.ts.0).filter(|t| t.is_finite() && since < *t);
+                            let provider = ev.provider.0.as_deref().unwrap_or_default().trim();
+                            if let (Some(at), false) = (at, provider.is_empty()) {
+                                let key_p = if provider.bytes().all(|b| !b.is_ascii_uppercase()) {
+                                    provider.to_owned()
+                                } else {
+                                    provider.to_lowercase()
+                                };
+                                added.entry(key_p).or_default().push(at);
+                            }
+                        }
+                    }
+                }
+                raw.clear();
+            }
+            raw
+        };
+        let now_meta = std::fs::symlink_metadata(path)?;
+        if !now_meta.file_type().is_file() || (now_meta.dev(), now_meta.ino()) != (key.0, key.1) || now_meta.size() < key.2 {
+            return Err(std::io::Error::other("proxy-usage ledger changed during read"));
+        }
+        if reset {
+            self.by_provider = BTreeMap::new();
+        }
+        for (provider, mut times) in added {
+            times.sort_by(f64::total_cmp);
+            let held = self.by_provider.entry(provider).or_default();
+            held.extend(times);
+            held.sort_by(f64::total_cmp);
+        }
+        for times in self.by_provider.values_mut() {
+            let expired = times.partition_point(|t| *t <= since);
+            times.drain(..expired);
+        }
+        self.by_provider.retain(|_, t| !t.is_empty());
+        (self.key, self.since, self.tail) = (Some(key), since, tail);
+        Ok(())
+    }
+
+    /// gen3 `RequestIndex.windows`: {window seconds: {provider: requests in (now - window, now]}}, or why the ledger did not
+    /// read (UNKNOWN, never 0).
+    pub fn windows(&mut self, path: &Path, now: f64, spans: &[u64]) -> Result<BTreeMap<u64, BTreeMap<String, usize>>, String> {
+        let Some(widest) = spans.iter().copied().max() else { return Ok(BTreeMap::new()) };
+        if let Err(e) = self.update(path, now - widest as f64) {
+            self.forget();
+            return Err(if e.kind() == std::io::ErrorKind::NotFound { "proxy-usage ledger absent".into() }
+                       else { format!("proxy-usage ledger unreadable ({e})") });
+        }
+        Ok(spans.iter().map(|span| {
+            let from = now - *span as f64;
+            let counts = self.by_provider.iter().map(|(p, times)| {
+                let end = times.partition_point(|t| *t <= now);
+                (p.clone(), end - times[..end].partition_point(|t| *t <= from))
+            }).filter(|(_, n)| *n > 0).collect();
+            (*span, counts)
+        }).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pick(row: &Value) -> Option<(f64, String)> {
+        Some((row["at"].as_f64()?, row["account"].as_str().unwrap_or_default().to_owned()))
+    }
+
+    fn feed(w: &mut Window, rows: &[Value], reset: bool) {
+        let bytes = rows.iter().map(|r| format!("{r}\n")).collect::<String>().into_bytes();
+        w.feed(&Delta { bytes, reset });
+    }
+
+    #[test]
+    fn a_window_keeps_its_span_and_each_accounts_newest_row() {
+        let mut w = Window::new(pick, Value::clone, 100.0);
+        feed(&mut w, &[json!({"at": 0, "account": "a"}), json!({"at": 50, "account": "b"})], false);
+        feed(&mut w, &[json!({"at": 160, "account": "b"})], false);
+        let rows = w.rows();
+        assert_eq!(rows, vec![json!({"at": 0, "account": "a"}), json!({"at": 160, "account": "b"})], "a's newest is stale, b's two: one kept");
+        feed(&mut w, &[json!({"at": 10, "account": "c"})], true);
+        assert_eq!(w.rows(), vec![json!({"at": 10, "account": "c"})], "a reset starts over");
+    }
+
+    #[test]
+    fn requests_count_each_window_and_read_only_what_was_appended() {
+        let dir = std::env::temp_dir().join(format!("g5-pace-req-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proxy-usage.jsonl");
+        let row = |at: f64, p: &str| format!("{}\n", json!({"v": 1, "kind": "request", "provider": p, "at": at, "ts": at}));
+        std::fs::write(&path, [row(100.0, "Claude"), row(3000.0, "claude"), row(3500.0, "codex")].concat()).unwrap();
+        let mut r = Requests::default();
+        let got = r.windows(&path, 3600.0, &[600, 3600]).unwrap();
+        assert_eq!(got[&600], BTreeMap::from([("codex".to_owned(), 1)]), "the window is open at its start: 3000 is not in (3000, 3600]");
+        assert_eq!(got[&3600], BTreeMap::from([("claude".to_owned(), 2), ("codex".to_owned(), 1)]));
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(row(3700.0, "codex").as_bytes()).unwrap();
+        let got = r.windows(&path, 3800.0, &[600]).unwrap();
+        assert_eq!(got[&600], BTreeMap::from([("codex".to_owned(), 2)]));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(r.windows(&path, 3800.0, &[600]).unwrap_err(), "proxy-usage ledger absent");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wave3_window_ignores_non_finite_timestamps() {
+        fn pick_inf(row: &Value) -> Option<(f64, String)> {
+            if row["inf"] == true {
+                return Some((f64::INFINITY, "bad".to_owned()));
+            }
+            Some((row["at"].as_f64()?, row["account"].as_str().unwrap_or_default().to_owned()))
+        }
+        let mut w = Window::new(pick_inf, Value::clone, 100.0);
+        w.apply(&json!({"at": 100.0, "account": "a"}));
+        w.apply(&json!({"inf": true}));
+        w.apply(&json!({"at": 120.0, "account": "b"}));
+        assert_eq!(
+            w.kept().count(),
+            2,
+            "non-finite timestamp must not poison newest or evict real rows"
+        );
+    }
+
+    #[test]
+    fn wave3_requests_handles_far_future_mtime_without_i64_overflow() {
+        let dir = std::env::temp_dir().join(format!("g5-pace-req-mtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proxy-usage.jsonl");
+        let line = format!(
+            "{}\n",
+            json!({"v": 1, "kind": "request", "provider": "claude", "at": 3500.0, "ts": 3500.0})
+        );
+        std::fs::write(&path, line).unwrap();
+        let future = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000_000);
+        if std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(future)).is_ok() {
+            let mut r = Requests::default();
+            let got = r.windows(&path, 3600.0, &[600]).unwrap();
+            assert_eq!(got[&600], BTreeMap::from([("claude".to_owned(), 1)]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

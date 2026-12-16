@@ -1,0 +1,6 @@
+{
+  "name": "fleet-carry",
+  "version": "0.1.0",
+  "description": "Carries fleet's verbatim owner words and the most recent turns into the window Claude Code's own compaction leaves, as messages of the compaction itself: no hook answer, so no 10,000-character cap.",
+  "license": "MIT OR Apache-2.0"
+}

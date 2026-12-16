@@ -1,0 +1,2403 @@
+//! Bare source store and content-addressed input blob store with ranged `.part`
+//! upload resume and LRU eviction. A blob's use time is its file's mtime, as in gen3; the index over them is in memory only.
+
+use crate::{now_ms, ErrorCode, FabError};
+use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
+use fleetd_infra::fs::{EntryStat, HeldDirectory, is_symlink_error, open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const SOURCE_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const SOURCE_UNBUNDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const SOURCE_GIT_MAX_BYTES: usize = 16 << 20;
+/// gen3 `source.compact_packs` (fabd/defaults.json): a store holding more packs than this is rolled up after an upload.
+pub const SOURCE_COMPACT_PACKS: usize = 32;
+/// gen3 `source.compact_timeout_s`.
+const SOURCE_COMPACT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The packs a bare store holds (gen3 RepoStore.packs).
+fn pack_count(bare: &Path) -> usize {
+    fs::read_dir(bare.join("objects").join("pack"))
+        .map(|dir| dir.filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pack")).count())
+        .unwrap_or(0)
+}
+
+/// Rolls a bare store's packs up when it holds more than `max_packs` (gen3 fabd/sources.py RepoStore.compact).
+/// -> Some(packs after), or None when none was owed or another roll-up holds the store's fabd-compact.lock.
+///
+/// Every upload unbundles into a pack of its own and nothing else ever repacks a store, so the packs only grow. The gen5
+/// port dropped gen3's roll-up: 12-10 06:20 .. 12-11 00:50 the hub's busiest store took 1,567 packs, 84 GB of mostly the
+/// same objects, and the hub's root disk fell from 154 to 38 GB free; one roll-up by hand took it to one pack of 1.2 GB.
+/// `--geometric=2` merges the small packs into the big one and keeps every object (no -a, no prune), so a reader that
+/// found an object before still finds it, and a pack an upload writes meanwhile is not one it was asked to merge.
+pub fn compact_store(bare: &Path, git_exe: &str, max_packs: usize, timeout: Duration) -> Result<Option<usize>, FabError> {
+    if pack_count(bare) <= max_packs {
+        return Ok(None);
+    }
+    let Ok(lock) = LockGuard::try_exclusive(&bare.join("fabd-compact.lock")) else {
+        return Ok(None);
+    };
+    let mut cmd = Command::new(git_exe);
+    cmd.arg("--git-dir").arg(bare).args(["-c", "pack.threads=1", "repack", "-d", "-q", "--geometric=2"]);
+    let got = run_git_bounded(&mut cmd, timeout);
+    drop(lock);
+    let got = got?;
+    if !got.ok() {
+        return Err(FabError::internal(format!("git repack failed: {}", got.err_text().trim())));
+    }
+    Ok(Some(pack_count(bare)))
+}
+
+/// gen3 server._compact_later: the roll-up runs after the reply, off the uploader's wait.
+/// Remove the upload bundles a dead ingest left in `bare`. Call it only under the store's ingest lock: an ingest holds
+/// that lock from its bundle's write to its remove, so a bundle seen under it is no live writer's. A fabd killed between
+/// the two (12-11 hub: the 8G cap at 08:58Z, a restart at 10:20Z) left 42 of them, 2.3 GB, that nothing removed.
+fn sweep_dead_uploads(bare: &Path) {
+    let Ok(rd) = fs::read_dir(bare) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("upload-") && name.ends_with(".bundle") && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+fn compact_later(bare: &Path, git_exe: &str, max_packs: usize) {
+    if pack_count(bare) <= max_packs {
+        return;
+    }
+    let (store, git) = (bare.to_path_buf(), git_exe.to_owned());
+    let spawned = std::thread::Builder::new().name("source-compact".into()).spawn(move || {
+        if let Err(err) = compact_store(&store, &git, max_packs, SOURCE_COMPACT_TIMEOUT) {
+            eprintln!("fabd: rolling up {}'s packs failed: {err}", store.display());
+        }
+    });
+    if let Err(err) = spawned {
+        eprintln!("fabd: rolling up {}'s packs did not start: {err}", bare.display());
+    }
+}
+/// gen3's `source_tips ... ORDER BY seen_at DESC LIMIT 32`: the haves one source.check names.
+const SOURCE_HAVES_MAX: usize = 32;
+
+fn run_git_bounded(cmd: &mut Command, timeout: Duration) -> Result<fleetd_infra::child::Bounded, FabError> {
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let got = fleetd_infra::child::capped(cmd, None, timeout, SOURCE_GIT_MAX_BYTES)?;
+    if !got.finished() {
+        return Err(FabError::internal(format!(
+            "git timed out after {}s",
+            timeout.as_secs()
+        )));
+    }
+    Ok(got)
+}
+
+pub const INPUT_MANIFEST_FORMAT: &str = "fabd-input-2";
+pub const DEFAULT_INPUT_CHUNK_BYTES: u64 = 16 << 20;
+pub const DEFAULT_INPUT_READ_TIMEOUT_S: u64 = 120;
+const INPUT_PATH_MAX: usize = 4096;
+const INPUT_LINK_HOPS: usize = 40;
+
+fn resolve_input_link<'a>(
+    tree: &BTreeMap<&'a str, (&'a str, Option<&'a str>)>,
+    mut at: Vec<&'a str>,
+    target: &'a str,
+    hops: &mut usize,
+) -> Result<Vec<&'a str>, String> {
+    for word in target.split('/') {
+        if word.is_empty() || word == "." {
+            continue;
+        }
+        if word == ".." {
+            if at.pop().is_none() {
+                return Err("points outside the DATA".to_owned());
+            }
+            continue;
+        }
+        at.push(word);
+        let joined = at.join("/");
+        if let Some(&("link", Some(onward))) = tree.get(joined.as_str()) {
+            *hops += 1;
+            if *hops > INPUT_LINK_HOPS {
+                return Err(format!("follows more than {INPUT_LINK_HOPS} links (a loop)"));
+            }
+            at.pop();
+            at = resolve_input_link(tree, at, onward, hops)?;
+        }
+    }
+    Ok(at)
+}
+
+fn validate_input_links<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>) -> Result<(), FabError> {
+    let mut tree: BTreeMap<&'a str, (&'a str, Option<&'a str>)> = BTreeMap::new();
+    for (raw_name, kind, target) in entries {
+        let name = raw_name.trim_end_matches('/');
+        if tree.insert(name, (kind, target)).is_some() {
+            return Err(FabError::bad_request(format!("{name} comes twice in the DATA")));
+        }
+    }
+    for &name in tree.keys() {
+        let parts: Vec<&str> = name.split('/').collect();
+        for depth in 1..parts.len() {
+            let above = parts[..depth].join("/");
+            if let Some(&(k, _)) = tree.get(above.as_str()).filter(|&&(k, _)| k != "dir") {
+                return Err(FabError::bad_request(format!(
+                    "{name} sits under {above}, which is a {k}, not a directory"
+                )));
+            }
+        }
+    }
+    for (&name, &(kind, target)) in &tree {
+        if kind != "link" {
+            continue;
+        }
+        let t = target.unwrap_or("");
+        if t.is_empty() || t.starts_with('/') || t.contains('\0') {
+            return Err(FabError::bad_request(format!(
+                "{name} -> {t} is not a relative link inside the DATA"
+            )));
+        }
+        let mut parent: Vec<&str> = name.split('/').collect();
+        parent.pop();
+        let mut hops = 0usize;
+        resolve_input_link(&tree, parent, t, &mut hops)
+            .map_err(|why| FabError::bad_request(format!("{name} -> {t} {why}")))?;
+    }
+    Ok(())
+}
+
+fn validate_input_manifest(raw: &[u8], max_bytes: u64) -> Result<BTreeMap<String, u64>, FabError> {
+    let doc: Value = serde_json::from_slice(raw)?;
+    if doc.get("format").and_then(Value::as_str) != Some(INPUT_MANIFEST_FORMAT) {
+        return Err(FabError::bad_request(format!(
+            "the manifest is not {INPUT_MANIFEST_FORMAT}"
+        )));
+    }
+    let entries = doc
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| FabError::bad_request("the manifest carries no entries"))?;
+    let mut files = BTreeMap::new();
+    let mut link_entries: Vec<(&str, &str, Option<&str>)> = Vec::with_capacity(entries.len());
+    let mut total: u64 = 0;
+    for entry in entries {
+        let Some(row) = entry.as_array() else {
+            return Err(FabError::bad_request("a manifest entry is not [path, kind, mode, value, size]"));
+        };
+        if row.len() != 5 {
+            return Err(FabError::bad_request("a manifest entry is not [path, kind, mode, value, size]"));
+        }
+        let path = row[0]
+            .as_str()
+            .ok_or_else(|| FabError::bad_request("a manifest entry path must be a string"))?;
+        let words: Vec<&str> = path.split('/').collect();
+        if path.is_empty()
+            || path.len() > INPUT_PATH_MAX
+            || path.contains('\0')
+            || words.iter().any(|w| w.is_empty() || *w == "." || *w == "..")
+            || words[0] == ".git"
+        {
+            return Err(FabError::bad_request(format!(
+                "{path:?} is not a plain path under the DATA"
+            )));
+        }
+        let kind = row[1]
+            .as_str()
+            .ok_or_else(|| FabError::bad_request(format!("{path} is not a file, directory or link")))?;
+        let mode = row[2]
+            .as_u64()
+            .ok_or_else(|| FabError::bad_request(format!("{path} has no whole mode and size")))?;
+        let size = row[4]
+            .as_u64()
+            .ok_or_else(|| FabError::bad_request(format!("{path} has no whole mode and size")))?;
+        if mode > 0o7777 {
+            return Err(FabError::bad_request(format!("{path} has no whole mode and size")));
+        }
+        match kind {
+            "file" => {
+                let sha = row[3]
+                    .as_str()
+                    .ok_or_else(|| FabError::bad_request(format!("{path} names no sha256")))?;
+                SourceStore::validate_digest(sha)?;
+                total = total.checked_add(size).ok_or_else(|| {
+                    FabError::new(ErrorCode::TooLarge, "manifest total bytes overflow")
+                })?;
+                files.insert(sha.to_owned(), size);
+                link_entries.push((path, "file", None));
+            }
+            "link" => {
+                let target = row[3]
+                    .as_str()
+                    .ok_or_else(|| FabError::bad_request(format!("{path} is a link with no target")))?;
+                if size != 0 {
+                    return Err(FabError::bad_request(format!("{path} is a link with non-zero size")));
+                }
+                link_entries.push((path, "link", Some(target)));
+            }
+            "dir" => {
+                if !row[3].is_null() || size != 0 {
+                    return Err(FabError::bad_request(format!("{path} is not a valid directory entry")));
+                }
+                link_entries.push((path, "dir", None));
+            }
+            _ => {
+                return Err(FabError::bad_request(format!(
+                    "{path} is not a file, directory or link"
+                )));
+            }
+        }
+    }
+    if total > max_bytes {
+        return Err(FabError::new(
+            ErrorCode::TooLarge,
+            format!("manifest total bytes {total} exceeds cap {max_bytes}"),
+        ));
+    }
+    validate_input_links(link_entries)?;
+    Ok(files)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct BlobMeta {
+    digest: String,
+    project: String,
+    size_bytes: u64,
+    last_access_ms: u64,
+}
+
+/// Every blob and tar on the inputs' disk by "project/digest", read from it at start (`SourceStore::index_of`).
+/// Deserialize: the index file of the releases before this one.
+#[derive(Debug, Default, Deserialize)]
+struct LruIndex {
+    blobs: BTreeMap<String, BlobMeta>,
+}
+
+/// The index file gen5 rewrote whole on each use of each blob until 12-14. Read for the use times it holds, never written:
+/// a rollback finds it as that release left it. It says nothing once input.retention_min has passed since its last write.
+const OLD_INDEX_FILE: &str = "lru_index.json";
+
+/// The (project, input digest) of every job not yet finished: the inputs the blob eviction must keep (FabService wires it
+/// to the job store). An input digest names a manifest, whose file blobs it holds too, or a whole tar.
+/// None means the live jobs could not be read, not that there are no holds.
+pub type InputHolds = Arc<dyn Fn() -> Option<Vec<(String, String)>> + Send + Sync>;
+/// (total, free) bytes of the disk holding a path (statvfs blocks and avail); None: unread.
+pub type FreeProbe = Arc<dyn Fn(&Path) -> Option<(u64, u64)> + Send + Sync>;
+/// How often an upload also sweeps the manifests for input.retention_min (a 7-day bound read to the hour).
+const MANIFEST_SWEEP_EVERY_MS: u64 = 3_600_000;
+
+#[derive(Debug, Default)]
+struct PendingInputs {
+    entries: BTreeMap<(String, String), usize>,
+    // Change on each acquisition, even when the same input is acquired twice; otherwise an
+    // admission could come and go while eviction is using an earlier live-job snapshot.
+    revision: u64,
+}
+
+/// Keeps input data available from before validation until submit publishes or refuses.
+#[must_use = "keep the input hold until submit publishes or refuses"]
+#[derive(Debug)]
+pub struct SubmitInputHold<'a> {
+    pending: &'a Mutex<PendingInputs>,
+    input: (String, String),
+}
+
+impl Drop for SubmitInputHold<'_> {
+    fn drop(&mut self) {
+        let Ok(mut pending) = self.pending.lock() else { return };
+        if let Some(count) = pending.entries.get_mut(&self.input) {
+            *count -= 1;
+            if *count == 0 {
+                pending.entries.remove(&self.input);
+            }
+        }
+    }
+}
+
+struct EvictionGuard<'a> {
+    held: BTreeSet<String>,
+    _pending: std::sync::MutexGuard<'a, PendingInputs>,
+}
+
+struct WriteSpace<'a> { reserved: &'a Mutex<u64>, bytes: u64 }
+impl Drop for WriteSpace<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut reserved) = self.reserved.lock() { *reserved -= self.bytes; }
+    }
+}
+
+pub struct SourceStore {
+    reserved_bytes: Mutex<u64>,
+    pending_inputs: Mutex<PendingInputs>,
+    repos_dir: PathBuf,
+    inputs_dir: PathBuf,
+    /// gen3 input.blob_store_max_bytes: the blobs of every project together stay under it, least recently named first.
+    store_max_bytes: u64,
+    /// gen3 input.max_bytes: one blob or tar, or the total file bytes of a manifest before deduplication.
+    input_max_bytes: u64,
+    /// gen3 input.retention_min, in ms: a blob no submit or read named for this long goes, whatever the budget; under
+    /// it, only a store past store_max_bytes evicts. 0: no age limit.
+    retention_ms: u64,
+    /// input.store_min_free_gb, in bytes: an upload first evicts what no live job holds to keep the inputs' disk at least
+    /// this free, and refuses when it cannot. 0 (a bare store's): off; FabService sets the config's (with_input_limits).
+    store_min_free_bytes: u64,
+    /// The disk holding the inputs, read before an upload lands; None: unread, so an enabled floor refuses the write.
+    free_probe: FreeProbe,
+    /// When the manifests were last swept for input.retention_min (one walk an hour, as gen3's retention pass ran apart
+    /// from uploads).
+    manifests_swept_ms: Mutex<u64>,
+    file_mode: u32,
+    index: Mutex<LruIndex>,
+    holds: Mutex<Option<InputHolds>>,
+    /// The blob digests of each held manifest ("project/digest"), read once: a manifest's bytes are its digest.
+    held_manifests: Mutex<BTreeMap<String, Arc<Vec<String>>>>,
+    /// Why the last sweep kept everything (the live hold it could not expand), so the log says each cause once.
+    deferred: Mutex<Option<String>>,
+    /// Pack count above which `source_put` triggers background geometric repack (defaults to `SOURCE_COMPACT_PACKS`).
+    compact_packs: usize,
+}
+
+impl SourceStore {
+    pub fn new(
+        repos_dir: PathBuf,
+        inputs_dir: PathBuf,
+        store_max_bytes: u64,
+        file_mode: u32,
+    ) -> Result<Self, FabError> {
+        fs::create_dir_all(&repos_dir)?;
+        fs::create_dir_all(&inputs_dir)?;
+        let inputs_dir = std::path::absolute(inputs_dir)?;
+        let index = Self::index_of(&inputs_dir);
+        Ok(Self {
+            repos_dir,
+            inputs_dir,
+            store_max_bytes,
+            input_max_bytes: crate::DEFAULT_INPUT_MAX_BYTES,
+            retention_ms: crate::DEFAULT_INPUT_RETENTION_MIN.saturating_mul(60_000),
+            store_min_free_bytes: 0,
+            free_probe: Arc::new(|p: &Path| fleetd_infra::fs::statvfs(p).ok().map(|s| (s.total, s.avail))),
+            manifests_swept_ms: Mutex::new(0),
+            reserved_bytes: Mutex::new(0),
+            pending_inputs: Mutex::new(PendingInputs::default()),
+            file_mode,
+            index: Mutex::new(index),
+            holds: Mutex::new(None),
+            held_manifests: Mutex::new(BTreeMap::new()),
+            deferred: Mutex::new(None),
+            compact_packs: SOURCE_COMPACT_PACKS,
+        })
+    }
+
+    /// gen3 input.max_bytes and input.retention_min, and input.store_min_free_gb (FabConfig input_max_bytes,
+    /// input_retention_min, input_store_min_free_gb).
+    pub fn with_input_limits(mut self, input_max_bytes: u64, retention_min: u64, store_min_free_gb: u64) -> Self {
+        self.input_max_bytes = input_max_bytes;
+        self.retention_ms = retention_min.saturating_mul(60_000);
+        self.store_min_free_bytes = store_min_free_gb.saturating_mul(1 << 30);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_free_probe(mut self, min_free_bytes: u64, probe: FreeProbe) -> Self {
+        self.store_min_free_bytes = min_free_bytes;
+        self.free_probe = probe;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_compact_packs(mut self, max_packs: usize) -> Self {
+        self.compact_packs = max_packs;
+        self
+    }
+
+    /// The blobs under `inputs_dir` in every layout `resolve_existing_blob` answers, each last used at its mtime (gen3
+    /// _sweep_inputs read the same directories) or, if later, when an older release's index file saw it used. Never
+    /// follows a link or leaves the mount. A directory that does not list is named and its blobs wait for a use or a restart.
+    fn index_of(inputs_dir: &Path) -> LruIndex {
+        let mut index = LruIndex::default();
+        let now = now_ms();
+        if let Err(e) = Self::index_dirs(inputs_dir, now, &mut index) {
+            eprintln!("fabd: the inputs at {} did not all list ({e}): what was not read is not evicted until it is used", inputs_dir.display());
+        }
+        match read_regular(&inputs_dir.join(OLD_INDEX_FILE)).and_then(|raw| Ok(serde_json::from_slice::<LruIndex>(&raw)?)) {
+            Ok(old) => for (key, was) in old.blobs {
+                if let Some(m) = index.blobs.get_mut(&key) { m.last_access_ms = m.last_access_ms.max(was.last_access_ms.min(now)); }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("fabd: {OLD_INDEX_FILE} did not read ({e}): the inputs' use times are their mtimes"),
+        }
+        index
+    }
+
+    fn index_dirs(inputs_dir: &Path, now: u64, index: &mut LruIndex) -> std::io::Result<()> {
+        let root = HeldDirectory::open(inputs_dir)?;
+        let base = root.stat()?;
+        let mut unread = Ok(());
+        for project in root.read_dir()? {
+            let project = project?.file_name();
+            let Some(project) = project.to_str().filter(|p| Self::sanitize_segment(p).is_ok()) else { continue };
+            // Unlink considers every layout of a digest together. Do not publish a partial
+            // project whose other layout could contain a more recently used copy.
+            let mut listed = LruIndex::default();
+            let read = Self::child_dir(&root, project, &base).and_then(|dir| dir.map_or(Ok(()), |dir| Self::index_project(project, dir, &base, now, &mut listed)));
+            match read {
+                Ok(()) => index.blobs.extend(listed.blobs),
+                Err(e) => unread = Err(std::io::Error::new(e.kind(), format!("project {project}: {e}"))),
+            }
+        }
+        unread
+    }
+
+    fn index_project(project: &str, dir: HeldDirectory, base: &EntryStat, now: u64, index: &mut LruIndex) -> std::io::Result<()> {
+        let mut layouts = Vec::new();
+        if let Some(blobs) = Self::child_dir(&dir, "blobs", base)? {
+            for name in blobs.list_names()? {
+                let Some(shard) = name.to_str().filter(|n| n.len() == 2) else { continue };
+                layouts.extend(Self::child_dir(&blobs, shard, base)?.map(|d| (d, shard.to_owned(), "")));
+            }
+            layouts.push((blobs, String::new(), ""));
+        }
+        layouts.push((dir, String::new(), ".tar"));
+        for (at, prefix, suffix) in &layouts {
+            for file in at.list_names()? {
+                let Some(digest) = file.to_str().and_then(|n| n.strip_suffix(suffix)) else { continue };
+                if !digest.starts_with(prefix.as_str()) || Self::validate_digest(digest).is_err() { continue; }
+                let st = match at.stat_child(&file) {
+                    Ok(st) => st,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { continue; }
+                let used_ms = i128::from(st.mtime) * 1000 + i128::from(st.mtime_nsec) / 1_000_000;
+                let m = index.blobs.entry(format!("{project}/{digest}"))
+                    .or_insert_with(|| BlobMeta { digest: digest.to_owned(), project: project.to_owned(), size_bytes: 0, last_access_ms: 0 });
+                m.size_bytes += st.size;
+                m.last_access_ms = m.last_access_ms.max(u64::try_from(used_ms).unwrap_or(0).min(now));
+            }
+        }
+        Ok(())
+    }
+
+    /// The child directory `name` on the inputs' own mount; None: no such directory here (absent, a file, a link, another mount).
+    fn child_dir(at: &HeldDirectory, name: &str, base: &EntryStat) -> std::io::Result<Option<HeldDirectory>> {
+        match at.open_dir_child(name.as_ref()) {
+            Ok(d) => Ok(d.stat()?.matches_mount(base.dev, base.mnt_id).then_some(d)),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) || is_symlink_error(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Snapshot pending before live. If another submit acquired a hold in between, defer eviction.
+    /// No lock is held over the job-store callback. Keep the returned fence through every unlink.
+    /// Err(why): nothing may be unlinked now. A hold that will not expand keeps the whole store until its job ends, so
+    /// its project and digest are named here, in the log once per cause and in the disk floor's refusal.
+    fn eviction_guard(&self) -> Result<Result<EvictionGuard<'_>, String>, FabError> {
+        let (inputs, revision) = {
+            let pending = self.pending_inputs.lock().map_err(|_| FabError::internal("pending inputs lock poisoned"))?;
+            (pending.entries.keys().cloned().collect(), pending.revision)
+        };
+        let held = match self.held_blob_keys(inputs) {
+            Ok(held) => held,
+            Err((category, detail)) => {
+                // The floor refusal goes to an uploader, not necessarily the project holding this input.
+                self.note_deferral(Some(detail.as_deref().unwrap_or(category)));
+                return Ok(Err(category.to_owned()));
+            }
+        };
+        let pending = self.pending_inputs.lock().map_err(|_| FabError::internal("pending inputs lock poisoned"))?;
+        if pending.revision != revision { return Ok(Err("a submit took a hold while the holds were read".to_owned())); }
+        self.note_deferral(None);
+        Ok(Ok(EvictionGuard { held, _pending: pending }))
+    }
+
+    /// Says a new deferral cause, and the end of one, once each. -> whether it said anything.
+    fn note_deferral(&self, why: Option<&str>) -> bool {
+        let Ok(mut last) = self.deferred.lock() else { return false };
+        if last.as_deref() == why { return false; }
+        match why {
+            Some(why) => eprintln!("fabd: input eviction deferred, nothing is unlinked: {why}"),
+            None => eprintln!("fabd: input eviction resumes: every live input reads again"),
+        }
+        *last = why.map(str::to_owned);
+        true
+    }
+
+    /// Keep concurrent blob chunks and atomic manifest replacements from spending the same free bytes.
+    /// The lock serializes admission, not writes. Charge only until the write is visible to statvfs.
+    fn keep_disk_floor(&self, current_key: &str, incoming: u64) -> Result<Option<WriteSpace<'_>>, FabError> {
+        if self.store_min_free_bytes == 0 || incoming == 0 { return Ok(None); }
+        let mut reserved = self.reserved_bytes.lock().map_err(|_| FabError::internal("input reservations lock poisoned"))?;
+        let probe = || (self.free_probe)(&self.inputs_dir).ok_or_else(|| FabError::new(ErrorCode::Backpressure,
+            "REFUSED BACKPRESSURE: cannot verify input.store_min_free_gb on the inputs disk"));
+        let (total, mut free) = probe()?;
+        let floor = self.store_min_free_bytes.min(total / 100 * 3);
+        let required = floor.saturating_add(incoming).saturating_add(*reserved);
+        let (mut evicted, mut deferred) = (0, None);
+        if free < required && *reserved == 0 {
+            match self.eviction_guard()? {
+            Err(why) => deferred = Some(why),
+            Ok(fence) => {
+                let mut index = self.index.lock().map_err(|_| FabError::internal("lru lock poisoned"))?;
+                let mut candidates: Vec<_> = index.blobs.iter().filter(|(k, _)| k.as_str() != current_key && !fence.held.contains(*k))
+                    .map(|(k, m)| (m.last_access_ms, k.clone())).collect();
+                candidates.sort_unstable();
+                for (_, key) in candidates {
+                    let Some(unlinked) = self.unlink_blob(&index.blobs[&key]) else { continue };
+                    index.blobs.remove(&key);
+                    if !unlinked { continue; }
+                    evicted += 1;
+                    // Open files and hard links can keep every block allocated. An index size is not a receipt.
+                    let Some((_, after)) = (self.free_probe)(&self.inputs_dir) else { break };
+                    if after <= free || after >= required { break; }
+                    free = after;
+                }
+                free = probe()?.1;
+            }
+            }
+        }
+        if free < required {
+            return Err(FabError::with_details(ErrorCode::Backpressure, format!(
+                "REFUSED BACKPRESSURE: {} has {free} bytes free, {incoming} incoming, {} reserved, input.store_min_free_gb floor {floor} bytes after {evicted} eviction(s){}",
+                self.inputs_dir.display(), *reserved, deferred.as_ref().map(|why| format!("; eviction deferred: {why}")).unwrap_or_default()),
+                json!({ "reason": "input_store_min_free", "free_bytes": free, "incoming_bytes": incoming, "floor_bytes": floor, "evicted": evicted, "eviction_deferred": deferred, "rollback_setting": "input.store_min_free_gb" })));
+        }
+        *reserved += incoming;
+        Ok(Some(WriteSpace { reserved: &self.reserved_bytes, bytes: incoming }))
+    }
+
+    /// Unlinks a blob from every layout that holds it. Never follow a directory link or claim a missing file was freed.
+    /// Some(true): unlinked. Some(false): no file is there (gone by other hands), so its index entry goes without freeing a
+    /// byte; kept, its size would count against input.blob_store_max_bytes forever and every upload would evict the store's
+    /// other unheld blobs. None: kept.
+    fn unlink_blob(&self, m: &BlobMeta) -> Option<bool> {
+        let there = |e: std::io::Error| (e.kind() == std::io::ErrorKind::NotFound).then_some(None);
+        let child = |at: &HeldDirectory, name: &str| at.open_dir_child(name.as_ref()).map_or_else(there, |d| Some(Some(d)));
+        if Self::sanitize_segment(&m.project).is_err() || Self::validate_digest(&m.digest).is_err() { return None; }
+        let root = HeldDirectory::open(&self.inputs_dir).ok()?;
+        let base = root.stat().ok()?;
+        let Some(project) = child(&root, &m.project)? else { return Some(false) };
+        let blobs = child(&project, "blobs")?;
+        let shard = match &blobs { Some(blobs) => child(blobs, &m.digest[..2])?, None => None };
+        let mut unlinked = false;
+        for (at, name) in [(blobs.as_ref(), m.digest.clone()), (shard.as_ref(), m.digest.clone()), (Some(&project), format!("{}.tar", m.digest))] {
+            let Some(at) = at else { continue };
+            let st = match at.stat_child(name.as_ref()) {
+                Ok(st) => st,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) || at.unlink_child(name.as_ref(), false).is_err() { return None; }
+            unlinked = true;
+        }
+        Some(unlinked)
+    }
+
+    /// Walk both physical layouts by pinned descriptor. Never descend into a link or mounted subtree.
+    fn sweep_manifests(&self, held: &BTreeSet<String>, cutoff_ms: u64) {
+        let Ok(root) = HeldDirectory::open(&self.inputs_dir) else { return };
+        let (Ok(base), Ok(projects)) = (root.stat(), root.read_dir()) else { return };
+        for project in projects.flatten() {
+            let name = project.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Ok(dir) = root.open_dir_child(name.as_ref()) else { continue };
+            if !dir.stat().is_ok_and(|s| s.matches_mount(base.dev, base.mnt_id)) { continue; }
+            let manifests = dir.open_dir_child("manifests".as_ref()).ok();
+            for (at, suffix) in [(manifests.as_ref(), ".json"), (Some(&dir), ".manifest")] {
+                let Some(at) = at else { continue };
+                if !at.stat().is_ok_and(|s| s.matches_mount(base.dev, base.mnt_id)) { continue; }
+                let Ok(files) = at.read_dir() else { continue };
+                for f in files.flatten() {
+                    let file = f.file_name();
+                    let Some(digest) = file.to_str().and_then(|n| n.strip_suffix(suffix)) else { continue };
+                    if Self::validate_digest(digest).is_err() || held.contains(&format!("{name}/{digest}")) { continue; }
+                    let Ok(st) = at.stat_child(&file) else { continue };
+                    if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { continue; }
+                    let used_ms = i128::from(st.mtime) * 1000 + i128::from(st.mtime_nsec) / 1_000_000;
+                    if used_ms >= i128::from(cutoff_ms) { continue; }
+                    if at.unlink_child(&file, false).is_ok() {
+                        if let Ok(mut cache) = self.held_manifests.lock() { cache.remove(&format!("{name}/{digest}")); }
+                    }
+                }
+            }
+        }
+    }
+
+    fn manifest_sweep_due(&self, now: u64) -> bool {
+        let Ok(mut last) = self.manifests_swept_ms.lock() else { return false };
+        if self.retention_ms == 0 || now.saturating_sub(*last) < MANIFEST_SWEEP_EVERY_MS { return false; }
+        *last = now;
+        true
+    }
+
+    /// Wire the live jobs' inputs to the eviction: a blob a queued, running or requeued job names is never evicted.
+    pub fn set_input_holds(&self, holds: InputHolds) {
+        if let Ok(mut slot) = self.holds.lock() { *slot = Some(holds); }
+    }
+
+    /// Expand pending and live holds outside the pending and index locks. An incomplete snapshot
+    /// defers the entire sweep: even after restart a missing manifest may still hold file blobs.
+    fn held_blob_keys(&self, mut inputs: BTreeSet<(String, String)>) -> Result<BTreeSet<String>, (&'static str, Option<String>)> {
+        let holds = self.holds.lock().map_err(|_| ("the input holds lock is poisoned", None))?.clone();
+        if let Some(holds) = holds {
+            inputs.extend(holds().ok_or(("the live jobs could not be read", None))?);
+        }
+        let mut keys = BTreeSet::new();
+        let mut cache = self.held_manifests.lock().map_err(|_| ("the held manifests lock is poisoned", None))?;
+        let mut next = BTreeMap::new();
+        for (project, digest) in inputs {
+            let key = format!("{project}/{digest}");
+            let blobs = if let Some(blobs) = cache.get(&key) {
+                Some(Arc::clone(blobs))
+            } else {
+                // Only accept NotFound for a direct blob or tar visible before the manifest read.
+                let direct = self.resolve_existing_blob(&project, &digest, true).is_ok_and(|blob| blob.is_some());
+                match self.read_manifest(&project, &digest).and_then(|raw| validate_input_manifest(&raw, u64::MAX)) {
+                    Ok(files) => Some(Arc::new(files.into_keys().collect::<Vec<_>>())),
+                    Err(err) if direct && err.code == ErrorCode::NotFound => None,
+                    Err(err) => return Err(("a live or pending input does not expand",
+                        Some(format!("the input {key} of a live job or a pending submit does not expand: {}", err.message)))),
+                }
+            };
+            if let Some(blobs) = blobs {
+                keys.extend(blobs.iter().map(|b| format!("{project}/{b}")));
+                next.insert(key.clone(), blobs);
+            }
+            keys.insert(key);
+        }
+        *cache = next;
+        Ok(keys)
+    }
+
+    /// gen3 server.py op_job_submit (`touch_tar`, `_manifest_missing(touch=True)`): a submit naming an input marks it
+    /// and every blob it names as just used, and refuses at once, INPUT_MISSING, when fabd lacks any of them, so a job
+    /// never waits in the queue for an input it cannot run (12-12: job_fa5e90dd waited 55 min to fail on one).
+    pub fn hold_input_for_submit(&self, project: &str, digest: &str) -> Result<SubmitInputHold<'_>, FabError> {
+        let input = (Self::sanitize_segment(project)?.to_owned(), Self::validate_digest(digest)?.to_owned());
+        let hold = {
+            let mut pending = self.pending_inputs.lock().map_err(|_| FabError::internal("pending inputs lock poisoned"))?;
+            let revision = pending.revision.checked_add(1).ok_or_else(|| FabError::internal("pending input revision exhausted"))?;
+            let count = pending.entries.get(&input).copied().unwrap_or(0).checked_add(1)
+                .ok_or_else(|| FabError::internal("pending input refcount exhausted"))?;
+            pending.entries.insert(input.clone(), count);
+            pending.revision = revision;
+            SubmitInputHold { pending: &self.pending_inputs, input }
+        };
+        if let Some((path, len)) = self.resolve_existing_blob(project, digest, true)? {
+            self.check_input_size(len)?;
+            if self.touch(project, digest, &path, len)? { return Ok(hold); }
+        }
+        let raw = match self.read_manifest(project, digest) {
+            Ok(raw) => raw,
+            Err(e) if e.code == ErrorCode::NotFound => {
+                return Err(FabError::not_found(format!("INPUT_MISSING: fabd holds no input {digest} in project {project}; upload it first (input.put)")));
+            }
+            Err(e) => return Err(e),
+        };
+        let files = validate_input_manifest(&raw, self.input_max_bytes)?;
+        let mut missing = 0usize;
+        for (blob, size) in &files {
+            if !self.use_blob(project, blob, *size)? { missing += 1; }
+        }
+        if missing > 0 {
+            return Err(FabError::not_found(format!("INPUT_MISSING: fabd lacks {missing} file(s) of input {digest} in project {project}; send them first (input.blobs)")));
+        }
+        // gen3 os.utime(manifest): the submit marks it used, so input.retention_min counts from here.
+        if let Some(path) = self.resolve_manifest_path(project, digest)? {
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            open_no_follow(&path, &mut opts, true)?.set_modified(std::time::SystemTime::now())?;
+        }
+        Ok(hold)
+    }
+
+    fn sanitize_segment(seg: &str) -> Result<&str, FabError> {
+        crate::path_segment(seg)
+    }
+
+    fn validate_digest(digest: &str) -> Result<&str, FabError> {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(FabError::bad_request(format!(
+                "invalid sha256 digest '{digest}'"
+            )));
+        }
+        Ok(digest)
+    }
+
+    pub fn bare_repo_dir(&self, project: &str, repo: &str) -> Result<PathBuf, FabError> {
+        Self::bare_repo_path(&self.repos_dir, project, repo)
+    }
+
+    pub(crate) fn bare_repo_path(
+        repos_dir: &Path,
+        project: &str,
+        repo: &str,
+    ) -> Result<PathBuf, FabError> {
+        let p = Self::sanitize_segment(project)?;
+        let r = Self::sanitize_segment(repo)?;
+        Ok(repos_dir.join(p).join(format!("{r}.git")))
+    }
+
+    fn source_path(&self, project: &str, repo: &str, rev: &str) -> Result<PathBuf, FabError> {
+        let v = Self::sanitize_segment(rev)?;
+        Ok(self.bare_repo_dir(project, repo)?.join(format!("{v}.pack")))
+    }
+
+    fn git_tree_of(bare: &Path, rev: &str) -> Option<String> {
+        Self::git_tree_of_bounded(bare, rev, "git", SOURCE_GIT_TIMEOUT)
+    }
+
+    fn git_tree_of_bounded(bare: &Path, rev: &str, git_exe: &str, timeout: Duration) -> Option<String> {
+        if rev.is_empty() || rev.starts_with('-') || rev.contains('\0') || !bare.join("HEAD").exists() {
+            return None;
+        }
+        let mut cmd = Command::new(git_exe);
+        cmd.arg("--git-dir")
+            .arg(bare)
+            .args(["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{tree}}")]);
+        let out = run_git_bounded(&mut cmd, timeout).ok()?;
+        if !out.ok() {
+            return None;
+        }
+        let tree = out.out_text().trim().to_owned();
+        if tree.is_empty() {
+            None
+        } else {
+            Some(tree)
+        }
+    }
+
+    pub fn source_check(
+        &self,
+        project: &str,
+        repo: &str,
+        rev: &str,
+        pack_threads: u32,
+        object_haves_max: usize,
+    ) -> Result<Value, FabError> {
+        let bare = self.bare_repo_dir(project, repo)?;
+        let path = self.source_path(project, repo, rev)?;
+        let tree = Self::git_tree_of(&bare, rev);
+        let present = tree.is_some() || path.exists();
+        let size = if path.exists() { fs::metadata(&path)?.len() } else { 0 };
+        let origin = if tree.is_some() { "store" } else { "miss" };
+        // Only a miss uploads, so only a miss reads the haves (a job submit's check of a held tip pays nothing).
+        let haves = if tree.is_none() { Self::held_tips(&bare, "git", SOURCE_GIT_TIMEOUT) } else { Vec::new() };
+        Ok(json!({ "project": project, "repo": repo, "rev": rev, "present": present, "size_bytes": size, "tree": tree, "origin": origin, "haves": haves, "pack_threads": pack_threads, "object_haves_max": object_haves_max }))
+    }
+
+    /// gen3 fabd/server.py op_source_check's haves: the newest tips this store holds (gen5 pins each upload at
+    /// refs/fab-tips/, gen3 pinned at refs/fabd/tips/), which the client leaves out of its bundle (`tip ^have`). Until
+    /// 12-11 gen5 answered `[]`, so every upload carried the whole history: fleet-gen5's store took 1,567 whole-repo
+    /// packs (84G, ~54 MB each) in a day. A failed read names none: a bigger upload, never a wrong one.
+    fn held_tips(bare: &Path, git_exe: &str, timeout: Duration) -> Vec<String> {
+        if !bare.join("HEAD").exists() {
+            return Vec::new();
+        }
+        let mut cmd = Command::new(git_exe);
+        cmd.arg("--git-dir").arg(bare).args([
+            "for-each-ref",
+            "--sort=-committerdate",
+            &format!("--count={SOURCE_HAVES_MAX}"),
+            "--format=%(objecttype) %(objectname)",
+            "refs/fab-tips",
+            "refs/fabd/tips",
+        ]);
+        match run_git_bounded(&mut cmd, timeout) {
+            Ok(out) if out.ok() => out
+                .out_text()
+                .lines()
+                .filter_map(|line| line.strip_prefix("commit "))
+                .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the store holds every commit the bundle names as a head (gen3 RepoStore._holds_heads, read from the
+    /// bundle's header, no pack read): a resend, or a sibling's same commit, needs no unbundle and leaves no pack.
+    fn holds_bundle_heads(bare: &Path, bundle: &Path, git_exe: &str, timeout: Duration) -> bool {
+        let mut list = Command::new(git_exe);
+        list.arg("--git-dir").arg(bare).args(["bundle", "list-heads"]).arg(bundle);
+        let Ok(got) = run_git_bounded(&mut list, timeout) else { return false };
+        if !got.ok() {
+            return false;
+        }
+        let heads: Vec<String> = String::from_utf8_lossy(&got.out).lines()
+            .filter_map(|line| line.split(' ').next().map(str::to_owned)).collect();
+        !heads.is_empty() && heads.iter().all(|head| {
+            head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) && {
+                let mut probe = Command::new(git_exe);
+                probe.arg("--git-dir").arg(bare).args(["cat-file", "-e", &format!("{head}^{{commit}}")]);
+                run_git_bounded(&mut probe, timeout).map(|r| r.ok()).unwrap_or(false)
+            }
+        })
+    }
+
+    pub fn source_put(&self, project: &str, repo: &str, rev: &str, bytes: &[u8]) -> Result<Value, FabError> {
+        self.source_put_bounded(project, repo, rev, bytes, "git", SOURCE_GIT_TIMEOUT, SOURCE_UNBUNDLE_TIMEOUT)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn source_put_bounded(
+        &self,
+        project: &str,
+        repo: &str,
+        rev: &str,
+        bytes: &[u8],
+        git_exe: &str,
+        git_timeout: Duration,
+        unbundle_timeout: Duration,
+    ) -> Result<Value, FabError> {
+        let bare = self.bare_repo_dir(project, repo)?;
+        let rev = Self::sanitize_segment(rev)?;
+        if rev.starts_with('-') {
+            return Err(FabError::bad_request(format!("invalid source rev '{rev}'")));
+        }
+        let digest = sha256_hex(bytes);
+        if bytes.starts_with(b"# v2 git bundle\n") || bytes.starts_with(b"# v3 git bundle\n") {
+            fs::create_dir_all(&bare)?;
+            // gen3 RepoStore._ingest_lock: one store's writer at a time, its creation and each unbundle, the next caller
+            // waiting its turn (never refused). Two first uploads at once both ran `git init` into one path (rc 128), and
+            // 12-11 08:59Z the hub's fabd hit its 8G cap with 54 git processes holding 5.95G: concurrent uploads each ran an
+            // index-pack of a full bundle into one store at once.
+            let _ingest = LockGuard::exclusive_until(&bare.join("fabd-ingest.lock"), std::time::Instant::now() + unbundle_timeout, Duration::from_millis(50))
+                .map_err(|err| FabError::internal(format!("source store busy past {}s: {err}", unbundle_timeout.as_secs())))?;
+            if !bare.join("HEAD").exists() {
+                let mut init = Command::new(git_exe);
+                init.args(["init", "--bare", "--quiet"]).arg(&bare);
+                let got = run_git_bounded(&mut init, git_timeout)?;
+                if !got.ok() { return Err(FabError::internal("git init --bare failed")); }
+            }
+            sweep_dead_uploads(&bare);
+            let nonce = random_bytes::<8>().map(|b| hex_encode(&b))?;
+            let bundle_path = bare.join(format!("upload-{}-{nonce}.bundle", std::process::id()));
+            replace_atomic(&bundle_path, bytes, ReplaceOptions { mode: self.file_mode }).map_err(|err| FabError::internal(format!("source bundle write: {err}")))?;
+            // a bundle whose every head the store already holds (a resend, a sibling's same commit) is not unbundled again
+            let unbundle_res = if Self::holds_bundle_heads(&bare, &bundle_path, git_exe, git_timeout) {
+                Ok(None)
+            } else {
+                let mut unbundle_cmd = Command::new(git_exe);
+                unbundle_cmd.arg("--git-dir").arg(&bare).args(["bundle", "unbundle"]).arg(&bundle_path);
+                run_git_bounded(&mut unbundle_cmd, unbundle_timeout).map(Some)
+            };
+            let _ = fs::remove_file(&bundle_path);
+            if let Some(unbundle) = unbundle_res? {
+                if !unbundle.ok() { return Err(FabError::bad_request(format!("git bundle unbundle failed: {}", unbundle.err_text().trim()))); }
+            }
+            let tree = Self::git_tree_of_bounded(&bare, rev, git_exe, git_timeout).ok_or_else(|| FabError::bad_request(format!("the bundle does not hold {rev}")))?;
+            let mut upd = Command::new(git_exe);
+            upd.arg("--git-dir").arg(&bare).args(["update-ref", &format!("refs/fab-tips/{rev}"), rev]);
+            let _ = run_git_bounded(&mut upd, git_timeout);
+            compact_later(&bare, git_exe, self.compact_packs);
+            return Ok(json!({ "project": project, "repo": repo, "rev": rev, "tip": rev, "sha256": digest, "tree": tree, "size_bytes": bytes.len() }));
+        }
+        let path = self.source_path(project, repo, rev)?;
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+        replace_atomic(&path, bytes, ReplaceOptions { mode: self.file_mode }).map_err(|err| FabError::internal(format!("source pack replace: {err}")))?;
+        Ok(json!({ "project": project, "repo": repo, "rev": rev, "tip": rev, "sha256": digest, "tree": "", "size_bytes": bytes.len() }))
+    }
+
+    fn blob_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
+        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
+        let dir = self.inputs_dir.join(p).join("blobs");
+        Ok((dir.join(d), dir.join(format!("{d}.part"))))
+    }
+
+    fn gen3_blob_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
+        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
+        let dir = self.inputs_dir.join(p).join("blobs").join(&d[..2]);
+        Ok((dir.join(d), dir.join(format!("{d}.part"))))
+    }
+
+    fn gen3_tar_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
+        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
+        let dir = self.inputs_dir.join(p);
+        Ok((dir.join(format!("{d}.tar")), dir.join(format!("{d}.tar.part"))))
+    }
+
+    fn regular_file_meta(path: &Path) -> Result<Option<fs::Metadata>, FabError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => Ok(Some(meta)),
+            Ok(_) => Err(FabError::from(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "blob target is not a regular file",
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn resolve_existing_blob(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<(PathBuf, u64)>, FabError> {
+        let (gen5_final, _) = self.blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&gen5_final)? {
+            return Ok(Some((gen5_final, meta.len())));
+        }
+        let (gen3_blob, _) = self.gen3_blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&gen3_blob)? {
+            return Ok(Some((gen3_blob, meta.len())));
+        }
+        if include_tar {
+            let (gen3_tar, _) = self.gen3_tar_paths(project, digest)?;
+            if let Some(meta) = Self::regular_file_meta(&gen3_tar)? {
+                return Ok(Some((gen3_tar, meta.len())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_existing_part(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<u64>, FabError> {
+        let (_, gen5_part) = self.blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&gen5_part)? {
+            return Ok(Some(meta.len()));
+        }
+        let (_, gen3_blob_part) = self.gen3_blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&gen3_blob_part)? {
+            return Ok(Some(meta.len()));
+        }
+        if include_tar {
+            let (_, gen3_tar_part) = self.gen3_tar_paths(project, digest)?;
+            if let Some(meta) = Self::regular_file_meta(&gen3_tar_part)? {
+                return Ok(Some(meta.len()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Check which digests are already present or partially uploaded (`.part` offset).
+    pub fn input_have(&self, project: &str, digests: &[String]) -> Result<Value, FabError> {
+        let (mut have, mut partial, mut missing) = (Vec::new(), BTreeMap::new(), Vec::new());
+        for d in digests {
+            let held = match self.resolve_existing_blob(project, d, true)? {
+                Some((path, len)) => self.touch(project, d, &path, len)?,
+                None => false,
+            };
+            if held {
+                have.push(d.clone());
+            } else if let Some(len) = self.resolve_existing_part(project, d, true)? {
+                partial.insert(d.clone(), len);
+            } else {
+                missing.push(d.clone());
+            }
+        }
+        Ok(json!({ "project": project, "have": have, "partial": partial, "missing": missing }))
+    }
+
+    fn check_input_size(&self, bytes: u64) -> Result<(), FabError> {
+        if bytes > self.input_max_bytes {
+            return Err(FabError::new(ErrorCode::TooLarge, format!("{bytes} bytes exceeds input.max_bytes ({})", self.input_max_bytes)));
+        }
+        Ok(())
+    }
+
+    /// Upload a full or ranged chunk into `<digest>.part`, resuming from `offset`.
+    pub fn put_blob_range(&self, project: &str, digest: &str, offset: u64, total_size: u64, data: &[u8]) -> Result<Value, FabError> {
+        self.check_input_size(total_size)?;
+        let (final_path, part_path) = self.blob_paths(project, digest)?;
+        if let Some(parent) = final_path.parent() { fs::create_dir_all(parent)?; }
+        let lock_path = final_path.with_extension("lock");
+        let guard = LockGuard::exclusive_until(
+            &lock_path,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(5),
+        )?;
+        match fs::symlink_metadata(&final_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let size = meta.len();
+                self.check_input_size(size)?;
+                drop(guard);
+                self.keep_uploaded(project, digest, &final_path, size)?;
+                return Ok(json!({ "digest": digest, "complete": true, "received_bytes": size, "total_size": size, "deduplicated": true }));
+            }
+            Ok(_) => {
+                return Err(FabError::from(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "blob target is not a regular file",
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let current_len = match fs::symlink_metadata(&part_path) {
+            Ok(meta) if meta.file_type().is_file() => meta.len(),
+            Ok(_) => {
+                return Err(FabError::from(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "blob .part target is not a regular file",
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        if offset > current_len {
+            return Err(FabError::bad_request(format!(
+                "range offset {offset} exceeds current .part length {current_len}"
+            )));
+        }
+
+        let new_end = offset.saturating_add(data.len() as u64);
+        if new_end > total_size { return Err(FabError::bad_request(format!("chunk end {new_end} exceeds declared total_size {total_size}"))); }
+        if current_len > total_size { return Err(FabError::bad_request("partial input exceeds declared total_size")); }
+        let space = self.keep_disk_floor(&format!("{project}/{digest}"), new_end.saturating_sub(current_len))?;
+        {
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true).truncate(false);
+            let mut f = open_no_follow(&part_path, &mut opts, true)?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        drop(space);
+        let received = fs::symlink_metadata(&part_path)?.len();
+        if received < total_size {
+            return Ok(json!({ "digest": digest, "complete": false, "received_bytes": received, "total_size": total_size }));
+        }
+        let full_bytes = read_regular(&part_path)?;
+        let actual_digest = sha256_hex(&full_bytes);
+        if actual_digest != digest {
+            let _ = fs::remove_file(&part_path);
+            return Err(FabError::bad_request(format!("blob sha256 mismatch: expected {digest}, computed {actual_digest}")));
+        }
+        fs::rename(&part_path, &final_path)?;
+        drop(guard);
+        self.keep_uploaded(project, digest, &final_path, full_bytes.len() as u64)?;
+        let evicted = self.evict_past_limits(project, digest)?;
+        Ok(json!({ "digest": digest, "complete": true, "received_bytes": full_bytes.len(), "total_size": total_size, "evicted": evicted }))
+    }
+
+    pub fn read_blob(&self, project: &str, digest: &str) -> Result<Vec<u8>, FabError> {
+        let Some((final_path, _)) = self.resolve_existing_blob(project, digest, true)? else {
+            return Err(FabError::not_found(format!("blob '{digest}' not found in project '{project}'")));
+        };
+        let bytes = match read_regular(&final_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FabError::not_found(format!("blob '{digest}' not found in project '{project}'")));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.touch(project, digest, &final_path, bytes.len() as u64)?;
+        Ok(bytes)
+    }
+
+    fn manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
+        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
+        Ok(self.inputs_dir.join(p).join("manifests").join(format!("{d}.json")))
+    }
+
+    fn gen3_manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
+        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
+        Ok(self.inputs_dir.join(p).join(format!("{d}.manifest")))
+    }
+
+    fn resolve_manifest_path(&self, project: &str, digest: &str) -> Result<Option<PathBuf>, FabError> {
+        let primary = self.manifest_path(project, digest)?;
+        if Self::regular_file_meta(&primary)?.is_some() {
+            return Ok(Some(primary));
+        }
+        let legacy = self.gen3_manifest_path(project, digest)?;
+        if Self::regular_file_meta(&legacy)?.is_some() {
+            return Ok(Some(legacy));
+        }
+        Ok(None)
+    }
+
+    /// Read raw manifest bytes, checking gen5's `inputs/<project>/manifests/<sha>.json` first and
+    /// falling back to gen3's `inputs/<project>/<sha>.manifest`.
+    pub fn read_manifest(&self, project: &str, digest: &str) -> Result<Vec<u8>, FabError> {
+        let Some(path) = self.resolve_manifest_path(project, digest)? else {
+            return Err(FabError::not_found(format!(
+                "manifest '{digest}' not found in project '{project}'"
+            )));
+        };
+        match read_regular(&path) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FabError::not_found(format!(
+                "manifest '{digest}' not found in project '{project}'"
+            ))),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Gen3 `input.have` for a `fabd-input-2` manifest digest: reports whether the manifest is held,
+    /// which file blobs are still missing, partial `.part` byte offsets, and chunk sizing.
+    pub fn input_have_manifest(&self, project: &str, sha256: &str) -> Result<Value, FabError> {
+        let raw = match self.read_manifest(project, sha256) {
+            Ok(raw) => raw,
+            Err(err) if err.code == crate::ErrorCode::NotFound => {
+                return Ok(json!({
+                    "manifest": false,
+                    "missing": [],
+                    "chunk_bytes": DEFAULT_INPUT_CHUNK_BYTES,
+                    "blob_ranges": true,
+                    "received": {},
+                    "busy": [],
+                    "writer_timeout_s": DEFAULT_INPUT_READ_TIMEOUT_S,
+                }));
+            }
+            Err(err) => return Err(FabError::internal(format!("read input manifest: {err}"))),
+        };
+        let files = validate_input_manifest(&raw, self.input_max_bytes)?;
+        let (mut missing, mut received) = (Vec::new(), BTreeMap::new());
+        for (blob_sha, expected_size) in files {
+            if !self.use_blob(project, &blob_sha, expected_size)? {
+                missing.push(blob_sha.clone());
+                if let Some(have) = self.resolve_existing_part(project, &blob_sha, false)? {
+                    if have > expected_size {
+                        return Err(FabError::bad_request(format!(
+                            "partial blob {blob_sha} exceeds manifest size {expected_size}"
+                        )));
+                    }
+                    if have > 0 {
+                        received.insert(blob_sha, have);
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "manifest": true,
+            "missing": missing,
+            "chunk_bytes": DEFAULT_INPUT_CHUNK_BYTES,
+            "blob_ranges": true,
+            "received": received,
+            "busy": [],
+            "writer_timeout_s": DEFAULT_INPUT_READ_TIMEOUT_S,
+        }))
+    }
+
+    /// Store exact raw `fabd-input-2` manifest bytes under `sha256` after verifying digest and entries,
+    /// returning the `input.have` state for the stored manifest.
+    pub fn put_manifest_raw(&self, project: &str, sha256: &str, raw: &[u8], max_bytes: u64) -> Result<Value, FabError> {
+        let sha256 = Self::validate_digest(sha256)?;
+        if sha256_hex(raw) != sha256 {
+            return Err(FabError::bad_request(format!("these bytes are not sha256 {sha256}")));
+        }
+        validate_input_manifest(raw, max_bytes.min(self.input_max_bytes))?;
+        let path = self.manifest_path(project, sha256)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let space = self.keep_disk_floor(&format!("{project}/{sha256}"), raw.len() as u64)?;
+        replace_atomic(&path, raw, ReplaceOptions { mode: self.file_mode })
+            .map_err(|err| FabError::internal(format!("input manifest replace: {err}")))?;
+        drop(space);
+        let mut reply = self.input_have_manifest(project, sha256)?;
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("project".to_owned(), json!(project));
+            obj.insert("manifest_id".to_owned(), json!(sha256));
+            obj.insert("size_bytes".to_owned(), json!(raw.len()));
+        }
+        Ok(reply)
+    }
+
+    /// Gen3 `input.check` tar fallback: reports whether the tar digest is held (checking gen5's
+    /// `inputs/<project>/blobs/<sha>` first and falling back to gen3's `inputs/<project>/<sha>.tar`)
+    /// or its partial `.part` byte offset.
+    pub fn input_check_tar(&self, project: &str, sha256: &str, size: Option<u64>, cap: u64) -> Result<Value, FabError> {
+        let (final_path, part_path) = self.blob_paths(project, sha256)?;
+        if let Some(meta) = Self::regular_file_meta(&final_path)? {
+            self.check_input_size(meta.len())?;
+            if self.touch(project, sha256, &final_path, meta.len())? { return Ok(json!({ "held": true })); }
+        }
+        let (gen3_tar, gen3_tar_part) = self.gen3_tar_paths(project, sha256)?;
+        if let Some(meta) = Self::regular_file_meta(&gen3_tar)? {
+            self.check_input_size(meta.len())?;
+            if self.touch(project, sha256, &gen3_tar, meta.len())? { return Ok(json!({ "held": true })); }
+        }
+        let have = if let Some(meta) = Self::regular_file_meta(&part_path)? {
+            meta.len()
+        } else if let Some(meta) = Self::regular_file_meta(&gen3_tar_part)? {
+            meta.len()
+        } else {
+            0
+        };
+        if let Some(s) = size {
+            check_archive_cap(s, cap)?;
+            self.check_input_size(s)?;
+        }
+        Ok(json!({ "held": false, "have": have, "chunk_bytes": DEFAULT_INPUT_CHUNK_BYTES }))
+    }
+
+    pub fn put_manifest(&self, project: &str, manifest: &Value) -> Result<Value, FabError> {
+        let p = Self::sanitize_segment(project)?;
+        let dir = self.inputs_dir.join(p).join("manifests");
+        fs::create_dir_all(&dir)?;
+        let bytes = serde_json::to_vec(manifest)?;
+        // The JSON RPC also accepts legacy metadata. Only a DATA manifest names files to materialize.
+        if manifest.get("format").and_then(Value::as_str) == Some(INPUT_MANIFEST_FORMAT) {
+            validate_input_manifest(&bytes, self.input_max_bytes)?;
+        }
+        let digest = sha256_hex(&bytes);
+        let _space = self.keep_disk_floor(&format!("{project}/{digest}"), bytes.len() as u64)?;
+        replace_atomic(
+            &dir.join(format!("{digest}.json")),
+            &bytes,
+            ReplaceOptions { mode: self.file_mode },
+        )
+        .map_err(|err| FabError::internal(format!("input manifest replace: {err}")))?;
+        Ok(json!({ "project": project, "manifest_id": digest, "size_bytes": bytes.len() }))
+    }
+
+    /// gen3 os.utime: marks the blob at `path` used now, on its file and in the index, under one lock so no eviction falls
+    /// between the two. false: its file is gone, so it is not held.
+    fn touch(&self, project: &str, digest: &str, path: &Path, size_bytes: u64) -> Result<bool, FabError> {
+        let mut guard = self.index.lock().map_err(|_| FabError::internal("lru lock poisoned"))?;
+        let now = now_ms();
+        match open_no_follow(path, OpenOptions::new().read(true), true).and_then(|f| f.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(now))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        // index_project counted every physical copy. A touch of one copy changes only recency.
+        guard.blobs.entry(format!("{project}/{digest}"))
+            .and_modify(|m| m.last_access_ms = now)
+            .or_insert_with(|| BlobMeta { digest: digest.to_owned(), project: project.to_owned(), size_bytes, last_access_ms: now });
+        Ok(true)
+    }
+
+    /// Whether a manifest's file is held at the size it names, marked used if so.
+    fn use_blob(&self, project: &str, digest: &str, size: u64) -> Result<bool, FabError> {
+        match self.resolve_existing_blob(project, digest, false)? {
+            Some((path, len)) if len == size => self.touch(project, digest, &path, len),
+            _ => Ok(false),
+        }
+    }
+
+    fn keep_uploaded(&self, project: &str, digest: &str, path: &Path, size_bytes: u64) -> Result<(), FabError> {
+        if self.touch(project, digest, path, size_bytes)? { return Ok(()); }
+        Err(FabError::not_found(format!("blob '{digest}' of project '{project}' was evicted as its upload ended; send it again")))
+    }
+
+    /// gen3 fabd/engine.py _sweep_inputs, run on each finished upload: a blob no submit or read named for input.retention_min
+    /// goes, then the least recently named go until the store is under input.blob_store_max_bytes; never one a live job's
+    /// input names (InputHolds). gen5 shipped one 4 GiB LRU in their place (9f8b22dff2, gen3's input.max_bytes, the cap on
+    /// ONE input, read as the store's budget): on the hub it turned over in 31 min (12-12), so a resubmit or retry of a tip
+    /// an hour old sent its whole input again.
+    fn evict_past_limits(&self, project: &str, digest: &str) -> Result<Vec<String>, FabError> {
+        let current_key = format!("{project}/{digest}");
+        let now = now_ms();
+        let cutoff = now.saturating_sub(self.retention_ms);
+        let expired = |k: &String, m: &BlobMeta| self.retention_ms > 0 && *k != current_key && m.last_access_ms < cutoff;
+        let manifests_due = self.manifest_sweep_due(now);
+        {
+            let guard = self.index.lock().map_err(|_| FabError::internal("lru lock poisoned"))?;
+            if !manifests_due && guard.blobs.values().map(|b| b.size_bytes).sum::<u64>() <= self.store_max_bytes && !guard.blobs.iter().any(|(k, m)| expired(k, m)) {
+                return Ok(Vec::new());
+            }
+        }
+        let Ok(fence) = self.eviction_guard()? else {
+            if manifests_due { *self.manifests_swept_ms.lock().map_err(|_| FabError::internal("manifest sweep lock poisoned"))? = 0; }
+            return Ok(Vec::new());
+        };
+        let held = &fence.held;
+        if manifests_due { self.sweep_manifests(held, cutoff); }
+        let mut guard = self.index.lock().map_err(|_| FabError::internal("lru lock poisoned"))?;
+        let mut total: u64 = guard.blobs.values().map(|b| b.size_bytes).sum();
+        let mut evicted = Vec::new();
+        let mut candidates: Vec<_> = guard.blobs.iter().filter(|(k, _)| *k != &current_key && !held.contains(*k))
+            .map(|(k, m)| (m.last_access_ms, k.clone())).collect();
+        candidates.sort_unstable();
+        for (_, key) in candidates {
+            let m = &guard.blobs[&key];
+            if total <= self.store_max_bytes && !expired(&key, m) { break; }
+            let Some(unlinked) = self.unlink_blob(m) else { continue };
+            total = total.saturating_sub(m.size_bytes);
+            if unlinked { evicted.push(m.digest.clone()); }
+            guard.blobs.remove(&key);
+        }
+        Ok(evicted)
+    }
+
+    pub fn inputs_dir(&self) -> &Path { &self.inputs_dir }
+}
+
+/// Gen3 2b1d0e33fda0 (`fabd/datahost.py`): distinguish SSH RPC deadline (`DATA_HOST_TIMEOUT`,
+/// preserving unknown remote completion) from connection failure (`DATA_HOST_UNAVAILABLE`).
+pub fn data_host_rpc_error(host: &str, rpc: &str, timed_out: bool, caller_timeout_s: Option<u64>, ssh_timeout_s: u64, detail: &str) -> FabError {
+    if timed_out {
+        let deadline = match caller_timeout_s { Some(s) if s > 0 => format!("caller SSH deadline ({s}s)"), _ => format!("ssh.timeout_s ({ssh_timeout_s}s)") };
+        FabError::new(ErrorCode::DataHostTimeout, format!("data host {host} (node.data_host): {rpc} did not finish before {deadline}; remote completion unknown"))
+    } else {
+        FabError::new(ErrorCode::DataHostUnavailable, format!("data host {host} (node.data_host): {detail}"))
+    }
+}
+
+/// Gen3 2b1d0e33fda0 (`staging/front_soak.py`, `bones.nativereplay.pack_max_bytes`): refuse an
+/// archive whose compressed bytes (footer included) exceed the positive cap before upload.
+pub fn check_archive_cap(bytes: u64, cap_bytes: u64) -> Result<(), FabError> {
+    if cap_bytes == 0 { return Err(FabError::bad_request("pack_max_bytes must be a positive integer")); }
+    if bytes > cap_bytes {
+        return Err(FabError::new(ErrorCode::TooLarge, format!("archive of {bytes} bytes exceeds pack_max_bytes cap ({cap_bytes}); refusing upload without shortening window")));
+    }
+    Ok(())
+}
+
+fleetd_infra::heap_size!(BlobMeta; digest, project);
+fleetd_infra::heap_size!(LruIndex; blobs);
+
+impl SourceStore {
+    /// The source blob index, one entry per cached blob, bounded by the cache's byte budget.
+    pub fn census(&self) -> fleetd_infra::heap::Reading {
+        fleetd_infra::heap::Reading::new("fab.sources.index", "sources.rs:SourceStore::index", "fab store_max_bytes (of blob bytes)").read(&self.index, |r, index| r.of(index.blobs.len(), index))
+    }
+}
+
+#[cfg(test)]
+mod persistence_audit11_teeth {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::{Arc, Barrier};
+
+    fn scratch(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "audit11-fab-sources-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn concurrent_put_blob_range_same_digest_does_not_race_on_part() {
+        let dir = scratch("blob-race");
+        let store = Arc::new(
+            SourceStore::new(dir.join("repos"), dir.join("inputs"), 64 * 1024 * 1024, 0o600).unwrap(),
+        );
+        for round in 0..16u32 {
+            let payload = vec![(round & 0xff) as u8; 32 * 1024];
+            let digest = sha256_hex(&payload);
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let s = Arc::clone(&store);
+                let b = Arc::clone(&barrier);
+                let d = digest.clone();
+                let p = payload.clone();
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    s.put_blob_range("proj", &d, 0, p.len() as u64, &p)
+                        .expect("concurrent same-digest upload must succeed cleanly");
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_blob_refuses_symlinked_blob_file() {
+        let dir = scratch("blob-symlink");
+        let store = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1024 * 1024, 0o600).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"SECRET").unwrap();
+        let digest = sha256_hex(b"SECRET");
+        let (final_path, _) = store.blob_paths("proj", &digest).unwrap();
+        fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+        symlink(&victim, &final_path).unwrap();
+        assert!(store.read_blob("proj", &digest).is_err(), "read_blob must refuse symlinked blob");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hang_timeout_wave2_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    fn kill_pid_if_present(pid_file: &Path) {
+        if let Ok(text) = fs::read_to_string(pid_file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
+        }
+    }
+
+    fn wait_pid(pid_file: &Path, limit: Duration) -> Option<i32> {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if let Some(pid) = fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()) {
+                return Some(pid);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    fn proc_dead(pid: i32, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            let state = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next()));
+            if matches!(state, None | Some('Z') | Some('X')) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn sources_put_bounds_stalling_git_and_kills_grandchild() {
+        let dir = std::env::temp_dir().join(format!("sources-wave2-sentinel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("git.pid");
+        let stub = dir.join("fake-git");
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\nsleep 60 & echo $! > {}\nwait\n", pid_file.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub, perms).unwrap();
+        let stub_str = stub.to_string_lossy().into_owned();
+
+        let store = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 20, 0o600).unwrap();
+        let stub_c = stub_str.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(store.source_put_bounded(
+                "proj",
+                "repo",
+                "abc123",
+                b"# v2 git bundle\nfake\n",
+                &stub_c,
+                Duration::from_millis(250),
+                Duration::from_millis(250),
+            ));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(r) => r,
+            Err(_) => {
+                kill_pid_if_present(&pid_file);
+                let _ = fs::remove_dir_all(&dir);
+                panic!("SourceStore::source_put_bounded hung >2s on stalling git");
+            }
+        };
+        let pid = wait_pid(&pid_file, Duration::from_secs(1)).expect("grandchild pid recorded");
+        let dead = proc_dead(pid, Duration::from_secs(1));
+        if !dead {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
+        assert!(res.is_err(), "stalling git must fail, got {res:?}");
+        assert!(dead, "stalling git grandchild {pid} must be killed");
+
+        let bare = dir.join("repos/proj/repo.git");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let _ = fs::remove_file(&pid_file);
+        let tree = SourceStore::git_tree_of_bounded(&bare, "abc123", &stub_str, Duration::from_millis(250));
+        let pid2 = wait_pid(&pid_file, Duration::from_secs(1)).expect("rev-parse grandchild pid recorded");
+        let dead2 = proc_dead(pid2, Duration::from_secs(1));
+        if !dead2 {
+            let _ = Command::new("kill").args(["-9", &pid2.to_string()]).status();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(tree.is_none(), "stalling rev-parse must return None, got {tree:?}");
+        assert!(dead2, "stalling rev-parse grandchild {pid2} must be killed");
+    }
+}
+
+#[cfg(test)]
+mod source_compact_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// gen3 source.compact_packs, spelled here so this tooth compiles against a tree without the roll-up.
+    const BAR: usize = 32;
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(cwd).env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// 12-11 hub: gen5's source.put never rolled a store's packs up (1,567 packs, 84 GB). Past SOURCE_COMPACT_PACKS
+    /// uploads, the store is rolled up after the reply, and every tip it took is still there.
+    #[test]
+    fn uploads_past_compact_packs_roll_the_store_up_and_keep_every_tip() {
+        assert_eq!(SOURCE_COMPACT_PACKS, BAR);
+        const TEST_BAR: usize = 4;
+        let dir = std::env::temp_dir().join(format!("fab-source-compact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        let store = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 20, 0o600)
+            .unwrap()
+            .with_compact_packs(TEST_BAR);
+        let mut tips = Vec::new();
+        for i in 0..=TEST_BAR {
+            fs::write(src.join(format!("f{i}.txt")), format!("upload {i}\n")).unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-q", "-m", &format!("c{i}")]);
+            let tip = git(&src, &["rev-parse", "HEAD"]);
+            let bundle = dir.join(format!("b{i}.bundle"));
+            git(&src, &["bundle", "create", &bundle.to_string_lossy(), "main"]);
+            store.source_put("p", "r", &tip, &fs::read(&bundle).unwrap()).expect("source_put");
+            tips.push(tip);
+        }
+        let bare = store.bare_repo_dir("p", "r").unwrap();
+        let pack_count = |bare: &Path| fs::read_dir(bare.join("objects").join("pack")).unwrap()
+            .filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pack")).count();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pack_count(&bare) > TEST_BAR && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // the roll-up holds its lock until git is done: wait for it before reading the store
+        let _quiet = LockGuard::exclusive_until(&bare.join("fabd-compact.lock"), deadline, Duration::from_millis(50)).unwrap();
+        let packs = pack_count(&bare);
+        assert!(packs <= 2, "{} uploads left {packs} packs; the store was never rolled up", TEST_BAR + 1);
+        for tip in &tips {
+            git(&bare, &["cat-file", "-e", &format!("{tip}^{{commit}}")]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// gen3 _holds_heads: a resend of a tip the store holds unbundles nothing and leaves no new pack.
+    #[test]
+    fn a_resent_bundle_whose_heads_the_store_holds_adds_no_pack() {
+        let dir = std::env::temp_dir().join(format!("fab-source-resend-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        fs::write(src.join("a.txt"), "a\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "a"]);
+        let tip = git(&src, &["rev-parse", "HEAD"]);
+        let bundle = dir.join("a.bundle");
+        git(&src, &["bundle", "create", &bundle.to_string_lossy(), "main"]);
+        let bytes = fs::read(&bundle).unwrap();
+        let store = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 20, 0o600).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let store = std::sync::Arc::new(store);
+        let handles: Vec<_> = (0..4).map(|_| {
+            let (s, b, t, by) = (std::sync::Arc::clone(&store), std::sync::Arc::clone(&barrier), tip.clone(), bytes.clone());
+            std::thread::spawn(move || { b.wait(); s.source_put("p", "r", &t, &by).expect("source_put") })
+        }).collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap()["tip"], tip);
+        }
+        let bare = store.bare_repo_dir("p", "r").unwrap();
+        assert_eq!(pack_count(&bare), 1, "four puts of one held tip, at once, must unbundle it once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 12-11 hub: fabd processes killed mid-ingest (pids 4135666 at 08:58Z, the 8G cap; 284806 at 10:20Z) left 42
+    /// upload-<pid>-*.bundle files, 2.3 GB, in one store, and nothing ever removed them. The next ingest under the store's
+    /// lock removes every upload bundle it finds there, and still takes its own tip.
+    #[test]
+    fn an_ingest_removes_upload_bundles_a_dead_ingest_left_in_the_store() {
+        let dir = std::env::temp_dir().join(format!("fab-source-orphans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        let store = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 20, 0o600).unwrap();
+        let put = |i: usize| {
+            fs::write(src.join(format!("f{i}.txt")), format!("upload {i}\n")).unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-q", "-m", &format!("c{i}")]);
+            let tip = git(&src, &["rev-parse", "HEAD"]);
+            let bundle = dir.join(format!("o{i}.bundle"));
+            git(&src, &["bundle", "create", &bundle.to_string_lossy(), "main"]);
+            store.source_put("p", "r", &tip, &fs::read(&bundle).unwrap()).expect("source_put");
+            tip
+        };
+        put(0);
+        let bare = store.bare_repo_dir("p", "r").unwrap();
+        let orphans = [bare.join("upload-4135666-5b832b9399dc680b.bundle"), bare.join("upload-284806-7cf4759a5cda8048.bundle")];
+        for o in &orphans {
+            fs::write(o, b"# v2 git bundle\n").unwrap();
+        }
+        let tip = put(1);
+        for o in &orphans {
+            assert!(!o.exists(), "{} outlived the next ingest under the store's lock", o.display());
+        }
+        git(&bare, &["cat-file", "-e", &format!("{tip}^{{commit}}")]);
+        let left: Vec<_> = fs::read_dir(&bare).unwrap().filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bundle")).collect();
+        assert!(left.is_empty(), "bundles left in the store: {left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_at_or_under_compact_packs_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("fab-source-compact-under-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("objects").join("pack")).unwrap();
+        assert_eq!(compact_store(&dir, "git", 0, Duration::from_secs(5)).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod source_haves_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    // 12-11: gen5's source.check answered `"haves": []` on every miss, so every client upload was a whole-repo bundle
+    // (fleet-gen5: 1,567 packs, 84G in a day, ~54 MB each). gen3 (fabd/server.py op_source_check) named the tips its
+    // store holds and the client bundled `tip ^held`: an upload of a child carries only the child.
+    #[test]
+    fn source_check_names_held_tips_so_a_child_uploads_as_its_delta() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("fab-source-haves-{}-{nanos}", std::process::id()));
+        let work = dir.join("work");
+        fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "--quiet"]);
+        // About 1 MB that does not compress: the history a store already holds.
+        let mut bulk = String::new();
+        let mut seed = sha256_hex(b"bulk");
+        for _ in 0..16_000 {
+            seed = sha256_hex(seed.as_bytes());
+            bulk.push_str(&seed);
+            bulk.push('\n');
+        }
+        fs::write(work.join("bulk.txt"), &bulk).unwrap();
+        git(&work, &["add", "bulk.txt"]);
+        git(&work, &["commit", "--quiet", "-m", "parent"]);
+        let parent = git(&work, &["rev-parse", "HEAD"]);
+        fs::write(work.join("child.txt"), "one small change\n").unwrap();
+        git(&work, &["add", "child.txt"]);
+        git(&work, &["commit", "--quiet", "-m", "child"]);
+        let child = git(&work, &["rev-parse", "HEAD"]);
+
+        let store = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 20, 0o600).unwrap();
+        let full = dir.join("full.bundle");
+        git(&work, &["update-ref", "refs/fabc/parent", &parent]);
+        git(&work, &["bundle", "create", "--quiet", full.to_str().unwrap(), "refs/fabc/parent"]);
+        let full_bytes = fs::read(&full).unwrap();
+        store.source_put("p", "r", &parent, &full_bytes).expect("first upload");
+
+        // What fabclient ShipSource does: ask, then bundle the tip past every have its checkout holds.
+        let check = store.source_check("p", "r", &child, 1, 0).unwrap();
+        assert!(check["tree"].is_null(), "the child is not held yet: {check}");
+        let haves: Vec<String> = check["haves"].as_array().expect("haves is a list").iter().filter_map(|h| h.as_str().map(str::to_owned)).collect();
+        assert_eq!(haves, vec![parent.clone()], "source.check must name the tips the store holds");
+        let thin = dir.join("thin.bundle");
+        let ref_name = format!("refs/fabc/{child}");
+        git(&work, &["update-ref", &ref_name, &child]);
+        let mut args = vec!["bundle".to_owned(), "create".to_owned(), "--quiet".to_owned(), thin.to_str().unwrap().to_owned(), ref_name];
+        args.extend(haves.iter().map(|h| format!("^{h}")));
+        git(&work, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        let thin_bytes = fs::read(&thin).unwrap();
+        assert!(
+            thin_bytes.len() * 20 < full_bytes.len(),
+            "the child's upload must be its delta: {} bytes against a whole bundle of {}",
+            thin_bytes.len(),
+            full_bytes.len()
+        );
+        let put = store.source_put("p", "r", &child, &thin_bytes).expect("the store resolves the thin bundle's prerequisite");
+        assert_eq!(put["tree"], json!(git(&work, &["rev-parse", &format!("{child}^{{tree}}")])));
+
+        // A held tip asks for nothing, and the next miss names both tips, newest first.
+        assert_eq!(store.source_check("p", "r", &child, 1, 0).unwrap()["haves"], json!([]));
+        let miss = store.source_check("p", "r", &"0".repeat(40), 1, 0).unwrap();
+        let named: Vec<&str> = miss["haves"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(named.len(), 2, "{miss}");
+        assert!(named.contains(&child.as_str()) && named.contains(&parent.as_str()), "{miss}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// 12-12: clockdag gate job_fa5e90dd8ff60a337e265c28 waited 55 min in the queue, then failed on "input blob
+/// f2fc8110... not found in project prj_8ce4355a...": the hub's 4 GiB input LRU had turned over (oldest blob 31 min old)
+/// and evicted a blob of the input the queued job named.
+#[cfg(test)]
+mod input_holds_teeth {
+    use super::*;
+
+    fn store(label: &str) -> (PathBuf, SourceStore) {
+        let dir = std::env::temp_dir().join(format!("fab_input_holds_{label}_{}", hex_encode(&random_bytes::<6>().unwrap())));
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 100, 0o600).expect("store");
+        (dir, s)
+    }
+
+    fn put(s: &SourceStore, bytes: &[u8]) -> String {
+        let d = sha256_hex(bytes);
+        s.put_blob_range("p", &d, 0, bytes.len() as u64, bytes).expect("put blob");
+        d
+    }
+
+    fn has(s: &SourceStore, d: &str) -> bool {
+        s.resolve_existing_blob("p", d, false).expect("resolve").is_some()
+    }
+
+    #[test]
+    fn a_live_jobs_input_blobs_outlive_the_lru_budget_and_a_lacking_input_refuses_the_submit() {
+        for hold in [false, true] {
+            let (dir, s) = store(if hold { "live" } else { "unheld" });
+            let x = put(&s, &[b'x'; 60]);
+            let raw = json!({ "format": INPUT_MANIFEST_FORMAT, "entries": [["a.txt", "file", 0o644, x, 60]] }).to_string();
+            let m = sha256_hex(raw.as_bytes());
+            s.put_manifest_raw("p", &m, raw.as_bytes(), 1 << 20).expect("manifest");
+            drop(s.hold_input_for_submit("p", &m).expect("the submit finds its input whole"));
+            if hold {
+                let held = m.clone();
+                s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
+            }
+            let y = put(&s, &[b'y'; 60]);
+            assert!(has(&s, &y), "the new blob stays");
+            assert_eq!(has(&s, &x), hold, "120 bytes of a 100 budget: x goes only when no live job's input names it (hold {hold})");
+            let again = s.hold_input_for_submit("p", &m);
+            if hold {
+                drop(again.expect("held: a resubmit finds its input whole"));
+            } else {
+                let err = again.expect_err("x was evicted: the submit refuses at once");
+                assert!(err.message.contains("INPUT_MISSING: fabd lacks 1 file(s) of input"), "{}", err.message);
+            }
+            let err = s.hold_input_for_submit("p", &"0".repeat(64)).expect_err("no such input");
+            assert!(err.message.contains("INPUT_MISSING: fabd holds no input"), "{}", err.message);
+            assert!(s.pending_inputs.lock().unwrap().entries.is_empty(), "a refused submit must release its hold");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_restart_defers_eviction_until_a_live_manifest_can_be_read_again() {
+        let (dir, s) = store("restart-held");
+        let x = put(&s, &[b'x'; 60]);
+        let raw = json!({ "format": INPUT_MANIFEST_FORMAT, "entries": [["a.txt", "file", 0o644, x, 60]] }).to_string();
+        let m = sha256_hex(raw.as_bytes());
+        s.put_manifest_raw("p", &m, raw.as_bytes(), 1 << 20).unwrap();
+        drop(s.hold_input_for_submit("p", &m).unwrap());
+        let path = s.resolve_manifest_path("p", &m).unwrap().unwrap();
+        drop(s);
+
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 100, 0o600).unwrap();
+        let held = m.clone();
+        s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
+        fs::rename(&path, dir.join("offline")).unwrap();
+        let y = put(&s, &[b'y'; 60]);
+        assert!(has(&s, &x), "a missing manifest is not evidence of a direct blob hold");
+        let why = s.deferred.lock().unwrap().clone().expect("a deferred sweep says so");
+        assert!(why.contains(&format!("p/{m}")), "the cause names the project and the digest: {why}");
+        let s = s.with_free_probe(1000, Arc::new(|_| Some((1 << 40, 1060))));
+        let refused = s.keep_disk_floor("other/incoming", 61).map(|_| ()).expect_err("the floor holds");
+        assert!(refused.message.contains("eviction deferred"));
+        for text in [&refused.message, &format!("{:?}", refused.details)] {
+            assert!(!text.contains(" p/") && !text.contains(&m), "an uploader never sees another project's identity: {text}");
+        }
+        assert!(!s.note_deferral(Some(&why)), "one cause is said once, not on every upload");
+        fs::rename(dir.join("offline"), &path).unwrap();
+        put(&s, &[b'z'; 60]);
+        assert!(!has(&s, &y), "eviction resumes once the live hold expands");
+        assert!(s.deferred.lock().unwrap().is_none(), "the end of a deferral clears its cause");
+        drop(s.hold_input_for_submit("p", &m).expect("the live input is still complete"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unavailable_live_snapshot_defers_budget_and_floor_eviction_until_recovery() {
+        let (dir, s) = store("snapshot");
+        let s = s.with_free_probe(1000, Arc::new(|_| Some((1 << 40, 1060))));
+        let x = put(&s, &[b'x'; 60]);
+        let live = Arc::new(Mutex::new(None));
+        let jobs = Arc::clone(&live);
+        s.set_input_holds(Arc::new(move || jobs.lock().unwrap().clone()));
+
+        let y = put(&s, &[b'y'; 60]);
+        assert!(has(&s, &x), "over budget is not permission to evict without a snapshot");
+        let refused = s.keep_disk_floor("incoming", 61).map(|_| ()).expect_err("the floor holds");
+        assert_eq!(refused.code, ErrorCode::Backpressure);
+        assert!(refused.message.contains("eviction deferred: the live jobs could not be read"), "{}", refused.message);
+        assert!(has(&s, &x) && has(&s, &y), "the floor must refuse without unlinking");
+
+        *live.lock().unwrap() = Some(Vec::new());
+        put(&s, &[b'z'; 60]);
+        assert!(!has(&s, &x) && !has(&s, &y), "a known empty snapshot allows eviction again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_index_entry_whose_blob_is_gone_leaves_the_index_and_spares_the_other_blobs() {
+        let (dir, s) = store("gone");
+        let x = put(&s, &[b'x'; 60]);
+        s.index.lock().unwrap().blobs.get_mut(&format!("p/{x}")).unwrap().last_access_ms = 0;
+        fs::remove_file(s.blob_paths("p", &x).unwrap().0).unwrap();
+        let y = put(&s, &[b'y'; 30]);
+        assert!(!s.index.lock().unwrap().blobs.contains_key(&format!("p/{x}")), "the vanished blob leaves the index");
+        put(&s, &[b'z'; 30]);
+        assert!(has(&s, &y), "60 live bytes of a 100 budget: no phantom bytes may evict y");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_manifest_blobs_stay_until_the_last_admission_releases_them() {
+        let (dir, s) = store("pending-holds");
+        let x = put(&s, &[b'x'; 60]);
+        let raw = json!({ "format": INPUT_MANIFEST_FORMAT, "entries": [["a.txt", "file", 0o644, x, 60]] }).to_string();
+        let m = sha256_hex(raw.as_bytes());
+        s.put_manifest_raw("p", &m, raw.as_bytes(), 1 << 20).expect("manifest");
+
+        let first = s.hold_input_for_submit("p", &m).expect("first admission");
+        let second = s.hold_input_for_submit("p", &m).expect("second admission");
+        drop(first);
+        let y = put(&s, &[b'y'; 60]);
+        put(&s, &[b'z'; 60]);
+        assert!(has(&s, &x), "a pending submit still needs its manifest's blob");
+        assert!(!has(&s, &y), "unheld blobs remain evictable during admissions");
+
+        drop(second);
+        put(&s, &[b'w'; 60]);
+        assert!(!has(&s, &x), "the last release makes the input evictable again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_upload_defers_eviction_when_a_submit_publishes_after_its_snapshot() {
+        use std::sync::mpsc;
+        let (dir, s) = store("pending-handoff");
+        let x = put(&s, &[b'x'; 60]);
+        let live = Arc::new(Mutex::new(Vec::new()));
+        let (snapshot_ready, ready) = mpsc::channel();
+        let (resume, finish_snapshot) = mpsc::channel();
+        let pause_once = Mutex::new(Some((snapshot_ready, finish_snapshot)));
+        let jobs = Arc::clone(&live);
+        let timeout = Duration::from_secs(15);
+        s.set_input_holds(Arc::new(move || {
+            let snapshot = jobs.lock().unwrap().clone();
+            if let Some((snapshot_ready, finish_snapshot)) = pause_once.lock().unwrap().take() {
+                snapshot_ready.send(()).expect("tell the submitter the upload has its snapshot");
+                finish_snapshot.recv_timeout(timeout).expect("submit publishes before eviction resumes");
+            }
+            Some(snapshot)
+        }));
+
+        let y = std::thread::scope(|scope| {
+            let upload = scope.spawn(|| put(&s, &[b'y'; 60]));
+            ready.recv_timeout(timeout).expect("upload took its live-job snapshot");
+            let admission = s.hold_input_for_submit("p", &x).expect("whole input at validation");
+            live.lock().unwrap().push(("p".to_owned(), x.clone()));
+            drop(admission);
+            resume.send(()).expect("resume upload");
+            upload.join().expect("upload finishes")
+        });
+        assert!(has(&s, &x) && has(&s, &y), "a stale snapshot must not evict even after the admission releases");
+        put(&s, &[b'z'; 60]);
+        assert!(has(&s, &x) && !has(&s, &y), "the next upload uses the published hold and can evict again");
+        live.lock().unwrap().clear();
+        put(&s, &[b'w'; 60]);
+        assert!(!has(&s, &x), "a finished job no longer holds its input");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// gen3 input.retention_min (10080) and input.blob_store_max_bytes (64 GiB), the defaults the hub runs: on 12-12 the hub's
+/// 4 GiB LRU held 4448 blobs, 4.2 GB, the oldest 31 min since its last use.
+#[cfg(test)]
+mod input_retention_teeth {
+    use super::*;
+
+    fn store(label: &str) -> (PathBuf, SourceStore) {
+        let dir = std::env::temp_dir().join(format!("fab_input_retention_{label}_{}", hex_encode(&random_bytes::<6>().unwrap())));
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), crate::DEFAULT_INPUT_BLOB_STORE_MAX_BYTES, 0o600).expect("store");
+        (dir, s)
+    }
+
+    fn put(s: &SourceStore, bytes: &[u8]) -> String {
+        let d = sha256_hex(bytes);
+        s.put_blob_range("p", &d, 0, bytes.len() as u64, bytes).expect("put blob");
+        d
+    }
+
+    fn age(s: &SourceStore, d: &str, ms: u64) {
+        s.index.lock().unwrap().blobs.get_mut(&format!("p/{d}")).expect("indexed").last_access_ms = now_ms() - ms;
+    }
+
+    fn has(s: &SourceStore, d: &str) -> bool {
+        s.resolve_existing_blob("p", d, false).expect("resolve").is_some()
+    }
+
+    /// The hub's 12-12 load, as index entries: the 4.4 GB its uploads named in the last 32 min (main's 4 GiB LRU held only
+    /// that, so anything named before it was gone).
+    fn hub_load(s: &SourceStore) {
+        let mut g = s.index.lock().unwrap();
+        for i in 0..44u64 {
+            let d = format!("{i:064x}");
+            g.blobs.insert(format!("q/{d}"), BlobMeta { digest: d, project: "q".to_owned(), size_bytes: 100_000_000, last_access_ms: now_ms() - i * 44_000 });
+        }
+    }
+
+    #[test]
+    fn a_blob_an_hour_old_under_the_store_max_survives_and_one_past_retention_goes() {
+        let (dir, s) = store("hour");
+        let x = put(&s, b"an input named an hour ago");
+        age(&s, &x, 3_600_000);
+        let old = put(&s, b"an input no submit named for 8 days");
+        age(&s, &old, 8 * 24 * 3_600_000);
+        hub_load(&s);
+        put(&s, b"the next upload runs the sweep");
+        assert!(has(&s, &x), "4.4 GB of a {} byte store: the hour-old input stays", crate::DEFAULT_INPUT_BLOB_STORE_MAX_BYTES);
+        assert!(!has(&s, &old), "past input.retention_min {} min it goes, whatever the budget", crate::DEFAULT_INPUT_RETENTION_MIN);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn under_retention_only_a_store_past_its_max_evicts() {
+        let dir = std::env::temp_dir().join(format!("fab_input_retention_max_{}", hex_encode(&random_bytes::<6>().unwrap())));
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 100, 0o600).expect("store");
+        let x = put(&s, &[b'x'; 60]);
+        age(&s, &x, 3_600_000);
+        put(&s, &[b'y'; 60]);
+        assert!(!has(&s, &x), "120 bytes of a 100 byte store: the least recently named goes though it is under retention");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_limit_counts_manifest_paths_before_dedup_and_on_reuse() {
+        let (dir, s) = store("tree_cap");
+        let s = s.with_input_limits(5, 0, 0);
+        let d = put(&s, b"abc");
+        let doc = json!({"format": INPUT_MANIFEST_FORMAT, "entries": [["a", "file", 0o644, d, 3], ["b", "file", 0o644, d, 3]]});
+        let raw = doc.to_string();
+        let m = sha256_hex(raw.as_bytes());
+        assert_eq!(s.put_manifest_raw("p", &m, raw.as_bytes(), 100).expect_err("six bytes exceed five").code, ErrorCode::TooLarge);
+        assert_eq!(s.put_manifest("p", &doc).unwrap_err().code, ErrorCode::TooLarge);
+        assert!(s.resolve_manifest_path("p", &m).unwrap().is_none());
+        let s = s.with_input_limits(6, 0, 0);
+        assert_eq!(s.put_manifest_raw("p", &m, raw.as_bytes(), 5).unwrap_err().code, ErrorCode::TooLarge);
+        s.put_manifest_raw("p", &m, raw.as_bytes(), 100).unwrap();
+        drop(s.hold_input_for_submit("p", &m).unwrap());
+        let held = m.clone();
+        s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
+        let s = s.with_input_limits(5, 0, 0);
+        assert_eq!(s.input_have_manifest("p", &m).unwrap_err().code, ErrorCode::TooLarge);
+        assert_eq!(s.hold_input_for_submit("p", &m).unwrap_err().code, ErrorCode::TooLarge);
+        assert!(s.held_blob_keys(BTreeSet::new()).unwrap().contains(&format!("p/{d}")), "an already live job keeps its blobs");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn input_limit_matches_tar_preflight_upload_and_cached_submit() {
+        let (dir, s) = store("tar_cap");
+        let d = sha256_hex(b"abc");
+        let s = s.with_input_limits(2, 0, 0);
+        assert_eq!(s.input_check_tar("p", &d, Some(3), 100).unwrap_err().code, ErrorCode::TooLarge);
+        assert_eq!(s.put_blob_range("p", &d, 0, 3, b"a").unwrap_err().code, ErrorCode::TooLarge);
+        let s = s.with_input_limits(3, 0, 0);
+        assert_eq!(put(&s, b"abc"), d);
+        drop(s.hold_input_for_submit("p", &d).unwrap());
+        let s = s.with_input_limits(2, 0, 0);
+        assert_eq!(s.input_check_tar("p", &d, None, 100).unwrap_err().code, ErrorCode::TooLarge);
+        assert_eq!(s.put_blob_range("p", &d, 0, 3, b"abc").unwrap_err().code, ErrorCode::TooLarge);
+        assert_eq!(s.hold_input_for_submit("p", &d).unwrap_err().code, ErrorCode::TooLarge);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn age_sweep_spares_live_inputs_and_zero_disables_age_only() {
+        let (dir, s) = store("age_holds");
+        let d = put(&s, b"live");
+        let held = d.clone();
+        s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
+        age(&s, &d, 8 * 24 * 3_600_000);
+        put(&s, b"sweep");
+        assert!(has(&s, &d));
+        s.set_input_holds(Arc::new(|| Some(Vec::new())));
+        let s = s.with_input_limits(100, 0, 0);
+        put(&s, b"no age limit");
+        assert!(has(&s, &d));
+        let s = s.with_input_limits(100, 1, 0);
+        put(&s, b"age limit");
+        assert!(!has(&s, &d));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Meta b976318b (12-12): gen3's manifest expiry (fabd/engine.py _sweep_inputs: every DATA file past input.retention_min) and
+/// a floor under the hub's inputs disk, input.store_min_free_gb.
+#[cfg(test)]
+mod input_store_floor_teeth {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn put(s: &SourceStore, bytes: &[u8]) -> Result<String, FabError> {
+        let d = sha256_hex(bytes);
+        s.put_blob_range("p", &d, 0, bytes.len() as u64, bytes).map(|_| d)
+    }
+
+    fn has(s: &SourceStore, d: &str) -> bool {
+        s.resolve_existing_blob("p", d, false).expect("resolve").is_some()
+    }
+
+    fn manifest(s: &SourceStore, blob: &str, path: &str) -> String {
+        let raw = json!({ "format": INPUT_MANIFEST_FORMAT, "entries": [[path, "file", 0o644, blob, 1]] }).to_string();
+        let m = sha256_hex(raw.as_bytes());
+        s.put_manifest_raw("p", &m, raw.as_bytes(), 1 << 20).expect("manifest");
+        m
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("fab_input_floor_{label}_{}", hex_encode(&random_bytes::<6>().unwrap())))
+    }
+
+    #[test]
+    fn an_expired_manifest_goes_while_a_held_one_and_a_fresh_one_stay() {
+        let dir = scratch("manifests");
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).expect("store");
+        let b = put(&s, b"b").expect("blob");
+        let (held, old, fresh) = (manifest(&s, &b, "held.txt"), manifest(&s, &b, "old.txt"), manifest(&s, &b, "fresh.txt"));
+        let eight_days = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        for m in [&held, &old] {
+            let path = s.resolve_manifest_path("p", m).unwrap().unwrap();
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            open_no_follow(&path, &mut opts, true).unwrap().set_modified(eight_days).unwrap();
+        }
+        let h = held.clone();
+        s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), h.clone())])));
+        *s.manifests_swept_ms.lock().unwrap() = 0;
+        put(&s, b"an upload runs the sweep").expect("upload");
+        let present = |m: &str| s.resolve_manifest_path("p", m).unwrap().is_some();
+        assert!(!present(&old), "a manifest no submit named for 8 days goes (input.retention_min 10080)");
+        assert!(present(&held), "a live job's manifest stays however old");
+        assert!(present(&fresh), "a fresh manifest stays");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_upload_that_would_cross_the_floor_evicts_down_to_it_or_refuses_naming_the_setting() {
+        let dir = scratch("floor");
+        let free = Arc::new(AtomicU64::new(1100));
+        let probe_free = Arc::clone(&free);
+        let path = dir.join("inputs/p/blobs").join(sha256_hex(&[b'x'; 60]));
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).expect("store")
+            .with_free_probe(1000, Arc::new(move |_: &Path| {
+                let avail = probe_free.load(Ordering::SeqCst);
+                Some((1 << 40, if avail == 1040 && !path.exists() { 1100 } else { avail }))
+            }));
+        let x = put(&s, &[b'x'; 60]).expect("1100 free, 60 in: 1040 keeps the 1000 floor");
+        free.store(1040, Ordering::SeqCst);
+        let y = put(&s, &[b'y'; 60]).expect("the floor evicts x to make room");
+        assert!(!has(&s, &x), "x went so y keeps the disk at its floor");
+        assert!(has(&s, &y));
+        free.store(2000, Ordering::SeqCst);
+        let m = manifest(&s, &y, "y.bin");
+        s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), m.clone())])));
+        free.store(980, Ordering::SeqCst);
+        let err = put(&s, &[b'z'; 60]).expect_err("only held inputs are left: the upload refuses");
+        assert!(err.message.contains("input.store_min_free_gb"), "{}", err.message);
+        assert!(has(&s, &y), "the held input stays");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_floor_is_never_more_than_3_pct_of_a_small_disk() {
+        let dir = scratch("small");
+        let gib = 1u64 << 30;
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).expect("store")
+            .with_free_probe(crate::DEFAULT_INPUT_STORE_MIN_FREE_GB * gib, Arc::new(move |_: &Path| Some((16 * gib, 16 * gib))));
+        put(&s, b"a 16 GiB tmpfs under the 55 GiB default").expect("the floor is 3% of 16 GiB there, not 55 GiB");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floor_does_not_credit_missing_or_unreleased_bytes() {
+        for missing in [false, true] {
+            let dir = scratch("no_gain");
+            let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).unwrap();
+            let x = put(&s, &[b'x'; 60]).unwrap();
+            let path = s.blob_paths("p", &x).unwrap().0;
+            if missing { fs::remove_file(path).unwrap(); } else { fs::hard_link(path, dir.join("other-link")).unwrap(); }
+            let s = s.with_free_probe(1000, Arc::new(|_| Some((1 << 40, 1040))));
+            let y = [b'y'; 60];
+            assert_eq!(put(&s, &y).expect_err("the disk did not gain space").code, ErrorCode::Backpressure);
+            assert!(!has(&s, &sha256_hex(&y)));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn floor_applies_to_manifest_uploads_even_without_blobs() {
+        let dir = scratch("manifest_floor");
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).unwrap()
+            .with_free_probe(1000, Arc::new(|_| Some((1 << 40, 1000))));
+        let doc = json!({"format": INPUT_MANIFEST_FORMAT, "entries": []});
+        let raw = doc.to_string();
+        let m = sha256_hex(raw.as_bytes());
+        assert_eq!(s.put_manifest_raw("p", &m, raw.as_bytes(), 100).unwrap_err().code, ErrorCode::Backpressure);
+        assert_eq!(s.put_manifest("p", &doc).unwrap_err().code, ErrorCode::Backpressure);
+        assert!(s.resolve_manifest_path("p", &m).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sweep_only_visits_the_two_real_manifest_directories() {
+        let dir = scratch("links");
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).unwrap();
+        let outside = dir.join("sibling");
+        fs::create_dir_all(&outside).unwrap();
+        let legit = s.inputs_dir.join("p");
+        fs::create_dir_all(&legit).unwrap();
+        let digest = "1".repeat(64);
+        let old = legit.join(format!("{digest}.manifest"));
+        let json = outside.join(format!("{digest}.json"));
+        let legacy = outside.join(format!("{digest}.manifest"));
+        for path in [&old, &json, &legacy] { fs::write(path, b"fixture").unwrap(); }
+        std::os::unix::fs::symlink(&outside, s.inputs_dir.join("q")).unwrap();
+        std::os::unix::fs::symlink(&outside, legit.join("manifests")).unwrap();
+        s.sweep_manifests(&BTreeSet::new(), u64::MAX);
+        assert!(!old.exists(), "a real old legacy manifest still expires");
+        assert!(json.exists() && legacy.exists(), "linked directories are not sweep targets");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn floor_rejects_unknown_space_and_overlapping_reservations() {
+        let dir = scratch("inflight");
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).unwrap()
+            .with_free_probe(1000, Arc::new(|_| None));
+        assert_eq!(put(&s, b"no probe").unwrap_err().code, ErrorCode::Backpressure);
+        let s = s.with_free_probe(1000, Arc::new(|_| Some((1 << 40, 1100))));
+        let _first = s.keep_disk_floor("first", 60).unwrap();
+        assert!(matches!(s.keep_disk_floor("second", 60), Err(e) if e.code == ErrorCode::Backpressure));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_input_must_not_exceed_a_smaller_final_declaration() {
+        let dir = scratch("resized");
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).unwrap();
+        let d = sha256_hex(b"abc");
+        s.put_blob_range("p", &d, 0, 4, b"abc").unwrap();
+        let s = s.with_input_limits(2, 0, 0);
+        assert!(s.put_blob_range("p", &d, 0, 2, b"ab").is_err(), "do not publish a longer partial");
+        assert!(!has(&s, &d));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pending_submit_protects_manifest_and_blob_from_floor_and_age() {
+        let dir = scratch("pending");
+        let free = Arc::new(AtomicU64::new(2000));
+        let probe = Arc::clone(&free);
+        let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).unwrap()
+            .with_free_probe(1000, Arc::new(move |_| Some((1 << 40, probe.load(Ordering::SeqCst)))));
+        let d = put(&s, b"x").unwrap();
+        let m = manifest(&s, &d, "held");
+        let admission = s.hold_input_for_submit("p", &m).unwrap();
+        let path = s.resolve_manifest_path("p", &m).unwrap().unwrap();
+        open_no_follow(&path, OpenOptions::new().write(true), true).unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        free.store(1000, Ordering::SeqCst);
+        assert_eq!(put(&s, b"y").unwrap_err().code, ErrorCode::Backpressure);
+        assert!(has(&s, &d));
+        *s.manifests_swept_ms.lock().unwrap() = 0;
+        free.store(2000, Ordering::SeqCst);
+        put(&s, b"z").unwrap();
+        assert!(path.exists());
+        drop(admission);
+        *s.manifests_swept_ms.lock().unwrap() = 0;
+        put(&s, b"w").unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// 12-14: the hub's fabd rewrote lru_index.json (5.5 MB, 21,025 blobs) once per file a have, a submit or an upload named,
+/// about 15 GB for one pass over a 2,678-file input. gen3 kept no such file: a blob's mtime is its use time.
+#[cfg(test)]
+mod input_index_teeth {
+    use super::*;
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    fn scratch(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("fab_input_index_{label}_{}", hex_encode(&random_bytes::<6>().unwrap())))
+    }
+
+    fn open(dir: &Path, budget: u64) -> SourceStore {
+        SourceStore::new(dir.join("repos"), dir.join("inputs"), budget, 0o600).expect("store")
+    }
+
+    /// A file under `inputs` last used `age_ms` ago, as a store that keeps no index knows it.
+    fn plant(dir: &Path, rel: &str, body: &[u8], age_ms: u64) {
+        let path = dir.join("inputs").join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_millis(age_ms)).unwrap();
+    }
+
+    /// Uploads `body` and names what that evicted.
+    fn put(s: &SourceStore, body: &[u8]) -> String {
+        let reply = s.put_blob_range("p", &sha256_hex(body), 0, body.len() as u64, body).expect("upload");
+        reply["evicted"].as_array().expect("evicted").iter().map(|d| d.as_str().unwrap()).collect::<Vec<_>>().join(" ")
+    }
+
+    fn has(s: &SourceStore, d: &str) -> bool {
+        s.resolve_existing_blob("p", d, true).expect("resolve").is_some()
+    }
+
+    /// Bytes this thread has passed to write calls: every file the store writes, whatever its name.
+    fn wrote() -> u64 {
+        let io = fs::read_to_string("/proc/thread-self/io").expect("this thread's io counters");
+        io.lines().find_map(|l| l.strip_prefix("wchar: ")).expect("wchar").parse().unwrap()
+    }
+
+    #[test]
+    fn a_request_writes_for_the_files_it_names_never_the_index_once_per_file() {
+        let dir = scratch("writes");
+        let mut rows = BTreeMap::new();
+        let mut row = |project: &str, digest: &str| {
+            rows.insert(format!("{project}/{digest}"), json!({ "digest": digest, "project": project, "size_bytes": 1, "last_access_ms": now_ms() }));
+        };
+        for i in 0..1_900 {
+            let d = sha256_hex(format!("filler {i}").as_bytes());
+            plant(&dir, &format!("q/blobs/{d}"), b"f", 0);
+            row("q", &d);
+        }
+        let mut entries = Vec::new();
+        for i in 0..200 {
+            let body = format!("file {i}");
+            let d = sha256_hex(body.as_bytes());
+            plant(&dir, &format!("p/blobs/{d}"), body.as_bytes(), 0);
+            row("p", &d);
+            entries.push(json!([format!("f{i}"), "file", 0o644, d, body.len()]));
+        }
+        let raw = json!({ "format": INPUT_MANIFEST_FORMAT, "entries": entries }).to_string();
+        let m = sha256_hex(raw.as_bytes());
+        plant(&dir, &format!("p/manifests/{m}.json"), raw.as_bytes(), 0);
+        plant(&dir, "lru_index.json", json!({ "blobs": rows }).to_string().as_bytes(), 0);
+
+        let began = std::time::Instant::now();
+        let s = open(&dir, crate::DEFAULT_INPUT_BLOB_STORE_MAX_BYTES);
+        let opened = began.elapsed();
+        assert_eq!(s.index.lock().unwrap().blobs.len(), 2_100, "the store opens on every blob");
+
+        let start = wrote();
+        assert_eq!(s.input_have_manifest("p", &m).expect("have")["missing"], json!([]));
+        let have = wrote() - start;
+        drop(s.hold_input_for_submit("p", &m).expect("submit"));
+        let submit = wrote() - start - have;
+        let (start, mut payload) = (wrote(), 0);
+        for i in 0..200 {
+            let body = format!("new blob {i}");
+            payload += body.len() as u64;
+            put(&s, body.as_bytes());
+        }
+        let uploads = wrote() - start;
+        eprintln!("opened 2100 blobs in {opened:?}; bytes written: have {have}, submit {submit}, 200 uploads {uploads} ({payload} of payload)");
+        assert!(have <= 4096 && submit <= 4096 && uploads <= payload + 4096,
+            "have {have}, submit {submit} of 200 files, 200 uploads of {payload} bytes wrote {uploads}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_upload_after_restart_keeps_a_live_shard_if_its_manifest_cannot_be_read() {
+        let dir = scratch("live_shard");
+        let body = [b'a'; 60];
+        let a = sha256_hex(&body);
+        let raw = json!({"format": INPUT_MANIFEST_FORMAT, "entries": [["one", "file", 0o644, a, 60]]}).to_string();
+        let m = sha256_hex(raw.as_bytes());
+        plant(&dir, &format!("p/blobs/{}/{a}", &a[..2]), &body, HOUR_MS);
+        plant(&dir, &format!("p/{m}.manifest"), raw.as_bytes(), HOUR_MS);
+        drop(open(&dir, 100).hold_input_for_submit("p", &m).expect("complete before restart"));
+        let s = open(&dir, 100);
+        let held = m.clone();
+        s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
+        let path = s.gen3_manifest_path("p", &m).unwrap();
+        let away = dir.join("temporarily-unavailable");
+        fs::rename(&path, &away).unwrap();
+        let evicted = put(&s, &[b'b'; 60]);
+        fs::rename(&away, &path).unwrap();
+        assert!(has(&s, &a), "lost a live input on the first upload: {evicted}");
+        drop(s.hold_input_for_submit("p", &m).expect("retry sees the live input whole"));
+        assert_eq!(put(&s, &[b'c'; 60]), sha256_hex(&[b'b'; 60]), "a readable hold lets unrelated eviction resume");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn touching_one_copy_does_not_forget_the_other_layouts_bytes() {
+        let dir = scratch("duplicates");
+        let body = [b'a'; 30];
+        let a = sha256_hex(&body);
+        plant(&dir, &format!("p/blobs/{a}"), &body, HOUR_MS);
+        plant(&dir, &format!("p/blobs/{}/{a}", &a[..2]), &body, HOUR_MS);
+        let s = open(&dir, 100);
+        assert_eq!(s.index.lock().unwrap().blobs[&format!("p/{a}")].size_bytes, 60);
+        s.read_blob("p", &a).unwrap();
+        assert_eq!(s.index.lock().unwrap().blobs[&format!("p/{a}")].size_bytes, 60, "a read did not remove a file");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_restart_keeps_the_order_of_use_and_no_blob_on_disk_is_past_eviction() {
+        let dir = scratch("restart");
+        let bodies = [[b'a'; 30], [b'b'; 30], [b'c'; 30], [b'd'; 30]];
+        let [a, b, c, d] = bodies.map(|x| sha256_hex(&x));
+        plant(&dir, &format!("p/blobs/{a}"), &bodies[0], 5 * HOUR_MS);
+        plant(&dir, &format!("p/blobs/{}/{b}", &b[..2]), &bodies[1], 4 * HOUR_MS);
+        plant(&dir, &format!("p/{c}.tar"), &bodies[2], 3 * HOUR_MS);
+        plant(&dir, &format!("p/blobs/{d}"), &bodies[3], 2 * HOUR_MS);
+        let outside = dir.join("outside");
+        fs::create_dir_all(outside.join("blobs")).unwrap();
+        fs::write(outside.join("blobs").join(&a), b"not this store's").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("inputs/linked")).unwrap();
+
+        open(&dir, 120).read_blob("p", &a).expect("a is the oldest file, and now the last used");
+        let s = open(&dir, 120);
+        for d in [&a, &b, &c, &d] { assert!(has(&s, d), "both layouts resolve after a restart"); }
+        assert_eq!(put(&s, &[b'1'; 30]), b, "the gen3-layout blob, least recently used, goes first");
+        assert_eq!(put(&s, &[b'2'; 30]), c, "then the gen3 tar");
+        let s = open(&dir, 120);
+        assert_eq!(put(&s, &[b'3'; 30]), d, "then, after another restart, the older primary blob");
+        assert_eq!(put(&s, &[b'4'; 30]), a, "a, read before the first restart, outlived them all");
+        for d in [&a, &b, &c, &d] { assert!(!has(&s, d), "an evicted blob's bytes are gone from the disk"); }
+        assert!(outside.join("blobs").join(&a).exists(), "a linked directory is not this store's");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_releases_index_file_still_counts_as_use_and_is_left_as_it_was() {
+        let dir = scratch("upgrade");
+        let (used, idle) = (sha256_hex(b"used"), sha256_hex(b"idle"));
+        plant(&dir, &format!("p/blobs/{used}"), b"used", 8 * 24 * HOUR_MS);
+        plant(&dir, &format!("p/blobs/{idle}"), b"idle", 8 * 24 * HOUR_MS);
+        let index = json!({ "blobs": { format!("p/{used}"): { "digest": used, "project": "p", "size_bytes": 4, "last_access_ms": now_ms() - HOUR_MS } } }).to_string();
+        plant(&dir, "lru_index.json", index.as_bytes(), 0);
+        let s = open(&dir, 1 << 30);
+        assert_eq!(put(&s, b"new"), idle, "8 days unused, and the old index never listed it: it could not be evicted");
+        assert!(has(&s, &used), "the older release saw it used an hour ago");
+        s.read_blob("p", &used).expect("read");
+        assert_eq!(fs::read_to_string(dir.join("inputs/lru_index.json")).unwrap(), index, "a rollback finds its index file");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

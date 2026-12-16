@@ -1,0 +1,145 @@
+{
+ "keys": {
+  "seats.do_not_track": {
+   "type": "bool",
+   "default": true,
+   "node": true,
+   "doc": "Add DO_NOT_TRACK=1 at the common final seat-launch boundary, across every shipped family, remote start and driven coordinator. This ships on for public 0.1: adopted zeroes, overlays and inherited unsets cannot silently turn tracking back on; false preserves the launch environment unchanged, including an explicit override. It also stops fleet's scheduled anonymous Claude changelog check in fleetd/upstreamtick.py, while explicit operator watch runs and explicit fetch/model work remain available. The precompute children exclude DNT so they can still refresh their feature-flag cache.",
+   "authority": {
+    "write": "seats.manage",
+    "act": "seats.manage",
+    "read": "fleetd/seats/harnesses.py",
+    "steers": "whether seat launches opt out of non-work tracking and fleet's scheduled anonymous changelog check runs"
+   }
+  },
+  "chat.alerts_room": {
+   "type": "text",
+   "default": "alerts",
+   "doc": "Destination for machine watcher alarms and machine posts requesting a retired product room. Explicit non-retired project/custom rooms and private messages keep their destination. Read at posting time."
+  },
+  "accounts.fleet_home_path": {
+   "type": "text",
+   "default": "{fleet}/fleet-claude-home",
+   "doc": "The stable DIRECTORY symlink every fleet seat runs as CLAUDE_CONFIG_DIR, used as given and never through its realpath; {fleet} expands to the fleet home. It is what `fleet autoswitch` gauges, switches and retargets (fleetd/autoswitch.py): the account the alias points at is the one the fleet burns. Its parent must already exist; the pass refuses a target inside the owner's own ~/.claude, and a regular file or directory in the alias's place is never replaced."
+  },
+  "servicetier.slice": {
+   "type": "text",
+   "default": "fleet.slice",
+   "doc": "The slice every unit fleet ships runs in: the door's front units and timer passes name it in their own text (the release door), and fleetd/servicetier.py places the old release's residents there (servicetier.old_units) and writes its line. A top-level slice at the desktop's own weight (servicetier.slice_cpu_weight, 100, a peer of app.slice), never the kernel's idle class: every seat's hook calls wait on the front inside it, and in the idle class the front got 0.2% of a contended core whatever its own unit weight (probes/front-cpu-class/RESULT.md: p99 16-22 s and about half the hook calls unanswered; at weight 100, p99 14-33 ms and none). A sibling of agents.slice, which stays idle, so fleet's residents win every contention with the seats. Not an agents-*.slice: the old release's seat step reads every agents-* slice but the tools tier as a seat and would write its seat line over this one at each flip (it read agents-services.slice as a worker seat, target 8G); not agents-tools.slice: its CPUWeight 20 against each seat's 100 would starve the residents the seats' hooks wait on. Never app.slice, the desktop's (tierguard.from_slice).",
+   "authority": {
+    "steers_nothing": "a systemd resource or restart line of fleet's own service units (scripts/deploy.py renders it, fleetd/servicetier.py writes the slice); it admits, refuses or grants no act ('tier' is the service tier, the slice fleet's own units run in, never a price tier)"
+   }
+  },
+  "chat.durable_dir": {
+   "type": "text",
+   "default": "chat-durable",
+   "under_state_root": true,
+   "doc": "The directory, relative to fleetd's state root and so on disk, holding the durable copy of the chat folder's state the journal does not carry: the seat roster (.roster.json), written by its one publisher on each change (fleetd/chatread/roster.py keep) and put back at the front's start, before any seat is judged, when a reboot emptied the RAM rooms (roster.put_back); and every seat's read positions and acks (.positions.json), written by the resident's flush pass when a file changed since its last pass and put back by the boot pass before the journal restore (fleetd/chatread/positionkeep.py). Read per write."
+  },
+  "seats.artifact_root": {
+   "type": "text",
+   "default": "artifacts/fleet",
+   "empty_ok": true,
+   "doc": "The release door's artifact root, relative to the fleet global dir (an absolute one stands): `front`, `front-seats/<seat>` and `seat-path/<seat>` live under it. A seat whose `seat-path/<seat>` directory exists starts with it ahead of PATH, so its first `fleet` is its own pin's (fleetd/seats/harnesses.py `seat_path`); empty adds nothing. scripts/seat_launchers.py names the same root in each launcher it renders."
+  },
+  "pause.registry_file": {
+   "default": "pauses.jsonl",
+   "doc": "basename, in fleet's state dir (<global dir>/.state), of the pause registry: one JSON line per pause event (op add: item, reason, resume_when, owner, due; op resume: item, note). Written by fleet pause add|resume, read by pausecensus.census for the incident watch's paused-past-due row and fleet health's RECURRING row (docs/fleet/CUTOVER_CHECKLIST.md)",
+   "type": "text"
+  },
+  "seatdoctor.unanswered_window_s": {
+   "type": "int",
+   "default": 900,
+   "min": 60,
+   "max": 86400,
+   "doc": "How far back `fleet seat doctor` and `fleet doctor` read the front's unanswered-hook log (<state root>/hooks-unanswered.jsonl): a hook call of a seat that went unanswered inside this window is that seat's fault, and the estate counts every row in it (fleetd/seats/doctor.py)."
+  },
+  "seatdoctor.unanswered_tail_bytes": {
+   "type": "int",
+   "default": 1048576,
+   "min": 4096,
+   "max": 67108864,
+   "doc": "The most of the unanswered-hook log's tail one doctor run reads (fleetd/seats/doctor.py Inputs.unanswered): rows older than the window are past it anyway."
+  },
+  "seatdoctor.relevance_stale_s": {
+   "type": "int",
+   "default": 3600,
+   "min": 300,
+   "max": 604800,
+   "doc": "How long `fleet doctor`'s relevance scorer check lets the newest `score` row in <state root>/.state/relevance-ledger.jsonl trail the fire ledger's last write before it is a FAULT; a fire ledger quiet this long reads ok, since there is nothing to score (fleetd/seats/doctor.py Estate.relevance). One hour: at about 400 fire turns an hour, a live scorer writes a row every few seconds."
+  },
+  "seatdoctor.relevance_tail_bytes": {
+   "type": "int",
+   "default": 262144,
+   "min": 4096,
+   "max": 16777216,
+   "doc": "The most of each relevance-ledger generation's tail the relevance scorer check reads for its newest `score` row (fleetd/seats/doctor.py Estate.relevance)."
+  },
+  "sessions.cv_exe": {
+   "type": "text",
+   "default": "cv",
+   "doc": "The cv program, the one session recall index, that `fleet sessions`, `fleet cmd`, `fleet capsule` and `fleet handoff recover` ask.",
+   "authority": {
+    "write": "seats.manage",
+    "act": "seats.manage",
+    "read": "fleetd/sessions/catalog.py",
+    "steers": "the program fleetd runs as itself for every session read"
+   }
+  },
+  "sessions.cv_timeout_s": {
+   "type": "int",
+   "default": 30,
+   "min": 0,
+   "max": null,
+   "doc": "How long one cv call may take."
+  },
+  "seats.vendor_cli_skills_home": {
+   "type": "words",
+   "default": [
+    "agy=~/.gemini/config",
+    "devin=~/.claude",
+    "cursor=~/.claude",
+    "opencode=~/.claude",
+    "grok=~/.claude"
+   ],
+   "empty_ok": true,
+   "doc": "The folder whose `skills` a catalog vendor CLI reads its global skills from (`<folder>/skills/<name>/SKILL.md`), ~ the user's home: `fleet skills sync` links each one to the hub as it links a Claude config home's (scripts/seat_config.py, fleetd/seatconfig.py vendor_homes; dry run by default)."
+  },
+  "work.reap.max_per_pass": {
+   "type": "int",
+   "default": 128,
+   "min": 1,
+   "max": 4096,
+   "doc": "Most rooms work.reap.kinds admits that one `fab work gc` pass judges with `git status`, rotating through oldest-first order; apply advances a per-repository status cursor, previews do not."
+  },
+  "work.reap.alarm_rooms": {
+   "type": "int",
+   "default": 900,
+   "min": 0,
+   "max": 1000000,
+   "doc": "Most registered rooms one repository may keep after a `fab work gc` pass before the pass says ALARM on its last line, its `fleet gc --status` board row and the gc loop's FYI post; 0 turns it off."
+  },
+  "shared_ff.stale_lock_s": {
+   "type": "int",
+   "default": 300,
+   "min": 0,
+   "max": 86400,
+   "doc": "Seconds an index.lock may sit in a shared checkout before stale-lock healing moves it aside into <git dir>/fleet-stale-locks/, only when no process has it open."
+  },
+  "stack.hub.disk_paths": {
+   "type": "words",
+   "default": [
+    "/",
+    "~"
+   ],
+   "doc": "Paths whose filesystems the stack's hub layer reads free disk and inodes of (one statvfs each per look; `~` is the resident's home); the fullest one is the reading (fleetd/bones/stack.py)."
+  },
+  "stack.hub.disk_free_min_pct": {
+   "type": "number",
+   "default": 8.0,
+   "min": 0,
+   "max": 100,
+   "doc": "The hub layer's bar on free disk (the fullest of stack.hub.disk_paths, blocks available to a user): under it the hub reads broken (fleetd/bones/stack.py)."
+  }
+ }
+}

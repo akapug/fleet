@@ -1,0 +1,43 @@
+# Land a lane
+
+`fleet land` takes the branch you are on, merges main into it, runs your project's test command through Fab, and pushes to main if the test passes. If the test fails, it refuses and main does not move.
+
+It works with any git remote that your own `git push` can reach: a folder on disk, a git server over HTTP with a stored login, or SSH with a key.
+
+## Set it up once
+
+You need a working install with Fab on this machine: [docs/install.md](install.md), sections 1 to 6. Each project needs its own access to Fab: if you ran `fab init-local` before `fleet projects add`, run it once more in this project.
+
+**1. Start the server for your project.** Stop the running `fleetd`. From the main checkout of your project, which `fleet projects add` already knows, start it again with this option, and use it on every later start:
+
+```sh
+fleetd --registry-binding-home "$PWD"
+```
+
+The server does the push, so start it where `git push` to your remote already works without a question.
+
+**2. Name the test.** In another terminal, in the same checkout, with `make test` and `Makefile` replaced by your own test command and the files it depends on:
+
+```sh
+fab settings set land.gate_cmd "fab test --repo $PWD --ref \$LAND_HEAD -- make test" --project demo --because "our test command"
+fab settings set land.gate_trusted_paths Makefile --project demo --because "our test command"
+fab settings set land.gate_tools_sha "$(git rev-parse origin/main)" --project demo --because "our test command"
+```
+
+The first setting is the test command; Fleet replaces `$LAND_HEAD` with the commit it is testing. The second lists your test files, separated by spaces. The third is the commit of main that you last checked them at.
+
+## Land
+
+From a lane with committed work:
+
+```sh
+fleet land            # says what it would push, and stops
+fleet land --apply    # tests it and pushes it
+```
+
+A lane that passes ends with `REPO GATE PASS` and `LANDED`. One that fails says `REFUSED` with the Fab job to read: `fab logs <job>`.
+
+## Limits in 0.1
+
+- One project for each running server.
+- The lane's own copy of the test files is the one that runs. A lane that edits its test is judged by the edited test, so read changes to test files in review.

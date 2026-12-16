@@ -1,0 +1,88 @@
+fleet land meter is duty 4's `land meter` (fleetd-gates land/duty.rs answers `land` with first word `meter`; the CLI
+ledger row is invocation:routes:fleet land meter). gen3's client sent `landmeter`, gen3 fleetd's own verb, which no gen5
+ledger row holds, so the live front answered "fleet: 'landmeter' is not served here" (12-12 ledger eval). The task door
+the meter files its band rows through has been bound since 0dfeac5d79 (12-04); only the word was wrong.
+
+diff --git a/cmd/fleet/gen5_land_meter_test.go b/cmd/fleet/gen5_land_meter_test.go
+new file mode 100644
+index 0000000..d0f28c3
+--- /dev/null
++++ b/cmd/fleet/gen5_land_meter_test.go
+@@ -0,0 +1,64 @@
++package main
++
++import (
++	"net"
++	"path/filepath"
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// fleet land meter reaches the land service's own word (gen5 duty 4 serves `land meter`, ledger row
++// invocation:routes:fleet land meter): gen3's client sent `landmeter`, a word no gen5 ledger row holds, so the live front
++// answered "fleet: 'landmeter' is not served here" (exit 2) and the verb never reached the meter (12-12 ledger eval).
++func TestLandMeterSendsTheLandServicesOwnWords(t *testing.T) {
++	socket := filepath.Join(t.TempDir(), "socket")
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	requests := make(chan map[string]any, 1)
++	go func() {
++		conn, err := listener.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		var hello, request map[string]any
++		if proto.ReadFrame(conn, &hello) != nil {
++			return
++		}
++		if proto.WriteFrame(conn, map[string]any{"ok": true, "proto": proto.Version, "min_proto": proto.Version, "max_proto": proto.Version, "domain_id": "fixture", "challenge": "fixture"}) != nil {
++			return
++		}
++		if proto.ReadFrame(conn, &request) != nil {
++			return
++		}
++		requests <- request
++		proto.WriteFrame(conn, map[string]any{"ok": true, "data": map[string]any{"lines": []string{"{}"}, "rc": 0}})
++	}()
++	handler := routeHandlers["fleet land meter"]
++	if handler == nil {
++		t.Fatal("fleet land meter has no handler")
++	}
++	got := handler([]string{"--key-file", writeSeatKey(t), "--json"}, routeCall{socket: socket})
++	if !got.served || got.exit != 0 {
++		t.Fatalf("outcome %+v", got)
++	}
++	select {
++	case request := <-requests:
++		fields, _ := request["fields"].(map[string]any)
++		if fields == nil {
++			fields = request
++		}
++		words, _ := fields["words"].([]any)
++		if want := []any{"land", "meter", "--json"}; !reflect.DeepEqual(words, want) {
++			t.Fatalf("words %v, want %v (request %v)", words, want, request)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("no request reached the front")
++	}
++}
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index fdb2714..cde9654 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -191,7 +191,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fleet dm":                   servedBy(chatPostAs("dm")),
+ 	"fleet map":                  serveCLI("map"),
+ 	"fleet loop":                 serveCLI("loop"),
+-	"fleet land meter":           serveCLI("landmeter"),
++	"fleet land meter":           serveCLI("land", "meter"),
+ 	"fleet land lease":           serveCLI("landlease"),
+ 	"fleet precompute":           serveCLI("precompute"),
+ 	"fleet landproj":             serveCLI("landproj"),

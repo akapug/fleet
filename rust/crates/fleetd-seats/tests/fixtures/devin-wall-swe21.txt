@@ -1,0 +1,16 @@
+ ✗ Subagent "Implement land-stall bones reading" failed · 7m 20s · 39 tool calls
+ ▲ Something went wrong
+   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in
+   46 minutes (at 22:01 UTC). Send a message to retry
+❭ /model
+ ✓ Model set to SWE-2 Flash Medium
+❭ too many subagents!
+ ✗ Subagent "Implement CLI prompt health sensor" failed · 21m 38s · 77 tool calls
+ ▲ Something went wrong
+   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in
+   37 minutes (at 22:01 UTC). Send a message to retry
+ ● ~/dev/akapug/fleet-gen5-wt/seats/fleet-rebuild-devin-swe21
+───────────────────────────────────────────────────────────────────────────────── Rearm fleet seat, check inbox and tasks… ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+SWE-2 Flash Medium · bypass · 8 subagents ↓                                                           ctrl+o to expand edits

@@ -1,0 +1,851 @@
+//! Gen5 port of Gen3 `cli_doctor.rs`, `doctor_seat.rs`, and `cli_session.rs:872-950`,
+//! re-exporting `doctor_estate` (13 estate checks) and `doctor_store` (corpus/prompt audit).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use fleetd_infra::fs::configwrite::expand_path;
+use fleetd_infra::fs::open_no_follow;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::settings::Settings;
+use crate::CommandOutput;
+
+
+pub const OK: &str = "ok";
+pub const FAULT: &str = "FAULT";
+pub const UNKNOWN: &str = "UNKNOWN";
+pub const NA: &str = "n/a";
+
+pub const SEAT_USAGE: &str = "usage: fleet seat doctor [<seat>] [--json]   (no seat: every seat this boot or the last pre-boot live set names, and every running seat)";
+pub const ESTATE_USAGE: &str =
+    "usage: fleet doctor [--json]   (the estate's checks, then `fleet seat doctor` over every expected seat)";
+pub const SESSION_DOCTOR_USAGE: &str = "usage: fleet session doctor <sid-prefix>";
+
+/// Exact five fields of Gen3 `fleetd/seats/doctor.py:Check` and `cli_doctor.rs:Check`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub verdict: String,
+    pub detail: String,
+    pub remedy: String,
+    pub would_do: Option<String>,
+    /// The stable CLASS of `remedy` where its text varies with its subject (a seat name, a folder). The
+    /// one-name-one-remedy rule compares this class when it is set, so two seats' absent-worktree faults are one cure
+    /// class and not two. Not part of gen3's five-field JSON (`#[serde(skip)]`), and empty means "the text is the class".
+    #[serde(skip)]
+    pub remedy_kind: String,
+}
+
+impl Check {
+    pub fn new(
+        name: impl Into<String>,
+        verdict: impl Into<String>,
+        detail: impl Into<String>,
+        remedy: impl Into<String>,
+        would_do: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            verdict: verdict.into(),
+            detail: detail.into(),
+            remedy: remedy.into(),
+            would_do,
+            remedy_kind: String::new(),
+        }
+    }
+
+    /// Name the stable class of this check's remedy when its text varies with its subject (`worktree resume` for
+    /// "`fleet seat resume <this seat> --cwd DIR`"). Two checks agree on a class, never on the subject they name.
+    fn remedy_class(mut self, kind: impl Into<String>) -> Self {
+        self.remedy_kind = kind.into();
+        self
+    }
+
+    pub fn say(
+        name: impl Into<String>,
+        verdict: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::new(name, verdict, detail, "", None)
+    }
+
+    pub fn unknown(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::say(name, UNKNOWN, detail)
+    }
+}
+
+/// Seat doctor facts matching Gen3 `doctor_seat.rs` and blackbox teeth `69c6886884b5` & `ffe7af9190cd`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SeatFacts {
+    #[serde(default)]
+    pub retired: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub program: String,
+    #[serde(default)]
+    pub listener: Option<String>,
+    #[serde(default)]
+    pub listener_detail: Option<String>,
+    #[serde(default)]
+    pub hookless: bool,
+    #[serde(default)]
+    pub turn: Option<String>,
+    #[serde(default)]
+    pub turn_detail: Option<String>,
+    #[serde(default)]
+    pub answered: Option<String>,
+    #[serde(default)]
+    pub answered_detail: Option<String>,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub state_reason: Option<String>,
+}
+
+/// Exact Gen3 `doctor_seat.rs::waiter` preserving BOTH `69c6886884b5` and `ffe7af9190cd` teeth.
+pub fn seat_waiter_check(facts: &SeatFacts) -> Check {
+    let program_read = !facts.retired && !facts.archived;
+    let turn = facts.turn.as_deref();
+    if program_read && facts.program == UNKNOWN {
+        Check::say("waiter", UNKNOWN, "its program did not read")
+    } else if facts.program != "running" {
+        Check::say("waiter", NA, "not running")
+    } else if facts.listener.as_deref() == Some("armed") {
+        Check::say("waiter", OK, facts.listener_detail.as_deref().unwrap_or("armed"))
+    } else if facts.listener.as_deref() == Some(UNKNOWN) {
+        Check::say("waiter", UNKNOWN, facts.listener_detail.as_deref().unwrap_or("the waiter census did not read"))
+    } else if facts.hookless {
+        Check::say("waiter", NA, "no hook: woken only by a pane line, so no waiter is owed")
+    } else if turn == Some("mid") {
+        Check::say("waiter", NA, format!("no waiter while it takes a turn ({})", facts.turn_detail.as_deref().unwrap_or("mid-turn")))
+    } else if matches!(turn, Some("between" | "errored")) {
+        Check::new("waiter", FAULT, "between turns with no armed waiter", "relaunch or wake the seat so its waiter re-arms", None)
+    } else {
+        Check::say("waiter", UNKNOWN, format!("no live waiter, and whether it is between turns does not read ({})", facts.turn_detail.as_deref().unwrap_or("turn unread")))
+    }
+}
+
+/// Evaluate all checks for one seat from its `SeatFacts`.
+pub fn check_seat(seat: &str, facts: &SeatFacts) -> Vec<Check> {
+    let mut out = Vec::new();
+    let state_word = facts.state.as_deref().unwrap_or(if facts.retired {
+        "Retired"
+    } else if facts.archived {
+        "Archived"
+    } else if facts.program == "running" {
+        "Idle"
+    } else if facts.program == UNKNOWN {
+        UNKNOWN
+    } else {
+        "Stopped"
+    });
+    let state_reason = facts.state_reason.as_deref().unwrap_or(if state_word == UNKNOWN { "program unread" } else { "measured" });
+    let state_detail = format!("{state_word}: {state_reason}");
+    out.push(match state_word {
+        "Crashed" => Check::new("state", FAULT, state_detail, "resume it on its session", Some(format!("fleet seat resume {seat}"))),
+        UNKNOWN => Check::new("state", UNKNOWN, state_detail, format!("`fleet seat state {seat}` names the fact that did not read"), None),
+        _ => Check::say("state", OK, state_detail),
+    });
+
+    out.push(seat_waiter_check(facts));
+
+    out.push(if facts.program != "running" {
+        Check::say("hooks", NA, "not running")
+    } else if facts.hookless {
+        Check::say("hooks", NA, "no hook: its harness installs no fleet hook host")
+    } else if facts.turn.as_deref() != Some("mid") {
+        if matches!(facts.turn.as_deref(), Some("between" | "errored")) {
+            Check::say("hooks", NA, "between turns: an idle seat makes no calls to see")
+        } else {
+            Check::say("hooks", UNKNOWN, format!("whether it is in a turn does not read ({})", facts.turn_detail.as_deref().unwrap_or("turn unread")))
+        }
+    } else {
+        let detail = facts.answered_detail.as_deref();
+        match facts.answered.as_deref() {
+            Some("true") => Check::say("hooks", OK, detail.unwrap_or("its hooks saw a call")),
+            Some(UNKNOWN) | None => Check::say("hooks", UNKNOWN, detail.unwrap_or("its hook record does not read")),
+            _ => Check::new(
+                "hooks",
+                FAULT,
+                format!("in a turn and its hooks are not answering: {}", detail.unwrap_or("no recent call")),
+                "`fleet hooks status` names the wiring; a relaunch re-binds its hooks",
+                Some(format!("fleet seat relaunch {seat}")),
+            ),
+        }
+    });
+
+    out.push(worktree_check(seat, facts.worktree.as_deref()));
+
+    guard_check_names(out)
+}
+
+/// The folder a seat's record names, and whether it is on disk (gen3 doctor.py `_record`).
+pub fn worktree_check(seat: &str, tree: Option<&str>) -> Check {
+    let resume = format!("`fleet seat resume {seat} --cwd DIR` starts it in one");
+    match tree.filter(|s| !s.is_empty()) {
+        None => Check::new("worktree", FAULT, "its record names no working folder", resume, None).remedy_class(WORKTREE_REMEDY),
+        Some(tree) if !Path::new(tree).is_dir() => {
+            Check::new("worktree", FAULT, format!("its working folder {tree} is not on disk"), resume, None).remedy_class(WORKTREE_REMEDY)
+        }
+        Some(tree) => Check::say("worktree", OK, tree),
+    }
+}
+
+/// gen3's checks on a seat with a record (doctor.py `Doctor.checks`) that the installed doctor does not make, in gen3's
+/// order. A card names them as not run, so "no fault" is never read as covering them; wiring one up takes it out here.
+/// [`render_doctor`] leaves out a name that did run or that `seatdoctor.retired_mechanisms` retires.
+pub const UNBUILT_SEAT_CHECKS: [&str; 18] = [
+    "state", "boot brief", "waiter", "hooks", "roster", "launch env", "proxy", "hook pin", "mcp", "hook paths",
+    "permission rules", "settings", "permission mode", "effort", "unanswered hooks", "skills", "saved session", "harness",
+];
+
+/// The seat-exemption check (`fleetd_seats::exemptions`): the off-words naming `seat`, each with the ledger row that
+/// wrote it. FAULT when one reads RED (its seat or what its reason rests on is gone, or it has no end and is past
+/// seats.exemption_review_days), ok listing them otherwise, n/a when no off-word names the seat, UNKNOWN when the
+/// review did not read. The doctor writes no setting: the cure is the operator's.
+pub fn exemption_check(seat: &str, read: &Result<fleetd_seats::exemptions::Reading, String>) -> Check {
+    const NAME: &str = "exemptions";
+    let all = match read {
+        Ok(reading) => &reading.exemptions,
+        Err(why) => return Check::unknown(NAME, format!("the seat exemptions did not read: {why}")),
+    };
+    let mut mine: Vec<&fleetd_seats::exemptions::Exemption> = all.iter().filter(|e| e.seat.eq_ignore_ascii_case(seat)).collect();
+    if mine.is_empty() {
+        return Check::say(NAME, NA, "no off-word in the settings names this seat");
+    }
+    mine.sort_by_key(|e| !e.is_red());
+    let detail = mine.iter().map(|e| e.line()).collect::<Vec<_>>().join(" | ");
+    if mine.iter().any(|e| e.is_red()) {
+        Check::new(
+            NAME,
+            FAULT,
+            detail,
+            "re-justify each RED word with `fleet settings set KEY WORDS --until TIME --because WHY`, or take it out \
+             (`fleet settings history KEY` names who wrote it); the doctor changes no setting",
+            None,
+        )
+    } else {
+        Check::say(NAME, OK, detail)
+    }
+}
+
+/// The near-ended seat words naming `seat` (`fleetd_seats::exemptions` TimedWord): a word whose end passed within
+/// seats.expired_word_lookback_days is a FAULT (it grants nothing now: the paid Devin seat's cap of 6 lapsed 12-10 and
+/// held it to 1 lane for 2 days unseen, meta e947c9cd); one ending within seats.expiring_word_notice_h is ok, listed.
+pub fn timed_words_check(seat: &str, read: &Result<fleetd_seats::exemptions::Reading, String>) -> Check {
+    const NAME: &str = "timed words";
+    let all = match read {
+        Ok(reading) => &reading.timed,
+        Err(why) => return Check::unknown(NAME, format!("the seat words did not read: {why}")),
+    };
+    let mut mine: Vec<&fleetd_seats::exemptions::TimedWord> = all.iter().filter(|t| t.seat.eq_ignore_ascii_case(seat)).collect();
+    if mine.is_empty() {
+        return Check::say(NAME, NA, "no seat word naming this seat lapsed lately or ends soon");
+    }
+    mine.sort_by_key(|t| !t.lapsed);
+    let detail = mine.iter().map(|t| t.line()).collect::<Vec<_>>().join(" | ");
+    if mine.iter().any(|t| t.lapsed) {
+        Check::new(
+            NAME,
+            FAULT,
+            detail,
+            "renew a lapsed word with a later valid_until (`fleet settings set KEY WORDS --because WHY`), or take it out if its \
+             end was meant; the doctor changes no setting",
+            None,
+        )
+    } else {
+        Check::say(NAME, OK, detail)
+    }
+}
+
+/// The registered projects as one doctor call reads them: {name: record}, None when this estate has no registry, or why
+/// the registry did not read.
+pub type Projects = Result<Option<Map<String, Value>>, String>;
+
+/// The one cure class under the `project` name: both its faults name the seat and the project to file it under.
+const PROJECT_REMEDY: &str = "seat set --project";
+
+/// Whether one project's registered path holds the other's, or is the same folder (gen3 doctor.py `_related`): an umbrella
+/// folder and the repository in it are one place under two names. A path either side cannot name answers false.
+fn related(one: &str, other: &str, projects: &Map<String, Value>) -> bool {
+    let path = |name: &str| projects.get(name).and_then(|p| p.get("path")).and_then(Value::as_str).filter(|p| !p.is_empty()).map(Path::new);
+    matches!((path(one), path(other)), (Some(a), Some(b)) if a.starts_with(b) || b.starts_with(a))
+}
+
+/// The project check (gen3 doctor.py `_project`, task/12273 and 7c28d0eee3): the project the seat's record names beside
+/// the one its worktree is in. FAULT when the two are disjoint; ok when they agree or one's path holds the other's; n/a
+/// when a side is unset or no project claims the worktree; UNKNOWN when the registry does not read.
+///
+/// UNSET IS UNFEEDABLE FOR A RUNNING BUILD SLOT: the idle-seat wake reads the record's project as the seat's only scope,
+/// so a running worker (role `worker` or unrecorded) with none is offered no row however long it idles. That is a FAULT
+/// naming its worktree's project when the registry derives one, never a guessed name. `running` is asked only for a seat
+/// whose record names no project; `derive` is the registry's answer for a folder.
+pub fn project_check(seat: &str, record: &Map<String, Value>, running: &dyn Fn() -> bool, projects: &Projects,
+                     derive: &dyn Fn(&str) -> Option<String>) -> Check {
+    const NAME: &str = "project";
+    let word = |key: &str| record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let (project, tree) = (word("project"), word("worktree"));
+    let Some(project) = project else {
+        if !fleetd_bones::idleseat::build_slot(record.get("role")) || !running() {
+            return Check::say(NAME, NA, "its record names no project");
+        }
+        let derived = tree.filter(|_| projects.is_ok()).and_then(derive);
+        let sits = derived.as_deref().map(|d| format!("; its worktree sits in {d}")).unwrap_or_default();
+        return Check::new(
+            NAME,
+            FAULT,
+            format!("role {} and its record names no project, so the idle-seat wake offers it no row (no scope){sits}", word("role").unwrap_or("unrecorded")),
+            format!("`fleet seat set {seat} --project {}` lets the project feeders offer it rows", derived.as_deref().unwrap_or("NAME")),
+            None,
+        )
+        .remedy_class(PROJECT_REMEDY);
+    };
+    let Some(tree) = tree else { return Check::say(NAME, NA, "its record names no worktree") };
+    let projects = match projects {
+        Ok(Some(p)) => p,
+        Ok(None) => return Check::say(NAME, NA, "no project registry is here, so its worktree's project does not read"),
+        Err(why) => return Check::unknown(NAME, format!("the project registry does not read ({why})")),
+    };
+    match derive(tree) {
+        None => Check::say(NAME, NA, format!("{project}: no project claims its worktree, so there is nothing to disagree with")),
+        Some(d) if d == project => Check::say(NAME, OK, project),
+        Some(d) if related(project, &d, projects) => Check::say(NAME, OK, format!("{project} (its worktree sits in {d}, one inside the other)")),
+        Some(d) => Check::new(
+            NAME,
+            FAULT,
+            format!("its record names {project} but its worktree {tree} is in {d}, and neither project's path holds the other"),
+            format!("`fleet seat set {seat} --project {d}` files it where its work does, or `fleet projects list` names which is right"),
+            None,
+        )
+        .remedy_class(PROJECT_REMEDY),
+    }
+}
+
+/// The one cure class under the `worktree` name: its text names the seat whose row it is printed on, so the class, not
+/// the text, is what two seats' faults share.
+const WORKTREE_REMEDY: &str = "worktree resume";
+
+/// The check name for an absent `skills` link in a seat home (gen3 `fleetd/seats/doctor.py:skills_link`).
+pub const SKILLS_MISSING_NAME: &str = "seat home missing skills link";
+/// The check name for an existing `skills` leaf that does not resolve to the canonical hub (`542fd939189c`).
+pub const SKILLS_ELSEWHERE_NAME: &str = "seat home skills link points elsewhere";
+const SKILLS_MISSING_REMEDY: &str = "the existing census owner may create only the absent skills symlink";
+const SKILLS_VENDOR_RELINK_REMEDY: &str = "`fleet skills sync --apply` links it to the hub";
+const SKILLS_USER_RELINK_REMEDY: &str = "`fleet skills sync --apply` relinks it to the hub; needs user";
+
+/// Resolve the canonical skills hub directory from `FLEET_SKILLS_CANONICAL` / `MELD_SKILLS_CANONICAL`,
+/// else `<fab_global>/registry-authored.json` `host.skills_canonical` (gen3 `skillhub.py:hub`).
+pub fn read_skills_hub(fab_global: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let canon = |raw: &str| {
+        let expanded = crate::gc_retain::expand_user(raw.trim());
+        fs::canonicalize(&expanded).unwrap_or(expanded)
+    };
+    for env_key in ["FLEET_SKILLS_CANONICAL", "MELD_SKILLS_CANONICAL"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if !val.trim().is_empty() {
+                return Ok(Some(canon(&val)));
+            }
+        }
+    }
+    let Some(fab) = fab_global else {
+        return Ok(None);
+    };
+    let unreadable = |e: &dyn std::fmt::Display| format!("canonical skills hub declaration unreadable ({e})");
+    let path = fab.join("registry-authored.json");
+    let file = match open_no_follow(&path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(&e)),
+    };
+    if !file.metadata().map_err(|e| unreadable(&e))?.is_file() {
+        return Err("canonical skills hub declaration is not a regular file".into());
+    }
+    let mut raw = Vec::new();
+    file.take((4 << 20) + 1).read_to_end(&mut raw).map_err(|e| unreadable(&e))?;
+    let doc: Value = serde_json::from_slice(&raw).map_err(|e| unreadable(&e))?;
+    let Some(host) = doc.get("host").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    match host.get("skills_canonical") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(canon(s))),
+        Some(Value::String(_)) => Ok(None),
+        Some(_) => Err("canonical skills hub declaration is not a string".into()),
+    }
+}
+
+fn resolve_skills_home(
+    record: &Map<String, Value>,
+    settings: &Settings,
+    fleet_home: &Path,
+) -> Result<PathBuf, String> {
+    let harness = record
+        .get("harness")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let user_home = fleet_home.parent().unwrap_or(fleet_home);
+    match harness {
+        "claude-native" | "claude-proxy" => {
+            let Some(cfg) = record
+                .get("config_home")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err("record names no config home".into());
+            };
+            Ok(expand_path(cfg, Some(user_home)))
+        }
+        "vendor-cli" => {
+            let Some(cli) = record
+                .get("cli")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err("record has no catalog skills home; needs user".into());
+            };
+            for entry in settings.words("seats.vendor_cli_skills_home") {
+                if let Some((k, v)) = entry.split_once('=') {
+                    if k.trim() == cli && !v.trim().is_empty() {
+                        return Ok(expand_path(v.trim(), Some(user_home)));
+                    }
+                }
+            }
+            Err("record has no catalog skills home; needs user".into())
+        }
+        _ => Err("record has no catalog skills home; needs user".into()),
+    }
+}
+
+/// Check a seat record's `skills` link against the canonical skills hub (gen3 `seats/doctor.py:skills_link`
+/// + `seatconfig.py:seat_skills_link`, hotfix `542fd939189c` / `989adbc8d611`).
+///
+/// Distinguishes:
+/// - absent `skills` leaf -> `FAULT` named [`SKILLS_MISSING_NAME`] with the create-only remedy;
+/// - existing leaf pointing elsewhere / noncanonical -> named [`SKILLS_ELSEWHERE_NAME`]: `FAULT`
+///   for `vendor-cli` (remedy: `fleet skills sync --apply` relink), `UNKNOWN` for Claude homes
+///   (user decision, never adopted);
+/// - symlink resolving to the canonical hub directory -> `ok`.
+pub fn seat_skills_link_check(
+    record: &Map<String, Value>,
+    settings: &Settings,
+    fleet_home: &Path,
+    fab_global: Option<&Path>,
+    hub_override: Option<&Path>,
+) -> Check {
+    let unreadable = |why: &str| {
+        Check::unknown(SKILLS_MISSING_NAME, format!("skills home or canonical hub unreadable ({why}); needs user"))
+    };
+    let cdir = match resolve_skills_home(record, settings, fleet_home) {
+        Ok(dir) => dir,
+        Err(why) => return unreadable(&why),
+    };
+    let hub = match hub_override {
+        Some(h) => Some(h.to_path_buf()),
+        None => match read_skills_hub(fab_global) {
+            Ok(h) => h,
+            Err(why) => return unreadable(&why),
+        },
+    };
+    let Some(hub) = hub.filter(|h| h.is_dir()) else {
+        return Check::unknown(SKILLS_MISSING_NAME, "canonical skills hub is absent or unconfigured; needs user");
+    };
+    let Ok(parent_md) = fs::symlink_metadata(&cdir) else {
+        return unreadable("FileNotFoundError");
+    };
+    if !parent_md.file_type().is_dir() {
+        return unreadable("NotADirectoryError");
+    }
+    if fleetd_seats::home::effective_uid().is_some_and(|me| parent_md.uid() != me) {
+        return Check::unknown(SKILLS_MISSING_NAME, "skills home is not owned by this user; needs user");
+    }
+
+    let leaf_path = cdir.join("skills");
+    let leaf_md = match fs::symlink_metadata(&leaf_path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Check::new(SKILLS_MISSING_NAME, FAULT, SKILLS_MISSING_NAME, SKILLS_MISSING_REMEDY, None);
+        }
+        Err(e) => return unreadable(&crate::py_exc_name(&e)),
+    };
+
+    if leaf_md.file_type().is_symlink() {
+        if let Ok(raw_target) = fs::read_link(&leaf_path) {
+            let resolved = if raw_target.is_absolute() { raw_target } else { cdir.join(raw_target) };
+            if let (Ok(real_target), Ok(real_hub)) = (fs::canonicalize(&resolved), fs::canonicalize(&hub)) {
+                if real_target == real_hub && real_target.is_dir() {
+                    return Check::say(SKILLS_MISSING_NAME, OK, "skills resolves to canonical hub");
+                }
+            }
+        }
+    }
+
+    let detail = "skills is an existing directory, file or noncanonical link; needs user; left untouched";
+    if record.get("harness").and_then(Value::as_str) == Some("vendor-cli") {
+        Check::new(
+            SKILLS_ELSEWHERE_NAME,
+            FAULT,
+            format!("its skills folder does not resolve to the hub ({detail})"),
+            SKILLS_VENDOR_RELINK_REMEDY,
+            None,
+        )
+    } else {
+        Check::new(SKILLS_ELSEWHERE_NAME, UNKNOWN, detail, SKILLS_USER_RELINK_REMEDY, None)
+    }
+}
+
+/// One check name answering more than one remedy: the incident census bins every FAULT by its check name and runs
+/// that name's one remedy, so the second cure could never run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemedyConflict {
+    pub name: String,
+    /// One entry per remedy CLASS: the `remedy_kind` where a check names one, else the remedy's own words.
+    pub remedies: Vec<String>,
+}
+
+/// The FAULT-bearing names whose checks answer two DIFFERENT remedies. PURE.
+///
+/// One check name is one remedy class (gen5 defect row 4; gen3 `542fd939`): the wrong-link fault and the missing-link
+/// fault shared a name, so the census offered the create-only owner seats whose skills leaf LEADS ELSEWHERE and the
+/// relink never ran.
+///
+/// Only FAULTs are compared, because only FAULTs are what the census bins and runs (an OK, n/a or UNKNOWN reading's
+/// advice is not a cure). The identity compared is the check's stable `remedy_kind` where it names one, so a remedy
+/// whose text carries its subject (`fleet seat resume <this seat>`) is one class across seats, and the remedy's own
+/// words otherwise, so a planted second remedy under one name still fails.
+pub fn remedy_conflicts(checks: &[Check]) -> Vec<RemedyConflict> {
+    let mut by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for c in checks.iter().filter(|c| c.verdict == FAULT) {
+        let identity = if c.remedy_kind.trim().is_empty() {
+            c.remedy.trim()
+        } else {
+            c.remedy_kind.trim()
+        };
+        if identity.is_empty() {
+            continue;
+        }
+        let held = by_name.entry(c.name.as_str()).or_default();
+        if !held.contains(&identity) {
+            held.push(identity);
+        }
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, remedies)| remedies.len() > 1)
+        .map(|(name, remedies)| RemedyConflict {
+            name: name.to_string(),
+            remedies: remedies.into_iter().map(str::to_owned).collect(),
+        })
+        .collect()
+}
+
+/// The one-name-one-remedy rule as a refusal, naming each name and every remedy it answers.
+pub fn names_answer_one_remedy(checks: &[Check]) -> Result<(), String> {
+    let conflicts = remedy_conflicts(checks);
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let said: Vec<String> = conflicts
+        .iter()
+        .map(|c| {
+            let remedies: Vec<String> = c.remedies.iter().map(|r| format!("\"{r}\"")).collect();
+            format!("`{}` answers {}", c.name, remedies.join(" and "))
+        })
+        .collect();
+    Err(format!(
+        "the incident census bins FAULTs by check name, so one of these remedies can never run: {}",
+        said.join("; ")
+    ))
+}
+
+/// The estate's `orca projects` check over one read-only host-project sweep (fleetd_seats::hostprojects): FAULT naming
+/// each project whose folder is gone, UNKNOWN when the list did not read, n/a when no host keeps projects or none runs.
+pub fn orca_projects_check(got: &fleetd_seats::hostprojects::Swept) -> Check {
+    const NAME: &str = "orca projects";
+    if let Some(why) = &got.unread {
+        return Check::unknown(NAME, format!("the project list did not read: {why}"));
+    }
+    let Some(listed) = got.projects else {
+        return Check::say(NAME, NA, got.lines.join("; "));
+    };
+    if got.missing.is_empty() {
+        return Check::say(NAME, OK, format!("{listed} projects, none with a missing folder"));
+    }
+    let paths: Vec<&str> = got.missing.iter().map(|p| p.path.as_str()).collect();
+    Check::new(
+        NAME,
+        FAULT,
+        format!("{} of {listed} projects name a folder that is gone: {}", paths.len(), paths.join(", ")),
+        "fleet gc --step orca-projects --apply",
+        Some(format!("remove {} project{} through Orca's own remove call; their folders are already gone", paths.len(), if paths.len() == 1 { "" } else { "s" })),
+    )
+}
+
+/// Hold an assembled check set to the rule, surfacing a breach as a FAULT of its own: a future check that reuses a
+/// name is then caught by the doctor itself rather than by a cure that silently never ran.
+pub fn guard_check_names(mut checks: Vec<Check>) -> Vec<Check> {
+    if let Err(why) = names_answer_one_remedy(&checks) {
+        checks.push(Check::new("doctor check names", FAULT, why, "", None));
+    }
+    checks
+}
+
+fn check_lines(subject: &str, checks: &[Check]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in checks
+        .iter()
+        .filter(|c| matches!(c.verdict.as_str(), FAULT | UNKNOWN))
+    {
+        let mut line = format!("{subject}: {} {}: {}", c.verdict, c.name, c.detail);
+        if c.verdict == FAULT && !c.remedy.is_empty() {
+            line.push_str(&format!(" -> {}", c.remedy));
+        }
+        if let Some(would) = c.would_do.as_ref().filter(|s| !s.is_empty()) {
+            line.push_str(&format!(" [would do: {would}]"));
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        let na = checks.iter().filter(|c| c.verdict == NA).count();
+        lines.push(format!("{subject}: no fault in the {} checks that ran ({na} n/a)", checks.len()));
+    }
+    lines
+}
+
+/// Render `fleet doctor` / `fleet seat doctor` output matching Gen3 `cli_doctor.rs::render`. A check named in `retired`
+/// (`seatdoctor.retired_mechanisms`) watches a mechanism the fleet retired: it is not shown and counts no fault.
+///
+/// This is the COMMON assembled-check boundary: both installed read paths (`fleet doctor`, `fleet seat doctor`) hand
+/// their seats and estate here, so the one-name-one-remedy rule is held over the whole assembled set, not merely
+/// inside one seat's or the estate's own assembly. A breach renders as its own `doctor check names` FAULT rather than
+/// a lost cure.
+///
+/// The count is of the checks that ran: a seat whose record read owes every check gen3 makes, so the card names the
+/// [`UNBUILT_SEAT_CHECKS`] beside it (12-15: "0 fault(s)" over 4 checks of 21 read as a clean seat).
+pub fn render_doctor(
+    seats: &[(String, Vec<Check>)],
+    estate: Option<&[Check]>,
+    retired: &[String],
+    unread: bool,
+    as_json: bool,
+) -> CommandOutput {
+    let live = |checks: &[Check]| -> Vec<Check> { checks.iter().filter(|c| !retired.contains(&c.name)).cloned().collect() };
+    let seats: Vec<(String, Vec<Check>)> = seats.iter().map(|(seat, checks)| (seat.clone(), live(checks))).collect();
+    let seats = seats.as_slice();
+    let mut estate_rows: Vec<Check> = estate.map(live).unwrap_or_default();
+    let assembled: Vec<Check> = seats
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().cloned())
+        .chain(estate_rows.iter().cloned())
+        .collect();
+    if let Err(why) = names_answer_one_remedy(&assembled) {
+        estate_rows.push(Check::new("doctor check names", FAULT, why, "", None));
+    }
+    let estate: Option<&[Check]> = if estate.is_some() || !estate_rows.is_empty() {
+        Some(estate_rows.as_slice())
+    } else {
+        None
+    };
+    let faults = seats
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .chain(estate.unwrap_or(&[]))
+        .filter(|c| c.verdict == FAULT)
+        .count();
+    let stderr = if unread {
+        let verb = if estate.is_some() {
+            "fleet doctor"
+        } else {
+            "fleet seat doctor"
+        };
+        format!("{verb}: a live set does not read, so the expected set is a floor")
+    } else {
+        String::new()
+    };
+
+    let seats_map: Map<String, Value> = seats
+        .iter()
+        .map(|(seat, checks)| (seat.clone(), serde_json::to_value(checks).unwrap_or(Value::Null)))
+        .collect();
+    // A seat with no record, or one that does not read, gets that one check from gen3 too: its card owes no others.
+    let recorded = seats.iter().any(|(_, rows)| !rows.iter().all(|c| c.name == "record"));
+    let ran = |name: &str| seats.iter().any(|(_, rows)| rows.iter().any(|c| c.name == name)) || retired.iter().any(|r| r == name);
+    let not_run: Vec<&str> = UNBUILT_SEAT_CHECKS.into_iter().filter(|name| recorded && !ran(name)).collect();
+    let mut payload_map = Map::new();
+    if !not_run.is_empty() {
+        payload_map.insert("not_run".into(), json!(not_run));
+    }
+    if let Some(est) = estate {
+        payload_map.insert("estate".into(), serde_json::to_value(est).unwrap_or(Value::Null));
+    }
+    payload_map.insert("faults".into(), json!(faults));
+    payload_map.insert("seats".into(), Value::Object(seats_map));
+    let payload = Value::Object(payload_map);
+
+    let stdout = if as_json {
+        serde_json::to_string_pretty(&payload).unwrap_or_default()
+    } else {
+        let mut lines = estate.map_or_else(Vec::new, |checks| check_lines("estate", checks));
+        for (seat, checks) in seats {
+            lines.extend(check_lines(seat, checks));
+        }
+        let unknown = seats
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .filter(|c| c.verdict == UNKNOWN)
+            .count();
+        let unrun = if not_run.is_empty() { String::new() } else {
+            format!(" in the checks that ran; NOT RUN on any seat ({}, this doctor does not make them yet): {}", not_run.len(), not_run.join(", "))
+        };
+        lines.push(format!("{} seat(s), {faults} fault(s), {unknown} unknown{unrun}", seats.len()));
+        lines.join("\n")
+    };
+
+    CommandOutput {
+        rc: i32::from(faults > 0),
+        stdout,
+        stderr,
+        payload,
+    }
+}
+
+/// Outcome of invoking `cv doctor <sid> --json`.
+#[derive(Debug, Clone)]
+pub enum CvRun {
+    Absent,
+    TimedOut,
+    OsErr(String),
+    Done {
+        rc: i32,
+        stdout: String,
+        stderr: String,
+    },
+}
+
+/// One bounded cv call (gen3 `subprocess.run([cv_exe] + args, timeout=sessions.cv_timeout_s)`).
+pub fn run_cv(cv_bin: &str, args: &[&str], timeout: Duration) -> CvRun {
+    let mut cmd = Command::new(cv_bin);
+    cmd.args(args);
+    match fleetd_infra::child::capped(&mut cmd, None, timeout, 4 << 20) {
+        Err(e) if e.kind() == ErrorKind::NotFound => CvRun::Absent,
+        Err(e) => CvRun::OsErr(crate::doctor_estate::io_class(&e).to_string()),
+        Ok(got) if !got.finished() => CvRun::TimedOut,
+        Ok(got) => CvRun::Done { rc: got.code().unwrap_or(1), stdout: got.out_text(), stderr: got.err_text() },
+    }
+}
+
+/// gen3 sessions/catalog.py CV_CLAUSE: the one line a cv-backed command prints when cv is missing.
+pub const CV_CLAUSE: &str = "cv is not installed — it installs from github.com/emberian/cv";
+
+use crate::py_g;
+use fleetd_infra::json::truthy_opt as value_truthy;
+
+/// gen3 sessions/catalog.py `resolve` over `rows` (one `cv ls --json`): the catalog row `sid` names, exactly or as the one
+/// row its prefix matches, or the sentence why not.
+fn resolve_session<R: Fn(&[&str]) -> CvRun>(sid: &str, timeout_s: f64, cv: &R) -> Result<String, String> {
+    let sid = sid.trim();
+    if sid.chars().count() < 6 {
+        return Err("need a session id (or a unique prefix, 6+ chars)".into());
+    }
+    let stdout = match cv(&["ls", "--json"]) {
+        CvRun::Absent => return Err(CV_CLAUSE.into()),
+        CvRun::TimedOut => {
+            return Err(format!(
+                "cv ls did not answer within {}s, so nothing is known about the sessions",
+                py_g(timeout_s)
+            ))
+        }
+        CvRun::OsErr(class) => return Err(format!("cv ls: {class}")),
+        CvRun::Done { rc, .. } if rc != 0 => return Err(format!("cv ls: rc={rc}")),
+        CvRun::Done { stdout, .. } => stdout,
+    };
+    let Ok(Value::Array(found)) = serde_json::from_str::<Value>(&stdout) else {
+        return Err("cv ls: no JSON".into());
+    };
+    let ids: Vec<String> = found
+        .iter()
+        .filter_map(|row| row.get("id"))
+        .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned))
+        .collect();
+    if ids.iter().any(|id| id == sid) {
+        return Ok(sid.to_string());
+    }
+    let mut hits: Vec<&String> = ids.iter().filter(|id| id.starts_with(sid)).collect();
+    hits.dedup();
+    match hits.len() {
+        1 => Ok(hits[0].clone()),
+        0 => Err(format!("unknown session {sid} (not in catalog)")),
+        n => Err(format!("ambiguous prefix {sid} matches {n} sessions")),
+    }
+}
+
+/// `fleet session doctor <sid-prefix>` as gen3 sessions/verbs.py answers it: resolve the prefix through cv's catalog, then
+/// one `cv doctor <sid> --json`. `cv` runs one cv call with the words after the program.
+pub fn serve_session_doctor<R>(args: &[&str], timeout_s: f64, cv: R) -> CommandOutput
+where
+    R: Fn(&[&str]) -> CvRun,
+{
+    if args.len() != 1 {
+        return CommandOutput::err(2, SESSION_DOCTOR_USAGE, json!({ "usage": SESSION_DOCTOR_USAGE }));
+    }
+    let sid = match resolve_session(args[0], timeout_s, &cv) {
+        Ok(sid) => sid,
+        Err(why) => {
+            return CommandOutput::err(1, format!("fleet session doctor: {why}"), json!({ "error": why }));
+        }
+    };
+    let sid = sid.as_str();
+    let fail = |msg: String, payload: Value| CommandOutput::err(1, format!("fleet session doctor: {msg}"), payload);
+    match cv(&["doctor", sid, "--json"]) {
+        CvRun::Absent => fail(CV_CLAUSE.into(), json!({ "error": "cv_absent" })),
+        CvRun::TimedOut => fail("cv doctor failed (TimeoutExpired)".into(), json!({ "error": "cv_timeout" })),
+        CvRun::OsErr(class) => fail(format!("cv doctor failed ({class})"), json!({ "error": "cv_os_error", "class": class })),
+        CvRun::Done { rc, stdout, stderr } => {
+            if rc != 0 {
+                let msg = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+                return fail(format!("cv doctor failed: {msg}"), json!({ "error": "cv_failed", "rc": rc, "detail": msg }));
+            }
+            let trimmed = stdout.trim();
+            let doc: Value = if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| json!({}))
+            };
+            let compacted = value_truthy(doc.get("compactions"))
+                || value_truthy(doc.get("compact_boundaries"));
+            let mut kinds = vec![if compacted { "compacted" } else { "normal" }];
+            if value_truthy(doc.get("forked_from")) || value_truthy(doc.get("forkedFrom")) {
+                kinds.push("forked");
+            }
+            let short_sid: String = sid.chars().take(12).collect();
+            let mut lines = vec![
+                format!("fleet session doctor {short_sid}"),
+                format!("  kind: {}", kinds.join(" / ")),
+            ];
+            if let Some(first) = trimmed.lines().next().filter(|l| !l.is_empty()) {
+                lines.push(format!("  cv doctor: {first}"));
+            }
+            lines.push(
+                "  lane: checkpoint/port as needed (basic: live-pane and memory-only classification not moved)"
+                    .to_string(),
+            );
+            CommandOutput::ok(
+                lines.join("\n"),
+                json!({
+                    "sid": sid,
+                    "kind": kinds,
+                    "cv_doctor": doc,
+                }),
+            )
+        }
+    }
+}

@@ -1,0 +1,1680 @@
+//! Duty 14's resident job bodies on duty 5's clock (gen3 fleetd/bones/{feedback,fireinbox}.py and the experts-expire
+//! pass of fleetd/compose.py:1276 + fleetd/experts.py Pass/expire_idle). Each mounts under its ledger id in
+//! `ledger/duty5.jsonl`; a body not mounted answers `not_implemented: duty 14` as before.
+//!
+//! Deliberate divergences from gen3:
+//!   - gen3's kernel subscriptions re-evaluated every `bones.poll_s` pass; here each subscription is a clock job that
+//!     re-arms `bones.poll_s` itself and also wakes when its source job reports Changed.
+//!   - gen3's fire-inbox `Rows` heard the chat plane's room-written listeners (`noted`); gen5 has no listener seam on
+//!     the clock, so the source declares the chat directory and its `dm/` as Dir inputs and reads every room on each
+//!     wake — gen3's `listening=False` shape; cursor reads keep it cheap.
+//!   - `timer:kernel:sub:fire-cure-red{,-unattributed}` (fleetd/bones/firered.py), `timer:kernel:sub:fire-inbox-row`
+//!     (fleetd/bones/fireinbox.py `Subscriber`) and `timer:pass:friction` (fleetd/frictionloop.py) are NOT mounted:
+//!     firered's inputs (the `episodes`/`main` projections, the keeper record's unowned reds), the inbox-row
+//!     subscription's `fleet fire inbox-row` trajectory starter (gen3 fire/inbox_live.py; gen5 fire.rs has no such
+//!     verb yet — its `inbox-row` is a read of the fire store's own inbox) and the friction pass's inputs (the
+//!     refusal-ledger cause census) have no gen5 reader yet, so those ledger rows stay honestly `not_implemented:
+//!     duty 14` rather than a body that can never fire. The fire-inbox source and projection ARE mounted: the rows
+//!     they fold are real and `fleet q fire-inbox` answers over them.
+
+use fleetd_bones::clock::{utc_to_system_time, Body, Ctx, Input, Mount, Outcome};
+use fleetd_bones::kernel::secs;
+use fleetd_bones::loops::{DecodeAction, FileTail, RawEvent, ReadState};
+use fleetd_bones::tails::py_str;
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use fleetd_infra::json::truthy as py_truthy;
+
+/// A setting read as the catalog resolves it: the value, or Null when nothing names the key (the body's own default).
+pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
+/// One keyed machine DM: (seat, text, key).
+pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+/// The chat room names a write could have touched (`fleetd/bones/fireinbox.py` `rooms`).
+pub type Rooms = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// A room name to its file (`path_of`).
+pub type PathOf = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
+/// A served seat's inbox state dir (gen3 `store.home()/inbox/<seat>`), or why the word names none: a word that is no
+/// seat name (`..`, a `/`) is refused at the join, never joined.
+pub type InboxState = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
+
+fn num(setting: &Setting, key: &str, default: f64) -> f64 {
+    match setting(key) {
+        Value::Number(n) => n.as_f64().unwrap_or(default),
+        // gen3 `float(setting(key))` reads a numeric string too.
+        Value::String(s) => s.trim().parse().unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// alive_toggles `enabled` for a plain Toggle: on only when the value reads exactly True (1 and 1.0 count, as Python's
+/// `== True` does); `on` answers True when the setting is absent (Null here), never when it reads off.
+fn toggle_on(setting: &Setting, key: &str) -> bool {
+    match setting(key) {
+        Value::Null => true,
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_f64() == Some(1.0),
+        _ => false,
+    }
+}
+
+/// gen3 fire/inbox_live.py `words`: a catalog list (`str(w)` each, falsy dropped), or a shell string split on commas
+/// and whitespace.
+fn words(setting: &Setting, key: &str) -> Vec<String> {
+    match setting(key) {
+        Value::Array(items) => items
+            .iter()
+            .filter(|v| py_truthy(v))
+            .map(|v| match v {
+                Value::String(s) => s.trim().to_string(),
+                other => py_str(other).trim().to_string(),
+            })
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(text) => text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn instant(at: f64) -> SystemTime {
+    fleetd_infra::time::safe_system_time(at)
+}
+
+/// Python `str(value)` of a JSON value where gen3 interpolates one (None -> "", falsy -> "", else py_str).
+fn py_str_or_empty(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
+        Some(Value::Number(n)) if n.as_f64() == Some(0.0) => String::new(),
+        Some(Value::String(s)) if s.is_empty() => String::new(),
+        Some(other) => py_str(other),
+    }
+}
+
+fn get<'a>(o: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
+    o.get(k).filter(|v| !v.is_null())
+}
+
+fn row(line: &str) -> Option<Map<String, Value>> {
+    match fleetd_infra::json::decode::<Value>(line.as_bytes()) {
+        Ok(Value::Object(o)) => Some(o),
+        _ => None,
+    }
+}
+
+fn events(e: Vec<RawEvent>) -> DecodeAction {
+    DecodeAction::Events(e)
+}
+
+fn hold<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `fleetd_bones::clock::now_system_time`, which is crate-private there: the wall clock as a SystemTime.
+fn now_system_time() -> SystemTime {
+    utc_to_system_time(fleetd_bones::clock::now_utc())
+}
+
+// ================================================================================================================
+// feedback (gen3 fleetd/bones/feedback.py + fleetd/mood.py's pain/kudos readers)
+// ================================================================================================================
+
+pub const FEEDBACK_SOURCE: &str = "feedback-checkins";
+pub const FEEDBACK_TAIL_JOB: &str = "timer:kernel:source:feedback-checkin-tail (CheckinTail)";
+pub const FEEDBACK_SUB: &str = "timer:kernel:sub:feedback-kudos";
+pub const KUDOS_KEPT: usize = 64;
+
+/// fleetd/mood.py `KUDOS_KIND`.
+const KUDOS_KIND: &str = "kudos";
+
+/// fleetd/mood.py `pain_text`: the check-in fields an explicit `pain:<slug>` tag is read from.
+fn pain_text(row: &Map<String, Value>) -> String {
+    ["blocker", "why", "win"]
+        .iter()
+        .map(|f| row.get(*f).map(py_str).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// fleetd/mood.py `pains_of` over `PAIN` = `(?<![a-z0-9])pain:([a-z0-9][a-z0-9-]{1,47})\b` IGNORECASE: the slugs one
+/// text names, lower case, each once, sorted. The regex's greedy `{1,47}` backtracks to the longest end that leaves a
+/// `\b`, so a slug may end on `-` and a longer word-char tail rejects the whole tag rather than truncating it.
+fn pains_of(text: &str) -> Vec<String> {
+    /// Python `\w` for the `\b` test: alphanumerics (unicode-aware, as `re` is on `str`) and `_`.
+    fn word(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = std::collections::BTreeSet::new();
+    let mut i = 0usize;
+    while i + 5 <= chars.len() {
+        let is_pain = chars[i..i + 5]
+            .iter()
+            .zip("pain:".chars())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b));
+        // `(?<![a-z0-9])` under re.I: the byte before `pain:` is not an ASCII letter or digit.
+        let lookbehind_ok = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        if is_pain && lookbehind_ok {
+            let start = i + 5;
+            // The slug's run: `[a-z0-9-]` under re.I is ASCII alphanumeric or `-` (never `_`).
+            let mut run = 0usize;
+            while start + run < chars.len()
+                && (chars[start + run].is_ascii_alphanumeric() || chars[start + run] == '-')
+            {
+                run += 1;
+            }
+            // The first char is `[a-z0-9]` (no `-`), the group is 2..=48 chars, and `\b` must hold at its end.
+            if run >= 2 && chars[start].is_ascii_alphanumeric() {
+                let hi = run.min(48);
+                for e in (2..=hi).rev() {
+                    let last_word = word(chars[start + e - 1]);
+                    let next_word = chars.get(start + e).is_some_and(|c| word(*c));
+                    if last_word != next_word {
+                        out.insert(chars[start..start + e].iter().collect::<String>().to_lowercase());
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// gen3 feedback.py `_at`: the row's `at` or `ts`, a number or an ISO stamp, else `now`.
+fn at_of(row: &Map<String, Value>, now: f64) -> f64 {
+    match get(row, "at").or_else(|| get(row, "ts")) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(now),
+        Some(Value::String(s)) => UtcTimestamp::parse_iso_utc(s).map(UtcTimestamp::as_unix_f64).unwrap_or(now),
+        _ => now,
+    }
+}
+
+/// Python `str(at)` for the `seat@<at>` key half: an int stays `1700000000`, a float keeps its `.0`, and `now` is a
+/// float. gen3's key is built from the decoded value, so the spelling must match or a re-read dedupes differently.
+fn at_key(row: &Map<String, Value>, now: f64) -> String {
+    match get(row, "at").or_else(|| get(row, "ts")) {
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+        Some(Value::Number(n)) => py_str(&Value::Number(n.clone())),
+        Some(Value::String(s)) => UtcTimestamp::parse_iso_utc(s)
+            .map(|t| py_str(&json!(t.as_unix_f64())))
+            .unwrap_or_else(|| py_str(&json!(now))),
+        _ => py_str(&json!(now)),
+    }
+}
+
+/// gen3 feedback.py `decode`: one check-in history row -> its typed events.
+fn decode_checkin(line: &str, now: f64) -> DecodeAction {
+    let Some(row) = row(line) else { return events(Vec::new()) };
+    let Some(Value::String(seat)) = get(&row, "seat") else { return events(Vec::new()) };
+    if seat.is_empty() {
+        return events(Vec::new());
+    }
+    let at = at_of(&row, now);
+    let rid = py_str_or_empty(get(&row, "id"));
+    if get(&row, "kind").and_then(Value::as_str) == Some(KUDOS_KIND) {
+        if rid.is_empty() {
+            return events(Vec::new());
+        }
+        let pick = |k: &str| get(&row, k).cloned().unwrap_or(Value::Null);
+        return events(vec![RawEvent {
+            etype: "feedback.kudos".into(),
+            at,
+            key: format!("kudos/{rid}"),
+            data: json!({"seat": seat, "from": pick("from"), "sticker": pick("sticker"), "for": pick("for"), "why": pick("why")}),
+        }]);
+    }
+    // gen3 `type(row.get("rating")) is int`: a JSON float (4.0) is a Python float and reads as no rating.
+    let rating = match get(&row, "rating") {
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => json!(n.as_i64().unwrap_or(i64::MAX)),
+        _ => Value::Null,
+    };
+    let base = if rid.is_empty() { format!("{seat}@{}", at_key(&row, now)) } else { rid };
+    events(
+        pains_of(&pain_text(&row))
+            .into_iter()
+            .map(|slug| RawEvent {
+                etype: "feedback.pain".into(),
+                at,
+                key: format!("{base}:{slug}"),
+                data: json!({"seat": seat, "slug": slug, "rating": rating}),
+            })
+            .collect(),
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct Kudos {
+    pub seat: String,
+    pub from: Value,
+    pub sticker: Value,
+    pub for_: Value,
+    pub why: Value,
+    pub key: String,
+    pub at: f64,
+}
+
+/// gen3 feedback.py `init`/`apply`: the projection's state.
+#[derive(Debug, Default)]
+pub struct Feedback {
+    /// slug -> seat -> the newest `at` that seat named it.
+    pub pains: BTreeMap<String, BTreeMap<String, f64>>,
+    pub kudos: Vec<Kudos>,
+    pub gaps: VecDeque<(f64, String)>,
+    pub folded: u64,
+    /// Whether every generation of the tail has read once (gen3 `CheckinTail.polled`), and the first one's trouble.
+    pub polled: bool,
+    pub why: Option<String>,
+}
+
+impl Feedback {
+    pub fn apply(&mut self, ev: &RawEvent) {
+        if ev.etype == "source.gap" {
+            if ev.data.get("source").and_then(Value::as_str) == Some(FEEDBACK_SOURCE) {
+                self.gaps.push_back((ev.at, ev.data.get("why").map(py_str).unwrap_or_default()));
+                while self.gaps.len() > 8 {
+                    self.gaps.pop_front();
+                }
+            }
+            return;
+        }
+        self.folded += 1;
+        match ev.etype.as_str() {
+            "feedback.pain" => {
+                let slug = ev.data["slug"].as_str().unwrap_or_default().to_string();
+                let seat = ev.data["seat"].as_str().unwrap_or_default().to_string();
+                let seen = self.pains.get(&slug).and_then(|s| s.get(&seat)).copied().unwrap_or(ev.at);
+                self.pains.entry(slug).or_default().insert(seat, ev.at.max(seen));
+            }
+            "feedback.kudos" => {
+                let key = ev.key.clone();
+                if self.kudos.iter().all(|k| k.key != key) {
+                    let field = |k: &str| ev.data.get(k).cloned().unwrap_or(Value::Null);
+                    self.kudos.push(Kudos {
+                        seat: ev.data["seat"].as_str().unwrap_or_default().into(),
+                        from: field("from"),
+                        sticker: field("sticker"),
+                        for_: field("for"),
+                        why: field("why"),
+                        key,
+                        at: ev.at,
+                    });
+                    while self.kudos.len() > KUDOS_KEPT {
+                        self.kudos.remove(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// gen3 feedback.py `rank`: each slug some seat named inside the window, most distinct seats first.
+    pub fn rank(&self, now: f64, window_s: f64) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .pains
+            .iter()
+            .filter_map(|(slug, seats)| {
+                let inside: Vec<&String> = seats.iter().filter(|(_, at)| now - **at <= window_s).map(|(s, _)| s).collect();
+                if inside.is_empty() {
+                    return None;
+                }
+                let last = inside
+                    .iter()
+                    .filter_map(|s| seats.get(*s))
+                    .fold(f64::MIN, |a, b| a.max(*b));
+                Some(json!({
+                    "slug": slug,
+                    "seats": inside.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    "count": inside.len(),
+                    "last": last,
+                }))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b["count"]
+                .as_u64()
+                .cmp(&a["count"].as_u64())
+                .then_with(|| {
+                    b["last"]
+                        .as_f64()
+                        .unwrap_or(f64::MIN)
+                        .total_cmp(&a["last"].as_f64().unwrap_or(f64::MIN))
+                })
+                .then(a["slug"].as_str().cmp(&b["slug"].as_str()))
+        });
+        out
+    }
+
+    /// gen3 feedback.py `query`.
+    pub fn query(&self, setting: &Setting, now: f64) -> Vec<String> {
+        let window = num(setting, "feedback.window_s", 604800.0);
+        let rows = self.rank(now, window);
+        let mut out = vec![format!(
+            "agent feedback: {} pain slug(s) inside {}s (feedback.window_s), {} kudos kept",
+            rows.len(),
+            window as i64,
+            self.kudos.len()
+        )];
+        for r in &rows {
+            let seats: Vec<String> = r["seats"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            out.push(format!(
+                "  pain:{}  {} seat(s): {}",
+                r["slug"].as_str().unwrap_or(""),
+                r["count"],
+                seats.join(", ")
+            ));
+        }
+        for (_, why) in &self.gaps {
+            out.push(format!("  gap: {why}"));
+        }
+        out
+    }
+}
+
+/// The check-in tail source (gen3 `CheckinTail`): one FileTail per generation, `.1` first then the live file.
+struct CheckinTail {
+    state: Arc<Mutex<Feedback>>,
+    tails: Vec<FileTail>,
+}
+
+impl CheckinTail {
+    fn new(state: Arc<Mutex<Feedback>>, path: PathBuf) -> Self {
+        let rolled = path.with_file_name(format!("{}.1", path.file_name().unwrap_or_default().to_string_lossy()));
+        Self {
+            state,
+            tails: vec![
+                FileTail::new(FEEDBACK_SOURCE, rolled),
+                FileTail::new(FEEDBACK_SOURCE, path),
+            ],
+        }
+    }
+}
+
+fleetd_infra::heap_size!(Kudos; seat, from, sticker, for_, why, key);
+fleetd_infra::heap_size!(Feedback; pains, kudos, gaps, why);
+
+impl Body for CheckinTail {
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        vec![fleetd_infra::heap::Reading::new("actuators.feedback", "resident.rs:Feedback", "KUDOS_KEPT kudos; pains per (slug, seat)").read(&self.state, |r, state| {
+            r.of(state.pains.values().map(BTreeMap::len).sum::<usize>() + state.kudos.len() + state.gaps.len(), state)
+        })]
+    }
+
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let now = secs(ctx.now);
+        let mut polled = Vec::new();
+        let mut faults = Vec::new();
+        for tail in &mut self.tails {
+            polled.extend(tail.poll(now, decode_checkin));
+            if let Some(why) = &tail.why {
+                faults.push(format!("{FEEDBACK_SOURCE}: {why}"));
+            }
+        }
+        {
+            let mut st = hold(&self.state);
+            for e in &polled {
+                st.apply(e);
+            }
+            st.polled = self.tails.iter().all(|t| t.read_state != ReadState::Never);
+            st.why = self.tails.iter().find_map(|t| t.why.clone());
+        }
+        let moved = !polled.is_empty();
+        for e in polled {
+            ctx.emit_at(&e.etype, &e.key, e.data, instant(e.at));
+        }
+        if !faults.is_empty() {
+            Outcome::Failed(faults.join("; "))
+        } else if moved {
+            Outcome::Changed
+        } else {
+            Outcome::Unchanged
+        }
+    }
+}
+
+/// The `fleet q feedback` projection body.
+struct FeedbackQuery {
+    state: Arc<Mutex<Feedback>>,
+    setting: Setting,
+}
+
+impl Body for FeedbackQuery {
+    fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+        Outcome::Unchanged
+    }
+
+    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
+        let st = hold(&self.state);
+        Some(st.query(&self.setting, secs(now_system_time())))
+    }
+}
+
+/// The `feedback-kudos` subscription (gen3 feedback.py `due`/`fire`).
+struct KudosSub {
+    state: Arc<Mutex<Feedback>>,
+    setting: Setting,
+    tell: Tell,
+    told: HashSet<String>,
+    poll: Duration,
+}
+
+impl Body for KudosSub {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.wake_in(self.poll);
+        // alive_toggles.on(setting, "teammates"): off only when the switch reads a value unequal to True.
+        if !toggle_on(&self.setting, "alive.teammates") {
+            return Outcome::Unchanged;
+        }
+        let now = secs(ctx.now);
+        let fresh = num(&self.setting, "feedback.kudos_tell_s", 86400.0);
+        let mut due: Vec<Kudos> = hold(&self.state)
+            .kudos
+            .iter()
+            .filter(|k| now - k.at <= fresh && !self.told.contains(&k.key))
+            .cloned()
+            .collect();
+        // gen3 `due` sorts the keys, so tells go out in key order.
+        due.sort_by(|a, b| a.key.cmp(&b.key));
+        if due.is_empty() {
+            return Outcome::Unchanged;
+        }
+        let mut delivered = false;
+        let mut failed = Vec::new();
+        for row in due {
+            let sticker = row.sticker.as_str().unwrap_or("kudos");
+            let text = format!(
+                "[FYI] @{} {} gave you a {}{}{}",
+                row.seat,
+                row.from.as_str().unwrap_or("someone"),
+                sticker,
+                row.for_.as_str().filter(|f| !f.is_empty()).map(|f| format!(" for {f}")).unwrap_or_default(),
+                row.why.as_str().filter(|w| !w.is_empty()).map(|w| format!(": {w}")).unwrap_or_default()
+            );
+            match (self.tell)(&row.seat, &text, &row.key) {
+                Ok(()) => {
+                    self.told.insert(row.key.clone());
+                    delivered = true;
+                }
+                Err(why) => failed.push(format!("{}: {why}", row.key)),
+            }
+        }
+        if failed.is_empty() {
+            if delivered { Outcome::Changed } else { Outcome::Unchanged }
+        } else {
+            Outcome::Failed(failed.join("; "))
+        }
+    }
+}
+
+// ================================================================================================================
+// fire inbox rows (gen3 fleetd/bones/fireinbox.py + fire/inbox.py parse/addressed + fire/inbox_live.py Watch)
+// ================================================================================================================
+
+pub const INBOX_SOURCE_JOB: &str = "timer:kernel:source:fire-inbox-rows";
+pub const INBOX_KEEP: usize = 4096;
+
+/// gen3 fire/inbox.py `parse`: the fields the mount reads.
+#[derive(Clone, Debug)]
+pub struct InboxRow {
+    pub id: String,
+    pub frm: String,
+    pub text: String,
+    pub ts: String,
+    pub dm: Value,
+    pub to: Vec<String>,
+    pub room: String,
+    pub path: String,
+    /// The seat the row was addressed to (the event's `seat`), kept on the fold row.
+    pub seat: String,
+    pub at: f64,
+}
+
+fn inbox_parse(raw: &Map<String, Value>, room: &str) -> InboxRow {
+    let names = raw
+        .get("addressees")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("canonical").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    InboxRow {
+        id: py_str_or_empty(get(raw, "id")),
+        frm: py_str_or_empty(get(raw, "from")),
+        text: py_str_or_empty(get(raw, "text")),
+        ts: py_str_or_empty(get(raw, "ts")),
+        dm: raw.get("dm").cloned().unwrap_or(Value::Null),
+        to: names,
+        room: room.to_string(),
+        path: String::new(),
+        seat: String::new(),
+        at: 0.0,
+    }
+}
+
+/// gen3 fire/inbox.py `addressed`: the seat's DM lane, an addressee, or an @mention of the seat itself.
+fn inbox_addressed(row: &InboxRow, seat: &str) -> bool {
+    if row.id.is_empty() || row.frm == seat {
+        return false;
+    }
+    if row.dm.as_str() == Some(seat) || row.to.iter().any(|t| t == seat) {
+        return true;
+    }
+    // `@seat` not followed by [\w.-].
+    let needle = format!("@{seat}");
+    let mut from = 0usize;
+    while let Some(found) = row.text[from..].find(&needle) {
+        let at = from + found + needle.len();
+        let wordy = row.text[at..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
+        if !wordy {
+            return true;
+        }
+        from = at;
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+#[cfg(unix)]
+fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+        ctime_ns: meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
+    }
+}
+
+#[cfg(not(unix))]
+fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
+    FileStamp {
+        dev: 0,
+        ino: 0,
+        size: meta.len(),
+        mtime_ns: 0,
+        ctime_ns: 0,
+    }
+}
+
+/// fire/inbox_live.py `Watch`: rows addressed to one seat, read past each room file's cursor by file identity
+/// (dev, inode, head hash, size), never by size alone.
+struct Watch {
+    chat: PathBuf,
+    seat: String,
+    since: String,
+    lane: Option<PathBuf>,
+    /// path -> (FileStamp, head_sha256, head_len, offset)
+    cur: BTreeMap<PathBuf, (FileStamp, String, usize, u64)>,
+    seen: HashSet<String>,
+    seen_path: PathBuf,
+    /// A seen.txt write that failed, carried to the source's outcome (gen3's `open(..., "a")` raises).
+    fault: Option<String>,
+}
+
+impl Watch {
+    const TAIL: u64 = 262144;
+    const HEAD: usize = 512;
+
+    fn new(chat: &Path, seat: &str, state: &Path, since: &str) -> Watch {
+        let dm = chat.join("dm");
+        let mut lane = None;
+        if let Ok(names) = std::fs::read_dir(&dm) {
+            let mut found: Vec<String> = names
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| dm_lane_name(seat, n))
+                .collect();
+            found.sort();
+            if let Some(name) = found.last() {
+                lane = Some(dm.join(name));
+            }
+        }
+        let mut w = Watch {
+            chat: chat.to_path_buf(),
+            seat: seat.to_string(),
+            since: since.to_string(),
+            lane,
+            cur: BTreeMap::new(),
+            seen: HashSet::new(),
+            seen_path: state.join("seen.txt"),
+            fault: None,
+        };
+        // gen3 reads seen.txt only when it exists; an unreadable dedupe cache re-reads rows, and the row's own
+        // fail-open-allow: trajectory id still sorts it once (fire/inbox_live.py's doc).
+        if let Ok(text) = std::fs::read_to_string(&w.seen_path) {
+            w.seen = text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        }
+        if let Ok(names) = std::fs::read_dir(chat) {
+            for e in names.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "jsonl") {
+                    w.at_end(&p);
+                }
+            }
+        }
+        if let Some(l) = w.lane.clone() {
+            w.at_end(&l);
+        }
+        w
+    }
+
+    fn read_head(f: &mut std::fs::File, size: u64) -> Option<(Vec<u8>, String)> {
+        let head_len = size.min(Self::HEAD as u64) as usize;
+        let mut head = vec![0u8; head_len];
+        if head_len > 0 && f.read_exact(&mut head).is_err() {
+            return None;
+        }
+        let sha = fleetd_infra::crypto::sha256_hex(&head);
+        Some((head, sha))
+    }
+
+    fn at_end(&mut self, path: &Path) {
+        // gen3 `_at_end` catches OSError and leaves the file unrecorded (a file that cannot be read now is read
+        // fail-open-allow: from its start on the next pass).
+        let Ok(mut f) = std::fs::File::open(path) else { return };
+        let Ok(meta) = f.metadata() else { return };
+        let stamp = stamp_of(&meta);
+        let Some((head, sha)) = Self::read_head(&mut f, stamp.size) else { return };
+        self.cur.insert(path.to_path_buf(), (stamp, sha, head.len(), stamp.size));
+    }
+
+    /// `wanted`: a `.jsonl` directly in the chat dir, or the seat's own dm lane.
+    fn wanted(&self, path: &Path) -> bool {
+        if path.extension().is_none_or(|x| x != "jsonl") {
+            return false;
+        }
+        path.parent() == Some(self.chat.as_path()) || self.lane.as_deref() == Some(path)
+    }
+
+    /// `rows`: the addressed row ids appended since the last read of this file.
+    fn rows(&mut self, path: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        // Fast stat-skip: an unchanged file already at EOF needs no open() or read().
+        let Ok(st_meta) = std::fs::metadata(path) else { return out };
+        let st = stamp_of(&st_meta);
+        if let Some((prev, _, _, off)) = self.cur.get(path) {
+            if *prev == st && *off == st.size {
+                return out;
+            }
+        }
+        // fail-open-allow: gen3 `rows` returns [] on OSError (the room is retried on the next pass).
+        let Ok(mut f) = std::fs::File::open(path) else { return out };
+        let Ok(meta) = f.metadata() else { return out };
+        let stamp = stamp_of(&meta);
+        let size = stamp.size;
+        let Some((head, sha)) = Self::read_head(&mut f, size) else { return out };
+        let head_len = head.len();
+        let start = match self.cur.get(path) {
+            Some((prev, h, hl, off)) if (prev.dev, prev.ino) == (stamp.dev, stamp.ino) && *off <= size => {
+                // The same file only if its head still hashes the same (reusing the bytes already read).
+                let same = if *hl == head_len {
+                    sha == *h
+                } else if *hl < head_len {
+                    fleetd_infra::crypto::sha256_hex(&head[..*hl]) == *h
+                } else {
+                    false
+                };
+                if same {
+                    *off
+                } else {
+                    size.saturating_sub(Self::TAIL)
+                }
+            }
+            Some(_) => size.saturating_sub(Self::TAIL),
+            None => 0,
+        };
+        if start >= size {
+            self.cur.insert(path.to_path_buf(), (stamp, sha, head_len, start));
+            return out;
+        }
+        let mut data = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let _ = f.take(size.saturating_sub(start)).read_to_end(&mut data);
+        }
+        let cut = data.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+        if cut == 0 {
+            self.cur.insert(path.to_path_buf(), (stamp, sha, head_len, start));
+            return out;
+        }
+        self.cur.insert(path.to_path_buf(), (stamp, sha, head_len, start + cut as u64));
+        let mut body: &[u8] = &data[..cut];
+        if start > 0 && body.first() != Some(&b'{') {
+            // The first line is a fragment of a row the tail cut: drop through its newline.
+            let skip = body.iter().position(|b| *b == b'\n').map(|i| i + 1).unwrap_or(body.len());
+            body = &body[skip..];
+            let cut2 = body.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+            if cut2 == 0 {
+                return out;
+            }
+            body = &body[..cut2];
+        }
+        let file_room = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let room = if self.lane.as_deref() == Some(path) {
+            format!("dm-{}", self.seat)
+        } else {
+            file_room
+        };
+        let mut fresh: Vec<String> = Vec::new();
+        for line in body.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(raw)) = fleetd_infra::json::decode::<Value>(line) else { continue };
+            let parsed = inbox_parse(&raw, &room);
+            if !inbox_addressed(&parsed, &self.seat)
+                || self.seen.contains(&parsed.id)
+                || parsed.ts.as_str() < self.since.as_str()
+            {
+                continue;
+            }
+            self.seen.insert(parsed.id.clone());
+            fresh.push(parsed.id);
+        }
+        if !fresh.is_empty() {
+            // gen3 `open(self.seen_path, "a")` raises on failure; the fault rides to the source's outcome.
+            #[cfg(unix)]
+            let opened = {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut options = std::fs::OpenOptions::new();
+                options.append(true).create(true).mode(0o600);
+                fleetd_infra::fs::open_no_follow(&self.seen_path, &mut options, false)
+            };
+            #[cfg(not(unix))]
+            // The non-unix spelling of the seen.txt append above (unix goes through open_no_follow).
+            // fail-open-allow: its error lands on the watch's fault either way.
+            let opened = std::fs::OpenOptions::new().create(true).append(true).open(&self.seen_path);
+            match opened {
+                Ok(mut f) => {
+                    for id in &fresh {
+                        if let Err(e) = writeln!(f, "{id}") {
+                            self.fault = Some(format!("{}: {e}", self.seen_path.display()));
+                            break;
+                        }
+                    }
+                }
+                Err(e) => self.fault = Some(format!("{}: {e}", self.seen_path.display())),
+            }
+        }
+        out.extend(fresh);
+        out
+    }
+}
+
+/// gen3 fire/inbox_live.py DM-lane name: `<seat>.jsonl` or `<seat>-<8 hex>.jsonl`.
+fn dm_lane_name(seat: &str, name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jsonl") else { return false };
+    if stem == seat {
+        return true;
+    }
+    let Some((head, tail)) = stem.rsplit_once('-') else { return false };
+    head == seat && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The `fire-inbox` projection's fold (gen3 fireinbox.py `init`/`apply`, KEEP=4096, insertion order).
+#[derive(Debug, Default)]
+pub struct InboxFold {
+    pub rows: Vec<InboxRow>,
+    keys: HashSet<String>,
+}
+
+impl InboxFold {
+    fn apply(&mut self, row: InboxRow) {
+        if self.keys.contains(&row.id) {
+            if let Some(slot) = self.rows.iter_mut().find(|r| r.id == row.id) {
+                *slot = row;
+            }
+            return;
+        }
+        self.keys.insert(row.id.clone());
+        self.rows.push(row);
+        while self.rows.len() > INBOX_KEEP {
+            if let Some(old) = self.rows.first() {
+                self.keys.remove(&old.id);
+                self.rows.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// The `fire-inbox-rows` source body.
+struct InboxRows {
+    fold: Arc<Mutex<InboxFold>>,
+    setting: Setting,
+    chat: PathBuf,
+    rooms: Rooms,
+    path_of: PathOf,
+    inbox_state: InboxState,
+    stamp: Arc<dyn Fn(f64) -> String + Send + Sync>,
+    watches: BTreeMap<String, Watch>,
+    /// Parsed rows of this run, folded once the watches are done (the event carries no text).
+    fresh: Vec<InboxRow>,
+}
+
+fleetd_infra::heap_size!(InboxRow; id, frm, text, ts, dm, to, room, path, seat);
+fleetd_infra::heap_size!(InboxFold; rows, keys);
+
+impl Body for InboxRows {
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        vec![fleetd_infra::heap::Reading::new("actuators.inbox", "resident.rs:InboxFold", "INBOX_KEEP").bound(INBOX_KEEP).read(&self.fold, |r, fold| r.of(fold.rows.len(), fold))]
+    }
+
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let now = secs(ctx.now);
+        let named = words(&self.setting, "fire.inbox_seats");
+        if named.is_empty() {
+            self.watches.clear();
+            return Outcome::Unchanged;
+        }
+        self.watches.retain(|s, _| named.contains(s));
+        let mut faults: Vec<String> = Vec::new();
+        for seat in &named {
+            if !self.watches.contains_key(seat) {
+                // A word that is no seat name (`..`, a `/`) names no inbox: the join refuses it, and that is a fault.
+                let state = match (self.inbox_state)(seat) {
+                    Ok(state) => state,
+                    Err(why) => {
+                        faults.push(why);
+                        continue;
+                    }
+                };
+                // gen3 `os.makedirs(state, mode=0o700, exist_ok=True)`: the mode binds at creation only.
+                #[cfg(unix)]
+                let made = {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&state)
+                };
+                #[cfg(not(unix))]
+                let made = std::fs::create_dir_all(&state);
+                if let Err(e) = made {
+                    faults.push(format!("{}: {e}", state.display()));
+                    continue;
+                }
+                // From now: a seat named while rows sit unread does not sort its backlog.
+                let since = (self.stamp)(now);
+                self.watches.insert(seat.clone(), Watch::new(&self.chat, seat, &state, &since));
+            }
+        }
+        self.fresh.clear();
+        for room in (self.rooms)() {
+            let Ok(path) = (self.path_of)(&room) else { continue };
+            let path_str = path.display().to_string();
+            for (seat, w) in self.watches.iter_mut() {
+                if !w.wanted(&path) {
+                    continue;
+                }
+                for id in w.rows(&path) {
+                    // The projection row is the event's data plus its instant (gen3 `apply`), not the row's text.
+                    self.fresh.push(InboxRow {
+                        id: id.clone(),
+                        frm: String::new(),
+                        text: String::new(),
+                        ts: String::new(),
+                        dm: Value::Null,
+                        to: Vec::new(),
+                        room: room.clone(),
+                        path: path_str.clone(),
+                        seat: seat.clone(),
+                        at: now,
+                    });
+                    ctx.emit_at(
+                        "inbox.row",
+                        &id,
+                        json!({"seat": seat, "room": room, "id": id, "path": path_str}),
+                        instant(now),
+                    );
+                }
+            }
+        }
+        for w in self.watches.values_mut() {
+            if let Some(why) = w.fault.take() {
+                faults.push(why);
+            }
+        }
+        let fresh = std::mem::take(&mut self.fresh);
+        let had_fresh = !fresh.is_empty();
+        if had_fresh {
+            let mut fold = hold(&self.fold);
+            for r in fresh {
+                fold.apply(r);
+            }
+        }
+        if !faults.is_empty() {
+            Outcome::Failed(faults.join("; "))
+        } else if had_fresh {
+            Outcome::Changed
+        } else {
+            Outcome::Unchanged
+        }
+    }
+
+    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
+        // The source job is not the projection; `fleet q fire-inbox` reads the projection body below.
+        None
+    }
+}
+
+/// The `fire-inbox` projection body (`fleet q fire-inbox`).
+struct InboxQuery {
+    fold: Arc<Mutex<InboxFold>>,
+}
+
+impl Body for InboxQuery {
+    fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+        Outcome::Unchanged
+    }
+
+    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
+        let fold = hold(&self.fold);
+        let rows: Vec<&InboxRow> = fold.rows.iter().rev().take(20).collect();
+        let mut seats: Vec<String> = rows.iter().map(|r| r.seat.clone()).collect();
+        seats.sort();
+        seats.dedup();
+        let mut out = vec![format!(
+            "rows sorted for {} (fire.inbox_seats), newest last; the record: fleet fire inbox",
+            if seats.is_empty() { "no seat".to_string() } else { seats.join(", ") }
+        )];
+        for r in rows {
+            out.push(format!("  {} {} #{}", r.seat, r.id, r.room));
+        }
+        Some(out)
+    }
+}
+
+// ================================================================================================================
+// experts idle expiry (gen3 fleetd/experts.py expire_idle + Pass, mounted by fleetd/compose.py:1276). The registry, its
+// lock and its writes are duty 2's expert library (fleetd_seats::experts): this pass and `fleet expert expire --apply`
+// archive through the one expire_idle.
+// ================================================================================================================
+
+pub const EXPERT_EXPIRE_JOB: &str = "timer:pass:expert-expire";
+
+/// The `timer:pass:expert-expire` body: gen3 `experts.Pass.run_once` on the clock — archive warm experts idle past
+/// `experts.idle_expire_s`, every `experts.expire_every_s`.
+pub struct ExpertExpire {
+    setting: Setting,
+    /// The directory holding `session-experts.json` (gen3 `home.global_dir`).
+    dir: PathBuf,
+}
+
+impl ExpertExpire {
+    pub fn new(setting: Setting, dir: PathBuf, _now: f64) -> Self {
+        Self { setting, dir }
+    }
+
+    /// gen3 `expire_idle(apply=True, closer=None)`: archive each warm expert idle past `experts.idle_expire_s`.
+    /// -> (expired entries, changed) or Err (registry unreadable/busy: nothing written).
+    fn expire_idle(&self, now: f64) -> Result<(Vec<Value>, bool), String> {
+        let expiry = fleetd_seats::experts::Expiry {
+            // gen3 `int(get_setting(...))`: truncated toward zero.
+            idle_s: num(&self.setting, "experts.idle_expire_s", 3600.0).trunc(),
+            lock_wait_s: num(&self.setting, "handoff.experts_lock_wait_s", 2.0),
+            // `_setting_bool`: Python truthiness of the value; absent reads the default (False).
+            bg_host: py_truthy(&(self.setting)("experts.claude_bg_host")),
+        };
+        let expired = fleetd_seats::experts::expire_idle(&self.dir, expiry, true, None, now).map_err(|e| e.to_string())?;
+        let changed = expired.iter().any(|e| e["archived"] == json!(true));
+        Ok((expired, changed))
+    }
+}
+
+impl Body for ExpertExpire {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let every = num(&self.setting, "experts.expire_every_s", 300.0).max(1.0);
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
+        let now = secs(ctx.now);
+        match self.expire_idle(now) {
+            Ok((expired, _)) => {
+                let archived = expired.iter().filter(|e| e["archived"] == json!(true)).count() as u64;
+                let cleanup_errors = expired.iter().filter(|e| e.get("cleanup_error").is_some()).count() as u64;
+                if archived > 0 || cleanup_errors > 0 {
+                    Outcome::Changed
+                } else {
+                    Outcome::Unchanged
+                }
+            }
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+}
+
+// ================================================================================================================
+// Mount (called by fleetd-front's duties_at with the seams it owns)
+// ================================================================================================================
+
+/// The seams duty 14's resident bodies need from the front.
+pub struct Resident {
+    pub setting: Setting,
+    /// The keyed DM a kudos tell rides (gen3 `k.deliver`).
+    pub tell: Tell,
+    /// The chat dir the room files live in (gen3 `chat_dir_readonly`).
+    pub chat_dir: PathBuf,
+    /// The room names -> files (gen3 chatread paths).
+    pub rooms: Rooms,
+    pub path_of: PathOf,
+    /// A served seat's inbox state dir.
+    pub inbox_state: InboxState,
+    /// The experts registry dir: `session-experts.json`'s parent, the fleet global dir (gen3 `home.global_dir`), where
+    /// duty 2's expert library (fleetd_seats::experts) keeps the one registry.
+    pub experts_dir: PathBuf,
+}
+
+/// Mount every duty-14 resident body that has its inputs bound. `timer:pass:friction` and the two `fire-cure-red`
+/// subscriptions stay unmounted (see the module doc): their upstream projections do not exist in gen5 yet.
+pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
+    let poll = fleetd_infra::time::safe_duration_secs(num(&r.setting, "bones.poll_s", 60.0).max(1.0));
+    let add = |job: &str, label: &str, inputs: Vec<Input>, due_in: Option<Duration>, doc: &str, body: Box<dyn Body>| {
+        bones
+            .mount(job, Mount { inputs, due_in, at_start: true, doc: doc.into(), body })
+            .map_err(|e| format!("duty 14 {label}: {e}"))
+    };
+    let proj = |name: &str, label: &str, doc: &str, body: Box<dyn Body>| {
+        bones
+            .project(name, 14, Mount { inputs: Vec::new(), due_in: None, at_start: false, doc: doc.into(), body })
+            .map_err(|e| format!("duty 14 {label}: {e}"))
+    };
+
+    // -- feedback: tail source, projection, kudos subscription ---------------------------------------------
+    let feedback = Arc::new(Mutex::new(Feedback::default()));
+    let mood = bones.state_root().join(".state").join("seat-mood.jsonl");
+    add(
+        FEEDBACK_TAIL_JOB,
+        "feedback tail",
+        vec![Input::File(mood.with_file_name("seat-mood.jsonl.1")), Input::File(mood.clone())],
+        None,
+        "the check-in history's pain tags and kudos, as feedback.pain/feedback.kudos",
+        Box::new(CheckinTail::new(Arc::clone(&feedback), mood)),
+    )?;
+    proj(
+        "feedback",
+        "feedback projection",
+        "the pains seats name (the planner lifts rows pinned to them) and kudos told to their seat",
+        Box::new(FeedbackQuery { state: Arc::clone(&feedback), setting: Arc::clone(&r.setting) }),
+    )?;
+    add(
+        FEEDBACK_SUB,
+        "feedback-kudos",
+        vec![Input::Job(FEEDBACK_TAIL_JOB.into())],
+        Some(poll),
+        "each fresh kudos told once to its seat while the teammates control is on",
+        Box::new(KudosSub {
+            state: Arc::clone(&feedback),
+            setting: Arc::clone(&r.setting),
+            tell: Arc::clone(&r.tell),
+            told: HashSet::new(),
+            poll,
+        }),
+    )?;
+
+    // -- fire inbox: rows source, projection, row subscription ----------------------------------------------
+    let inbox = Arc::new(Mutex::new(InboxFold::default()));
+    let stamp = Arc::new(crate::fire_store::stamp) as Arc<dyn Fn(f64) -> String + Send + Sync>;
+    add(
+        INBOX_SOURCE_JOB,
+        "fire-inbox-rows",
+        vec![Input::Dir(r.chat_dir.clone()), Input::Dir(r.chat_dir.join("dm"))],
+        None,
+        "new chat rows addressed to the seats fire.inbox_seats names, as inbox.row",
+        Box::new(InboxRows {
+            fold: Arc::clone(&inbox),
+            setting: Arc::clone(&r.setting),
+            chat: r.chat_dir.clone(),
+            rooms: Arc::clone(&r.rooms),
+            path_of: Arc::clone(&r.path_of),
+            inbox_state: Arc::clone(&r.inbox_state),
+            stamp,
+            watches: BTreeMap::new(),
+            fresh: Vec::new(),
+        }),
+    )?;
+    proj(
+        "fire-inbox",
+        "fire-inbox projection",
+        "rows sorted for the seats fire.inbox_seats names; the record is `fleet fire inbox`",
+        Box::new(InboxQuery { fold: Arc::clone(&inbox) }),
+    )?;
+
+    // -- experts idle expiry pass -----------------------------------------------------------------------------
+    add(
+        EXPERT_EXPIRE_JOB,
+        "expert-expire",
+        vec![Input::File(r.experts_dir.join("session-experts.json"))],
+        Some(fleetd_infra::time::safe_duration_secs(num(&r.setting, "experts.expire_every_s", 300.0).max(1.0))),
+        "warm experts idle past experts.idle_expire_s archived, every experts.expire_every_s",
+        Box::new(ExpertExpire::new(
+            Arc::clone(&r.setting),
+            r.experts_dir.clone(),
+            secs(now_system_time()),
+        )),
+    )?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setting_of(pairs: &[(&str, Value)]) -> Setting {
+        let map: BTreeMap<String, Value> = pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        Arc::new(move |key: &str| map.get(key).cloned().unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn pains_of_names_each_slug_once_sorted() {
+        // gen3 mood.py PAIN: `(?<![a-z0-9])pain:([a-z0-9][a-z0-9-]{1,47})\b` IGNORECASE.
+        assert_eq!(pains_of("pain:deploy-red and PAIN:Deploy-Red again"), vec!["deploy-red"]);
+        assert_eq!(pains_of("xpain:nope pain:ok-1 pain:ok-2"), vec!["ok-1", "ok-2"]);
+        assert_eq!(pains_of("pain:a"), Vec::<String>::new()); // slug needs 2+ chars
+        assert_eq!(pains_of("no pains here"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn decode_checkin_kudos_and_pain() {
+        let now = 1_700_000_000.0;
+        let line = r#"{"seat":"lead-a","id":"k1","kind":"kudos","from":"seat-b","sticker":"ship-it","for":"the fix","why":"nice","at":1699999999}"#;
+        let DecodeAction::Events(evs) = decode_checkin(line, now) else { panic!("events") };
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].etype, "feedback.kudos");
+        assert_eq!(evs[0].key, "kudos/k1");
+        assert_eq!(evs[0].data["sticker"], json!("ship-it"));
+
+        let line = r#"{"seat":"seat-b","id":"c1","rating":4,"blocker":"pain:deploy-red stuck","ts":"2026-11-14T00:00:00Z"}"#;
+        let DecodeAction::Events(evs) = decode_checkin(line, now) else { panic!("events") };
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].etype, "feedback.pain");
+        assert_eq!(evs[0].key, "c1:deploy-red");
+        assert_eq!(evs[0].data["rating"], json!(4));
+
+        // A row with no id keys its pain events `seat@<at>`.
+        let line = r#"{"seat":"seat-c","rating":2,"win":"pain:flaky-test passed"}"#;
+        let DecodeAction::Events(evs) = decode_checkin(line, now) else { panic!("events") };
+        assert!(evs[0].key.starts_with("seat-c@"));
+        assert!(evs[0].key.ends_with(":flaky-test"));
+
+        // Garbage and seat-less rows decode to nothing.
+        assert!(matches!(decode_checkin("not json", now), DecodeAction::Events(e) if e.is_empty()));
+        assert!(matches!(decode_checkin(r#"{"rating":3}"#, now), DecodeAction::Events(e) if e.is_empty()));
+    }
+
+    #[test]
+    fn feedback_projection_ranks_inside_window() {
+        let mut st = Feedback::default();
+        let now = 1_000_000.0;
+        st.apply(&RawEvent {
+            etype: "feedback.pain".into(),
+            at: now - 10.0,
+            key: "a:x".into(),
+            data: json!({"seat": "s1", "slug": "deploy-red"}),
+        });
+        st.apply(&RawEvent {
+            etype: "feedback.pain".into(),
+            at: now - 20.0,
+            key: "b:x".into(),
+            data: json!({"seat": "s2", "slug": "deploy-red"}),
+        });
+        st.apply(&RawEvent {
+            etype: "feedback.pain".into(),
+            at: now - 30.0,
+            key: "c:x".into(),
+            data: json!({"seat": "s3", "slug": "old-pain"}),
+        });
+        let ranked = st.rank(now, 100.0);
+        assert_eq!(ranked[0]["slug"], json!("deploy-red"));
+        assert_eq!(ranked[0]["count"], json!(2));
+        // A narrower window drops the oldest slug.
+        let ranked = st.rank(now, 25.0);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0]["slug"], json!("deploy-red"));
+    }
+
+    #[test]
+    fn inbox_addressed_forms() {
+        let row = |id: &str, frm: &str, text: &str, dm: Value, to: Vec<&str>| InboxRow {
+            id: id.into(),
+            frm: frm.into(),
+            text: text.into(),
+            ts: String::new(),
+            dm,
+            to: to.into_iter().map(str::to_string).collect(),
+            room: "r".into(),
+            path: String::new(),
+            seat: String::new(),
+            at: 0.0,
+        };
+        // The seat's own DM lane.
+        assert!(inbox_addressed(&row("1", "other", "hi", json!("lead-a"), vec![]), "lead-a"));
+        // An addressee canonical.
+        assert!(inbox_addressed(&row("2", "other", "hi", Value::Null, vec!["lead-a"]), "lead-a"));
+        // An @mention not followed by a word char.
+        assert!(inbox_addressed(&row("3", "other", "hey @lead-a look", Value::Null, vec![]), "lead-a"));
+        assert!(!inbox_addressed(&row("4", "other", "hey @lead-a.b nope", Value::Null, vec![]), "lead-a"));
+        // From the seat itself, empty id, or nothing addressed: not a row for it.
+        assert!(!inbox_addressed(&row("5", "lead-a", "@lead-a", json!("lead-a"), vec!["lead-a"]), "lead-a"));
+        assert!(!inbox_addressed(&row("", "other", "@lead-a", Value::Null, vec![]), "lead-a"));
+        assert!(!inbox_addressed(&row("6", "other", "no mention", Value::Null, vec![]), "lead-a"));
+    }
+
+    #[test]
+    fn inbox_parse_reads_addressees() {
+        let raw = json!({"id":"r1","from":"seat-b","text":"@lead-a hi","ts":"2026-11-14T00:00:00Z",
+            "addressees":[{"canonical":"lead-a"}],"dm":null});
+        let parsed = inbox_parse(raw.as_object().unwrap(), "fleet-rebuild");
+        assert_eq!(parsed.id, "r1");
+        assert_eq!(parsed.to, vec!["lead-a".to_string()]);
+        assert_eq!(parsed.room, "fleet-rebuild");
+    }
+
+    #[test]
+    fn expert_expire_archives_idle_warm_expert() {
+        let dir = std::env::temp_dir().join(format!("resident-expire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = dir.join("session-experts.json");
+        let old = "2026-11-14T00:00:00Z"; // far past any idle window
+        // Plain JSON with a @OLD@ slot filled by replace: no format-string braces.
+        let tpl = r#"{"s-expired":{"domain":"dom","state":"warm","last_used":"@OLD@","seat":"lead-a"},
+            "s-warm":{"domain":"dom","state":"warm","last_used":"2999-01-01T00:00:00Z"},
+            "s-retired":{"domain":"dom","state":"warm","last_used":"@OLD@","retired":"x"},
+            "s-cold":{"domain":"dom","state":"cold","last_used":"@OLD@"}}"#;
+        std::fs::write(&registry, tpl.replace("@OLD@", old)).unwrap();
+        let setting = setting_of(&[("experts.idle_expire_s", json!(3600.0))]);
+        let body = ExpertExpire::new(setting, dir.clone(), 1_800_000_000.0);
+        let (expired, changed) = body.expire_idle(1_800_000_000.0).unwrap();
+        assert!(changed);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0]["sid"], json!("s-expired"));
+        assert_eq!(expired[0]["archived"], json!(true));
+        let after: Value = fleetd_infra::json::decode(&std::fs::read(&registry).unwrap()).unwrap();
+        assert_eq!(after["s-expired"]["state"], json!("archived"));
+        assert!(after["s-expired"]["archived_at"].is_string());
+        assert_eq!(after["s-warm"]["state"], json!("warm"));
+        assert_eq!(after["s-retired"]["state"], json!("warm")); // retired rows untouched
+        assert_eq!(after["s-cold"]["state"], json!("cold"));
+        // A second pass finds nothing to archive.
+        let (expired2, changed2) = body.expire_idle(1_800_000_000.0).unwrap();
+        assert!(!changed2 && expired2.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wait_runs(bones: &fleetd_bones::Bones, id: &str, want: u64) -> fleetd_bones::clock::JobBook {
+        let began = std::time::Instant::now();
+        loop {
+            if let Some(job) = bones.job(id).filter(|j| j.runs >= want) {
+                return job;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "{id} did not reach {want} run(s)"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn inbox_rows_reports_changed_when_fresh_rows_arrive() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Instant;
+
+        struct WakeProbe(Arc<AtomicU64>);
+        impl Body for WakeProbe {
+            fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Outcome::Unchanged
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("resident-inbox-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat_dir = root.join("chat");
+        let inbox_root = root.join("inbox");
+        let experts_dir = root.join("experts");
+        std::fs::create_dir_all(chat_dir.join("dm")).unwrap();
+        std::fs::create_dir_all(&inbox_root).unwrap();
+        std::fs::create_dir_all(&experts_dir).unwrap();
+        std::fs::write(experts_dir.join("session-experts.json"), "{}").unwrap();
+        let room_path = chat_dir.join("general.jsonl");
+        std::fs::write(&room_path, "").unwrap();
+
+        let bones = fleetd_bones::Bones::start_in(&root, &|_: &str| None).unwrap();
+        let chat_for_path = chat_dir.clone();
+        let resident = Resident {
+            setting: setting_of(&[("fire.inbox_seats", json!(["lead-a"]))]),
+            tell: Arc::new(|_, _, _| Ok(())),
+            chat_dir,
+            rooms: Arc::new(|| vec!["general".to_string()]),
+            path_of: Arc::new(move |room| Ok(chat_for_path.join(format!("{room}.jsonl")))),
+            inbox_state: Arc::new(move |seat| Ok(inbox_root.join(seat))),
+            experts_dir,
+        };
+        mount(&bones, &resident).unwrap();
+
+        let first = wait_runs(&bones, INBOX_SOURCE_JOB, 1);
+        assert_eq!(
+            first.last.as_ref().expect("recorded start run").outcome,
+            Outcome::Unchanged
+        );
+
+        let woke = Arc::new(AtomicU64::new(0));
+        bones
+            .project(
+                "inbox-changed-probe",
+                14,
+                Mount {
+                    inputs: vec![Input::Job(INBOX_SOURCE_JOB.into())],
+                    due_in: None,
+                    at_start: false,
+                    doc: "test probe waking when fire-inbox-rows reports Changed".into(),
+                    body: Box::new(WakeProbe(Arc::clone(&woke))),
+                },
+            )
+            .unwrap();
+
+        let mut row = json!({
+            "id": "row-1",
+            "from": "seat-b",
+            "text": "@lead-a ping",
+            "ts": "2999-01-01T00:00:00Z",
+            "dm": null,
+            "addressees": [{"canonical": "lead-a"}]
+        })
+        .to_string();
+        row.push('\n');
+        std::fs::write(&room_path, row).unwrap();
+
+        let after_row = wait_runs(&bones, INBOX_SOURCE_JOB, first.runs + 1);
+        let q = bones.cli(&["q".into(), "fire-inbox".into()]);
+        assert_eq!(q.rc, 0, "fleet q fire-inbox failed: {q:?}");
+        let lines = &q.lines;
+        assert!(
+            lines.iter().any(|line| line.contains("row-1")),
+            "expected folded row-1 in fire-inbox projection, got: {lines:?}"
+        );
+        let last = after_row.last.as_ref().expect("recorded run after fresh row");
+        let outcome = &last.outcome;
+        assert_eq!(
+            *outcome,
+            Outcome::Changed,
+            "fresh inbox rows must report Outcome::Changed, got {outcome:?}"
+        );
+
+        let began = Instant::now();
+        while woke.load(Ordering::SeqCst) == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "downstream job did not wake after INBOX_SOURCE_JOB reported Changed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
+
+        bones.ask(INBOX_SOURCE_JOB).unwrap();
+        let quiet = wait_runs(&bones, INBOX_SOURCE_JOB, after_row.runs + 1);
+        assert_eq!(
+            quiet.last.as_ref().expect("recorded quiet run").outcome,
+            Outcome::Unchanged
+        );
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
+
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkin_tail_reports_changed_and_wakes_kudos_sub_on_fresh_event() {
+        let root = std::env::temp_dir().join(format!("resident-checkin-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join(".state");
+        let chat_dir = root.join("chat");
+        let inbox_root = root.join("inbox");
+        let experts_dir = root.join("experts");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(chat_dir.join("dm")).unwrap();
+        std::fs::create_dir_all(&inbox_root).unwrap();
+        std::fs::create_dir_all(&experts_dir).unwrap();
+        std::fs::write(experts_dir.join("session-experts.json"), "{}").unwrap();
+        let mood_path = state_dir.join("seat-mood.jsonl");
+        std::fs::write(&mood_path, "").unwrap();
+
+        let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let told_cb = Arc::clone(&told);
+
+        let bones = fleetd_bones::Bones::start_in(&root, &|_: &str| None).unwrap();
+        let chat_for_path = chat_dir.clone();
+        let resident = Resident {
+            // Long poll interval so FEEDBACK_SUB can only wake from FEEDBACK_TAIL_JOB reporting Changed.
+            setting: setting_of(&[("bones.poll_s", json!(3600.0))]),
+            tell: Arc::new(move |seat, text, key| {
+                hold(&told_cb).push((seat.to_string(), text.to_string(), key.to_string()));
+                Ok(())
+            }),
+            chat_dir,
+            rooms: Arc::new(Vec::<String>::new),
+            path_of: Arc::new(move |room| Ok(chat_for_path.join(format!("{room}.jsonl")))),
+            inbox_state: Arc::new(move |seat| Ok(inbox_root.join(seat))),
+            experts_dir,
+        };
+        mount(&bones, &resident).unwrap();
+
+        let first_tail = wait_runs(&bones, FEEDBACK_TAIL_JOB, 1);
+        assert_eq!(
+            first_tail.last.as_ref().expect("recorded start tail run").outcome,
+            Outcome::Unchanged
+        );
+        let first_sub = wait_runs(&bones, FEEDBACK_SUB, 1);
+        assert_eq!(
+            first_sub.last.as_ref().expect("recorded start sub run").outcome,
+            Outcome::Unchanged
+        );
+        assert!(hold(&told).is_empty());
+
+        let now_s = secs(now_system_time()) as i64;
+        let mut row = json!({
+            "seat": "lead-a",
+            "id": "k1",
+            "kind": "kudos",
+            "from": "seat-b",
+            "sticker": "ship-it",
+            "for": "the fix",
+            "why": "nice",
+            "at": now_s
+        })
+        .to_string();
+        row.push('\n');
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&mood_path)
+            .unwrap()
+            .write_all(row.as_bytes())
+            .unwrap();
+
+        let after_kudos = wait_runs(&bones, FEEDBACK_TAIL_JOB, first_tail.runs + 1);
+        let q = bones.cli(&["q".into(), "feedback".into()]);
+        assert_eq!(q.rc, 0, "fleet q feedback failed: {q:?}");
+        let lines = &q.lines;
+        assert!(
+            lines.iter().any(|line| line.contains("1 kudos kept")),
+            "expected folded kudos in feedback projection, got: {lines:?}"
+        );
+        let tail_outcome = &after_kudos
+            .last
+            .as_ref()
+            .expect("recorded tail run after fresh kudos")
+            .outcome;
+        assert_eq!(
+            *tail_outcome,
+            Outcome::Changed,
+            "fresh check-in events must report Outcome::Changed, got {tail_outcome:?}"
+        );
+
+        let after_sub = wait_runs(&bones, FEEDBACK_SUB, first_sub.runs + 1);
+        assert_eq!(
+            after_sub.last.as_ref().expect("recorded kudos sub run").outcome,
+            Outcome::Changed
+        );
+        {
+            let delivered = hold(&told);
+            assert_eq!(delivered.len(), 1);
+            assert_eq!(delivered[0].0, "lead-a");
+            assert_eq!(delivered[0].2, "kudos/k1");
+        }
+
+        bones.ask(FEEDBACK_TAIL_JOB).unwrap();
+        let quiet = wait_runs(&bones, FEEDBACK_TAIL_JOB, after_kudos.runs + 1);
+        assert_eq!(
+            quiet.last.as_ref().expect("recorded quiet tail run").outcome,
+            Outcome::Unchanged
+        );
+        assert_eq!(
+            bones.job(FEEDBACK_SUB).expect("kudos sub job").runs,
+            after_sub.runs
+        );
+
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inbox_rows_skips_unchanged_rooms_without_rereading_heads() {
+        let root = std::env::temp_dir().join(format!("resident-inbox-stat-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat_dir = root.join("chat");
+        let inbox_root = root.join("inbox");
+        let experts_dir = root.join("experts");
+        std::fs::create_dir_all(chat_dir.join("dm")).unwrap();
+        std::fs::create_dir_all(&inbox_root).unwrap();
+        std::fs::create_dir_all(&experts_dir).unwrap();
+        std::fs::write(experts_dir.join("session-experts.json"), "{}").unwrap();
+
+        let room_count = 60usize;
+        let mut room_names = Vec::with_capacity(room_count);
+        let mut filler = json!({
+            "id": "old",
+            "from": "seat-x",
+            "text": "x".repeat(2048),
+            "ts": "2020-01-01T00:00:00Z"
+        })
+        .to_string();
+        filler.push('\n');
+        for i in 0..room_count {
+            let name = format!("room-{i:02}");
+            std::fs::write(chat_dir.join(format!("{name}.jsonl")), &filler).unwrap();
+            room_names.push(name);
+        }
+
+        let bones = fleetd_bones::Bones::start_in(&root, &|_: &str| None).unwrap();
+        let chat_for_path = chat_dir.clone();
+        let rooms_list = room_names.clone();
+        let resident = Resident {
+            setting: setting_of(&[("fire.inbox_seats", json!(["lead-a"]))]),
+            tell: Arc::new(|_, _, _| Ok(())),
+            chat_dir: chat_dir.clone(),
+            rooms: Arc::new(move || rooms_list.clone()),
+            path_of: Arc::new(move |room| Ok(chat_for_path.join(format!("{room}.jsonl")))),
+            inbox_state: Arc::new(move |seat| Ok(inbox_root.join(seat))),
+            experts_dir,
+        };
+        mount(&bones, &resident).unwrap();
+
+        let first = wait_runs(&bones, INBOX_SOURCE_JOB, 1);
+        let before_read = first.cost.read;
+        let mut expected_runs = first.runs;
+
+        // 10 quiet wakeups (simulating unrelated writes like stopbeacons in chat_dir).
+        for _ in 0..10 {
+            bones.ask(INBOX_SOURCE_JOB).unwrap();
+            expected_runs += 1;
+            let _ = wait_runs(&bones, INBOX_SOURCE_JOB, expected_runs);
+        }
+        let after_quiet = wait_runs(&bones, INBOX_SOURCE_JOB, expected_runs);
+        let quiet_delta = match (before_read, after_quiet.cost.read) {
+            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+            _ => None,
+        };
+
+        // Append 1 real addressed row to room-00 only.
+        let mut row = json!({
+            "id": "fresh-1",
+            "from": "seat-b",
+            "text": "@lead-a hello",
+            "ts": "2999-01-01T00:00:00Z",
+            "dm": null,
+            "addressees": [{"canonical": "lead-a"}]
+        })
+        .to_string();
+        row.push('\n');
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(chat_dir.join("room-00.jsonl"))
+                .unwrap();
+            f.write_all(row.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        let after_append = wait_runs(&bones, INBOX_SOURCE_JOB, expected_runs + 1);
+        let append_delta = match (after_quiet.cost.read, after_append.cost.read) {
+            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+            _ => None,
+        };
+
+        eprintln!(
+            "INBOX_READ_METRICS rooms={} quiet_10_delta={:?}B append_1_delta={:?}B",
+            room_count, quiet_delta, append_delta
+        );
+
+        let q = bones.cli(&["q".into(), "fire-inbox".into()]);
+        assert_eq!(q.rc, 0, "fleet q fire-inbox failed: {q:?}");
+        assert!(
+            q.lines.iter().any(|l| l.contains("fresh-1")),
+            "expected fresh-1 in fire-inbox projection, got: {:?}",
+            q.lines
+        );
+
+        if let Some(qd) = quiet_delta {
+            assert!(
+                qd < 4_096,
+                "10 quiet wakeups across {room_count} unchanged rooms read {qd}B (expected < 4 KiB via stat-skip)"
+            );
+        }
+        if let Some(ad) = append_delta {
+            assert!(
+                ad < 8_192,
+                "1 append to 1 of {room_count} rooms read {ad}B (expected < 8 KiB without rereading 59 unchanged rooms)"
+            );
+        }
+
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

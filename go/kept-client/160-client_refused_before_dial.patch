@@ -1,0 +1,59 @@
+gap-unanswered-counts-only-real-no-answers: a refusal before any dial (no seat key, no socket path) records
+why=client_refused and never claims a write's outcome is unknown.
+
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index 5dc2874..3be0c5d 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -967,7 +967,10 @@ func callTarget(sockPath, keyFile string) (string, *seatkey.Key, error) {
+ 		return "", nil, unretried{errors.New("no seat key (pass --key-file or set FLEETD_KEY_FILE)")}
+ 	}
+ 	key, err := seatkey.Load(keyFile)
+-	return sockPath, key, err
++	if err != nil {
++		return "", nil, unretried{err}
++	}
++	return sockPath, key, nil
+ }
+ 
+ // callAndPrint is the shared tail of every domain verb: one authenticated
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index af34ba2..88d8678 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -1361,7 +1361,12 @@ func serve(release string, table *routeTable, product, verb string, domain route
+ 				"check the seat's state before running it again", outcome.miss)
+ 		}
+ 	}
+-	hookcount.AppendDetail(socket, verb, "route_no_answer", outcome.miss.Error())
++	why := "route_no_answer"
++	var preDial unretried
++	if errors.As(outcome.miss, &preDial) {
++		why = "client_refused"
++	}
++	hookcount.AppendDetail(socket, verb, why, outcome.miss.Error())
+ 	fmt.Fprintf(os.Stderr, "fleet front: %s: %v\n", verb, outcome.miss)
+ 	os.Exit(2)
+ }
+diff --git a/cmd/fleet/store.go b/cmd/fleet/store.go
+index b670d28..0ab8567 100644
+--- a/cmd/fleet/store.go
++++ b/cmd/fleet/store.go
+@@ -6,6 +6,7 @@ package main
+ // it keeps old reach the old release.
+ import (
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"strings"
+@@ -59,7 +60,8 @@ func serveStore(args []string, call routeCall) routeOutcome {
+ 		"args": args, "cwd": cwd, "stdin": body, "whole": whole,
+ 	}})
+ 	if err != nil {
+-		if id, write := storeWriteID(args); write {
++		var preDial unretried
++		if id, write := storeWriteID(args); write && !errors.As(err, &preDial) {
+ 			// A write whose answer was lost may still have landed (11-12: a store add
+ 			// timed out at the client and the entry was live in the store). Say so and
+ 			// name the check, as chat post does for its row; a blind retry of an add

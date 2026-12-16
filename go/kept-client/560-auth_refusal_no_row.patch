@@ -1,0 +1,284 @@
+diff --git a/cmd/fleet/gen5_auth_refusal_row_test.go b/cmd/fleet/gen5_auth_refusal_row_test.go
+new file mode 100644
+index 0000000..5713369
+--- /dev/null
++++ b/cmd/fleet/gen5_auth_refusal_row_test.go
+@@ -0,0 +1,144 @@
++package main
++
++// task/13873: hooks-unanswered.jsonl counts calls the front did not ANSWER. A routed verb the front refused with an
++// authentication code (the key was missing, not enrolled, or the identity snapshot could not confirm it) was answered
++// by the front: it is a refusal (exit 2, the reason on stderr), never an unanswered call, so it writes no
++// hooks-unanswered row. A route the front has no answer for (not_implemented / unsupported_operation) is still a call
++// that went unanswered and still writes its route_no_answer row.
++
++import (
++	"encoding/json"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++type refusalRun struct {
++	asked       []string
++	out, errOut string
++	code        int
++	rows        []map[string]any
++}
++
++// runRoutedRefusal plants a release whose routes.json routes `fleet seat identity-status` to this client, and a fake
++// front on the table's fleet socket that answers the arrived cli.run request with reply. The client runs with a key
++// file (so it dials and sends the request). It returns the request's words, the client's output and exit code, and
++// the rows of the state root's hooks-unanswered.jsonl.
++func runRoutedRefusal(t *testing.T, reply map[string]any) refusalRun {
++	t.Helper()
++	table := testTable("new")
++	verb := "fleet seat identity-status"
++	table["routes"] = map[string]string{verb: "new"}
++	table["domains"] = map[string]any{"seat": map[string]any{"prefix": "fleet seat", "writer": "new"}}
++	table["services"] = map[string]any{"fleetd": map[string]any{"product": "fleet",
++		"socket": "fleetd-front/run/fleetd.sock", "timeout_ms": 2000}}
++	_, entry := plantPair(t, buildClient(t), table)
++	home, err := os.MkdirTemp("", "ar")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(home) })
++	state := filepath.Join(home, "_global", "fleetd-front")
++	socket := filepath.Join(state, "run", "fleetd.sock")
++	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	ln, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	asked := make(chan []string, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++		var hello map[string]any
++		if proto.ReadFrame(conn, &hello) != nil {
++			return
++		}
++		if proto.WriteFrame(conn, map[string]any{"ok": true, "proto": proto.Version, "server": "fake-front",
++			"min_proto": 1, "max_proto": 1, "domain_id": "test-domain", "challenge": "test-challenge"}) != nil {
++			return
++		}
++		var req map[string]any
++		if proto.ReadFrame(conn, &req) != nil {
++			return
++		}
++		var words []string
++		if raw, ok := req["words"].([]any); ok {
++			for _, w := range raw {
++				if s, ok := w.(string); ok {
++					words = append(words, s)
++				}
++			}
++		}
++		asked <- words
++		_ = proto.WriteFrame(conn, reply)
++	}()
++	run := refusalRun{}
++	run.out, run.errOut, run.code = runEntry(t, home, entry, []string{"FLEETD_KEY_FILE=" + writeSeatKey(t)},
++		"seat", "identity-status", "--json")
++	select {
++	case run.asked = <-asked:
++	case <-time.After(200 * time.Millisecond):
++	}
++	if raw, err := os.ReadFile(filepath.Join(state, "hooks-unanswered.jsonl")); err == nil {
++		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
++			if line == "" {
++				continue
++			}
++			var row map[string]any
++			if err := json.Unmarshal([]byte(line), &row); err != nil {
++				t.Fatalf("hooks-unanswered.jsonl row: %v", err)
++			}
++			run.rows = append(run.rows, row)
++		}
++	} else if !os.IsNotExist(err) {
++		t.Fatalf("hooks-unanswered.jsonl: %v", err)
++	}
++	return run
++}
++
++// TestAuthRefusalIsNoUnansweredRow: the front answered the call with an authentication refusal; that answered
++// refusal is not a hook NO ANSWER, so no hooks-unanswered row is written (exit 2 and the refusal on stderr stay).
++func TestAuthRefusalIsNoUnansweredRow(t *testing.T) {
++	for _, code := range []string{"authentication_required", "authentication_failed", "authority_lost",
++		"authority_unconfirmed", "identity_snapshot_stale", "identity_snapshot_unconfirmed"} {
++		run := runRoutedRefusal(t, map[string]any{"ok": false, "error": code, "detail": "refused for the test"})
++		if run.code != 2 || !strings.Contains(run.errOut, code) {
++			t.Errorf("%s: code=%d stderr=%q, want exit 2 naming the refusal", code, run.code, run.errOut)
++		}
++		if len(run.asked) < 2 || run.asked[0] != "seat" || run.asked[1] != "identity-status" {
++			t.Errorf("%s: request words %v, want the seat identity-status cli.run", code, run.asked)
++		}
++		if len(run.rows) != 0 {
++			t.Errorf("%s: an answered authentication refusal wrote a NO ANSWER row: %v", code, run.rows)
++		}
++	}
++}
++
++// TestMissingRouteStillWritesUnansweredRow: the front has no such route (not_implemented / unsupported_operation):
++// the call was not answered, so it still writes its one route_no_answer row naming the verb.
++func TestMissingRouteStillWritesUnansweredRow(t *testing.T) {
++	for _, code := range []string{"not_implemented", "unsupported_operation"} {
++		run := runRoutedRefusal(t, map[string]any{"ok": false, "error": code, "detail": "no route for the test"})
++		if run.code != 2 {
++			t.Errorf("%s: code=%d, want exit 2", code, run.code)
++		}
++		if len(run.rows) != 1 || run.rows[0]["why"] != "route_no_answer" || run.rows[0]["event"] != "fleet seat identity-status" {
++			t.Fatalf("%s: want one route_no_answer row for fleet seat identity-status, got %v", code, run.rows)
++		}
++		if detail, _ := run.rows[0]["detail"].(string); !strings.Contains(detail, code) {
++			t.Errorf("%s: row detail %q does not name the refusal", code, detail)
++		}
++	}
++}
+diff --git a/cmd/fleet/inject.go b/cmd/fleet/inject.go
+index f1c539b..098eb42 100644
+--- a/cmd/fleet/inject.go
++++ b/cmd/fleet/inject.go
+@@ -42,7 +42,7 @@ func serveInject(args []string, call routeCall) routeOutcome {
+ 		return routeOutcome{miss: err}
+ 	}
+ 	if !resp.OK {
+-		return routeOutcome{miss: fmt.Errorf("stdin readiness settings: %s", resp.Text())}
++		return routeOutcome{miss: frontRefusalErrText(resp, fmt.Sprintf("stdin readiness settings: %s", resp.Text()))}
+ 	}
+ 	var setting struct {
+ 		Value *int `json:"stdin_window_ms"`
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index c8ddddd..78f462c 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -1830,6 +1830,41 @@ type unretried struct{ error }
+ 
+ func (e unretried) Unwrap() error { return e.error }
+ 
++// authRefusal is a front's ok:false answer whose error code is one of the front's authentication refusal
++// codes: the front ANSWERED the call (it needs a proven seat key, or the key did not prove itself), so the
++// call is a refusal and never an unanswered one (task/13873: `fleet seat identity-status` with a key the
++// front refused as authentication_required was written to hooks-unanswered.jsonl as route_no_answer, and
++// gate 2 read it as unanswered). serve() writes no hooks-unanswered row for it.
++type authRefusal struct{ code, text string }
++
++func (e authRefusal) Error() string { return e.text }
++
++// authRefusalCode says code is an authentication refusal code of the front or of the native identity
++// snapshot (proto.RefusalMeaning; auth.rs ERR_IDENTITY_SNAPSHOT_*).
++func authRefusalCode(code string) bool {
++	switch code {
++	case "authentication_required", "authentication_failed", "authority_lost", "authority_unconfirmed",
++		"identity_snapshot_stale", "identity_snapshot_unconfirmed":
++		return true
++	}
++	return false
++}
++
++// frontRefusalErr is a routed handler's error for an ok:false front answer: an authentication refusal is typed
++// authRefusal so serve() writes no unanswered row; every other refusal (a missing route's not_implemented or
++// unsupported_operation included) keeps plain text and stays a route_no_answer row.
++func frontRefusalErr(resp proto.Response) error {
++	return frontRefusalErrText(resp, resp.Text())
++}
++
++// frontRefusalErrText is frontRefusalErr with the handler's own prefix on the printed text.
++func frontRefusalErrText(resp proto.Response, text string) error {
++	if authRefusalCode(resp.Error) {
++		return authRefusal{code: resp.Error, text: text}
++	}
++	return errors.New(text)
++}
++
+ // chatRetry repeats one idempotent call across a restarting fleetd: a connection that fails is not an answer. The call is safe to repeat
+ // because its id is fixed before the first try.
+ //
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index a093785..efd995e 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -1363,10 +1363,16 @@ func serve(release string, table *routeTable, product, verb string, domain route
+ 	}
+ 	why := "route_no_answer"
+ 	var preDial unretried
++	var auth authRefusal
+ 	if errors.As(outcome.miss, &preDial) {
+ 		why = "client_refused"
++	} else if errors.As(outcome.miss, &auth) {
++		// The front answered with an authentication refusal: a refusal is not an unanswered call (task/13873).
++		why = ""
++	}
++	if why != "" {
++		hookcount.AppendDetail(socket, verb, why, outcome.miss.Error())
+ 	}
+-	hookcount.AppendDetail(socket, verb, why, outcome.miss.Error())
+ 	fmt.Fprintf(os.Stderr, "fleet front: %s: %v\n", verb, outcome.miss)
+ 	os.Exit(2)
+ }
+@@ -1621,7 +1627,7 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
+ 		return routeOutcome{miss: err}
+ 	}
+ 	if !resp.OK {
+-		return routeOutcome{miss: errors.New(firstErr(nil, resp.Text()))}
++		return routeOutcome{miss: frontRefusalErr(resp)}
+ 	}
+ 	data, err := chatAnswerOf(resp)
+ 	if err != nil {
+diff --git a/cmd/fleet/seat.go b/cmd/fleet/seat.go
+index 9559895..a23ae5c 100644
+--- a/cmd/fleet/seat.go
++++ b/cmd/fleet/seat.go
+@@ -186,7 +186,7 @@ func cliCallKey(socket string, words []string, readsStdin bool, text *string, ke
+ 				}
+ 				continue
+ 			}
+-			return answer, errors.New(resp.Text())
++			return answer, frontRefusalErr(resp)
+ 		}
+ 		if err := json.Unmarshal(resp.Data, &answer); err != nil {
+ 			return answer, fmt.Errorf("cli.run answer: %w", err)
+@@ -440,7 +440,7 @@ func serveRestoreAsk(words []string, call routeCall) routeOutcome {
+ 		return routeOutcome{miss: err}
+ 	}
+ 	if !resp.OK {
+-		return routeOutcome{miss: errors.New(resp.Text())}
++		return routeOutcome{miss: frontRefusalErr(resp)}
+ 	}
+ 	var answer cliAnswer
+ 	if err := json.Unmarshal(resp.Data, &answer); err != nil {
+diff --git a/cmd/fleet/store.go b/cmd/fleet/store.go
+index c4cafbb..49427df 100644
+--- a/cmd/fleet/store.go
++++ b/cmd/fleet/store.go
+@@ -38,7 +38,7 @@ func serveStore(args []string, call routeCall) routeOutcome {
+ 			return routeOutcome{miss: err}
+ 		}
+ 		if !resp.OK {
+-			return routeOutcome{miss: fmt.Errorf("stdin readiness settings: %s", resp.Text())}
++			return routeOutcome{miss: frontRefusalErrText(resp, fmt.Sprintf("stdin readiness settings: %s", resp.Text()))}
+ 		}
+ 		var setting struct {
+ 			Value *int `json:"stdin_window_ms"`
+@@ -77,7 +77,7 @@ func serveStore(args []string, call routeCall) routeOutcome {
+ 		return routeOutcome{miss: err}
+ 	}
+ 	if !resp.OK {
+-		return routeOutcome{miss: fmt.Errorf("%s", resp.Text())}
++		return routeOutcome{miss: frontRefusalErr(resp)}
+ 	}
+ 	var answer struct {
+ 		Stdout string `json:"stdout"`

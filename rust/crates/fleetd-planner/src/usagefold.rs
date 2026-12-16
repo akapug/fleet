@@ -1,0 +1,388 @@
+//! Incremental, checkpointed, paced proxy-usage minutes fold and change-gated `seat-facts.json` publisher
+//! (gen3 d3028dd942f7 + 6e3940e007a4 + ca9f0e075b97 series), and the publisher's own cadence on duty 5's clock
+//! ([`FactsPass`], gen3 rust/crates/fleetd-bin/src/seat_facts_publish.rs).
+
+use crate::settings::Settings;
+use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept, pace_this_thread, Checkpoint, LedgerCursor};
+use serde_json::{json, Map, Value};
+use fleetd_bones::clock::{Body, Ctx, Outcome};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+type MinuteAxes = BTreeMap<(String, String), (f64, f64, i64)>;
+/// Checkpoint shape version: v4 folds only rows with a usable measurement and carries the excluded-row accounting.
+/// Older checkpoints folded unmeasured rows as zeroes, so they are refused and refolded, never resumed.
+const CHECKPOINT_V: i64 = 4;
+
+pub(crate) struct MinutesFold {
+    retain_bits: u64,
+    slack_bits: u64,
+    floor: f64,
+    minutes: BTreeMap<i64, (u64, MinuteAxes)>,
+    failed_minutes: BTreeMap<i64, (u64, f64, f64, i64)>,
+    kept_providers: BTreeMap<i64, (u64, BTreeMap<String, i64>)>,
+    read_at: BTreeMap<String, (f64, u64)>,
+    /// Excluded rows by minute bucket, then by class, so `prune` drops them with the minutes they qualify.
+    excluded: BTreeMap<i64, BTreeMap<String, i64>>,
+}
+
+impl MinutesFold {
+    fn new(retain_s: f64, slack_s: f64, floor: f64) -> Self {
+        Self {
+            retain_bits: retain_s.to_bits(),
+            slack_bits: slack_s.to_bits(),
+            floor,
+            minutes: BTreeMap::new(),
+            failed_minutes: BTreeMap::new(),
+            kept_providers: BTreeMap::new(),
+            read_at: BTreeMap::new(),
+            excluded: BTreeMap::new(),
+        }
+    }
+
+    fn prune(&mut self, floor: f64) {
+        let min_bucket = (floor / 60.0).floor() as i64 * 60;
+        self.minutes.retain(|&b, _| b >= min_bucket);
+        self.failed_minutes.retain(|&b, _| b >= min_bucket);
+        self.kept_providers.retain(|&b, _| b >= min_bucket);
+        self.read_at.retain(|_, (ts, _)| *ts >= floor);
+        self.excluded.retain(|&b, _| b >= min_bucket);
+        self.floor = floor;
+    }
+
+    fn fold_line(&mut self, offset: u64, line: &str) {
+        let Ok(ev) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { return };
+        match ev["kind"].as_str() {
+            Some("read") if ev["status"].as_str() == Some("READ") || ev["closed"].as_bool() == Some(true) => {
+                if let (Some(seat), Some(ts)) = (ev["seat"].as_str().filter(|s| !s.is_empty()), ev["ts"].as_f64()) {
+                    if ts >= self.floor {
+                        let e = self.read_at.entry(seat.to_owned()).or_insert((0.0, offset));
+                        if ts > e.0 { *e = (ts, offset); }
+                    }
+                }
+            }
+            Some("request") => {
+                let at = ev["at"].as_f64().or_else(|| ev["ts"].as_f64()).unwrap_or(0.0);
+                if at < self.floor { return; }
+                let bucket = (at / 60.0).floor() as i64 * 60;
+                let key = (ev["account"].as_str().or_else(|| ev["source"].as_str()).unwrap_or("").to_lowercase(), ev["model"].as_str().unwrap_or("").to_owned());
+                // A request row is counted only when it carries a usable measurement. The shared tokencost
+                // predicate is read with failed-as-measurable here: a failed request spent its input (gen3
+                // 40b2f11955c3), while an inconsistent or absent breakdown is excluded and named, never folded as zero.
+                let (state, why) = crate::tokencost::usage_measurement_state(&ev);
+                if state != "counted" {
+                    *self.excluded.entry(bucket).or_default().entry(why.unwrap_or_else(|| "unusable".into())).or_insert(0) += 1;
+                    return;
+                }
+                let kinds = crate::tokencost::kinds_of(&ev["token_breakdown"]);
+                let unc = kinds.get("uncached_input").copied().unwrap_or(0.0).max(0.0);
+                let out_t = kinds.get("output_non_reasoning").copied().unwrap_or(0.0).max(0.0)
+                    + kinds.get("output_reasoning").copied().unwrap_or(0.0).max(0.0);
+                let (_, axes) = self.minutes.entry(bucket).or_insert_with(|| (offset, MinuteAxes::new()));
+                let e = axes.entry(key).or_insert((0.0, 0.0, 0));
+                e.0 += unc;
+                e.1 += out_t;
+                e.2 += 1;
+                // Gen3 40b2f11955c3: failed requests spent their input so they stay in the total fold above,
+                // while failed spend is tracked apart and requests_by_provider stays kept-only (a served count).
+                if ev["failed"].as_bool() == Some(true) {
+                    let f = self.failed_minutes.entry(bucket).or_insert((offset, 0.0, 0.0, 0));
+                    f.1 += unc;
+                    f.2 += out_t;
+                    f.3 += 1;
+                } else if let Some(prov) = ev["provider"].as_str().filter(|s| !s.is_empty()) {
+                    let (_, provs) = self.kept_providers.entry(bucket).or_insert_with(|| (offset, BTreeMap::new()));
+                    *provs.entry(prov.to_owned()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Checkpoint for MinutesFold {
+    const KIND: &'static str = "proxy-usage-minutes";
+
+    fn save(&self) -> Value {
+        let mins: Vec<Value> = self.minutes.iter().map(|(&b, (off, axes))| {
+            let rows: Vec<Value> = axes.iter().map(|((a, m), &(u, o, n))| json!([a, m, bits_json(u), bits_json(o), n])).collect();
+            json!([b, off, rows])
+        }).collect();
+        let failed: Vec<Value> = self.failed_minutes.iter().map(|(&b, &(off, u, o, n))| {
+            json!([b, off, bits_json(u), bits_json(o), n])
+        }).collect();
+        let kept_provs: Vec<Value> = self.kept_providers.iter().map(|(&b, (off, provs))| {
+            let rows: Vec<Value> = provs.iter().map(|(p, &n)| json!([p, n])).collect();
+            json!([b, off, rows])
+        }).collect();
+        let reads: Vec<Value> = self.read_at.iter().map(|(s, &(ts, off))| json!([s, bits_json(ts), off])).collect();
+        let excluded: Vec<Value> = self.excluded.iter().map(|(&b, classes)| {
+            let c: Map<String, Value> = classes.iter().map(|(k, &n)| (k.clone(), json!(n))).collect();
+            json!([b, Value::Object(c)])
+        }).collect();
+        json!({"v": CHECKPOINT_V, "retain_bits": format!("{:x}", self.retain_bits), "slack_bits": format!("{:x}", self.slack_bits),
+               "floor": bits_json(self.floor), "minutes_with_offsets": mins,
+               "failed_minutes": failed, "kept_providers": kept_provs, "read_at": reads, "excluded": excluded})
+    }
+
+    fn load(doc: &Value) -> Option<Self> {
+        let o = doc.as_object()?;
+        if o.get("v")?.as_i64()? != CHECKPOINT_V { return None; }
+        let (retain_bits, slack_bits, floor) = (u64::from_str_radix(o.get("retain_bits")?.as_str()?, 16).ok()?, u64::from_str_radix(o.get("slack_bits")?.as_str()?, 16).ok()?, bits_of(o.get("floor")?)?);
+        let (mut minutes, mut failed_minutes, mut kept_providers, mut read_at) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        for item in o.get("minutes_with_offsets")?.as_array()? {
+            let a = item.as_array()?;
+            let mut axes = MinuteAxes::new();
+            for r in a.get(2)?.as_array()? {
+                let r = r.as_array()?;
+                axes.insert((r.first()?.as_str()?.into(), r.get(1)?.as_str()?.into()), (bits_of(r.get(2)?)?, bits_of(r.get(3)?)?, r.get(4)?.as_i64()?));
+            }
+            minutes.insert(a.first()?.as_i64()?, (a.get(1)?.as_u64()?, axes));
+        }
+        for item in o.get("failed_minutes")?.as_array()? {
+            let a = item.as_array()?;
+            failed_minutes.insert(a.first()?.as_i64()?, (a.get(1)?.as_u64()?, bits_of(a.get(2)?)?, bits_of(a.get(3)?)?, a.get(4)?.as_i64()?));
+        }
+        for item in o.get("kept_providers")?.as_array()? {
+            let a = item.as_array()?;
+            let mut provs = BTreeMap::new();
+            for r in a.get(2)?.as_array()? {
+                let r = r.as_array()?;
+                provs.insert(r.first()?.as_str()?.into(), r.get(1)?.as_i64()?);
+            }
+            kept_providers.insert(a.first()?.as_i64()?, (a.get(1)?.as_u64()?, provs));
+        }
+        for item in o.get("read_at")?.as_array()? {
+            let r = item.as_array()?;
+            read_at.insert(r.first()?.as_str()?.into(), (bits_of(r.get(1)?)?, r.get(2)?.as_u64()?));
+        }
+        let mut excluded = BTreeMap::new();
+        for item in o.get("excluded")?.as_array()? {
+            let a = item.as_array()?;
+            let classes: BTreeMap<String, i64> = a.get(1)?.as_object()?.iter().filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n))).collect();
+            excluded.insert(a.first()?.as_i64()?, classes);
+        }
+        Some(Self { retain_bits, slack_bits, floor, minutes, failed_minutes, kept_providers, read_at, excluded })
+    }
+
+    fn rebase(&mut self, dropped: u64) -> bool {
+        if self.minutes.values().any(|(o, _)| *o < dropped)
+            || self.failed_minutes.values().any(|(o, _, _, _)| *o < dropped)
+            || self.kept_providers.values().any(|(o, _)| *o < dropped)
+            || self.read_at.values().any(|(_, o)| *o < dropped)
+        {
+            return false;
+        }
+        for (o, _) in self.minutes.values_mut() { *o -= dropped; }
+        for (o, _, _, _) in self.failed_minutes.values_mut() { *o -= dropped; }
+        for (o, _) in self.kept_providers.values_mut() { *o -= dropped; }
+        for (_, o) in self.read_at.values_mut() { *o -= dropped; }
+        true
+    }
+}
+
+pub(crate) fn fold_minutes(root: &Path, s: &Settings, now: f64, slot: &mut Option<(LedgerCursor, MinutesFold)>) -> Option<Value> {
+    let path = root.join("proxy-usage.jsonl");
+    if !path.is_file() { return None; }
+    // gen3 read_proxy_usage_minutes (cli_capacity_board.rs:2731-2734): the minutes axes keep proxyusage.axes_retain_s past
+    // a proxyusage.axes_slack_s floor, never the 9-day proxyusage.retain_s window of the usage fold. The checkpoint is gen3's
+    // own file, so a window of other bits refuses it and folds the whole ledger (12-06: 2.09 GB at 8 MiB/s on the first
+    // board read after the cutover, past its 30 s handler deadline).
+    let (retain_s, slack_s) = (s.number("proxyusage.axes_retain_s").unwrap_or(7_200.0), s.number("proxyusage.axes_slack_s").unwrap_or(1_800.0));
+    let (floor, ckpt) = (now - retain_s - slack_s, checkpoint_path(&path, "proxy-usage-minutes"));
+    if slot.is_none() { *slot = ledger_resume::load(&ckpt); }
+    // A fold whose floor is at or below this read's holds every row this window counts (a fold skips only rows under its
+    // own floor), so it is pruned to this floor and carries this window on, whatever window wrote it: the 9-day checkpoint
+    // gen5 wrote before 12-07 resumes rather than folding the ledger whole again. One with a later floor lacks rows this
+    // window counts (gen3 refolds it: the clock moved back, or the window grew) and is folded again.
+    if let Some((_, f)) = slot.as_mut() {
+        if floor < f.floor { *slot = None; } else { (f.retain_bits, f.slack_bits) = (retain_s.to_bits(), slack_s.to_bits()); f.prune(floor); }
+    }
+    pace_this_thread(s.number("seats.facts_cold_fold_mb_s").unwrap_or(8.0));
+    let folded = fold_kept(&path, &ckpt, slot, Some(floor), || MinutesFold::new(retain_s, slack_s, floor), |f, off, line| f.fold_line(off, line));
+    pace_this_thread(0.0);
+    let bytes_folded = folded.ok()?;
+    let (_, f) = slot.as_mut()?;
+    f.prune(floor);
+    let (mut reqs, mut unc, mut out_t, mut mins_doc) = (0i64, 0.0, 0.0, Map::new());
+    for (&b, (_, axes)) in &f.minutes {
+        let mut bm = Map::new();
+        for ((a, m), &(u, o, n)) in axes { reqs += n; unc += u; out_t += o; bm.insert(format!("{a}/{m}"), json!([u, o, n])); }
+        mins_doc.insert(b.to_string(), Value::Object(bm));
+    }
+    let (mut fail_reqs, mut fail_unc, mut fail_out) = (0i64, 0.0, 0.0);
+    for &(_, u, o, n) in f.failed_minutes.values() {
+        fail_unc += u;
+        fail_out += o;
+        fail_reqs += n;
+    }
+    let mut by_provider: BTreeMap<String, i64> = BTreeMap::new();
+    for (_, provs) in f.kept_providers.values() {
+        for (p, &n) in provs { *by_provider.entry(p.clone()).or_insert(0) += n; }
+    }
+    let provs_doc: Map<String, Value> = by_provider.into_iter().map(|(p, n)| (p, json!(n))).collect();
+    let reads_doc: Map<String, Value> = f.read_at.iter().map(|(s, &(ts, _))| (s.clone(), json!(ts))).collect();
+    // The counts that qualify the fold: how many request rows it read in this window, how many it counted, and every
+    // excluded class named. `measured` is false only when rows were read and none was measurable, and `why` says so in
+    // words: a bare 0 must never read as a confident measurement.
+    let mut excluded: BTreeMap<String, i64> = BTreeMap::new();
+    for classes in f.excluded.values() {
+        for (k, &n) in classes { *excluded.entry(k.clone()).or_insert(0) += n; }
+    }
+    let excluded_total: i64 = excluded.values().sum();
+    let rows_read = reqs + excluded_total;
+    let measured = rows_read == 0 || reqs > 0;
+    let why = if measured { Value::Null } else {
+        Value::String(format!("no row carried a usable measurement: {rows_read} read, {excluded_total} excluded"))
+    };
+    Some(json!({"bytes_folded": bytes_folded, "total_requests": reqs, "total_uncached": unc, "total_output": out_t,
+                "failed_requests": fail_reqs, "failed_uncached": fail_unc, "failed_output": fail_out,
+                "requests_by_provider": provs_doc,
+                "minutes": mins_doc, "read_at": reads_doc, "checkpoint": ckpt.to_string_lossy(),
+                "request_rows_read": rows_read, "request_rows_counted": reqs, "request_rows_excluded": excluded_total,
+                "excluded": excluded, "measured": measured, "why": why}))
+}
+
+/// `model` is the board row's `upstream_model` when it reads, else `model_of`'s answer — what the seat's session
+/// runs (gen3 seat_facts_publish `project`'s `model_of`, cli_autocompact `SeatModels`).
+pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, model_of: &dyn Fn(&str) -> Option<String>) {
+    if !root.join(".state").is_dir() { return; }
+    let mut seats = Map::new();
+    for rows in board["projects"].as_object().into_iter().flatten().map(|(_, v)| v) {
+        for r in rows["seats"].as_array().into_iter().flatten() {
+            if let Some(name) = r["seat"].as_str() {
+                let model = r["upstream_model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "UNKNOWN").map(str::to_owned)
+                    .or_else(|| model_of(name));
+                seats.insert(name.into(), json!({"family": r["family"], "model": model, "project": r["project"], "role": r["role"], "live": r["live"], "lanes_cap": r["cap"], "lanes_used": r["running"]}));
+            }
+        }
+    }
+    write_seat_facts(root, seats, Map::new(), None, now, now);
+}
+
+/// On a failed unfiltered board read, keep any previous readable roster and `at` stamp (gen3 `seat_facts_publish::failed`),
+/// writing an empty `seats` map only on a cold estate with no prior file.
+pub(crate) fn publish_seat_facts_error(root: &Path, reason: &str, now: f64) {
+    if !root.join(".state").is_dir() { return; }
+    let path = root.join(".state/rulehost/seat-facts.json");
+    let prev = match read_no_follow(&path, 8 << 20, false) {
+        Ok((b, _)) => match fleetd_infra::json::decode::<Value>(&b) {
+            Ok(doc) if doc.is_object() => Some(doc),
+            _ => return,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    let seats = prev.as_ref().and_then(|p| p["seats"].as_object()).cloned().unwrap_or_default();
+    let groups = prev.as_ref().and_then(|p| p["groups"].as_object()).cloned().unwrap_or_default();
+    let at = prev.as_ref().and_then(|p| p["at"].as_f64()).unwrap_or(now);
+    write_seat_facts(root, seats, groups, Some(reason), at, now);
+}
+
+fn write_seat_facts(root: &Path, seats: Map<String, Value>, groups: Map<String, Value>, last_error: Option<&str>, at: f64, now: f64) {
+    let as_of = fleetd_infra::time::UtcTimestamp::from_unix_parts(at.max(0.0) as i64, 0).map(|t| t.format_utc_seconds());
+    let next = json!({"v": 1, "version": "v1", "at": at, "as_of": as_of, "max_age_s": 900.0, "last_error": last_error, "seats": seats, "groups": groups});
+    let path = root.join(".state/rulehost/seat-facts.json");
+    if let Ok((bytes, _)) = read_no_follow(&path, 8 << 20, false) {
+        if let Ok(prev) = fleetd_infra::json::decode::<Value>(&bytes) {
+            if prev["seats"] == next["seats"] && prev["groups"] == next["groups"] && prev["last_error"] == next["last_error"] && prev["at"].as_f64().is_some_and(|a| now - a < 450.0) { return; }
+        }
+    }
+    if let Some(parent) = path.parent() { let _ = fleetd_infra::fs::create_private_dirs(parent); }
+    if let Ok(encoded) = fleetd_infra::json::encode(&next) { let _ = replace_atomic(&path, &encoded, ReplaceOptions { mode: 0o644 }); }
+}
+
+/// The clock job id of the seat-facts publisher's cadence.
+pub const FACTS_PASS_ID: &str = "timer:pass:seat-facts";
+pub const FACTS_PASS_DOC: &str = "the seat-facts publisher: the unfiltered capacity board every seats.facts_publish_s, on one worker thread \
+                                  off duty 5's clock, whose pass writes <global>/.state/rulehost/seat-facts.json";
+
+type FoldSlot = Arc<Mutex<Option<(LedgerCursor, MinutesFold)>>>;
+
+/// The seat-facts publisher's cadence (gen3 rust/crates/fleetd-bin/src/seat_facts_publish.rs, a resident thread on every
+/// front): the unfiltered board, the pass that writes seat-facts.json through [`publish_seat_facts`], every
+/// `seats.facts_publish_s`. Without it the file was fresh only while some caller ran `fleet capacity board` (12-10: 9335 s
+/// old on the hub, read by every seat's FLEET FACTS card and spawn door). The board runs on one worker thread, never on
+/// the clock's own (a cold usage fold is paced, gen3 measured a board at 9.3 s), and a pass still running when the next
+/// is due is said, not stacked.
+pub(crate) struct FactsPass {
+    root: PathBuf,
+    sources: crate::board::Sources,
+    fold: FoldSlot,
+    resident: Arc<crate::resident::Resident>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FactsPass {
+    /// The first pass, one `seats.facts_publish_s` after mount, never at start: a restart over unchanged stores reads
+    /// none of them (fleetd-front lifecycle.rs), and the file a running front wrote stays fresh for max_age_s across it.
+    pub(crate) fn first(root: &Path) -> Duration {
+        fleetd_infra::time::safe_duration_secs(Settings::load(root).ok().and_then(|s| s.number("seats.facts_publish_s")).unwrap_or(300.0).clamp(10.0, 900.0))
+    }
+
+    pub(crate) fn new(root: &Path, sources: crate::board::Sources, fold: FoldSlot, resident: Arc<crate::resident::Resident>) -> Self {
+        Self { root: root.to_path_buf(), sources, fold, resident, worker: None }
+    }
+}
+
+impl Body for FactsPass {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.wake_in(Self::first(&self.root));
+        if self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            return Outcome::Failed("the last seat-facts board pass is still running; none started".into());
+        }
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        let (root, sources, fold, resident) = (self.root.clone(), self.sources.clone(), Arc::clone(&self.fold), Arc::clone(&self.resident));
+        let spawned = std::thread::Builder::new().name("seat-facts".into()).spawn(move || {
+            let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+            let verb = crate::Verb { state_root: &root, caller: crate::Caller::default(), stdin: None, now, sources: &sources, deadline: None };
+            let held = resident.held();
+            let _ = crate::board::serve_in(&verb, &["--json".to_owned()], Some(&*fold), Some(&held.pace.held));
+        });
+        match spawned {
+            Ok(w) => {
+                self.worker = Some(w);
+                Outcome::Changed
+            }
+            Err(e) => Outcome::Failed(format!("no seat-facts worker thread: {e}")),
+        }
+    }
+}
+
+impl MinutesFold {
+    /// The minutes kept (by size alone) and the per-file read marks.
+    pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
+        use fleetd_infra::heap::{bytes_of, shallow_tree};
+        fleetd_infra::heap::Reading::new("planner.usage_fold", "usagefold.rs:MinutesFold", "retained minutes")
+            .entries(self.minutes.len() + self.read_at.len())
+            .bytes(shallow_tree(&self.minutes) as u64 + bytes_of(&self.read_at))
+    }
+}
+
+#[cfg(test)]
+mod audit18_fail_open_state_tests {
+    use super::*;
+
+    #[test]
+    fn audit18_publish_seat_facts_error_refuses_corrupt_overwrite() {
+        let dir = std::env::temp_dir().join(format!("gen5-audit18-usagefold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(".state/rulehost/seat-facts.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{corrupt-seat-facts").unwrap();
+
+        publish_seat_facts_error(&dir, "board failed", 1_700_000_000.0);
+        let after = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            after, "{corrupt-seat-facts",
+            "publish_seat_facts_error must not wipe corrupt/unreadable seat-facts.json with empty seats"
+        );
+    }
+}

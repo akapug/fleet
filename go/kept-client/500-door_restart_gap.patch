@@ -1,0 +1,593 @@
+A call whose door is closed (nothing listening on the gateway port, a bridge reporting no listener, no socket at a local path) is
+dialed again for the next fabd up to client.door_restart_wait_s, as a DRAINING refusal already was. 12-14 19:48:50Z: the
+door's sshd died with its fabd at a release flip, every address refused for 6 s, and the route's project.onboard
+(cmd/fleet/computeroute.go onboard, a plain Call) failed at once, so ocgo's fab test was refused outright. gen5's
+go/fabclient carries the same change (lane/fab-restart-gap-1214); this patch keeps the kept client's internal/fabd in step.
+It sits last: it touches internal/fabd only, after 470-follow_wait_mux.patch's waitmux.go.
+
+diff --git a/internal/fabd/client-settings.json b/internal/fabd/client-settings.json
+index 3fc58c6..2c5d3fd 100644
+--- a/internal/fabd/client-settings.json
++++ b/internal/fabd/client-settings.json
+@@ -7,6 +7,7 @@
+  "client.keep_on_loss": 1,
+  "client.door_probe_s": 2,
+  "client.door_remember_s": 60,
++ "client.door_restart_wait_s": 20,
+  "client.submit_full_attempts": 6,
+  "client.submit_full_backoff_s": 2,
+  "client.artifact_cushion_bytes": 2147483648,
+diff --git a/internal/fabd/doorhosts.go b/internal/fabd/doorhosts.go
+index 0012031..a3c9e12 100644
+--- a/internal/fabd/doorhosts.go
++++ b/internal/fabd/doorhosts.go
+@@ -132,13 +132,20 @@ var probeHost = func(host, port string, wait time.Duration) string {
+ 	return ""
+ }
+ 
++// refusedConnect is a probe's why for a TCP connect nothing listened for (ECONNREFUSED), as net.Dial words it.
++func refusedConnect(why string) bool { return strings.HasSuffix(why, "connect: connection refused") }
++
+ type lostHost struct{ host, why string }
+ 
+ // pickHost is transport.py's pick_host for a door of two or more addresses: the one remembered within
+ // door_remember_s, else the first in order that accepts a TCP connect within door_probe_s, then remembered. failed
+ // holds the addresses this call already lost: they are skipped, and named. With none left it is Unreachable (Unsent)
+-// naming every address tried and why.
++// naming every address tried and why, and Closed when every one of them refused the connection: the door between two fabds.
+ func pickHost(door *Door, failed []lostHost) (string, error) {
++	return pickHostClosed(door, failed, false)
++}
++
++func pickHostClosed(door *Door, failed []lostHost, failedClosed bool) (string, error) {
+ 	tried := append([]lostHost(nil), failed...)
+ 	gone := map[string]bool{}
+ 	for _, lost := range tried {
+@@ -153,6 +160,7 @@ func pickHost(door *Door, failed []lostHost) (string, error) {
+ 	if wait <= 0 {
+ 		wait = time.Second // as transport.py: a hand-written 0 never makes a probe that cannot pass
+ 	}
++	probedClosed := true
+ 	for _, host := range door.Hosts {
+ 		if gone[host] {
+ 			continue
+@@ -163,13 +171,15 @@ func pickHost(door *Door, failed []lostHost) (string, error) {
+ 			return host, nil
+ 		}
+ 		tried = append(tried, lostHost{host, why})
++		probedClosed = probedClosed && refusedConnect(why)
+ 	}
+ 	named := make([]string, len(tried))
+ 	for i, lost := range tried {
+ 		named[i] = lost.host + ": " + lost.why
+ 	}
++	closed := len(tried) > 0 && probedClosed && (len(failed) == 0 || failedClosed)
+ 	return "", &Unreachable{Msg: fmt.Sprintf("no address of the gateway answered on port %s: %s", door.Port,
+-		strings.Join(named, "; ")), Unsent: true}
++		strings.Join(named, "; ")), Unsent: true, Closed: closed}
+ }
+ 
+ // atHost is transport.py's at_host: the door dialed at one of its addresses.
+@@ -195,9 +205,10 @@ func unsent(err error) error {
+ func callHosts[T any](b *Binding, one func(*Binding) (T, error)) (T, error) {
+ 	var zero T
+ 	var failed []lostHost
++	failedClosed := true
+ 	var drained *Unreachable // a stopping fabd at one address: the caller dials again through its stop
+ 	for {
+-		host, err := pickHost(b.Gateway, failed)
++		host, err := pickHostClosed(b.Gateway, failed, failedClosed)
+ 		if err != nil {
+ 			var un *Unreachable
+ 			if drained != nil && errors.As(err, &un) {
+@@ -219,6 +230,7 @@ func callHosts[T any](b *Binding, one func(*Binding) (T, error)) (T, error) {
+ 		if un.Draining && (drained == nil || un.DrainWait > drained.DrainWait) {
+ 			drained = un
+ 		}
++		failedClosed = failedClosed && un.Closed
+ 		failed = append(failed, lostHost{host, un.Msg})
+ 	}
+ }
+diff --git a/internal/fabd/fabd.go b/internal/fabd/fabd.go
+index 5ee35e6..9b353b0 100644
+--- a/internal/fabd/fabd.go
++++ b/internal/fabd/fabd.go
+@@ -20,6 +20,7 @@ import (
+ 	"os"
+ 	"strconv"
+ 	"strings"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/akapug/fleet/client/internal/proto"
+@@ -80,11 +81,15 @@ func (e *Refused) Error() string { return e.Code + ": " + e.Detail }
+ // Unsent marks a no-answer from before the request frame went out (fabd's
+ // hello never came back): only then may the call go down another address.
+ // Draining marks a stopping fabd's DRAINING refusal of a connection that had sent no request; DrainWait is its wait_s.
++// Closed marks a door with nothing behind it: nothing listened at its address (connection refused, or no socket at the
++// path), or the door's bridge found no fabd (exit 75). That is a door between two fabds, as a client that dials after the
++// stopping one's DRAINING window sees it; nothing was sent, so throughDrain dials again up to client.door_restart_wait_s.
+ type Unreachable struct {
+ 	Msg       string
+ 	Unsent    bool
+ 	Draining  bool
+ 	DrainWait time.Duration
++	Closed    bool
+ }
+ 
+ func (e *Unreachable) Error() string { return e.Msg }
+@@ -201,19 +206,19 @@ func unreachable(op string, cause any) *Unreachable {
+ // operation (120 s default, as call()'s timeout=120; source.put passes an
+ // hour). timeout <= 0 takes the default.
+ func Call(b *Binding, request proto.Request, streamPath string, timeout time.Duration) (map[string]any, error) {
+-	return resending(request.Op, func() (map[string]any, error) { return dial(b, request, streamPath, 0, -1, sinkTo{}, timeout) })
++	return resending(request.Op, b.Gateway, func() (map[string]any, error) { return dial(b, request, streamPath, 0, -1, sinkTo{}, timeout) })
+ }
+ 
+ // CallRange is Call sending only length bytes of streamPath from offset: one chunk of input.put.
+ func CallRange(b *Binding, request proto.Request, streamPath string, offset, length int64, timeout time.Duration) (map[string]any, error) {
+-	return resending(request.Op, func() (map[string]any, error) { return dial(b, request, streamPath, offset, length, sinkTo{}, timeout) })
++	return resending(request.Op, b.Gateway, func() (map[string]any, error) { return dial(b, request, streamPath, offset, length, sinkTo{}, timeout) })
+ }
+ 
+ // CallSink is Call for an op that answers a reply frame and then raw bytes until close: they go to sinkPath, at most
+ // sinkMax of them (0 is no bound). Past it the read stops before the byte that crosses is written, the partial file is
+ // removed and the error is a *SinkFull (transport.py _drain), never sent again.
+ func CallSink(b *Binding, request proto.Request, sinkPath string, sinkMax int64, timeout time.Duration) (map[string]any, error) {
+-	return resending(request.Op, func() (map[string]any, error) {
++	return resending(request.Op, b.Gateway, func() (map[string]any, error) {
+ 		return dial(b, request, "", 0, -1, sinkTo{sinkPath, sinkMax}, timeout)
+ 	})
+ }
+@@ -265,20 +270,25 @@ func (s sinkTo) drain(conn io.Reader) (bool, error) {
+ 
+ // codeDraining is a stopping fabd's refusal of a connection that has sent no request (fabd/server.py DRAINING,
+ // transport.py DRAINING). Nothing was asked, so every op dials again: through the stop (the refusal's wait_s) and then the
+-// next fabd's start, drainStart more. On 11-14 the next fabd answered 0.8 to 17.2 s after each stop. drainRedial is the
++// next fabd's start, restartWait more. On 11-14 the next fabd answered 0.8 to 17.2 s after each stop. drainRedial is the
+ // longest wait between those dials. Vars so tests can shrink them.
+ const codeDraining = "DRAINING"
+ 
+-var (
+-	drainStart  = 20 * time.Second
+-	drainRedial = 2 * time.Second
+-)
+-
+-// dial is call, and while fabd is stopping, call again: a DRAINING refusal and every unsent no-answer after it (the
+-// stopped fabd gone, the next not yet up) is dialed again, up to drainRedial apart, until the stopping fabd's wait_s and
+-// drainStart have passed from the first refusal (transport.py _redialing). No request went out on any of them, so this
+-// holds for every op. When the next fabd answers, one line says so (transport.py _answered_after_drain): the refusal's line
+-// is otherwise a follower's last, and a follow whose job then ran an hour with no new state read as an hour in this wait.
++var drainRedial = 2 * time.Second
++
++// restartWait is client.door_restart_wait_s (the door's door_restart_wait_s when it names one): how long a call that was
++// never sent dials again for the next fabd, past a stopping fabd's wait_s or from a closed door; 0 adds no wait. It was
++// gen3's DRAIN_START_S, a literal 20 that armed only on DRAINING: 12-14 19:48Z the door's sshd died with its fabd at a
++// release flip, every address refused the connection for 6 s until the next fabd's sshd listened, and a `fab test` that
++// dialed then never saw DRAINING and was refused outright.
++var restartWait = func(door *Door) time.Duration { return seconds(doorSetting(door, "door_restart_wait_s")) }
++
++// dial is call, and while fabd is stopping or its door is closed, call again: a DRAINING refusal, a closed door (nothing
++// listening there, as between one fabd's exit and the next one's start) and unsent no-answers after DRAINING are dialed
++// again, up to drainRedial apart, until the stopping fabd's wait_s and restartWait have passed from the first (transport.py
++// _redialing, which armed on DRAINING alone). No request went out on any of them, so this holds for every op. When a fabd
++// answers, one line says so (transport.py _answered_after_drain): the refusal's line is otherwise a follower's last, and a
++// follow whose job then ran an hour with no new state read as an hour in this wait.
+ func dial(b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
+ 	return dialContext(context.Background(), b, request, streamPath, offset, length, to, timeout)
+ }
+@@ -287,7 +297,7 @@ func dialContext(ctx context.Context, b *Binding, request proto.Request, streamP
+ 	if timeout <= 0 {
+ 		timeout = callTimeout
+ 	}
+-	return throughDrain(ctx, request.Op, func() (map[string]any, error) {
++	return throughDrain(ctx, b.Gateway, request.Op, func() (map[string]any, error) {
+ 		return routeCall(b, func(one *Binding) (map[string]any, error) {
+ 			c, err := openCall(ctx, one, request.Op, timeout)
+ 			if err != nil {
+@@ -299,33 +309,55 @@ func dialContext(ctx context.Context, b *Binding, request proto.Request, streamP
+ 	})
+ }
+ 
+-func throughDrain[T any](ctx context.Context, op string, once func() (T, error)) (T, error) {
++func throughDrain[T any](ctx context.Context, door *Door, op string, once func() (T, error)) (T, error) {
+ 	var zero T
+ 	var deadline, began time.Time
++	var wait time.Duration
++	closed := false // the wait was armed by a closed door, not a DRAINING refusal
+ 	for {
+ 		if err := ctx.Err(); err != nil {
+ 			return zero, err
+ 		}
+ 		reply, err := once()
+ 		var un *Unreachable
+-		if err == nil || !errors.As(err, &un) || !un.Unsent || (!un.Draining && deadline.IsZero()) {
++		if err == nil || !errors.As(err, &un) || !un.Unsent || (!un.Draining && !un.Closed && (deadline.IsZero() || closed)) {
+ 			if !began.IsZero() && (err == nil || !errors.As(err, &un)) {
+-				errLine("the next fabd answered %s %d s after the stopping one refused it", op,
+-					int64(time.Since(began)/time.Second))
++				if closed {
++					errLine("a fabd answered %s %d s after its door was found closed", op, int64(time.Since(began)/time.Second))
++				} else {
++					errLine("the next fabd answered %s %d s after the stopping one refused it", op,
++						int64(time.Since(began)/time.Second))
++				}
+ 			}
+ 			return reply, err
+ 		}
+ 		now := time.Now()
+-		if un.Draining && deadline.IsZero() {
+-			// The first refusal's wait_s bounds the whole stop; a later one never moves the end, so a fabd that refuses
+-			// DRAINING past its own bound is not dialed forever.
+-			errLine("%s; it was not sent, so it is dialed again until the next fabd answers, up to %d s", un.Msg,
+-				int64((un.DrainWait+drainStart)/time.Second))
+-			deadline, began = now.Add(un.DrainWait+drainStart), now
++		if deadline.IsZero() {
++			// The first refusal bounds the whole stop; a later one never moves the end, so a fabd that refuses DRAINING past
++			// its own bound, or a door that stays closed, is not dialed forever.
++			wait = restartWait(door)
++			if un.Draining {
++				errLine("%s; it was not sent, so it is dialed again until the next fabd answers, up to %d s", un.Msg,
++					int64((un.DrainWait+wait)/time.Second))
++				deadline = now.Add(un.DrainWait + wait)
++			} else {
++				if wait <= 0 {
++					return reply, err
++				}
++				closed = true
++				errLine("%s; it was not sent, and nothing answers at the door, as while its fabd restarts: dialed again until a "+
++					"fabd answers, up to %d s (client.door_restart_wait_s)", un.Msg, int64(wait/time.Second))
++				deadline = now.Add(wait)
++			}
++			began = now
+ 		}
+ 		if !now.Before(deadline) {
++			if closed {
++				return zero, &Unreachable{Msg: fmt.Sprintf("%s; nothing answered at the door for %d s (client.door_restart_wait_s), "+
++					"so no fabd came back there; %s was never sent", un.Msg, int64(wait/time.Second), op), Unsent: true, Closed: true}
++			}
+ 			return zero, &Unreachable{Msg: fmt.Sprintf("%s; fabd was stopping, and no fabd answered by the end of its drain and %d s more; %s was never sent",
+-				un.Msg, int64(drainStart/time.Second), op), Unsent: true}
++				un.Msg, int64(wait/time.Second), op), Unsent: true}
+ 		}
+ 		if err := followSleep(ctx, min(drainRedial, deadline.Sub(now))); err != nil {
+ 			return zero, err
+@@ -354,14 +386,14 @@ func draining(op string, refused *Refused) *Unreachable {
+ var ResendSafe = map[string]bool{"job.artifacts": true, "source.put": true, "node.gc": true}
+ 
+ // resending is one call, and for a ResendSafe op that got no answer, the same call again after each of retryDelays.
+-func resending(op string, once func() (map[string]any, error)) (map[string]any, error) {
++func resending(op string, door *Door, once func() (map[string]any, error)) (map[string]any, error) {
+ 	reply, err := once()
+ 	if !ResendSafe[op] {
+ 		return reply, err
+ 	}
+ 	for _, wait := range retryDelays {
+ 		var un *Unreachable
+-		if !errors.As(err, &un) {
++		if !errors.As(err, &un) || un.Closed && restartWait(door) > 0 { // dial already waited for a closed door
+ 			return reply, err
+ 		}
+ 		errLine("%s; no answer, and %s is safe to send again: sending it again in %s", un.Msg, op, wait)
+@@ -460,7 +492,10 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
+ 		d := net.Dialer{Timeout: timeout}
+ 		c, err := d.DialContext(ctx, "unix", b.Socket)
+ 		if err != nil {
+-			return nil, &Unreachable{Msg: fmt.Sprintf("connect %s: %v", b.Socket, err), Unsent: true} // no connection, no request
++			// No connection, no request. Nothing listening at the path, or no socket there, is a closed door: fabd between
++			// processes.
++			closed := errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
++			return nil, &Unreachable{Msg: fmt.Sprintf("connect %s: %v", b.Socket, err), Unsent: true, Closed: closed}
+ 		}
+ 		raw = c
+ 	}
+@@ -497,7 +532,7 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
+ 		if silent(err) {
+ 			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+ 		}
+-		return nil, unsent(callFailure(gw, op, err))
++		return nil, closedDoor(gw, unsent(callFailure(gw, op, err)))
+ 	}
+ 	ack, err := readDoc(greet)
+ 	if err != nil {
+@@ -507,7 +542,7 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
+ 		if silent(err) {
+ 			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+ 		}
+-		return nil, unsent(callFailure(gw, op, err))
++		return nil, closedDoor(gw, unsent(callFailure(gw, op, err)))
+ 	}
+ 	if !replyOK(ack) {
+ 		refused := refusedFrom(ack)
+@@ -646,7 +681,7 @@ func CallRetrying(b *Binding, request proto.Request, sayKey string) (map[string]
+ // callAnswered is one call, repeated only on no answer (retryDelays); the request, key included, never changes. sayKey
+ // appends the UNKNOWN retry hint, exactly as client.py does.
+ func callAnswered(b *Binding, request proto.Request, sayKey string) (map[string]any, error) {
+-	var last error
++	var last *Unreachable
+ 	for i := 0; i <= len(retryDelays); i++ {
+ 		if i > 0 {
+ 			time.Sleep(retryDelays[i-1])
+@@ -660,12 +695,15 @@ func callAnswered(b *Binding, request proto.Request, sayKey string) (map[string]
+ 			return nil, err // a Refused is an answer; it is never retried
+ 		}
+ 		last = un
++		if un.Closed && restartWait(b.Gateway) > 0 {
++			break // dial already waited client.door_restart_wait_s for a fabd behind the door
++		}
+ 	}
+ 	msg := last.Error()
+ 	if sayKey != "" {
+ 		msg += "; outcome UNKNOWN, retry with --key " + sayKey
+ 	}
+-	return nil, &Unreachable{Msg: msg}
++	return nil, &Unreachable{Msg: msg, Closed: last.Closed}
+ }
+ 
+ // FollowPatience is client.py's follow_patience: how long a read of an admitted job keeps asking through no answer.
+diff --git a/internal/fabd/fabd_test.go b/internal/fabd/fabd_test.go
+index 5e00384..102d370 100644
+--- a/internal/fabd/fabd_test.go
++++ b/internal/fabd/fabd_test.go
+@@ -528,11 +528,11 @@ func TestAResendSafeOpStopsAfterItsScheduleAndARefusalIsFinal(t *testing.T) {
+ 	}
+ }
+ 
+-// shrinkDrain makes a drain's redial quick: drainStart past the refusal's wait_s, drainRedial between dials.
++// shrinkDrain makes a drain's redial quick: restartWait past the refusal's wait_s, drainRedial between dials.
+ func shrinkDrain(t *testing.T, start time.Duration) {
+-	oldStart, oldRedial := drainStart, drainRedial
+-	drainStart, drainRedial = start, time.Millisecond
+-	t.Cleanup(func() { drainStart, drainRedial = oldStart, oldRedial })
++	oldStart, oldRedial := restartWait, drainRedial
++	restartWait, drainRedial = func(*Door) time.Duration { return start }, time.Millisecond
++	t.Cleanup(func() { restartWait, drainRedial = oldStart, oldRedial })
+ }
+ 
+ // 11-14: each restart of the door's fabd cut every call in flight. A stopping fabd now refuses a connection that has sent
+diff --git a/internal/fabd/gateway.go b/internal/fabd/gateway.go
+index 1df5dfe..a1d16d4 100644
+--- a/internal/fabd/gateway.go
++++ b/internal/fabd/gateway.go
+@@ -3,6 +3,7 @@ package fabd
+ import (
+ 	"crypto/sha256"
+ 	"encoding/hex"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"os"
+@@ -310,6 +311,32 @@ func (g *gateway) why() (string, *Refused) {
+ 	return tail, nil
+ }
+ 
++// doorClosed uses the diagnostic already collected by callFailure before hello.
++// Both bridges also return 75 for pump failures, and door_bridge.rs for a stalled
++// handshake. Only a missing or refused socket proves there was no listener.
++func (g *gateway) doorClosed(msg string) bool {
++	if g == nil {
++		return false
++	}
++	switch g.exitCode() {
++	case 75:
++		_, reason, ok := strings.Cut(msg, "fabd is not answering: ")
++		return ok && (strings.Contains(reason, "Connection refused") || strings.Contains(reason, "No such file or directory"))
++	case 255:
++		return strings.HasSuffix(msg, "Connection refused")
++	}
++	return false
++}
++
++// closedDoor marks err, a hello's no-answer on gw, Closed when gw.doorClosed: the door's fabd is between processes.
++func closedDoor(gw *gateway, err error) error {
++	var un *Unreachable
++	if errors.As(err, &un) && gw.doorClosed(un.Msg) {
++		un.Closed = true
++	}
++	return err
++}
++
+ // silentEnd names a channel that ended with nothing on ssh's stderr: which layer ended it and what that means. ssh says
+ // nothing when it exits 255 as a channel on a shared master whose connection dropped (the master's own "closed by remote
+ // host" goes to the stderr of the call that made it), and nothing at LogLevel=ERROR when its keepalive gives up. Any other
+diff --git a/internal/fabd/gen5_door_restart_gap_test.go b/internal/fabd/gen5_door_restart_gap_test.go
+new file mode 100644
+index 0000000..a4a4341
+--- /dev/null
++++ b/internal/fabd/gen5_door_restart_gap_test.go
+@@ -0,0 +1,170 @@
++package fabd
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/fabdtest"
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// 12-14 19:48:50Z: a release flip restarted the door's fabd, and for the ~6 s between the old fabd's exit (its gateway
++// sshd dies with it) and the new one's gateway sshd, every address of the door refused the connection. The kept client's
++// route (cmd/fleet computeroute.go onboard, a plain Call of project.onboard) dialed in that window, never saw the stopping
++// fabd's DRAINING refusal, and ocgo's `fab test` was refused outright: "no address of the gateway answered on port 8724
++// ... connection refused". Nothing was sent on such a dial, so it is dialed again up to client.door_restart_wait_s.
++
++// hideSocket moves the fixture's socket path away, as a door between two fabds: a dial reads ENOENT until restore.
++func hideSocket(t *testing.T, sock string) (restore func()) {
++	t.Helper()
++	if err := os.Rename(sock, sock+".gone"); err != nil {
++		t.Fatal(err)
++	}
++	return func() {
++		if err := os.Rename(sock+".gone", sock); err != nil {
++			t.Error(err)
++		}
++	}
++}
++
++func TestGen5BridgeExitAloneDoesNotProveTheDoorClosed(t *testing.T) {
++	d := newFakeDoor(t, map[string]any{"ssh_persist_s": 0})
++	sshPath = t.TempDir() + "/bridge"
++	if err := os.WriteFile(sshPath, []byte("#!/bin/sh\nprintf '%s\\n' \"$BRIDGE_ERROR\" >&2\nexit 75\n"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	for msg, closed := range map[string]bool{
++		"fabd is not answering: Connection refused (os error 111)":              true,
++		"fabd is not answering: [Errno 2] No such file or directory":            true,
++		"fabd is not answering: Connection timed out (os error 110)":            false,
++		"fabd handshake failed: Resource temporarily unavailable (os error 11)": false,
++		"": false, // pump failure
++	} {
++		t.Setenv("BRIDGE_ERROR", msg)
++		_, err := openCall(context.Background(), d.binding, "project.onboard", time.Second)
++		var un *Unreachable
++		if !errors.As(err, &un) || !un.Unsent || un.Closed != closed {
++			t.Errorf("bridge 75 %q: got %#v, want unsent, closed=%v", msg, err, closed)
++		}
++	}
++}
++
++func TestGen5TimeoutAfterClosedDoorIsStillATimeout(t *testing.T) {
++	shrinkDrain(t, 100*time.Millisecond)
++	timeout := &Unreachable{Unsent: true, Msg: "no TCP answer within 1s"}
++	calls := 0
++	_, err := throughDrain(context.Background(), nil, "job.submit", func() (int, error) {
++		calls++
++		if calls == 1 {
++			return 0, &Unreachable{Unsent: true, Closed: true}
++		}
++		return 0, timeout
++	})
++	if err != timeout || calls != 2 {
++		t.Fatalf("timeout after refusal: got %#v after %d dials, want original timeout on second dial", err, calls)
++	}
++}
++
++func TestGen5ACallToAClosedDoorWaitsForTheNextFabdAndIsSentOnce(t *testing.T) {
++	shrinkDrain(t, 5*time.Second)
++	for _, op := range []string{"project.onboard", "job.submit"} {
++		var sent atomic.Int32
++		s := fabdtest.New(t, func(string, map[string]any) map[string]any {
++			sent.Add(1)
++			return okReply(map[string]any{"job": "job_next"})
++		})
++		time.AfterFunc(300*time.Millisecond, hideSocket(t, s.Socket))
++		began := time.Now()
++		reply, err := Call(testBinding(t, s), proto.Request{Op: op, Fields: map[string]any{"project": "p"}}, "", 0)
++		if err != nil || Str(reply["job"]) != "job_next" || sent.Load() != 1 {
++			t.Fatalf("%s through a closed door = %v, %v, sent %d; want the next fabd's answer, sent once", op, reply, err, sent.Load())
++		}
++		if took := time.Since(began); took < 250*time.Millisecond {
++			t.Fatalf("%s answered after %s, before the door opened", op, took)
++		}
++	}
++}
++
++func TestGen5ASubmitToAClosedDoorPastItsWaitNamesTheWaitAndIsNotWaitedAgain(t *testing.T) {
++	shrinkDrain(t, 400*time.Millisecond)
++	var sent atomic.Int32
++	s := fabdtest.New(t, func(string, map[string]any) map[string]any { sent.Add(1); return okReply(nil) })
++	hideSocket(t, s.Socket)
++	began := time.Now()
++	_, err := CallRetrying(testBinding(t, s), proto.Request{Op: "job.submit"}, "k")
++	took := time.Since(began)
++	var un *Unreachable
++	if !errors.As(err, &un) || !un.Closed {
++		t.Fatalf("a door that stays closed = %#v; want a closed Unreachable", err)
++	}
++	for _, want := range []string{"client.door_restart_wait_s", "job.submit was never sent", "retry with --key k"} {
++		if !strings.Contains(un.Msg, want) {
++			t.Fatalf("message %q does not name %q", un.Msg, want)
++		}
++	}
++	if took < 400*time.Millisecond || took > 3*time.Second || sent.Load() != 0 {
++		t.Fatalf("a closed door was waited %s and job.submit sent %d times; want the 400 ms wait once, nothing sent", took, sent.Load())
++	}
++}
++
++func TestGen5AClosedDoorWaitIsOffAtZero(t *testing.T) {
++	shrinkDrain(t, 0)
++	s := fabdtest.New(t, func(string, map[string]any) map[string]any { return okReply(nil) })
++	hideSocket(t, s.Socket)
++	began := time.Now()
++	_, err := Call(testBinding(t, s), proto.Request{Op: "whoami"}, "", 0)
++	var un *Unreachable
++	if !errors.As(err, &un) || time.Since(began) > time.Second {
++		t.Fatalf("door_restart_wait_s 0 = %v after %s; want the no-answer at once", err, time.Since(began))
++	}
++}
++
++func TestGen5EveryAddressRefusingIsAClosedDoor(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, port, _ := net.SplitHostPort(ln.Addr().String())
++	ln.Close() // nothing listens there now: connection refused
++	door := &Door{Hosts: []string{"127.0.0.1", "localhost"}, Port: port, DoorProbeS: 1}
++	_, err = pickHost(door, nil)
++	var un *Unreachable
++	if !errors.As(err, &un) || !un.Unsent || !un.Closed {
++		t.Fatalf("every address refusing = %#v; want an unsent, closed Unreachable", err)
++	}
++	_, err = pickHost(door, []lostHost{{host: "127.0.0.1", why: "no TCP answer within 1s"}})
++	if !errors.As(err, &un) || un.Closed {
++		t.Fatalf("an address that timed out = %#v; want an Unreachable that is not a closed door", err)
++	}
++}
++
++func TestGen5CallHostsClosedRequiresEveryAddressClosed(t *testing.T) {
++	saved := probeHost
++	t.Cleanup(func() { probeHost = saved })
++	probeHost = func(host, _ string, _ time.Duration) string {
++		if host == "127.0.0.1" {
++			return ""
++		}
++		return "dial tcp localhost:8724: connect: connection refused"
++	}
++	door := &Door{Hosts: []string{"127.0.0.1", "localhost"}, Port: "8724", DoorProbeS: 1}
++	_, err := callHosts(&Binding{Gateway: door}, func(one *Binding) (map[string]any, error) {
++		return nil, &Unreachable{Msg: "project.onboard: bridge exit 75", Unsent: true, Closed: true}
++	})
++	var un *Unreachable
++	if !errors.As(err, &un) || !un.Unsent || !un.Closed {
++		t.Fatalf("closed dial + refused probe = %#v; want unsent closed Unreachable", err)
++	}
++	_, err = callHosts(&Binding{Gateway: door}, func(one *Binding) (map[string]any, error) {
++		return nil, &Unreachable{Msg: "project.onboard: banner", Unsent: true, Closed: false}
++	})
++	if !errors.As(err, &un) || !un.Unsent || un.Closed {
++		t.Fatalf("non-closed dial + refused probe = %#v; want unsent non-closed Unreachable", err)
++	}
++}
+diff --git a/internal/fabd/settings.go b/internal/fabd/settings.go
+index d2f37ba..7315f95 100644
+--- a/internal/fabd/settings.go
++++ b/internal/fabd/settings.go
+@@ -24,6 +24,7 @@ var doorSettings = map[string]string{
+ 	"keep_on_loss":           "client.keep_on_loss",
+ 	"door_probe_s":           "client.door_probe_s",
+ 	"door_remember_s":        "client.door_remember_s",
++	"door_restart_wait_s":    "client.door_restart_wait_s",
+ 	"submit_full_attempts":   "client.submit_full_attempts",
+ 	"submit_full_backoff_s":  "client.submit_full_backoff_s",
+ 	"artifact_cushion_bytes": "client.artifact_cushion_bytes",
+diff --git a/internal/fabd/waitmux.go b/internal/fabd/waitmux.go
+index 48378e3..b6b60bb 100644
+--- a/internal/fabd/waitmux.go
++++ b/internal/fabd/waitmux.go
+@@ -181,7 +181,7 @@ func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn
+ 			return m.stream, nil, nil
+ 		}
+ 	}
+-	negotiated, err := throughDrain(ctx, waitMuxOp, func() (*waitNegotiation, error) {
++	negotiated, err := throughDrain(ctx, m.binding.Gateway, waitMuxOp, func() (*waitNegotiation, error) {
+ 		return routeCall(&m.binding, func(one *Binding) (*waitNegotiation, error) {
+ 			return negotiateWait(ctx, one, m.need)
+ 		})

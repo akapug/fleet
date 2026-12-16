@@ -1,0 +1,5 @@
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+go version go1.27.1 linux/amd64
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+GNU ld (GNU Binutils for Ubuntu) 2.46
+musl 1.2.5

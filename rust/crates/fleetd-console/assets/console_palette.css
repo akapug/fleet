@@ -1,0 +1,18 @@
+/* Copied from gen3 fleetd/console_palette.css at ee21cf724f. */
+/* One compact search surface in the shell's own tokens; ordinary links work with keyboard, pointer and touch. */
+#palette-open,#palette button{font:inherit;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:6px;padding:8px 10px;cursor:pointer}
+#palette-open{white-space:nowrap}
+#palette{width:min(34rem,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;background:var(--card);color:var(--fg);border:1px solid var(--line2);border-radius:9px;padding:16px;color-scheme:dark}
+@media(prefers-color-scheme:light){#palette{color-scheme:light}}
+#palette::backdrop{background:var(--bg);opacity:.75}
+#palette h2{margin:0 0 12px;font-size:18px}
+#palette label{display:block;margin-bottom:6px}
+#palette input{width:100%;max-width:none;font-size:16px}
+#palette p{margin:10px 0;overflow-wrap:anywhere}
+#palette .palette-views{max-height:40dvh;overflow:auto;margin-top:10px}
+#palette .palette-views a{display:block;padding:9px;border-radius:6px;overflow-wrap:anywhere}
+#palette .palette-views a:hover,#palette .palette-views a:focus{background:var(--soft);color:var(--accent)}
+#palette .palette-views small{display:block}
+#palette [hidden],#palette .palette-views:has(a:not([hidden])) .palette-empty{display:none}
+#palette .palette-actions{display:flex;justify-content:flex-end;gap:8px}
+#palette-open:focus-visible,#palette :focus-visible{outline:2px solid var(--accent);outline-offset:2px}

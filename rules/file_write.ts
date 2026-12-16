@@ -1,0 +1,1951 @@
+// fleetd/hooks/rungs/file_write.py as a hosted rule. A MUTATING guard: `judge.py` treats a mutating rung's raise as a
+// refusal on every Write/Edit/MultiEdit/NotebookEdit/Bash/Monitor call, so the safe direction here is HOLD, never allow.
+// Where this rule cannot settle a call it DEFERS it to Python (`not_moved`, the whole call goes to the old hook): it
+// never answers a bare `cannot_decide`, which the Rust chain would pass as "can't tell" (rungs/mod.rs).
+//
+// TWO ENTRY POINTS, ONE PATH LIST (Python's own shape). The file tools name their target in `file_path`; a shell writes
+// the same file with `>`/`>>`/`tee`. Both read the same posture predicates, so a name refused at one is refused at the
+// other.
+//
+// THE FILE-TOOL HALF IS THE DECISION, WHOLE (owner 11-25: the decision is ONE implementation, in the rule; a reader only
+// says what the world holds). `protected`, `staging_dump`, the Edit's staging size, `_instruction_growth`, `_posture`
+// and `_shared_top` are ported below line for line, with `repository_root`, `_host_pattern`, `_covers`, `_authorized`,
+// `_existing_dir` and `_admit_shared_write`'s refusal. What they read of the world is asked, exactly where Python reads it
+// (the parity fixture holds the two fact logs equal as a multiset):
+//   os.path.realpath(p)                      path.realpath p                 (path_facts.rs: posixpath.realpath, ported)
+//   os.path.exists / isdir / getsize(p)      path.stat {path: p, follow: true}
+//   os.path.lexists(p)                       path.stat {path: p, follow: false}
+//   open(p, encoding="utf-8").read()         path.read p                     (newlines translated here, as text mode does)
+//   shared_checkout._shared_top / opted_in   shared.top, shared.opted_in   (r4_facts.rs, the readers shared-checkout asks)
+//   _ignored(top, p): git check-ignore       git.ignored [top, p]
+//   environ.get("HOME"), tool_input          env:HOME, payload:tool_input
+//   settings.get(key)                        setting:<key>
+//
+// WHERE THIS RULE DEFERS (each a branch whose read is not hosted yet; Python answers the call, as it does today):
+//   - a call with no absolute cwd (Python falls back to the hook process's own cwd), or no HOME (`expanduser`)
+//     (`file-write.no_cwd`, `file-write.no_home`, `file-write.relative_path`);
+//   - a path or pattern that is not ASCII, where Python's `casefold` and JS's case mapping part (`file-write.casefold`);
+//   - a `judge.authorized_write_paths` word bound to a task (`_branch_task` parses the checkout's git config);
+//   - a write into a shared checkout that `work.shared_checkout_projects` opts in: admitting it reads the lease ledger
+//     and git status and ACQUIRES a path lease, a write no verdict carries (`file-write.shared_lease`). A shared
+//     checkout no word opts in is refused here, as Python refuses it; a lane, a plain clone and no repository pass.
+//
+// THE SHELL HALF IS THE DECISION TOO: the posture preface over `shell.parse`, then `shell_write` ported line for line
+// (the destructive git verbs over `git.calls`, every redirect/tee/touch/rm/sed -i target, `mv`/`cp`/`install`'s
+// operands and effective destinations, the rm of a root), each path judged by the same predicates as the file tools.
+// It defers where Python reads what no reader answers yet:
+//   - a remote (ssh) command that writes: `fabnodes.node` and `judge.node_host_writes` (`file-write.remote`); one that
+//     writes nothing is nothing to Python on any node, and passes here;
+//   - a recursive copy or move of a folder: `os.walk` names every path it writes (`file-write.subtree`);
+//   - `saguide.own_projects` answers `not_moved` where the host cannot name the measured fleet checkout
+//     (`file-write.own_projects`); Python's `_fleet_contract` answers it.
+// It decides natively what gen3 left to Python (HARM-1 corpus fw-disk-dd and fw-git-lock): a disk program's device
+// against the mount table (`disk.held`, `_mounted_devices`) and a computed device refused outright; the removal of a
+// 0-byte `*.lock` in a `.git` directory by its age (`clock.time` against `judge.stale_git_lock_min_age_s`) and, once
+// old, by whether any process may hold it (`git.lock_held`, `_unheld`).
+// THE HUB'S SYSTEM CONFIGURATION is `judge.hub_host_writes`' (Python's docstring, owner 11-29): a system host pattern
+// (absolute, under no home) and the programs that write that configuration without naming a file are passed with a note
+// at allow, refused at refuse; `HUB_KEPT` and the removal of a system root stay refused either way.
+// A here document reaching `staging_dump` raises in Python (a tuple has no `encode`); this rule throws there too, and
+// the host defers a throw to Python, which refuses it as a mutating rung's raise.
+import type { Effect, Facts, GitCall, Host, Json, PathStat, RungDescriptor, ShellRead, Verdict } from "../host.d.ts";
+
+export const descriptor: RungDescriptor = {
+  id: "file-write",
+  events: [
+    "PreToolUse:Write",
+    "PreToolUse:Edit",
+    "PreToolUse:NotebookEdit",
+    "PreToolUse:MultiEdit",
+    "PreToolUse:Bash",
+    "PreToolUse:Monitor",
+  ],
+  phase: "judge",
+  cost: "cheap",
+  facts: [
+    "shell.parse",
+    "git.calls",
+    "payload:tool_input",
+    "env:HOME",
+    "path.realpath",
+    "path.stat",
+    "path.read",
+    "path.walk",
+    "caller.cwd",
+    "fab.node",
+    "setting:judge.protected_write_paths",
+    "setting:judge.authorized_write_paths",
+    "setting:judge.staging_write_overrides",
+    "setting:judge.node_host_writes",
+    "setting:judge.hub_host_writes",
+    "setting:instructions.max_lines",
+    "registry.project",
+    "saguide.own_projects",
+    "setting:judge.rail_profile",
+    "setting:work.shared_checkout_projects",
+    "shared.top",
+    "shared.opted_in",
+    "git.ignored",
+    "friction.bypass_prefix",
+    "payload:session_id",
+    "clock.time",
+    "setting:judge.stale_git_lock_min_age_s",
+    "git.lock_held",
+    "disk.held",
+  ],
+  effects: ["friction_record"],
+};
+
+const ABSTAIN: Verdict = { kind: "abstain" };
+const SHELL_TOOLS: readonly string[] = ["Bash", "Monitor"];
+/** `file_write.WRITE_OPS`: the redirects that write their target. */
+const WRITE_OPS: readonly string[] = [">", ">>", ">|", "<>", ">&"];
+/** `file_write.POSTURE_NAMES`. */
+const POSTURE_NAMES: readonly string[] = ["owner-away", "owner-notice"];
+/** `file_write.INSTRUCTION_NAMES`, matched on the case-folded basename. */
+const INSTRUCTION_NAMES: readonly string[] = ["claude.md", "agents.md"];
+/** `file_write.INSTRUCTION_MAX_LINES`: the budget when `instructions.max_lines` does not read as an int. */
+const INSTRUCTION_MAX_LINES = 55;
+/** The staging size limit (`256 * 1024`), in both `staging_dump` and the Edit's bounded read. */
+const STAGING_MAX = 256 * 1024;
+/** `file_write.HUB_KEPT`: the hub's own execution and its owner's recovery, refused whatever the setting says. */
+const HUB_KEPT: readonly string[] = ["~/.fleet/_global/artifacts/**", "~/.fleet/_global/settings.json", "/boot/**"];
+const HUB_KEPT_WHY =
+  " is the hub's own execution or its owner's recovery (the fleet's signed releases and hook binaries, the guard's " +
+  "settings file, /boot), which no setting opens. Ask the operator to make this change.";
+/** `file_write.SYSTEM_ROOTS`: the directories whose removal (or every name in one) takes the hub down. */
+const SYSTEM_ROOTS: readonly string[] = [
+  "/", "/bin", "/boot", "/etc", "/home", "/lib", "/lib64", "/opt", "/root", "/sbin", "/srv", "/usr", "/usr/bin",
+  "/usr/lib", "/usr/lib64", "/usr/sbin", "/var",
+];
+/** `file_write.HOME_PREFIXES`: a host pattern under one is a home's, never a system file. */
+const HOME_PREFIXES: readonly string[] = ["~/", "/home/", "/Users/", "/root/"];
+const SYSTEMCTL_WRITES: readonly string[] = [
+  "edit", "enable", "disable", "reenable", "mask", "unmask", "link", "revert", "preset", "preset-all", "set-property",
+  "set-default", "add-wants", "add-requires",
+];
+const SYSTEMCTL_VALUE_OPTIONS: readonly string[] = [
+  "-t", "-p", "-P", "-H", "-M", "-n", "-o", "-s", "--type", "--property", "--host", "--machine", "--lines", "--output",
+  "--signal", "--state", "--root", "--job-mode", "--kill-whom",
+];
+const APT_PROGRAMS: readonly string[] = ["apt", "apt-get", "aptitude"];
+const APT_WRITES: readonly string[] = [
+  "install", "reinstall", "remove", "purge", "autoremove", "autopurge", "upgrade", "full-upgrade", "dist-upgrade",
+  "build-dep", "satisfy",
+];
+const APT_VALUE_OPTIONS: readonly string[] = ["-o", "-c", "-t", "--option", "--config-file", "--target-release"];
+const DPKG_WRITES: readonly string[] = [
+  "-i", "--install", "-r", "--remove", "-P", "--purge", "--configure", "--unpack", "--set-selections", "--triggers-only",
+];
+const SYSCTL_WRITES: readonly string[] = ["-w", "--write", "-p", "--load", "--system"];
+/** `file_write.DISK_PROGRAMS`; `mkfs.<type>` is matched by its prefix. */
+const DISK_PROGRAMS: readonly string[] = [
+  "mkfs", "mke2fs", "mkswap", "wipefs", "blkdiscard", "dd", "fdisk", "sfdisk", "cfdisk", "gdisk", "sgdisk", "cgdisk",
+  "parted",
+];
+/** `file_write.PARTITION_READS`: a partitioner's flags that only read (list, dump, print, verify, help). */
+const PARTITION_READS: readonly string[] = [
+  "-l", "--list", "-d", "--dump", "-J", "--json", "-V", "--verify", "-p", "--print", "-s", "--show-size", "-g",
+  "--show-geometry", "-v", "--version", "-h", "--help", "-i", "--info",
+];
+const PARTITIONERS: readonly string[] = ["fdisk", "sfdisk", "gdisk", "sgdisk", "cgdisk", "cfdisk"];
+/** `file_write.PARTED_READS`: the `parted DEVICE <command>...` words that only read. */
+const PARTED_READS: readonly string[] = [
+  "print", "p", "unit", "s", "B", "kB", "MB", "GB", "TB", "%", "cyl", "chs", "compact", "free", "list", "all",
+];
+/** What `isProtected` answers for a hub system path `judge.hub_host_writes` passes (`file_write.HUB_SYSTEM`). */
+const HUB_SYSTEM: Verdict = { kind: "note", text: "hub-system" };
+
+/** `file_write._hub_note(programs)`. */
+function hubNote(programs: readonly string[]): string {
+  return "[fleet file-write] " + Array.from(new Set(programs)).sort().join(", ") + " on the hub passes: the hub's system " +
+    "configuration is the agents' to administer while judge.hub_host_writes is allow (set it to refuse to lock it).";
+}
+
+/** `file_write._system_pattern`: an absolute host pattern under no home. */
+function systemPattern(pattern: string): boolean {
+  return pattern.startsWith("/") && !HOME_PREFIXES.some((p) => pattern.startsWith(p));
+}
+
+const STAGING_REFUSAL =
+  "Staging dump: distill public-safe findings; raw captures and files over 256 KiB need an explicit task path " +
+  "override (judge.staging_write_overrides).";
+
+/** A branch this rule does not host: the call goes to Python whole. Thrown, and turned into `not_moved` by `judge`. */
+interface Deferral {
+  readonly deferral: string;
+}
+
+function defer(reason: string): never {
+  const out: Deferral = { deferral: reason };
+  throw out;
+}
+
+// ---------------------------------------------------------------- Python's posixpath and str, as file_write reads them
+
+/** Python's `posixpath.basename`: the tail after the last `/` (empty for a path that ends in `/`). */
+function basename(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+/** Python's `posixpath.dirname`: the head before the last `/`, its trailing slashes taken off unless it is all slashes. */
+function dirname(path: string): string {
+  const head = path.slice(0, path.lastIndexOf("/") + 1);
+  return head && head !== "/".repeat(head.length) ? head.replace(/\/+$/, "") : head;
+}
+
+/** Python's `posixpath.normpath` on a POSIX path: collapses `.`, `..` and repeated slashes; `""` becomes `"."`. */
+function normpath(path: string): string {
+  if (path === "") return ".";
+  let initial = path.startsWith("/") ? 1 : 0;
+  if (initial && path.startsWith("//") && !path.startsWith("///")) initial = 2;
+  const out: string[] = [];
+  for (const comp of path.split("/")) {
+    if (comp === "" || comp === ".") continue;
+    if (comp === ".." && out.length > 0 && out[out.length - 1] !== "..") out.pop();
+    else if (comp !== ".." || initial === 0) out.push(comp);
+  }
+  const joined = out.join("/");
+  const withRoot = initial ? "/".repeat(initial) + joined : joined;
+  return withRoot || ".";
+}
+
+/** Python's `os.path.join(a, b)`: `b` when it is absolute, else one separator between them. */
+function join(a: string, b: string): string {
+  if (b.startsWith("/")) return b;
+  if (a === "" || a.endsWith("/")) return a + b;
+  return a + "/" + b;
+}
+
+/** Python's `posixpath.relpath(path, start)` for two absolute paths. */
+function relpath(path: string, start: string): string {
+  const split = (p: string): string[] => {
+    const tail = normpath(p).replace(/^\/+/, "");
+    return tail ? tail.split("/") : [];
+  };
+  const startList = split(start);
+  const pathList = split(path);
+  let i = 0;
+  while (i < startList.length && i < pathList.length && startList[i] === pathList[i]) i += 1;
+  const rel: string[] = [];
+  for (let k = i; k < startList.length; k++) rel.push("..");
+  for (let k = i; k < pathList.length; k++) rel.push(pathList[k]);
+  return rel.length ? rel.join("/") : ".";
+}
+
+/** Python's `str.casefold`, for ASCII text: lower case. Past ASCII the two part, so the call is deferred. */
+function casefold(text: string): string {
+  if (/[^\x00-\x7f]/.test(text)) defer("file-write.casefold"); // recorded-literal: its own deferral code
+  return text.toLowerCase();
+}
+
+const PY_STRIP_HEAD = /^[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
+const PY_STRIP_TAIL = /[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/;
+
+/** Python's `str.strip()`: its whitespace off both ends. */
+function pyStrip(text: string): string {
+  return text.replace(PY_STRIP_HEAD, "").replace(PY_STRIP_TAIL, "");
+}
+
+/**
+ * `len(text.encode("utf-8"))` wherever it is compared with the staging limit, which is every use here. A text of more
+ * UTF-16 units than the limit is past it in UTF-8 too (a unit is one byte or more, a surrogate pair four for two), so its
+ * length in units answers without encoding it: measured on a debug build, encoding 600 KB took the rule past its wall
+ * budget, and a call past it defers. Below the limit the bytes are counted exactly. A lone surrogate is Python's
+ * UnicodeEncodeError: thrown where it is encoded (one in a text past the limit is not looked for: Python raises there and
+ * this rule refuses the dump, a refusal either way).
+ */
+function utf8Length(text: string): number {
+  if (text.length > STAGING_MAX) return text.length;
+  // One native pass, not a loop of the rule's own steps. `encodeURIComponent` throws URIError on a lone surrogate, as
+  // Python's encode raises UnicodeEncodeError; each byte past ASCII (or a reserved ASCII one) is spelled `%XX`, three
+  // characters for one byte.
+  const spelled = encodeURIComponent(text);
+  const escapes = spelled.match(/%/g);
+  return spelled.length - 2 * (escapes === null ? 0 : escapes.length);
+}
+
+/** Python's `str.replace(old, new, count)` (count -1: every one), on code points: an empty `old` matches between each. */
+function pyReplace(text: string, old: string, replacement: string, count: number): string {
+  if (old === "") {
+    const chars = Array.from(text);
+    let out = "";
+    let done = 0;
+    for (let k = 0; k <= chars.length; k++) {
+      if (count < 0 || done < count) {
+        out += replacement;
+        done += 1;
+      }
+      if (k < chars.length) out += chars[k];
+    }
+    return out;
+  }
+  let out = "";
+  let from = 0;
+  let done = 0;
+  while (count < 0 || done < count) {
+    const at = text.indexOf(old, from);
+    if (at < 0) break;
+    out += text.slice(from, at) + replacement;
+    from = at + old.length;
+    done += 1;
+  }
+  return out + text.slice(from);
+}
+
+/** What `open(path, encoding="utf-8").read()` returns of the bytes: universal newlines, `\r\n` and `\r` read as `\n`. */
+function universalNewlines(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
+/** `str(value or "")` for a value a tool input carries: a string, or a falsy one. Any other is not ported: thrown. */
+function textOr(value: Json | undefined): string {
+  if (typeof value === "string") return value;
+  if (value === undefined || value === null || value === false || value === 0) return "";
+  throw new TypeError("a tool input field is not a string: " + JSON.stringify(value));
+}
+
+/** Python's truthiness of a JSON value. */
+function truthy(value: Json | undefined): boolean {
+  if (value === undefined || value === null || value === false || value === 0 || value === "") return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  return true;
+}
+
+/** Python's `int()` of a setting value, or null where it raises TypeError/ValueError. */
+function pyInt(value: Json): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string" && /^[\t-\r\x1c-\x20\x85\xa0]*[+-]?[0-9]+(?:_[0-9]+)*[\t-\r\x1c-\x20\x85\xa0]*$/.test(value)) {
+    return Number(value.replace(/[^0-9+-]/g, ""));
+  }
+  return null;
+}
+
+/** A setting that is a list of strings, as `for word in settings.get(key)` reads it. Any other shape is not ported. */
+function words(value: Json, key: string): readonly string[] {
+  if (!Array.isArray(value) || !value.every((w) => typeof w === "string")) {
+    throw new TypeError(key + " is not a list of strings: " + JSON.stringify(value));
+  }
+  return value as readonly string[];
+}
+
+// ---------------------------------------------------------------- fnmatch (ts/call_nice.ts's port of fnmatch itself)
+
+/** One piece of a parsed pattern: a code point, any one code point, a run of any, or a set of code-point ranges. */
+type Piece =
+  | { readonly kind: "char"; readonly cp: number }
+  | { readonly kind: "any" }
+  | { readonly kind: "star" }
+  | { readonly kind: "never" }
+  | { readonly kind: "set"; readonly negate: boolean; readonly ranges: readonly (readonly [number, number])[] };
+
+/** The code points of `text`, as Python's str indexes it. */
+function points(text: string): number[] {
+  const out: number[] = [];
+  for (const ch of text) out.push(ch.codePointAt(0) as number);
+  return out;
+}
+
+/** `stuff`, the set body fnmatch writes between `[` and `]`, read as `re` reads a set: `\X` is X, `a-b` a range. */
+function set(stuff: readonly number[]): Piece {
+  let at = 0;
+  let negate = false;
+  if (stuff[0] === 0x5e) { // ^
+    negate = true;
+    at = 1;
+  }
+  const atoms: { cp: number; escaped: boolean }[] = [];
+  while (at < stuff.length) {
+    if (stuff[at] === 0x5c && at + 1 < stuff.length) { // backslash
+      atoms.push({ cp: stuff[at + 1], escaped: true });
+      at += 2;
+    } else {
+      atoms.push({ cp: stuff[at], escaped: false });
+      at += 1;
+    }
+  }
+  const ranges: [number, number][] = [];
+  for (let k = 0; k < atoms.length; k++) {
+    const dash = atoms[k + 1];
+    if (dash && dash.cp === 0x2d && !dash.escaped && k + 2 < atoms.length) {
+      ranges.push([atoms[k].cp, atoms[k + 2].cp]);
+      k += 2;
+    } else {
+      ranges.push([atoms[k].cp, atoms[k].cp]);
+    }
+  }
+  return { kind: "set", negate, ranges };
+}
+
+const DASH = 0x2d, BANG = 0x21, CLOSE = 0x5d, BACKSLASH = 0x5c;
+
+/** The backslashes and hyphens of a chunk escaped, as fnmatch's `s.replace('\\', r'\\').replace('-', r'\-')`. */
+function escapeChunk(chunk: readonly number[], hyphens: boolean): number[] {
+  const out: number[] = [];
+  for (const cp of chunk) {
+    if (cp === BACKSLASH || (hyphens && cp === DASH)) out.push(BACKSLASH);
+    out.push(cp);
+  }
+  return out;
+}
+
+function indexOf(pat: readonly number[], cp: number, from: number, to: number): number {
+  for (let k = Math.max(from, 0); k < to; k++) if (pat[k] === cp) return k;
+  return -1;
+}
+
+/** `fnmatch._translate`, step for step, to pieces rather than to a regular expression. */
+function parse(text: string): Piece[] {
+  const pat = points(text);
+  const out: Piece[] = [];
+  const n = pat.length;
+  let i = 0;
+  while (i < n) {
+    const c = pat[i];
+    i += 1;
+    if (c === 0x2a) { // *
+      out.push({ kind: "star" });
+      while (i < n && pat[i] === 0x2a) i += 1;
+    } else if (c === 0x3f) { // ?
+      out.push({ kind: "any" });
+    } else if (c === 0x5b) { // [
+      let j = i;
+      if (j < n && pat[j] === BANG) j += 1;
+      if (j < n && pat[j] === CLOSE) j += 1;
+      while (j < n && pat[j] !== CLOSE) j += 1;
+      if (j >= n) {
+        out.push({ kind: "char", cp: 0x5b });
+        continue;
+      }
+      let stuff: number[];
+      if (indexOf(pat, DASH, i, j) < 0) {
+        stuff = escapeChunk(pat.slice(i, j), false);
+      } else {
+        const chunks: number[][] = [];
+        let k = pat[i] === BANG ? i + 2 : i + 1;
+        for (;;) {
+          k = indexOf(pat, DASH, k, j);
+          if (k < 0) break;
+          chunks.push(pat.slice(i, k));
+          i = k + 1;
+          k = k + 3;
+        }
+        const chunk = pat.slice(i, j);
+        if (chunk.length > 0) chunks.push(chunk);
+        else chunks[chunks.length - 1].push(DASH);
+        for (let m = chunks.length - 1; m > 0; m--) {
+          const before = chunks[m - 1];
+          if (before[before.length - 1] > chunks[m][0]) {
+            chunks[m - 1] = before.slice(0, -1).concat(chunks[m].slice(1));
+            chunks.splice(m, 1);
+          }
+        }
+        stuff = [];
+        chunks.forEach((s, at) => {
+          if (at > 0) stuff.push(DASH);
+          stuff.push(...escapeChunk(s, true));
+        });
+      }
+      i = j + 1;
+      if (stuff.length === 0) {
+        out.push({ kind: "never" });
+      } else if (stuff.length === 1 && stuff[0] === BANG) {
+        out.push({ kind: "any" });
+      } else {
+        // `&`, `~` and `|` are escaped by fnmatch and so are literal; `^` or `[` first is escaped too.
+        const body = stuff[0] === BANG ? [0x5e].concat(stuff.slice(1)) : stuff[0] === 0x5e || stuff[0] === 0x5b ? [BACKSLASH].concat(stuff) : stuff;
+        out.push(set(body));
+      }
+    } else {
+      out.push({ kind: "char", cp: c });
+    }
+  }
+  return out;
+}
+
+function one(piece: Piece, cp: number): boolean {
+  switch (piece.kind) {
+    case "char":
+      return piece.cp === cp;
+    case "any":
+      return true;
+    case "set": {
+      const inside = piece.ranges.some(([lo, hi]) => lo <= cp && cp <= hi);
+      return inside !== piece.negate;
+    }
+    default:
+      return false;
+  }
+}
+
+/** `fnmatch.fnmatchcase(name, pattern)`: the whole of `name`, code point by code point. */
+function fnmatchcase(name: readonly number[], pieces: readonly Piece[]): boolean {
+  // The classic glob walk: on a mismatch, go back to the last star and let it take one more code point.
+  let p = 0, s = 0, star = -1, mark = 0;
+  while (s < name.length) {
+    const piece = pieces[p];
+    if (p < pieces.length && piece.kind === "star") {
+      star = p;
+      mark = s;
+      p += 1;
+    } else if (p < pieces.length && one(piece, name[s])) {
+      p += 1;
+      s += 1;
+    } else if (star >= 0) {
+      p = star + 1;
+      mark += 1;
+      s = mark;
+    } else {
+      return false;
+    }
+  }
+  while (p < pieces.length && pieces[p].kind === "star") p += 1;
+  return p === pieces.length;
+}
+
+interface CompiledGlob {
+  readonly pieces: Piece[];
+  readonly exact: string | null;
+  readonly dirPrefix: string | null;
+  readonly prefix: string;
+  readonly suffix: string;
+  readonly needle: string;
+}
+
+const GLOB_META = /[*?[]/;
+
+function compileGlob(pattern: string): CompiledGlob {
+  if (!GLOB_META.test(pattern)) {
+    return { pieces: [], exact: pattern, dirPrefix: null, prefix: "", suffix: "", needle: "" };
+  }
+  if (pattern.endsWith("/**") && !GLOB_META.test(pattern.slice(0, -3))) {
+    return { pieces: [], exact: null, dirPrefix: pattern.slice(0, -2), prefix: "", suffix: "", needle: "" };
+  }
+  const pieces = parse(pattern);
+  const pre: number[] = [];
+  for (let i = 0; i < pieces.length && pieces[i].kind === "char"; i++) {
+    pre.push((pieces[i] as { readonly kind: "char"; readonly cp: number }).cp);
+  }
+  const suf: number[] = [];
+  for (let i = pieces.length - 1; i >= 0 && pieces[i].kind === "char"; i--) {
+    suf.push((pieces[i] as { readonly kind: "char"; readonly cp: number }).cp);
+  }
+  suf.reverse();
+  let bestRun: number[] = [];
+  let curRun: number[] = [];
+  for (let i = 0; i < pieces.length; i++) {
+    if (pieces[i].kind === "char") {
+      curRun.push((pieces[i] as { readonly kind: "char"; readonly cp: number }).cp);
+      if (curRun.length > bestRun.length) bestRun = curRun;
+    } else {
+      curRun = [];
+    }
+  }
+  const fromCps = (cps: readonly number[]): string => (cps.length > 0 ? String.fromCodePoint(...cps) : "");
+  return {
+    pieces,
+    exact: null,
+    dirPrefix: null,
+    prefix: fromCps(pre),
+    suffix: fromCps(suf),
+    needle: fromCps(bestRun),
+  };
+}
+
+/** Each pattern compiled once (Python's `fnmatch` caches its compiled patterns too): the protected list is read for every
+ *  path a call writes, so a call that names four paths would parse it four times. Pure, so a reused world may keep it. */
+const PARSED: Map<string, CompiledGlob> = new Map();
+
+/** `fnmatch.fnmatchcase(name, pattern)` on two strings. */
+function fnmatch(name: string, pattern: string): boolean {
+  let compiled = PARSED.get(pattern);
+  if (compiled === undefined) {
+    if (PARSED.size >= 512) PARSED.clear();
+    compiled = compileGlob(pattern);
+    PARSED.set(pattern, compiled);
+  }
+  if (compiled.exact !== null) return name === compiled.exact;
+  if (compiled.dirPrefix !== null) return name.startsWith(compiled.dirPrefix);
+  if (compiled.prefix !== "" && !name.startsWith(compiled.prefix)) return false;
+  if (compiled.suffix !== "" && !name.endsWith(compiled.suffix)) return false;
+  if (compiled.needle !== "" && name.indexOf(compiled.needle) < 0) return false;
+  return fnmatchcase(points(name), compiled.pieces);
+}
+
+interface CallMemo {
+  readonly realpath: Map<string, string>;
+  readonly stat: Map<string, PathStat>;
+  readonly missing: Set<string>;
+  readonly setting: Map<string, Json>;
+  readonly repoRoot: Map<string, string | null>;
+  envHome: string | null | undefined;
+}
+
+let CALL_MEMO: CallMemo | null = null;
+
+// ---------------------------------------------------------------- the world, asked where Python reads it
+
+/** `os.path.realpath(p)`. A relative `p` would be resolved against the hook process's cwd: not hosted. */
+function realpath(host: Host, p: string): string {
+  if (!p.startsWith("/")) defer("file-write.relative_path"); // recorded-literal: its own deferral code
+  if (CALL_MEMO !== null) {
+    const hit = CALL_MEMO.realpath.get(p);
+    if (hit !== undefined) return hit;
+    // A leaf under a directory confirmed missing (lstat ENOENT) cannot be an existing symlink, so its
+    // realpath is the resolved parent plus the name. Existing parents still resolve each child through
+    // path.realpath so a symlink leaf is always followed.
+    const slash = p.lastIndexOf("/");
+    const parent = slash <= 0 ? "/" : p.slice(0, slash);
+    const base = p.slice(slash + 1);
+    if (CALL_MEMO.missing.has(parent) && base !== "" && base !== "." && base !== "..") {
+      const parentReal = CALL_MEMO.realpath.get(parent);
+      if (parentReal !== undefined) {
+        const got = parentReal === "/" ? "/" + base : parentReal + "/" + base;
+        CALL_MEMO.realpath.set(p, got);
+        CALL_MEMO.missing.add(p);
+        CALL_MEMO.missing.add(got);
+        return got;
+      }
+    }
+  }
+  const got = host.fact("path.realpath", p);
+  if (typeof got !== "string") throw new TypeError("path.realpath answered no path for " + p);
+  if (CALL_MEMO !== null) CALL_MEMO.realpath.set(p, got);
+  return got;
+}
+
+/** Resolve each distinct parent once, so a leaf under it does not ask `path.realpath` of its own.
+ *  A short write list keeps gen3's fact order: one `rm` realpaths the path, not its parent. */
+function prefetchRealpaths(host: Host, paths: readonly string[]): void {
+  if (CALL_MEMO === null || paths.length < 16) return;
+  for (const p of paths) {
+    if (!p.startsWith("/")) continue;
+    const slash = p.lastIndexOf("/");
+    const parent = slash <= 0 ? "/" : p.slice(0, slash);
+    if (!CALL_MEMO.realpath.has(parent)) realpath(host, parent);
+  }
+}
+
+function stat(host: Host, p: string, follow: boolean): PathStat {
+  if (!p.startsWith("/")) defer("file-write.relative_path"); // recorded-literal: its own deferral code
+  const key = (follow ? "1:" : "0:") + p;
+  if (CALL_MEMO !== null) {
+    const hit = CALL_MEMO.stat.get(key);
+    if (hit !== undefined) return hit;
+  }
+  const got = host.fact("path.stat", { path: p, follow: follow });
+  if (CALL_MEMO !== null) {
+    CALL_MEMO.stat.set(key, got);
+    if (!follow && got.error === "ENOENT") CALL_MEMO.missing.add(p);
+  }
+  return got;
+}
+
+/** `os.path.exists(p)`. */
+function exists(host: Host, p: string): boolean {
+  return stat(host, p, true).exists;
+}
+
+/** `os.path.isdir(p)`. */
+function isdir(host: Host, p: string): boolean {
+  return stat(host, p, true).kind === "dir";
+}
+
+/** `os.path.lexists(p)`. */
+function lexists(host: Host, p: string): boolean {
+  return stat(host, p, false).exists;
+}
+
+/** `os.path.getsize(p)`: the size, or which of Python's two raises it is (FileNotFoundError, or another OSError). */
+function getsize(host: Host, p: string): number | "missing" | "unreadable" {
+  const held = stat(host, p, true);
+  if (held.exists && typeof held.size === "number") return held.size;
+  return held.error === "ENOENT" ? "missing" : "unreadable";
+}
+
+/** `open(p, encoding="utf-8").read()`, or null where it raises (OSError, UnicodeError). */
+function readText(host: Host, p: string): string | null {
+  if (!p.startsWith("/")) defer("file-write.relative_path"); // recorded-literal: its own deferral code
+  const got = host.fact("path.read", p) as { readonly text?: Json; readonly error?: Json };
+  if (typeof got.text === "string") return universalNewlines(got.text);
+  if (typeof got.error === "string") return null;
+  throw new TypeError("path.read answered neither text nor an error for " + p);
+}
+
+/** `file_write.repository_root(directory)`: the nearest folder holding a `.git`, found with no subprocess. */
+function repositoryRoot(host: Host, directory: string): string | null {
+  let root = realpath(host, directory);
+  if (CALL_MEMO !== null && CALL_MEMO.repoRoot.has(root)) {
+    return CALL_MEMO.repoRoot.get(root) ?? null;
+  }
+  const start = root;
+  let found: string | null = null;
+  while (true) {
+    if (exists(host, join(root, ".git"))) {
+      found = root;
+      break;
+    }
+    const parent = dirname(root);
+    if (parent === root) break;
+    root = parent;
+  }
+  if (CALL_MEMO !== null) CALL_MEMO.repoRoot.set(start, found);
+  return found;
+}
+
+/** The setting `key`, as `settings.get(key)` answers it. */
+function setting(host: Host, key: string): Json {
+  if (CALL_MEMO !== null && CALL_MEMO.setting.has(key)) {
+    return CALL_MEMO.setting.get(key) as Json;
+  }
+  const got = host.fact("setting", key);
+  if (CALL_MEMO !== null) CALL_MEMO.setting.set(key, got);
+  return got;
+}
+
+// ---------------------------------------------------------------- the file-tool predicates, ported
+
+/** `file_write._covers` on an already case-folded candidate. */
+function coversFolded(c: string, pattern: string): boolean {
+  const p = casefold(pattern);
+  return c === (p.endsWith("/**") ? p.slice(0, -3) : p) || fnmatch(c, p);
+}
+
+/** `file_write._host_pattern`: a host pattern resolved through realpath, unless a literal it needs is not in the path. */
+function hostPattern(host: Host, pattern: string, home: string, getCandidateParts: () => readonly string[]): string {
+  const stem = pattern.endsWith("/**") ? pattern.slice(0, -3) : pattern;
+  if (!pattern.startsWith("~/") && stem.includes("*")) {
+    const suffix = pattern.slice(pattern.indexOf("*") + 1).split("/");
+    const literals = suffix.filter((p) => p && !GLOB_META.test(p));
+    if (literals.length > 0) {
+      const parts = getCandidateParts();
+      if (literals.some((p) => !parts.includes(casefold(p)))) return pattern;
+    }
+  }
+  return realpath(host, pattern.startsWith("~/") ? join(home, pattern.slice(2)) : pattern);
+}
+
+/** `file_write._authorized`: a bare grant covers; a task-bound one needs the branch's task, which is not hosted. */
+function authorized(host: Host, relative: string): boolean {
+  for (const word of words(setting(host, "judge.authorized_write_paths"), "judge.authorized_write_paths")) {
+    if (word.includes("=")) defer("file-write.task_grant"); // recorded-literal: its own deferral code
+    if (fnmatch(relative, pyStrip(word))) return true;
+  }
+  return false;
+}
+
+/** One protected pattern, folded once per `judge` call. `prefix` is every literal segment except a literal final name. */
+interface ProtectShape {
+  /** A literal top-level repository directory, not a host path or a wildcard prefix. */
+  readonly repoTree: string | null;
+  readonly last: string;
+  readonly prefix: readonly string[];
+  readonly lastIsGlob: boolean;
+}
+
+let PROTECT_SHAPES: ProtectShape[] | null = null;
+/** `true` means every child of that directory can match. A set means only those basenames can. */
+let PROTECT_PARENT = null;
+
+function protectShapes(host: Host, home: string): readonly ProtectShape[] {
+  if (PROTECT_SHAPES !== null) return PROTECT_SHAPES;
+  const spelled = words(setting(host, "judge.protected_write_paths"), "judge.protected_write_paths")
+    .filter((s) => !s.startsWith("!"))
+    .concat(HUB_KEPT);
+  PROTECT_SHAPES = spelled.map((s) => {
+    const raw = s.startsWith("~/") ? home + "/" + s.slice(2) : s;
+    const segs = casefold(raw).split("/").filter((part) => part !== "");
+    const last = segs.length > 0 ? segs[segs.length - 1] : "";
+    const lastIsGlob = last === "" || GLOB_META.test(last);
+    const literals = segs.filter((part) => !GLOB_META.test(part));
+    const repoTree = segs.length === 2 && s.endsWith("/**") && !s.startsWith("/") && !s.startsWith("~/") &&
+      !GLOB_META.test(segs[0]) ? segs[0] : null;
+    return { last, prefix: lastIsGlob ? literals : literals.slice(0, -1), lastIsGlob, repoTree };
+  });
+  return PROTECT_SHAPES;
+}
+
+/**
+ * True when `absolute` might match a protected pattern or `HUB_KEPT`. Siblings share one decision: the pattern list
+ * is read once, and a directory that no pattern can enter only looks at basenames such as `judge.json`. That is what
+ * kept a 179-file `mv` inside the 50 ms wall. A leaf this accepts still goes through `isProtected`.
+ */
+function couldBeProtected(host: Host, absolute: string, home: string): boolean {
+  const parts = casefold(absolute).split("/").filter((part) => part !== "");
+  const base = parts.length > 0 ? parts[parts.length - 1] : "";
+  const parentKey = parts.slice(0, -1).join("/");
+  if (PROTECT_PARENT === null) PROTECT_PARENT = new Map();
+  let decision = PROTECT_PARENT.get(parentKey);
+  if (decision === undefined) {
+    const parent = parts.slice(0, -1);
+    const names = new Set();
+    let all = false;
+    for (const shape of protectShapes(host, home)) {
+      if (!shape.prefix.every((s) => parent.includes(s))) continue;
+      if (shape.lastIsGlob) {
+        all = true;
+        break;
+      }
+      names.add(shape.last);
+    }
+    decision = all ? true : names;
+    PROTECT_PARENT.set(parentKey, decision);
+  }
+  if (decision === true || decision.has(base)) return true;
+  // `.git/**` matches the `.git` entry itself (`coversFolded` compares the stem). That
+  // name is the leaf, not a parent segment, so the per-directory decision above misses it.
+  const parent = parts.slice(0, -1);
+  for (const shape of protectShapes(host, home)) {
+    if (!shape.lastIsGlob) continue;
+    const missing = shape.prefix.filter((part) => !parent.includes(part));
+    if (missing.length === 1 && missing[0] === base) return true;
+  }
+  return false;
+}
+
+/** `file_write.protected(path, cwd, environ, hub)`: a host path is never granted; a repository path only for its own repo;
+ *  on the hub a system host pattern is `HUB_SYSTEM` while `judge.hub_host_writes` is allow; `HUB_KEPT` never opens. */
+function isProtected(host: Host, target: string, cwd: string | null, hub: boolean, followFinal = true): Verdict | null {
+  if (!target) return null;
+  let said: string | null;
+  if (CALL_MEMO !== null && CALL_MEMO.envHome !== undefined) {
+    said = CALL_MEMO.envHome;
+  } else {
+    said = host.fact("env", "HOME");
+    if (CALL_MEMO !== null) CALL_MEMO.envHome = said;
+  }
+  const home = said ? said : defer("file-write.no_home"); // recorded-literal: its own deferral code
+  const path = target.startsWith("~/") ? home + "/" + target.slice(2) : target;
+  const base = cwdOf(host, cwd);
+  const joined = join(base, path);
+  const absolute = followFinal
+    ? realpath(host, joined)
+    : (() => {
+        const trimmed = rstripSlash(joined) || "/";
+        return join(realpath(host, dirname(trimmed)), basename(trimmed));
+      })();
+  const scope = repositoryRoot(host, base) ?? realpath(host, base);
+  const root = repositoryRoot(host, dirname(absolute)) ?? scope;
+  const relative = relpath(absolute, root);
+  let absFold: string | null = null;
+  let absParts: readonly string[] | null = null;
+  const getAbsFold = (): string => {
+    if (absFold === null) absFold = casefold(absolute);
+    return absFold;
+  };
+  const getAbsParts = (): readonly string[] => {
+    if (absParts === null) absParts = getAbsFold().split("/");
+    return absParts;
+  };
+  if (HUB_KEPT.some((p) => { const pat = hostPattern(host, p, home, getAbsParts); return coversFolded(getAbsFold(), pat); })) {
+    return { kind: "refuse", reason: "Protected write: " + path + HUB_KEPT_WHY, name: "protected-write" };
+  }
+  const relFold = casefold(relative);
+  if (relFold === ".git/info/exclude") return null;
+  const patterns = words(setting(host, "judge.protected_write_paths"), "judge.protected_write_paths");
+  const exempt = patterns.filter((p) => p.startsWith("!~/") || p.startsWith("!/")).map((p) => p.slice(1));
+  if (exempt.some((p) => { const pat = hostPattern(host, p, home, getAbsParts); return coversFolded(getAbsFold(), pat); })) return null;
+  // After the same facts gen3 asks (hub-kept, info/exclude, the setting). Skipping here
+  // drops the pattern loop for an ordinary leaf and does not ask a fact the log lacks.
+  if (!couldBeProtected(host, absolute, home)) return null;
+  for (const spelled of patterns) {
+    if (spelled.startsWith("!")) continue;
+    const isHost = spelled.startsWith("~/") || spelled.startsWith("/");
+    const system = hub && systemPattern(spelled);
+    const pattern = isHost ? hostPattern(host, spelled, home, getAbsParts) : spelled;
+    if (!coversFolded(isHost ? getAbsFold() : relFold, pattern)) continue;
+    if (system && setting(host, "judge.hub_host_writes") === "allow") return HUB_SYSTEM;
+    if (isHost) {
+      return {
+        kind: "refuse",
+        reason: "Protected write: " + path + " is host configuration, which no task grant covers. Ask the operator " +
+          "to make this change." + (system ? " The hub's system configuration is locked while judge.hub_host_writes is refuse." : ""),
+        name: "protected-write",
+      };
+    }
+    if (root === scope && authorized(host, relative)) continue;
+    return {
+      kind: "refuse",
+      reason: "Protected write: " + path + ". Ask the operator to authorize this specific repository path for the task " +
+        "(judge.authorized_write_paths).",
+      name: "protected-write",
+    };
+  }
+  return null;
+}
+
+/** One edit as Python reads it: `(str(old or ""), str(new or ""), bool(replace_all))`. */
+interface Edit {
+  readonly old: string;
+  readonly fresh: string;
+  readonly all: boolean;
+}
+
+function editsOf(inputs: { readonly [key: string]: Json }, tool: string): readonly Edit[] {
+  const raw: readonly Json[] = tool === "MultiEdit" ? (inputs["edits"] === undefined ? [] : asList(inputs["edits"])) : [inputs];
+  return raw.map((e) => {
+    if (e === null || typeof e !== "object" || Array.isArray(e)) throw new TypeError("an edit is not an object");
+    const row = e as { readonly [key: string]: Json };
+    return { old: textOr(row["old_string"]), fresh: textOr(row["new_string"]), all: truthy(row["replace_all"]) };
+  });
+}
+
+function asList(value: Json): readonly Json[] {
+  if (!Array.isArray(value)) throw new TypeError("MultiEdit's edits is not a list");
+  return value as readonly Json[];
+}
+
+/**
+ * The refusal of an edit past the payload fact's cap, where a check needs the file it leaves: the host hands over heads of
+ * its texts (host.d.ts `payload`, `edits_cut`), and a head cannot be applied. Only a path the check reads is refused.
+ */
+function uncounted(path: string, bytes: number, what: string): Verdict {
+  return {
+    kind: "refuse",
+    reason: "Edit too big to check: this call carries " + bytes + " bytes of old and new text, and a write rule is handed " +
+      "1 MiB and 2,048 edits of a call at most, so " + what + " " + path + " cannot be counted before it is written. " +
+      "Send it as smaller edits, each call under both, or as one Write of the whole file, which is counted at any size.",
+    name: "edit-past-cap",
+  };
+}
+
+/** The Edit's staging size (file_write.py, before `staging_dump`): the file as it would stand, its bytes counted. */
+function editSize(host: Host, absolute: string, edits: readonly Edit[]): number {
+  const fallback = (): number => edits.reduce((sum, e) => sum + utf8Length(e.fresh), 0);
+  const sized = getsize(host, absolute);
+  if (typeof sized !== "number") return fallback();
+  if (sized > STAGING_MAX) return sized;
+  const text = readText(host, absolute);
+  if (text === null) return fallback();
+  let changed = text;
+  for (const e of edits) changed = pyReplace(changed, e.old, e.fresh, e.all ? -1 : 1);
+  try {
+    return utf8Length(changed);
+  } catch {
+    return fallback(); // UnicodeEncodeError is a UnicodeError: Python's except takes it
+  }
+}
+
+/** `file_write._lines`: a trailing newline ends the last line, it does not start another. */
+function lineCount(text: string): number {
+  if (!text) return 0;
+  return text.split("\n").length - 1 + (text.endsWith("\n") ? 0 : 1);
+}
+
+/** `file_write._instruction_path`: the absolute path when `path` names an auto-loaded instruction file, else null. */
+function instructionPath(host: Host, path: string, cwd: string | null): string | null {
+  let at = path;
+  if (!at.startsWith("/")) {
+    if (!cwd) return null;
+    at = join(cwd, at);
+  }
+  at = realpath(host, at);
+  return INSTRUCTION_NAMES.includes(casefold(basename(at))) ? at : null;
+}
+
+/**
+ * `file_write._instruction_growth(path, cwd, content=, append=, edits=)`, both entry points. `lines` is the whole text's
+ * line count where only its head came (a Write past the payload fact's cap: `content_lines`), counted as `_lines` counts.
+ * `cutEdits` is the size of edits whose texts did not come whole: the count they leave is not known.
+ */
+function instructionGrowth(
+  host: Host,
+  path: string,
+  cwd: string | null,
+  content: string | null,
+  edits: readonly Edit[] | null,
+  append: boolean,
+  lines: number | null,
+  cutEdits: number | null,
+): Verdict | null {
+  const absolute = instructionPath(host, path, cwd);
+  if (absolute === null) return null;
+  // `file_write._fleet_contract`: only fleet's own contract files are judged — a registered project's instruction file
+  // is that repo's content (task/13097). `registry.project` is null outside every registered scope, which keeps the cap.
+  const project = host.fact("registry.project", absolute);
+  if (project !== null) {
+    const own = host.fact("saguide.own_projects");
+    if (own !== null && typeof own === "object" && "not_moved" in own) defer(own.not_moved);
+    if (!own.includes(project)) return null;
+  }
+  const budget = pyInt(setting(host, "instructions.max_lines")) ?? INSTRUCTION_MAX_LINES;
+  const held = readText(host, absolute);
+  if (held === null) return null; // a create, or unreadable: no measured growth
+  if (cutEdits !== null) return uncounted(path, cutEdits, "the lines of");
+  let changed: string | null = null;
+  if (edits !== null) {
+    changed = held;
+    for (const e of edits) changed = pyReplace(changed, e.old, e.fresh, e.all ? -1 : 1);
+  } else if (content !== null) {
+    changed = append ? held + content : content;
+  } else if (lines !== null) {
+    // The whole text Python counted, measured by the host: nothing of it is rebuilt here.
+  } else if (append) {
+    // An append of unknown text only ever grows the file: one already at or over the budget is over it after.
+    if (lineCount(held) < budget) return null;
+    changed = held + "\n";
+  } else {
+    return null; // a truncating write of unknown text may shrink
+  }
+  const count = changed === null ? (lines as number) : lineCount(changed);
+  if (count <= budget || count <= lineCount(held)) return null;
+  return {
+    kind: "refuse",
+    reason: "Instruction file bloat: this write would make " + path + " " + count + " lines, over instructions.max_lines (" +
+      budget + "). An auto-loaded fleet contract CLAUDE.md or AGENTS.md reaches every seat's context, so shorten it: cut a rule, move " +
+      "it to the store or a doc, or raise instructions.max_lines if the budget itself is wrong.",
+    name: "instruction-bloat",
+  };
+}
+
+/** `file_write._existing_dir`: the path itself when it is a folder, else its nearest folder ancestor. */
+function existingDir(host: Host, path: string): string | null {
+  let probe = isdir(host, path) ? path : dirname(path);
+  while (!isdir(host, probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) return null;
+    probe = parent;
+  }
+  return probe;
+}
+
+/**
+ * `file_write._shared_top(path, cwd)`: the shared checkout this write lands in, or null. `shared_checkout._shared_top` is
+ * the `shared.top` fact (a primary worktree with a linked lane, the rail guard profile, a registry top: r4_facts.rs, the
+ * reader shared-checkout asks too); `<top>/.git/info/exclude` stays writable, and so does a path git ignores
+ * (`_ignored`, the `git.ignored` fact). Before 12-02 this deferred every write into such a checkout to Python, and a
+ * rust-alone front answered it hook_unavailable, a call fleetc runs unchecked (the switch's verify, 11:42Z).
+ */
+function sharedTop(host: Host, target: string, cwd: string | null): string | null {
+  let path = target;
+  if (!path.startsWith("/")) {
+    if (!cwd) return null;
+    path = join(cwd, path);
+  }
+  path = realpath(host, path);
+  const probe = existingDir(host, path);
+  if (!probe) return null;
+  const rail = String(host.fact("setting", "judge.rail_profile") ?? "");
+  const top = host.fact("shared.top", { path: probe, rail_profile: rail });
+  if (top === null || !(path === top || path.startsWith(top + "/"))) return null;
+  if (path === realpath(host, join(join(join(top, ".git"), "info"), "exclude"))) return null;
+  if (host.fact("git.ignored", top, path) === true) return null;
+  return top;
+}
+
+/** `settings.get("work.shared_checkout_projects")` as `shared_checkout.opted_in` reads it: words, or none. */
+function sharedProjects(host: Host): readonly string[] {
+  const raw = host.fact("setting", "work.shared_checkout_projects");
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter((item) => item !== "");
+}
+
+/** `file_write.SPELL_CAP` and `CLAIM`: how much of a path a refusal spells, and where the seat goes instead. */
+const SPELL_CAP = 60;
+const CLAIM = "claim a lane with `fab work claim <name>` and work in the room it prints";
+
+/**
+ * `file_write._admit_shared_write(top, path, call)` as far as it is hosted: a checkout no `work.shared_checkout_projects`
+ * word opts in is refused, the rung's own positive decision. An opted-in one leases the path (the claims ledger, git
+ * status, a lease written), which is not hosted yet: that call defers (`file-write.shared_lease`).
+ */
+function admitShared(host: Host, top: string, path: string): Verdict {
+  const shown = [...path].length <= SPELL_CAP ? path : [...path].slice(0, SPELL_CAP - 1).join("") + "\u2026";
+  if (!host.fact("shared.opted_in", { top, projects: sharedProjects(host) })) {
+    return { kind: "refuse", reason: shown + " would write " + top + ", the shared checkout. " + CLAIM + ".", name: "shared-write" };
+  }
+  return defer("file-write.shared_lease"); // recorded-literal: its own deferral code
+}
+
+// ---------------------------------------------------------------- the posture names, and the shell entry point
+
+/** `file_write._posture_name`: the fixed refusal for a posture file name, or null. Ported verbatim: pure text. */
+function postureName(name: string, tool: string): string | null {
+  if (!POSTURE_NAMES.includes(name)) return null;
+  const what = "writes the owner's " + (name === "owner-away" ? "away flag" : "fleet notice") + " (" + name + ") by hand";
+  return (
+    "this " + tool + " call " + what + ". The away flag and the fleet notice reach every seat as the owner's word, so " +
+    "only his web console's away card writes them as him. A seat that must mark him away runs `fleet away`, which " +
+    "records the seat as the declarer, or posts in fleet chat; `fleet away status` reads both. A search or a read of " +
+    "either (git grep, cat) passes."
+  );
+}
+
+/** `file_write._posture`: the refusal for a whole path, read by its basename. */
+function posture(path: string, tool: string): string | null {
+  return postureName(basename(path), tool);
+}
+
+/** `file_write._shell_target`: (the absolute normpath, or null) beside (the posture name the word's own tail spells). */
+function shellTarget(
+  word: { readonly text: string; readonly dynamic: boolean },
+  cwd: string | null,
+): readonly [string | null, string | null] {
+  const text = word.text;
+  const unsure = POSTURE_NAMES.includes(basename(text)) ? basename(text) : null;
+  if (word.dynamic) return [null, unsure];
+  if (!text.startsWith("/")) {
+    if (!cwd) return [null, unsure];
+    return [normpath(join(cwd, text)), null];
+  }
+  return [normpath(text), null];
+}
+
+// ---------------------------------------------------------------- shell_write, ported
+
+/** A shell word as this half reads it: its text, and whether the shell has yet to expand it or glob it. */
+interface Word {
+  readonly text: string;
+  readonly dynamic: boolean;
+  readonly glob: boolean;
+}
+
+/** (path, its source or null, a removal): one path a command writes, as `shell_write` lists them. */
+type Write = readonly [string, string | null, boolean, boolean?];
+
+/** `file_write._WRITERS`: the programs whose operands this rung reads as writes (rm/rmdir remove; sed writes only with -i). */
+const WRITERS: readonly string[] = ["mv", "cp", "install", "rm", "rmdir", "tee", "touch", "truncate", "chmod", "chown"];
+
+const DESTRUCTIVE_GIT = "Destructive git operation: preserve the work in a commit or backup before removing it.";
+
+/** Unambiguous git long-option prefix match (ignoring `=...` value). */
+function longPrefix(flag: string, full: string, minLen: number): boolean {
+  const name = beforeEquals(flag);
+  return name.length >= minLen && name.length <= full.length && full.startsWith(name);
+}
+
+/** `git reset --hard` (and unambiguous prefixes `--ha`, `--har`) before `--`. */
+function resetIsHard(said: readonly string[]): boolean {
+  let i = 0;
+  while (i < said.length) {
+    const t = said[i];
+    if (t === "--") return false;
+    if (!t.includes("=") && (t === "-U" || longPrefix(t, "--unified", 3) ||
+        longPrefix(t, "--inter-hunk-context", 4) || longPrefix(t, "--pathspec-from-file", 14))) {
+      i += 2;
+      continue;
+    }
+    if (longPrefix(t, "--hard", 4)) return true;
+    i += 1;
+  }
+  return false;
+}
+
+/** `git clean` destructive check: track `dryRun` and `force` left-to-right stopping at `--`, skipping `-e`/`--exclude`. */
+function cleanIsDestructive(said: readonly string[]): boolean {
+  let dryRun = false;
+  let isForced = false;
+  let i = 0;
+  while (i < said.length) {
+    const t = said[i];
+    if (t === "--") break;
+    if (t === "-e" || (!t.includes("=") && longPrefix(t, "--exclude", 3))) {
+      i += 2;
+      continue;
+    }
+    if (longPrefix(t, "--dry-run", 3)) {
+      dryRun = true;
+    } else if (longPrefix(t, "--no-dry-run", 6)) {
+      dryRun = false;
+    } else if (longPrefix(t, "--force", 3)) {
+      isForced = true;
+    } else if (longPrefix(t, "--no-force", 6)) {
+      isForced = false;
+    } else if (t.startsWith("-") && !t.startsWith("--") && t.length > 1) {
+      const cluster = t.slice(1);
+      for (let idx = 0; idx < cluster.length; idx += 1) {
+        const ch = cluster[idx];
+        if (ch === "e") {
+          if (idx === cluster.length - 1) i += 1;
+          break;
+        }
+        if (ch === "n") dryRun = true;
+        if (ch === "f") isForced = true;
+      }
+    }
+    i += 1;
+  }
+  return !dryRun && isForced;
+}
+
+/** `shell_write`'s first loop over `_git.git(call, "reset", "clean", "stash")`: a hard reset, a forced clean, a stash clear. */
+function destructiveGit(host: Host): Verdict | null {
+  const calls: readonly GitCall[] = host.fact("git.calls", { verbs: ["reset", "clean", "stash"] });
+  if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
+  for (const call of calls) {
+    if (call.help) continue;
+    const said: string[] = [];
+    for (const w of call.rest) said.push(w.text);
+    if (
+      (call.verb === "reset" && resetIsHard(said)) ||
+      (call.verb === "clean" && cleanIsDestructive(said)) ||
+      (call.verb === "stash" && said.length > 0 && said[0] === "clear")
+    ) {
+      return { kind: "refuse", reason: DESTRUCTIVE_GIT, name: "destructive-git" };
+    }
+  }
+  return null;
+}
+
+const NO_CWD_REASON =
+  "file-write could not read working directory (cwd missing): retry with an explicit cwd or absolute path.";
+interface FailClosed {
+  readonly failClosed: string;
+  readonly name: string;
+}
+
+/** `cwd or os.getcwd()`: uses `caller.cwd` when payload cwd is absent; fails closed if cwd cannot be read. */
+function cwdOf(host: Host, cwd: string | null): string {
+  if (cwd) return cwd;
+  const got = host.fact("caller.cwd");
+  if (typeof got === "string" && got.startsWith("/")) return got;
+  const out: FailClosed = { failClosed: NO_CWD_REASON, name: "file-write" };
+  throw out;
+}
+
+/** Python's `str.lstrip("/")` and `str.rstrip("/")`. */
+function lstripSlash(text: string): string {
+  return text.replace(/^\/+/, "");
+}
+function rstripSlash(text: string): string {
+  return text.replace(/\/+$/, "");
+}
+
+/** One write the guard could not name: [the friction row's branch, what the note says]. */
+type Unsettled = readonly [string, string];
+
+/** `file_write._undetermined`: a write whose effective destination cannot be named is UNSETTLED, never refused (owner
+ *  12-02: a hook denies only by a rung's own positive decision). */
+function undetermined(program: string, spelled: string): Unsettled {
+  return ["undetermined", "the guard cannot name every path `" + program + "` writes from `" + spelled + "`"];
+}
+
+/** `file_write._unsettled`: one note line, and the `friction_record` effect of its count. */
+function unsettledNote(host: Host, unsettled: readonly Unsettled[]): { readonly text: string; readonly effect: Effect } {
+  const reason = String(host.fact("friction.bypass_prefix")) + "guard-unsettled." + descriptor.id;
+  const session = host.fact("payload", "session_id");
+  return {
+    text: "[fleet argv-guard] NOTE: " + descriptor.id + " could not settle this call (" + unsettled.map((u) => u[1]).join("; ") +
+      "); call allowed, an unsettled guard never refuses. Counted as " + reason + ".",
+    effect: {
+      op: "friction_record",
+      args: { guard: "argv-guard", reason, session: typeof session === "string" ? session : null, facts: { branch: unsettled[0][0] } },
+    },
+  };
+}
+
+function unsupported(program: string, spelled: string): Verdict {
+  return {
+    kind: "refuse",
+    reason: "The guard cannot model `" + program + "` with " + spelled + ": GNU refuses this combination, so name one destination " +
+      "and one source.",
+    name: "protected-write",
+  };
+}
+
+/** `file_write._SHORT_VALUE_OPTIONS` and `_LONG_VALUE_OPTIONS`. */
+const SHORT_VALUE_OPTIONS = "Smtog";
+const LONG_VALUE_OPTIONS: readonly string[] = ["--suffix", "--mode", "--owner", "--group", "--strip-program", "--target-directory"];
+
+interface Operands {
+  readonly operands: readonly Word[];
+  readonly target: Word | null;
+  readonly shorts: ReadonlySet<string>;
+  readonly longs: ReadonlySet<string>;
+}
+
+/** `file_write._move_operands`: the operands, the `-t` destination and the flags of an `mv`/`cp`/`install`. */
+function moveOperands(args: readonly Word[]): Operands {
+  const operands: Word[] = [];
+  const shorts: Set<string> = new Set();
+  const longs: Set<string> = new Set();
+  let target: Word | null = null;
+  let i = 0;
+  while (i < args.length) {
+    const word = args[i];
+    const text = word.text;
+    if (text === "--") {
+      operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (text.startsWith("--")) {
+      const cut = text.indexOf("=");
+      const name = cut < 0 ? text : text.slice(0, cut);
+      const value = cut < 0 ? "" : text.slice(cut + 1);
+      longs.add(name);
+      if (name === "--target-directory") {
+        if (value) {
+          target = { text: value, dynamic: word.dynamic, glob: word.glob };
+        } else if (i + 1 < args.length) {
+          target = args[i + 1];
+          i += 1;
+        }
+      } else if (LONG_VALUE_OPTIONS.includes(name) && !value) {
+        i += 1;
+      }
+    } else if (text.startsWith("-") && text !== "-") {
+      const cluster = [...text.slice(1)];
+      for (let at = 0; at < cluster.length; at++) {
+        const letter = cluster[at];
+        shorts.add(letter);
+        if (!SHORT_VALUE_OPTIONS.includes(letter) && letter !== "t") continue;
+        const rest = cluster.slice(at + 1).join("");
+        if (letter === "t") {
+          if (rest) {
+            target = { text: rest, dynamic: word.dynamic, glob: word.glob };
+          } else if (i + 1 < args.length) {
+            target = args[i + 1];
+            i += 1;
+          }
+        } else if (!rest) {
+          i += 1; // the value is the next word
+        }
+        break;
+      }
+    } else {
+      operands.push(word);
+    }
+    i += 1;
+  }
+  return { operands, target, shorts, longs };
+}
+
+const SUBTREE_CAP = 20000;
+
+/**
+ * Basenames and path segments a walk must bring back. Null when a glob already covers `destination`, so every leaf
+ * has to be judged. A 4100-file tree of ordinary names then returns nothing instead of one string per leaf, which
+ * was the rest of the 50 ms wall.
+ */
+function walkKeep(host: Host, destination: string, cwd: string | null): { names: string[]; markers: string[] } | null {
+  let home: string | null;
+  if (CALL_MEMO !== null && CALL_MEMO.envHome !== undefined) home = CALL_MEMO.envHome;
+  else {
+    home = host.fact("env", "HOME");
+    if (CALL_MEMO !== null) CALL_MEMO.envHome = home;
+  }
+  if (!home) return null;
+  const base = cwdOf(host, cwd);
+  const destJoined = rstripSlash(join(base, destination)) || "/";
+  const destAbs = realpath(host, destJoined);
+  // Every walked leaf lands inside `destAbs` (`join(destination, rel)`), so `destAbs` itself — not only
+  // `dirname(destAbs)` — supplies parent segments for glob prefixes like `secrets/*.key`.
+  const destParts = casefold(destAbs).split("/").filter((part) => part !== "");
+  const names: string[] = [...INSTRUCTION_NAMES];
+  const markers: string[] = [];
+  let first: string | null = null;
+  if (destination !== "~" && !destination.startsWith("~/")) {
+    const root = repositoryRoot(host, dirname(destAbs)) ?? repositoryRoot(host, base) ?? realpath(host, base);
+    const top = casefold(relpath(destAbs, root)).split("/")[0];
+    // Every leaf under `staging/` must be size-checked and `captured`-checked by `stagingDump`.
+    if (top === "staging") return null;
+    // Only a truly missing destination (not a dangling symlink at `destJoined`) has no existing nested
+    // checkout to change the root used by isProtected. A repository pattern like `.git/**` cannot match
+    // `scratch/.git/objects/...` in that root. Keep the directory name, not every descendant as a
+    // candidate for that pattern. Other patterns still apply.
+    if (stat(host, destJoined, false).error === "ENOENT" && stat(host, destAbs, false).error === "ENOENT") {
+      if (top && top !== ".") {
+        first = top;
+      }
+    }
+  }
+  for (const shape of protectShapes(host, home)) {
+    if (first !== null && shape.repoTree !== null && shape.repoTree !== first) {
+      names.push(shape.repoTree);
+      continue;
+    }
+    const missing = shape.prefix.filter((part) => !destParts.includes(part));
+    if (shape.lastIsGlob && missing.length === 0) return null;
+    if (!shape.lastIsGlob && shape.last !== "") names.push(shape.last);
+    for (const part of missing) markers.push(part);
+  }
+  return { names, markers };
+}
+
+/** `file_write._subtree_writes`: every (destination leaf, source leaf, false) a recursive copy of `source` writes under
+ *  `destination`, or null when the tree exceeds `SUBTREE_CAP` or cannot be walked cleanly. */
+function subtreeWrites(
+  host: Host,
+  source: string,
+  destination: string,
+  cwd: string | null,
+  follow: boolean,
+): readonly Write[] | null {
+  const root = join(cwdOf(host, cwd), source);
+  if (!lexists(host, root)) return [];
+  if (!isdir(host, root)) return [];
+  const keep = walkKeep(host, destination, cwd);
+  const walked = host.fact("path.walk", keep === null
+    ? { path: root, follow, cap: SUBTREE_CAP }
+    : { path: root, follow, cap: SUBTREE_CAP, names: keep.names, markers: keep.markers }) as { ok?: boolean; rels?: string[] };
+  if (!walked || !walked.ok || !Array.isArray(walked.rels)) return null;
+  const out: Write[] = [];
+  for (const rel of walked.rels) {
+    out.push([join(destination, rel), join(root, rel), false]);
+  }
+  return out;
+}
+
+/** `file_write._move_writes`: each (effective destination, its source, removal) of a `cp`/`install`/`mv`, or a refusal. */
+function moveWrites(host: Host, program: string, args: readonly Word[], cwd: string | null, unsettled: Unsettled[]): readonly Write[] | Verdict {
+  const { operands, target: into, shorts, longs } = moveOperands(args);
+  const exact = shorts.has("T") || longs.has("--no-target-directory");
+  if (exact && into !== null) return unsupported(program, "-t/--target-directory with -T/--no-target-directory");
+  if (program === "install" && (shorts.has("d") || longs.has("--directory"))) {
+    const made: Write[] = [];
+    for (const w of operands) made.push([w.text, null, false]);
+    return made;
+  }
+  let destination: Word;
+  let sources: readonly Word[];
+  if (into !== null) {
+    destination = into;
+    sources = operands;
+  } else if (operands.length >= 2) {
+    destination = operands[operands.length - 1];
+    sources = operands.slice(0, -1);
+  } else {
+    return [];
+  }
+  if (destination.dynamic) {
+    unsettled.push(undetermined(program, destination.text));
+    return [];
+  }
+  if (exact && sources.length > 1) return unsupported(program, "more than one source and -T/--no-target-directory");
+  if (exact && longs.has("--parents")) return unsupported(program, "--parents with -T/--no-target-directory");
+  const directory =
+    !exact && (into !== null || destination.text.endsWith("/") || isdir(host, join(cwdOf(host, cwd), destination.text)));
+  const recursive =
+    program === "mv" || shorts.has("r") || shorts.has("R") || shorts.has("a") || longs.has("--recursive") ||
+    longs.has("--archive");
+  const parents = longs.has("--parents");
+  const writes: Write[] = [];
+  for (const source of sources) {
+    let path: string;
+    if (directory) {
+      if (source.dynamic || source.glob) {
+        unsettled.push(undetermined(program, source.text));
+        continue;
+      }
+      const name = parents ? lstripSlash(source.text) : basename(rstripSlash(source.text));
+      path = join(destination.text, name);
+      if (recursive && isdir(host, join(cwdOf(host, cwd), source.text)) && isdir(host, join(cwdOf(host, cwd), path))) {
+        path = join(path, basename(rstripSlash(source.text)));
+      }
+    } else {
+      path = destination.text;
+    }
+    writes.push([path, source.text, false]);
+    if (program === "mv") writes.push([source.text, null, true]);
+    if (recursive && !source.dynamic && !source.glob) {
+      const subtree = subtreeWrites(host, source.text, path, cwd, shorts.has("L") || longs.has("--dereference"));
+      if (subtree === null) {
+        unsettled.push(undetermined(program, source.text));
+        continue;
+      }
+      if (program === "mv" && isdir(host, join(cwdOf(host, cwd), source.text))) {
+        const destJoined = rstripSlash(join(cwdOf(host, cwd), path)) || "/";
+        if (stat(host, destJoined, false).kind === "symlink" && (exact || !isdir(host, destJoined))) {
+          writes.push([path, null, false, true]);
+        }
+      }
+      writes.push(...subtree);
+    }
+  }
+  return writes;
+}
+
+/** `file_write.stale_git_lock(path, cwd)`: null where the path is no stale-lock candidate (the ordinary protected-write
+ *  refusal is the right one: not a `*.lock` in a repository's `.git/`, not a regular 0-byte file, or touched within
+ *  `judge.stale_git_lock_min_age_s`), "" for a stale lock nothing holds (the removal passes), else why it may still be
+ *  held (`git.lock_held`, Python's `_unheld`: the process table, each process's open files and each git's git dir). */
+function staleGitLock(host: Host, path: string, cwd: string | null): string | null {
+  if (!path.endsWith(".lock")) return null;
+  const joined = join(cwdOf(host, cwd), path);
+  const absolute = join(realpath(host, dirname(joined)), basename(joined));
+  const root = repositoryRoot(host, dirname(absolute));
+  const gitdir = root ? join(root, ".git") : null;
+  if (!gitdir || !isdir(host, gitdir) || !absolute.startsWith(gitdir + "/")) return null;
+  const held = stat(host, absolute, false);
+  if (!held.exists) return null;
+  if (held.kind !== "file" || held.size) return null;
+  const now = host.fact("clock.time");
+  const minAge = Math.trunc(Number(host.fact("setting", "judge.stale_git_lock_min_age_s")));
+  if (held.mtime_ns === null || now - held.mtime_ns / 1e9 < minAge) return null;
+  return host.fact("git.lock_held", absolute, gitdir);
+}
+
+type DiskTarget = { readonly text: string; readonly dynamic: boolean; readonly glob: boolean };
+
+/** `file_write._disk_write(command, cwd)`: a disk program aimed at a device the host's mounted filesystems or swap stand
+ *  on refuses, and so does one whose device the guard cannot name; an image file or an unmounted disk is null. The mount
+ *  table (`disk.held`, Python's `_mounted_devices`) is read first, before any target, as Python reads it. */
+function diskWrite(host: Host, command: ShellRead["commands"][number], cwd: string | null): Verdict | null {
+  const program = command.program;
+  if (!(DISK_PROGRAMS.includes(program) || program.startsWith("mkfs."))) return null;
+  const held = host.fact("disk.held");
+  const words = command.args.map((w) => w.text);
+  const operands = command.args.filter((w) => !w.text.startsWith("-"));
+  let targets: readonly DiskTarget[];
+  if (program === "dd") {
+    targets = command.args.filter((w) => w.text.startsWith("of=")).map((w) => ({ text: w.text.slice(3), dynamic: w.dynamic, glob: w.glob }));
+  } else if (program === "wipefs" && !words.some((w) => w === "--all" || w === "--offset" || w.startsWith("--offset=") ||
+      (w.startsWith("-") && !w.startsWith("--") && (w.slice(1).includes("a") || w.slice(1).includes("o"))))) {
+    return null; // without -a/-o, wipefs lists the signatures it finds
+  } else if (PARTITIONERS.includes(program) && words.some((w) => PARTITION_READS.includes(w))) {
+    return null;
+  } else if (program === "parted" && (words.some((w) => w === "-l" || w === "--list") ||
+      (operands.length > 1 && operands.slice(1).every((w) => PARTED_READS.includes(w.text))))) {
+    return null; // `parted DEVICE print`: a script of reads
+  } else {
+    targets = operands;
+  }
+  for (const target of targets) {
+    if (target.dynamic || target.glob) {
+      // A raw disk program is a known-dangerous command: one whose device the guard cannot read stays refused (the
+      // owner's 12-02 rule opens uncertainty, not a raw write onto an unnamed disk).
+      return {
+        kind: "refuse",
+        reason: "The guard cannot name every path `" + program + "` writes from `" + target.text + "`: spell the " +
+          "destination and each source out, or copy one file at a time.",
+        name: "protected-write",
+      };
+    }
+    const device = realpath(host, join(cwd ? cwd : "/", target.text));
+    if (!device.startsWith("/dev/")) continue; // an image file, or a regular file: no disk of the host's
+    if (held === null) {
+      return {
+        kind: "refuse",
+        reason: "Destructive disk write: " + program + " cannot be checked against the hub's mounted disks (the mount " +
+          "table or a mounted device's /sys entry is unreadable), so it is refused; the hub's recovery is its owner's. " +
+          "Ask the operator to make this change.",
+        name: "destructive-path",
+      };
+    }
+    if (held.includes(device)) {
+      return {
+        kind: "refuse",
+        reason: "Destructive disk write: " + program + " onto " + target.text + ", which holds a mounted filesystem or " +
+          "swap of the hub (its root among them). No setting opens it: the hub's recovery is its owner's. Ask the " +
+          "operator to make this change.",
+        name: "destructive-path",
+      };
+    }
+  }
+  return null;
+}
+
+/** A command's here document, or its text when `echo` spells it: what `shell_write` passes as `content`. */
+type Content = { readonly heredoc: string } | string | null;
+
+/** `file_write.staging_dump(path, cwd, content=, append=, size=)`, both entry points. `cutEdits`: see `instructionGrowth`. */
+function stagingDump(
+  host: Host,
+  path: string,
+  cwd: string | null,
+  content: Content,
+  given: number | null,
+  append: boolean,
+  cutEdits: number | null,
+): Verdict | null {
+  const at = cwdOf(host, cwd);
+  const scope = repositoryRoot(host, at) ?? realpath(host, at);
+  const absolute = realpath(host, join(at, path));
+  const root = repositoryRoot(host, dirname(absolute)) ?? scope;
+  const relative = relpath(absolute, root);
+  const parts = casefold(relative).split("/");
+  if (parts[0] !== "staging") return null;
+  if (root === scope) {
+    const grants = words(setting(host, "judge.staging_write_overrides"), "judge.staging_write_overrides");
+    if (grants.some((grant) => fnmatch(relative, grant))) return null;
+  }
+  const sized = getsize(host, absolute);
+  const held = typeof sized === "number" ? sized : sized === "missing" ? 0 : null;
+  let size: number | null;
+  if (content === null) {
+    size = given;
+  } else if (typeof content === "string") {
+    size = utf8Length(content);
+  } else {
+    // Python's `content.encode` on the here document's (text, quoted) tuple raises AttributeError: the rung raises.
+    throw new TypeError("staging_dump: a here document's content is a tuple, which has no encode");
+  }
+  if (append && size !== null) size = held === null ? null : held + size;
+  if (size === null) size = held;
+  if (parts.slice(1, -1).includes("captured") || (size !== null && size > STAGING_MAX)) {
+    return { kind: "refuse", reason: STAGING_REFUSAL, name: "staging-dump" };
+  }
+  return cutEdits === null ? null : uncounted(path, cutEdits, "the size of");
+}
+
+/** `file_write._operand(args, value_options)`: the first word that is no flag and no flag's value. */
+function operand(args: readonly Word[], valueOptions: readonly string[]): string | null {
+  let skip = false;
+  for (const word of args) {
+    const text = word.text;
+    if (skip) skip = false;
+    else if (valueOptions.includes(text)) skip = true;
+    else if (!text.startsWith("-")) return text;
+  }
+  return null;
+}
+
+/** Python's `str.partition("=")[0]`. */
+function beforeEquals(text: string): string {
+  const at = text.indexOf("=");
+  return at < 0 ? text : text.slice(0, at);
+}
+
+/** `file_write._system_write(command)`: how a hub command writes the system configuration without naming a file. */
+function systemWrite(program: string, args: readonly Word[]): string | null {
+  const words = args.map((w) => w.text);
+  if (program === "systemctl") {
+    const verb = operand(args, SYSTEMCTL_VALUE_OPTIONS);
+    if (verb !== null && SYSTEMCTL_WRITES.includes(verb) && !words.includes("--user")) return "systemctl " + verb;
+  } else if (APT_PROGRAMS.includes(program)) {
+    const verb = operand(args, APT_VALUE_OPTIONS);
+    if (verb !== null && APT_WRITES.includes(verb)) return program + " " + verb;
+  } else if (program === "dpkg") {
+    const said = words.filter((w) => DPKG_WRITES.includes(w) || DPKG_WRITES.includes(beforeEquals(w)));
+    if (said.length > 0) return "dpkg " + said[0];
+  } else if (program === "add-apt-repository" || program === "apt-add-repository") {
+    if (!words.some((w) => w === "-h" || w === "--help" || w === "-L" || w === "--list")) return program;
+  } else if (program === "sysctl") {
+    if (words.some((w) => SYSCTL_WRITES.includes(w) || beforeEquals(w) === "--load" || (!w.startsWith("-") && w.includes("=")))) {
+      return "sysctl";
+    }
+  }
+  return null;
+}
+
+/** `file_write._system_root(path, cwd)`: the removal of a system root, or of every name in one (`/etc/*`). */
+function systemRoot(host: Host, path: string, cwd: string | null): boolean {
+  let resolved = normpath(join(cwd ? cwd : "/", path));
+  if (basename(resolved) === "*" || basename(resolved) === ".*") resolved = dirname(resolved);
+  return SYSTEM_ROOTS.includes(resolved) || SYSTEM_ROOTS.includes(realpath(host, resolved));
+}
+
+/** Parse GNU `sed` in-place mode (`-i*`, `--in-place*`, bundled `-Ei`/`-ri`/`-ni` before `--`, skipping `-e`/`-f`/`-l`
+ *  values) and return all file operands written in place. */
+function sedInPlace(args: readonly Word[]): { readonly inPlace: boolean; readonly files: readonly string[] } {
+  let inPlace = false;
+  let hasScript = false;
+  const operands: string[] = [];
+  let i = 0;
+  while (i < args.length) {
+    const text = args[i].text;
+    if (text === "--") {
+      for (let j = i + 1; j < args.length; j += 1) operands.push(args[j].text);
+      break;
+    }
+    if (text.startsWith("--")) {
+      const name = beforeEquals(text);
+      const hasEq = text.includes("=");
+      if (longPrefix(text, "--in-place", 4)) {
+        inPlace = true;
+      } else if (name === "--expression" || name === "--file") {
+        hasScript = true;
+        if (!hasEq) i += 1;
+      } else if (name === "--line-length") {
+        if (!hasEq) i += 1;
+      }
+    } else if (text.startsWith("-") && text.length > 1) {
+      const cluster = text.slice(1);
+      for (let idx = 0; idx < cluster.length; idx += 1) {
+        const ch = cluster[idx];
+        if (ch === "e" || ch === "f") {
+          hasScript = true;
+          if (idx === cluster.length - 1) i += 1;
+          break;
+        }
+        if (ch === "l") {
+          if (idx === cluster.length - 1) i += 1;
+          break;
+        }
+        if (ch === "i") {
+          inPlace = true;
+          break;
+        }
+      }
+    } else {
+      operands.push(text);
+    }
+    i += 1;
+  }
+  if (!inPlace) return { inPlace: false, files: [] };
+  return { inPlace: true, files: hasScript ? operands : operands.slice(1) };
+}
+
+/** `file_write.shell_write(call)`: the destructive git verbs, then every path each command writes, judged in order. */
+function shellWrite(facts: Facts, host: Host, read: ShellRead): Verdict | null {
+  const git = destructiveGit(host);
+  if (git) return git;
+  const nodes: [string, string][] = [];
+  const hub: string[] = [];
+  const unsettled: Unsettled[] = [];
+  for (const command of read.commands) {
+    const cwd = command.cwd ? command.cwd : facts.cwd;
+    const args = command.args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
+    let node: string | null = null;
+    if (command.origin === "remote" && command.host) {
+      const looked = host.fact("fab.node", command.host);
+      if (looked !== null && typeof looked === "object") {
+        defer(looked.not_moved);
+      }
+      node = looked;
+    }
+    const here = command.origin !== "remote";
+    const writes: Write[] = [];
+    for (const [op, target] of command.redirects) if (op !== "<" && op !== "<<" && op !== "<<<") writes.push([target.text, null, false]);
+    const program = command.program;
+    if (node && host.fact("setting", "judge.node_host_writes") === "allow") {
+      // The node's own paths: no hub file names them, so none of the hub's path checks has anything to read. Taking
+      // away a node's whole root is no host-configuration write, and stays the destructive-path refusal.
+      if (program === "rm" && args.some((t) => normpath(t) === "/")) {
+        return { kind: "refuse", reason: "Destructive removal of node " + node + "'s root: /", name: "destructive-path" };
+      }
+      if (
+        WRITERS.includes(program) ||
+        writes.length > 0 ||
+        (program === "sed" && sedInPlace(command.args).inPlace)
+      ) {
+        nodes.push([node, program || "a redirect"]);
+      }
+      continue;
+    }
+    if (here) {
+      const disk = diskWrite(host, command, cwd);
+      if (disk !== null) return disk;
+      const system = systemWrite(program, command.args);
+      if (system !== null) {
+        if (host.fact("setting", "judge.hub_host_writes") !== "allow") {
+          return {
+            kind: "refuse",
+            reason: "Protected write: `" + system + "` writes the hub's system configuration, which is locked while " +
+              "judge.hub_host_writes is refuse. Ask the operator to make this change.",
+            name: "protected-write",
+          };
+        }
+        hub.push(program);
+      }
+    }
+    if (program === "mv" || program === "cp" || program === "install") {
+      const moved = moveWrites(host, program, command.args, cwd, unsettled);
+      if (!Array.isArray(moved)) return moved as Verdict;
+      writes.push(...(moved as readonly Write[]));
+    } else if (program === "rm" || program === "rmdir") {
+      for (const text of args) writes.push([text, null, true]);
+    } else if (WRITERS.slice(5).includes(program)) {
+      for (const text of args) writes.push([text, null, false]);
+    }
+    if (program === "sed") {
+      const sed = sedInPlace(command.args);
+      if (sed.inPlace) {
+        for (const text of sed.files) writes.push([text, null, false]);
+      }
+    }
+    const append = command.redirects.some(([op]) => op === ">>");
+    const base = cwdOf(host, cwd);
+    const ahead: string[] = [];
+    for (const [path, source] of writes) {
+      ahead.push(path.startsWith("/") ? path : join(base, path));
+      if (source !== null) ahead.push(source.startsWith("/") ? source : join(base, source));
+    }
+    prefetchRealpaths(host, ahead);
+    for (const [path, source, removal, noFollow] of writes) {
+      if (removal) {
+        const why = staleGitLock(host, path, cwd);
+        if (why === "") continue;
+        if (why) {
+          return {
+            kind: "refuse",
+            reason: "Protected write: " + path + " is a 0-byte git lock, but it may still be held: " + why + ". A lock a " +
+              "live process holds is never taken; wait for it to finish, or ask the operator.",
+            name: "protected-write",
+          };
+        }
+      }
+      const refused = isProtected(host, path, cwd, here, !noFollow);
+      if (refused === HUB_SYSTEM) {
+        hub.push(program || "a redirect");
+      } else if (refused) {
+        if (node && refused.kind === "refuse") {
+          return {
+            kind: "refuse",
+            reason:
+              refused.reason +
+              " It would land on node " +
+              node +
+              ", and judge.node_host_writes is refuse, so a node's host configuration is judged as the hub's.",
+            name: refused.name,
+          };
+        }
+        return refused;
+      }
+      if (noFollow) continue;
+      if (!removal && program !== "chmod" && program !== "chown") {
+        let content: Content = command.stdin_body ? { heredoc: command.stdin_body[0] } : null;
+        if (program === "echo") content = args.join(" ") + "\n";
+        // A recursive copy names every leaf. The size and the body are read only when this leaf can be a staging
+        // dump or an instruction file. Reading both for an ordinary tree was the rest of the 50 ms wall.
+        const at = cwdOf(host, cwd);
+        const resolved = realpath(host, join(at, path));
+        const scope = repositoryRoot(host, at) ?? realpath(host, at);
+        const root = repositoryRoot(host, dirname(resolved)) ?? scope;
+        const stagingLeaf = casefold(relpath(resolved, root)).split("/")[0] === "staging";
+        const instructionLeaf = INSTRUCTION_NAMES.includes(casefold(basename(resolved)));
+        let size: number | null = null;
+        if (stagingLeaf && source !== null) {
+          const sized = getsize(host, join(at, source));
+          if (typeof sized === "number") size = sized;
+        }
+        if (stagingLeaf) {
+          const staging = stagingDump(host, path, cwd, content, size, append, null);
+          if (staging) return staging;
+        }
+        if (instructionLeaf) {
+          let body: string | null = content === null ? null : typeof content === "string" ? content : content.heredoc;
+          if (body === null && source !== null) body = readText(host, join(at, source));
+          const growth = instructionGrowth(host, path, cwd, body, null, append, null, null);
+          if (growth) return growth;
+        }
+      }
+      if (program === "rm") {
+        const resolved = realpath(host, join(cwd ? cwd : "/", path));
+        const home = host.fact("env", "HOME");
+        const roots = ["/", realpath(host, home ? home : "/"), realpath(host, facts.cwd ? facts.cwd : "/")];
+        if (roots.includes(resolved) || basename(resolved) === ".git" || systemRoot(host, path, cwd)) {
+          return { kind: "refuse", reason: "Destructive removal of host or repository root: " + path, name: "destructive-path" };
+        }
+      }
+    }
+  }
+  const said: string[] = [];
+  if (nodes.length > 0) {
+    const progs = Array.from(new Set(nodes.map(([, p]) => p))).sort().join(", ");
+    const names = Array.from(new Set(nodes.map(([n]) => n))).sort().join(", ");
+    said.push(
+      "[fleet file-write] " +
+        progs +
+        " on node " +
+        names +
+        " passes: a node is not the hub, and judge.node_host_writes is allow (set it to refuse to judge node writes as the hub's).",
+    );
+  }
+  if (hub.length > 0) said.push(hubNote(hub));
+  if (unsettled.length > 0) {
+    const loose = unsettledNote(host, unsettled);
+    said.push(loose.text);
+    return { kind: "note", text: said.join(" "), effects: [loose.effect] };
+  }
+  return said.length > 0 ? { kind: "note", text: said.join(" ") } : null;
+}
+
+/** The shell entry point: `_shell_writes`' posture preface, then `shell_write(call)`. */
+function judgeShell(facts: Facts, host: Host): Verdict {
+  const tool = facts.tool ?? "";
+  const read = host.fact("shell.parse");
+  for (const command of read.commands) {
+    if (command.origin === "remote") continue; // call.local(): a remote shell's text is not this machine's local write.
+    const targets: { readonly text: string; readonly dynamic: boolean }[] = [];
+    for (const [op, word] of command.redirects) if (WRITE_OPS.includes(op)) targets.push(word);
+    if (command.program === "tee") for (const word of command.args) if (!word.text.startsWith("-")) targets.push(word);
+    for (const word of targets) {
+      const [path, unsure] = shellTarget(word, command.cwd);
+      if (path === null) {
+        const why = unsure === null ? null : postureName(unsure, tool);
+        if (why !== null) return { kind: "refuse", reason: why, name: "owner-posture" };
+        continue;
+      }
+      const said = posture(path, tool);
+      if (said !== null) return { kind: "refuse", reason: said, name: "owner-posture" };
+    }
+  }
+  return shellWrite(facts, host, read) ?? ABSTAIN;
+}
+
+/** The file-tool entry point: `_target`, then the pipeline in Python's EXACT order, short-circuiting on the first refusal. */
+function judgeFile(facts: Facts, host: Host): Verdict {
+  // `_target` (file_write.py) is facts.target: tool_input's file_path (a NotebookEdit's notebook_path) when it is a
+  // non-empty string. The tool_input itself is asked after the path and the boundary decide, and only by a tool whose
+  // content or edits the pipeline reads (gen3's twin asked it first on every call: ledger/divergences.jsonl
+  // file-write-tool-input-after-the-boundary, a same-outcome row).
+  const path = facts.target ?? "";
+  if (!path) return ABSTAIN; // `_target` named nothing: the call writes nothing this rung reads.
+  const cwd = facts.cwd;
+  const tool = facts.tool ?? "";
+  const boundary = isProtected(host, path, cwd, true);
+  const system = boundary === HUB_SYSTEM;
+  if (boundary && !system) return boundary;
+  // `isProtected` resolved `cwd` (via payload or `caller.cwd`) or failed closed before getting here.
+  const base = cwdOf(host, cwd);
+  const given = tool === "Write" || tool === "Edit" || tool === "MultiEdit" ? host.fact("payload", "tool_input") : null;
+  const inputs: { readonly [key: string]: Json } =
+    given !== null && typeof given === "object" && !Array.isArray(given) ? (given as { readonly [key: string]: Json }) : {};
+  let content: string | null = null;
+  // A Write past the payload fact's cap comes as its content's head with the whole one's measures beside it (host.d.ts
+  // `payload`): the staging size and the instruction line count read those, as Python read the whole text.
+  let cut: { readonly bytes: number; readonly lines: number } | null = null;
+  if (tool === "Write" && inputs["content"] !== undefined && inputs["content"] !== null) {
+    if (typeof inputs["content"] !== "string") throw new TypeError("a Write's content is not a string");
+    if (inputs["content_cut"] === true) {
+      const bytes = inputs["content_bytes"];
+      const lines = inputs["content_lines"];
+      if (typeof bytes !== "number" || typeof lines !== "number") throw new TypeError("a cut Write carries no measures");
+      cut = { bytes, lines };
+    } else {
+      content = inputs["content"] as string;
+    }
+  }
+  const editing = tool === "Edit" || tool === "MultiEdit";
+  let cutEdits: number | null = null;
+  if (editing && inputs["edits_cut"] === true) {
+    if (typeof inputs["edits_bytes"] !== "number") throw new TypeError("a cut edit carries no measure");
+    cutEdits = inputs["edits_bytes"];
+  }
+  const edits = editing && cutEdits === null ? editsOf(inputs, tool) : null;
+  let size: number | null = null;
+  const absolute = realpath(host, join(base, path));
+  if (edits !== null && casefold(absolute).split("/").includes("staging")) {
+    size = editSize(host, absolute, edits);
+  }
+  const staging = stagingDump(host, path, base, content, cut === null ? size : cut.bytes, false, cutEdits);
+  if (staging) return staging;
+  const growth = instructionGrowth(host, path, base, content, edits, false, cut === null ? null : cut.lines, cutEdits);
+  if (growth) return growth;
+  const said = posture(path, tool);
+  if (said !== null) return { kind: "refuse", reason: said, name: "owner-posture" };
+  const top = sharedTop(host, path, base);
+  if (top !== null) return admitShared(host, top, path);
+  return system ? { kind: "note", text: hubNote([tool]) } : ABSTAIN;
+}
+
+export function judge(facts: Facts, host: Host): Verdict {
+  CALL_MEMO = {
+    realpath: new Map(),
+    stat: new Map(),
+    missing: new Set(),
+    setting: new Map(),
+    repoRoot: new Map(),
+    envHome: undefined,
+  };
+  try {
+    return SHELL_TOOLS.includes(facts.tool ?? "") ? judgeShell(facts, host) : judgeFile(facts, host);
+  } catch (raised) {
+    if (raised !== null && typeof raised === "object") {
+      if (typeof (raised as FailClosed).failClosed === "string") {
+        return { kind: "refuse", reason: (raised as FailClosed).failClosed, name: (raised as FailClosed).name };
+      }
+      if (typeof (raised as Deferral).deferral === "string") {
+        return { kind: "cannot_decide", why: "not_moved:" + (raised as Deferral).deferral };
+      }
+    }
+    throw raised;
+  } finally {
+    CALL_MEMO = null;
+    PROTECT_SHAPES = null;
+    PROTECT_PARENT = null;
+  }
+}

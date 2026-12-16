@@ -1,0 +1,571 @@
+//! The friction ledger's rows a hook call writes with its answer (gen3 fleetd/hooks/judge.py:497-514 `body`,
+//! fleetd/hooks/friction.py:880-1000 `_record`/`record_gate`, and gen3's native `friction_record` commit op,
+//! rust/crates/fleetd-hooks/src/rungs/mod.rs:2380-2444): one row per outcome in `<global>/.state/friction.jsonl`, appended
+//! in one write before the answer leaves.
+//!
+//! - a gate event's refusal (PreToolUse `argv-guard`, Stop `stop-guard`): `<event>:<tool>:<rung>`, its `tool_use_id`
+//!   and, for a refusal that also composed missing lines, their `checks`; a rung whose harm gen3 names carries it as
+//!   `caught`;
+//! - every rung that could not tell (`<friction.bypass_prefix>cant-tell.<rung>`), on any event;
+//! - an allowed PreToolUse the rules rewrote (`<prefix>rewrite.<rung>`, kind `rewrite`);
+//! - each `friction_record` effect a rule asked for (an unsettled guard's count), which settlement owns.
+//!
+//! What the composer saw is [`Tally`], taken from the rules' answers ([`Tally::of`]); the seat is the caller's declared
+//! name, else the one seat the chat roster binds its session to. Fail-open: a row that cannot be written is lost, never
+//! the answer. FLOOR: gen3's keeper recut of the seat name (`home.keeper_or`) is not applied.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use fleetd_infra::fs::{open_no_follow, LockGuard};
+use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{Map, Value};
+
+use super::Settlement;
+use crate::effects::ValidatedEffect;
+use crate::host::{Fault, RuleAnswer, RuleVerdict};
+use crate::Event;
+
+/// `friction.CAUGHT`: the harm a refusal by the rung prevented, as gen3's screen (`whyscreen.why_text` at
+/// `friction.why_max_chars`) leaves it; this text is the ledger's own, so the screen's path and credential passes have
+/// nothing to take, and only its character filter and cap apply ([`screened`]).
+const CAUGHT: &[(&str, &str)] = &[(
+    "hub-cost",
+    "heavy or unbounded work starting on the machine every seat shares: a shape the cost book measured or the start \
+     table declared over hub_cost.heavy_cpu_s, a test run started on another machine through ssh outside a fab \
+     admission, or a scan past hub_cost.scan_max_entries \u{2014} evidence: the call's own argv against the book's \
+     cells and the scan bound",
+)];
+
+/// What one call's rules said that the ledger counts (gen3 judge `Verdict`'s rung, checks, through and rewrites).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tally {
+    /// The rung that refused, or the missing lines' rung (`brief-lines` for several).
+    pub rung: Option<String>,
+    /// The missing lines' checks, in the order the seat reads them (with the refusing rung first beside a refusal).
+    pub checks: Vec<String>,
+    /// Rungs that could not tell.
+    pub through: Vec<String>,
+    /// Rungs that rewrote the call.
+    pub rewrites: Vec<String>,
+    /// The caller's seat (`friction._seat`).
+    pub seat: Option<String>,
+    /// `friction.bypass_prefix`.
+    pub prefix: String,
+}
+
+impl Tally {
+    /// gen3 judge.decide's bookkeeping over the rules' answers in order: the first refusal stops it; `capacity` are the
+    /// rungs whose raise is a note, not a cant-tell (`judge.capacity_rungs`), mutating rungs never among them.
+    pub fn of(answers: &[RuleAnswer], tool: Option<&str>, capacity: &[String], prefix: &str) -> Tally {
+        let mut tally = Tally { prefix: prefix.to_string(), ..Tally::default() };
+        let mut missing: Vec<(String, Vec<String>)> = Vec::new();
+        let checks = |missing: &[(String, Vec<String>)]| {
+            let mut out: Vec<String> = Vec::new();
+            for check in missing.iter().flat_map(|(_, c)| c) {
+                if !out.contains(check) {
+                    out.push(check.clone());
+                }
+            }
+            out
+        };
+        for answer in answers {
+            let id = answer.id.as_str();
+            match &answer.verdict {
+                RuleVerdict::Refuse { name, .. } => {
+                    let rung = name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
+                    if !missing.is_empty() {
+                        tally.checks = std::iter::once(rung.clone()).chain(checks(&missing)).collect();
+                    }
+                    tally.rung = Some(rung);
+                    return tally;
+                }
+                RuleVerdict::Missing { lines, name, .. } => {
+                    let rung = name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
+                    missing.push((rung, lines.iter().map(|l| l.check.clone()).collect()));
+                }
+                RuleVerdict::CannotDecide { fault: Fault::Rule, .. } => tally.through.push(id.to_string()),
+                RuleVerdict::CannotDecide { fault: Fault::Threw, .. } => {
+                    let mutating = crate::hosted::MUTATING_RUNGS.contains(&id);
+                    if mutating || tool.is_some_and(|t| crate::hosted::EDIT_TOOLS.contains(&t)) || !capacity.iter().any(|c| c == id) {
+                        tally.through.push(id.to_string());
+                    }
+                }
+                // Any other fault reaches this tally only from a write the composer let through with a note.
+                RuleVerdict::CannotDecide { .. } => tally.through.push(id.to_string()),
+                RuleVerdict::Prefix { text } if !text.is_empty() => tally.rewrites.push(id.to_string()),
+                RuleVerdict::Rewrite { fields, command, prefix, .. }
+                    if (!fields.is_empty() || command.is_some() || !prefix.is_empty())
+                        && !tally.rewrites.iter().any(|r| r == id) =>
+                {
+                    tally.rewrites.push(id.to_string());
+                }
+                _ => {}
+            }
+        }
+        if !missing.is_empty() {
+            tally.rung = Some(if missing.len() == 1 { missing[0].0.clone() } else { "brief-lines".to_string() });
+            tally.checks = checks(&missing);
+        }
+        tally
+    }
+
+    /// A refusal with no rule answers before it (`judge.max_command_chars`'s, ahead of every rung).
+    pub fn refused(rung: &str, prefix: &str) -> Tally {
+        Tally { rung: Some(rung.to_string()), prefix: prefix.to_string(), ..Tally::default() }
+    }
+
+    /// Whether the call writes any row of its own (the seat is looked up only then).
+    pub fn writes(&self) -> bool {
+        self.rung.is_some() || !self.through.is_empty() || !self.rewrites.is_empty()
+    }
+}
+
+/// `friction._token`: `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`.
+pub fn token(v: &str) -> bool {
+    let b = v.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(c))
+}
+
+fn tok(v: Option<&str>) -> PyJson {
+    v.filter(|s| token(s)).map_or(PyJson::Null, PyJson::str)
+}
+
+/// `whyscreen.why_text`'s character filter and cap, for the ledger's own text.
+fn screened(text: &str, cap: usize) -> Option<String> {
+    let line: String = text.chars().filter(|c| (' '..='~').contains(c)).collect();
+    let line = line.trim();
+    if line.is_empty() || cap < 8 {
+        return None;
+    }
+    if line.len() <= cap {
+        return Some(line.to_string());
+    }
+    Some(format!("{}...", line[..cap - 3].trim_end()))
+}
+
+/// `judge.GATES`: the guard a refusal on the event counts against; any other event is its own name.
+fn guard(event: Event) -> &'static str {
+    match event {
+        Event::PreToolUse => "argv-guard",
+        Event::Stop => "stop-guard",
+        other => other.as_str(),
+    }
+}
+
+/// One row (`friction._record`), compact JSON in one append, 0600.
+struct Row<'a> {
+    guard: &'a str,
+    reason: Option<&'a str>,
+    session: Option<&'a str>,
+    seat: Option<&'a str>,
+    kind: Option<&'a str>,
+    facts: Vec<(String, PyJson)>,
+    caught: Option<String>,
+}
+
+fn try_append(global_dir: &Path, row: Row<'_>, at: f64) -> Result<(), String> {
+    if !token(row.guard) {
+        return Err(format!("invalid friction guard {:?}", row.guard));
+    }
+    let id = fleetd_infra::crypto::random_bytes::<8>().map_err(|e| format!("random id: {e}"))?;
+    let mut doc = PyJson::obj([
+        ("id", PyJson::str(&id.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+        ("ts", PyJson::str(&UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map_or_else(String::new, UtcTimestamp::format_utc_seconds))),
+        ("guard", PyJson::str(row.guard)),
+        ("seat", tok(row.seat)),
+        ("session", tok(row.session)),
+        ("reason", tok(row.reason)),
+    ]);
+    if let Some(kind) = row.kind {
+        doc.set("kind", PyJson::str(kind));
+    }
+    if !row.facts.is_empty() {
+        doc.set("facts", PyJson::Object(row.facts));
+    }
+    if let Some(caught) = row.caught {
+        doc.set("caught", PyJson::Str(caught));
+    }
+    write_line(global_dir, &doc)
+}
+
+/// One row the git hooks' counter writes (gen3 `_record` as `command_record` and `_leased_skip` call it): the row's
+/// identity, then `rawcwd` (an absolute path), its safe `facts`, the lease's `hit` members and the screened `why`, in
+/// gen3's order.
+pub(crate) struct Counted<'a> {
+    pub guard: &'a str,
+    pub reason: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub seat: Option<&'a str>,
+    pub rawcwd: Option<&'a str>,
+    pub facts: Vec<(String, PyJson)>,
+    pub hit: Vec<(String, PyJson)>,
+    pub why: Option<String>,
+}
+
+/// Append one [`Counted`] row; Err names why nothing was written.
+pub(crate) fn try_append_counted(global_dir: &Path, c: Counted<'_>, at: f64) -> Result<(), String> {
+    if !token(c.guard) {
+        return Err(format!("invalid friction guard {:?}", c.guard));
+    }
+    let id = fleetd_infra::crypto::random_bytes::<8>().map_err(|e| format!("random id: {e}"))?;
+    let mut doc = PyJson::obj([
+        ("id", PyJson::str(&id.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+        ("ts", PyJson::str(&UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map_or_else(String::new, UtcTimestamp::format_utc_seconds))),
+        ("guard", PyJson::str(c.guard)),
+        ("seat", tok(c.seat)),
+        ("session", tok(c.session)),
+        ("reason", tok(c.reason)),
+    ]);
+    if let Some(cwd) = c.rawcwd.filter(|p| p.starts_with('/') && !p.contains('\0') && p.len() <= 4096) {
+        doc.set("rawcwd", PyJson::str(cwd));
+    }
+    if !c.facts.is_empty() {
+        doc.set("facts", PyJson::Object(c.facts));
+    }
+    for (k, v) in c.hit {
+        doc.set(&k, v);
+    }
+    if let Some(why) = c.why {
+        doc.set("why", PyJson::Str(why));
+    }
+    write_line(global_dir, &doc)
+}
+
+/// The one append every row takes: `<global>/.state/friction.jsonl`, one line in one write, 0600.
+fn write_line(global_dir: &Path, doc: &PyJson) -> Result<(), String> {
+    let dest = global_dir.join(".state").join("friction.jsonl");
+    std::fs::create_dir_all(global_dir.join(".state")).map_err(|e| format!("mkdir .state: {e}"))?;
+    let mut f = super::append_to(&dest, OpenOptions::new().mode(0o600))
+        .ok_or_else(|| format!("cannot open {} for append", dest.display()))?;
+    f.write_all(format!("{}\n", pyjson::dumps(doc)).as_bytes())
+        .map_err(|e| format!("write {}: {e}", dest.display()))
+}
+
+fn append(global_dir: &Path, row: Row<'_>, at: f64) {
+    let _ = try_append(global_dir, row, at);
+}
+
+fn row_from_effect<'a>(effect: &'a ValidatedEffect, seat: Option<&'a str>) -> Option<Row<'a>> {
+    let arg = |k: &str| effect.args.get(k).and_then(Value::as_str);
+    Some(Row {
+        guard: arg("guard")?,
+        reason: arg("reason"),
+        session: arg("session").filter(|v| !v.is_empty()),
+        seat,
+        kind: None,
+        facts: safe_facts(effect.args.get("facts").and_then(Value::as_object)),
+        caught: None,
+    })
+}
+
+/// Synchronously append one `friction_record` effect, failing closed on any I/O error (gen3 6fb0688a6854).
+pub(crate) fn try_append_effect(global_dir: &Path, effect: &ValidatedEffect, seat: Option<&str>, at: f64) -> Result<(), String> {
+    let row = row_from_effect(effect, seat).ok_or("friction_record missing guard")?;
+    try_append(global_dir, row, at)
+}
+
+/// A row's safe facts (`_record`): token texts, and `repeat` when it is a count of two or more.
+fn safe_facts(facts: Option<&Map<String, Value>>) -> Vec<(String, PyJson)> {
+    let mut out = Vec::new();
+    for (k, v) in facts.into_iter().flatten() {
+        match v {
+            Value::String(s) if token(s) => out.push((k.clone(), PyJson::str(s))),
+            Value::Number(n) if k == "repeat" && n.as_i64().is_some_and(|r| r >= 2) => out.push((k.clone(), PyJson::from(v))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether settlement writes this effect itself: a rule's `friction_record`, committed with the answer.
+pub fn owns(effect: &ValidatedEffect) -> bool {
+    effect.op == "friction_record"
+}
+
+/// The call's rows, written with its answer (crate::settle::committed). `why_max_chars` is `friction.why_max_chars`.
+pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
+    let t = &s.friction;
+    let text = |key: &str| s.payload.get(key).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let session = text("session_id");
+    let guard = guard(s.event);
+    let seat = t.seat.as_deref();
+    for name in &t.through {
+        let reason = format!("{}cant-tell.{name}", t.prefix);
+        append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, facts: Vec::new(), caught: None }, s.at);
+    }
+    match (&t.rung, s.event) {
+        (Some(rung), Event::PreToolUse | Event::Stop) => {
+            let tool = text("tool_name").filter(|v| token(v));
+            let reason: Vec<&str> = [Some(s.event.as_str()), tool, Some(rung.as_str()).filter(|r| token(r))].into_iter().flatten().collect();
+            let reason = reason.join(":");
+            let mut facts = Vec::new();
+            if !t.checks.is_empty() && t.checks != [rung.clone()] {
+                let checks = t.checks.join(".");
+                if token(&checks) {
+                    facts.push(("checks".to_string(), PyJson::str(&checks)));
+                }
+            }
+            if let Some(id) = text("tool_use_id").filter(|v| token(v)) {
+                facts.push(("tool_use_id".to_string(), PyJson::str(id)));
+            }
+            let caught = CAUGHT.iter().find(|(r, _)| r == rung).and_then(|(_, c)| screened(c, why_max_chars));
+            append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, facts, caught }, s.at);
+        }
+        (None, Event::PreToolUse) if !t.rewrites.is_empty() => {
+            for name in &t.rewrites {
+                let reason = format!("{}rewrite.{name}", t.prefix);
+                let row = Row { guard, reason: Some(&reason), session, seat, kind: Some("rewrite"), facts: Vec::new(), caught: None };
+                append(global_dir, row, s.at);
+            }
+        }
+        _ => {}
+    }
+    for effect in s.after.iter().filter(|e| owns(e)) {
+        if let Some(mut row) = row_from_effect(effect, seat) {
+            // As for a refusal above, only ledger-owned text can become `caught`.
+            if row.guard == "argv-guard" && row.reason.is_some_and(|r| r.strip_prefix(&t.prefix) == Some("observe.hub-cost")) {
+                let harm = match effect.args.get("facts").and_then(|f| f.get("branch")).and_then(Value::as_str) {
+                    Some("cv") => Some("a corpus-wide CV operation on the shared hub"),
+                    Some("search") => Some("a built-in search tool's walk from a root outside one git checkout (hub_cost.unsettled_recursive)"),
+                    _ => None,
+                };
+                row.caught = harm.and_then(|text| screened(text, why_max_chars));
+            }
+            append(global_dir, row, s.at);
+        }
+    }
+}
+
+/// Bounded first-line read that dates the live ledger without reading the whole file (`fe1d7032da59`).
+pub const FIRST_ROW_MAX: usize = 64 * 1024;
+/// Default retention window in days (`friction.retain_days`).
+pub const DEFAULT_RETAIN_DAYS: i64 = 29;
+const ROTATE_LOCK_WAIT: Duration = Duration::from_secs(5);
+const ROTATE_LOCK_STEP: Duration = Duration::from_millis(5);
+
+fn utc_day(epoch: i64) -> String {
+    let (y, m, d) = fleetd_infra::time::civil_from_days(epoch.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// gen3 `calendar.timegm(time.strptime(day, "%Y-%m-%d"))` held to the written `YYYY-MM-DD` (`fleetd_infra::time::parse_date`).
+fn day_epoch(day: &str) -> Option<i64> {
+    let (y, m, d) = fleetd_infra::time::parse_date(day)?;
+    Some(fleetd_infra::time::days_from_civil(y, m, d) * 86_400)
+}
+
+fn parse_ts_day(ts: &str) -> Option<String> {
+    let parsed = UtcTimestamp::parse_iso_utc(ts.trim())?;
+    Some(utc_day(parsed.as_unix_f64().floor() as i64))
+}
+
+fn first_day(dest: &Path) -> Option<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let file = match open_no_follow(dest, &mut opts, true) {
+        Ok(f) => f,
+        Err(_) => return None, // fail-open-allow: gen3 friction._first_day falls back to mtime on unreadable file
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    if file.take(FIRST_ROW_MAX as u64).read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    let nl = buf.iter().position(|&b| b == b'\n')?;
+    let line = std::str::from_utf8(&buf[..nl]).ok()?;
+    let doc: Value = fleetd_infra::json::decode(line.as_bytes()).ok()?;
+    let ts = doc.get("ts").and_then(Value::as_str)?;
+    parse_ts_day(ts)
+}
+
+fn mtime_day(meta: &fs::Metadata) -> Option<String> {
+    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(utc_day(dur.as_secs() as i64))
+}
+
+/// Close the live friction ledger into `<base>.<YYYY-MM-DD>` of the UTC day its first row began
+/// (clamped to yesterday if older than retention), never overwriting an existing generation, and
+/// prune regular date-named archives (plus pre-day `.1`) whose name and mtime are both past
+/// `keep_days`.
+pub fn rotate(base: &Path, now: f64, keep_days: i64) -> Result<Option<PathBuf>, String> {
+    let keep = keep_days.max(0);
+    let today_str = utc_day(now.floor() as i64);
+    let today = day_epoch(&today_str).ok_or_else(|| "invalid rotation timestamp".to_string())?;
+    if let Some(parent) = base.parent() {
+        if !parent.exists() {
+            return Ok(None);
+        }
+    }
+    let pre = match fs::symlink_metadata(base) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("lstat {}: {e}", base.display())),
+    };
+    if !matches!(first_day(base).or_else(|| mtime_day(&pre)).as_deref().and_then(day_epoch), Some(e) if e < today) {
+        return Ok(None);
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", base.display()));
+    let _held = LockGuard::exclusive_until(&lock_path, Instant::now() + ROTATE_LOCK_WAIT, ROTATE_LOCK_STEP)
+        .map_err(|e| format!("friction-rotate lock {}: {e}", lock_path.display()))?;
+    let meta = match fs::symlink_metadata(base) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("lstat {}: {e}", base.display())),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let first = first_day(base).or_else(|| mtime_day(&meta));
+    let mut at = match first.as_deref().and_then(day_epoch) {
+        Some(epoch) => epoch,
+        None => return Ok(None),
+    };
+    if at < today - keep * 86_400 {
+        at = today - 86_400;
+    }
+    while at < today {
+        let candidate = PathBuf::from(format!("{}.{}", base.display(), utc_day(at)));
+        let occupied = match fs::symlink_metadata(&candidate) {
+            Ok(_) => true,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("lstat {}: {e}", candidate.display())),
+        };
+        if !occupied {
+            fs::rename(base, &candidate).map_err(|e| format!("rename {} -> {}: {e}", base.display(), candidate.display()))?;
+            prune(base, now, keep, Some(&candidate));
+            return Ok(Some(candidate));
+        }
+        at += 86_400;
+    }
+    Ok(None)
+}
+
+fn prune(base: &Path, now: f64, keep_days: i64, just_closed: Option<&Path>) {
+    let cutoff = utc_day(now.floor() as i64 - keep_days * 86_400);
+    let Some(dir) = base.parent() else {
+        return;
+    };
+    let Some(base_name) = base.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base_name}.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(other) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(suffix) = other.strip_prefix(&prefix) else {
+            continue;
+        };
+        let full = dir.join(&other);
+        if just_closed.is_some_and(|p| p == full) {
+            continue;
+        }
+        if suffix != "1" {
+            let valid_old = day_epoch(suffix).is_some() && suffix < cutoff.as_str();
+            if !valid_old {
+                continue;
+            }
+        }
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_file() && mtime_day(&meta).is_some_and(|d| d < cutoff) {
+            let _ = fs::remove_file(&full);
+        }
+    }
+}
+
+/// Ordered list of readable ledger generations (`[closed..., live]`) within `[since, now]` and `keep_days`.
+pub fn generations(base: &Path, since: Option<f64>, now: f64, keep_days: i64) -> Vec<PathBuf> {
+    let keep = keep_days.max(0);
+    let today = day_epoch(&utc_day(now.floor() as i64)).unwrap_or(0);
+    let floor = today - keep * 86_400;
+    let start = match since.and_then(|s| day_epoch(&utc_day(s.floor() as i64))) {
+        Some(s) => s.max(floor),
+        None => floor,
+    };
+    let mut out = Vec::new();
+    let mut at = start;
+    while at <= today {
+        let candidate = PathBuf::from(format!("{}.{}", base.display(), utc_day(at)));
+        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
+            out.push(candidate);
+        }
+        at += 86_400;
+    }
+    if fs::symlink_metadata(base).is_ok_and(|m| m.file_type().is_file()) {
+        out.push(base.to_path_buf());
+    }
+    out
+}
+
+/// Resident friction tick rotation (`frictionloop.py Owner.rotate`): returns report lines without losing the tick.
+pub fn tick_rotate(base: &Path, now: f64, keep_days: i64) -> Vec<String> {
+    match rotate(base, now, keep_days) {
+        Ok(Some(closed)) => {
+            let name = closed
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            vec![format!("friction ledger: closed {name}")]
+        }
+        Ok(None) => Vec::new(),
+        Err(why) => vec![format!("friction ledger: rotation FAILED ({why})")],
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("g5-friction-hardening-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn first_day_does_not_block_on_fifo() {
+        let dir = fresh_dir("fifo");
+        let fifo = dir.join("friction.jsonl");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(first_day(&fifo_clone));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(got) => {
+                let _ = handle.join();
+                let _ = fs::remove_dir_all(&dir);
+                assert!(got.is_none(), "first_day must reject FIFO");
+            }
+            Err(_) => {
+                let _ = OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                let _ = fs::remove_dir_all(&dir);
+                panic!("first_day blocked on FIFO");
+            }
+        }
+    }
+}

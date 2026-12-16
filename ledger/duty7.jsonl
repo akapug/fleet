@@ -1,0 +1,213 @@
+{"id":"invocation:argv:fab release --break-glass","duty":7}
+{"id":"invocation:argv:fab release --front-down","duty":7}
+{"id":"invocation:argv:fab release --gh-repo","duty":7}
+{"id":"invocation:argv:fab release --host","duty":7}
+{"id":"invocation:argv:fab release --hub-dir","duty":7}
+{"id":"invocation:argv:fab release --install-timer","duty":7}
+{"id":"invocation:argv:fab release --public","duty":7}
+{"id":"invocation:argv:fab release --repo","duty":7}
+{"id":"invocation:argv:fab release --target","duty":7}
+{"id":"invocation:argv:fab release --timer","duty":7}
+{"id":"invocation:argv:fab release --trunk","duty":7}
+{"id":"invocation:argv:fab release nightly --install-timer --host","duty":7}
+{"id":"invocation:argv:fab work release --generation","duty":7}
+{"id":"invocation:argv:fab work release --lease","duty":7}
+{"id":"invocation:argv:fab work release --park","duty":7}
+{"id":"invocation:argv:fab work release --path","duty":7}
+{"id":"invocation:argv:fab work release --repo","duty":7}
+{"id":"invocation:argv:fab work release --stale","duty":7}
+{"id":"invocation:argv:fab work release --superseded","duty":7}
+{"id":"invocation:routes:fab release","duty":7}
+{"id":"invocation:routes:fab release nightly --install-timer","duty":7}
+{"id":"invocation:routes:fab release nightly run","duty":7}
+{"id":"invocation:routes:fab release nightly status","duty":7}
+{"id":"invocation:routes:fab work release","duty":7}
+{"id":"setting:bones.json:bones.goal.cutover_flat_page_s","duty":7}
+{"id":"setting:bones.json:bones.goal.offhub_seat_max_releases_behind","duty":7}
+{"id":"setting:bones.json:bones.release.flip_actions","duty":7}
+{"id":"setting:bones.json:bones.threads.release_link","duty":7}
+{"id":"setting:bones.json:stack.breach.release_grace_min","duty":7}
+{"id":"setting:door.json:deploy.render_timeout_s","duty":7}
+{"id":"setting:door.json:deploy.restart_front_only_on_change","duty":7}
+{"id":"setting:door.json:deploy.start_rehearsal","duty":7}
+{"id":"setting:door.json:deploy.start_rehearsal_timeout_s","duty":7}
+{"id":"setting:door.json:deploy.swap_meter_call_ms","duty":7}
+{"id":"setting:door.json:deploy.swap_meter_every_ms","duty":7}
+{"id":"setting:door.json:deploy.swap_meter_settle_max_s","duty":7}
+{"id":"setting:door.json:deploy.swap_meter_settle_samples","duty":7}
+{"id":"setting:door.json:release.canary_sample_max_age_s","duty":7}
+{"id":"setting:door.json:release.canary_window_s","duty":7}
+{"id":"setting:door.json:release.companion_settle_s","duty":7}
+{"id":"setting:door.json:release.front_mode","duty":7}
+{"id":"setting:door.json:release.sole_companions","duty":7}
+{"id":"setting:door.json:release.sole_handover_budget_s","duty":7}
+{"id":"setting:door.json:release.sole_held_units","duty":7}
+{"id":"setting:door.json:release.sole_keep_unchanged_binary","duty":7}
+{"id":"setting:door.json:release.sole_ready_file","duty":7}
+{"id":"setting:door.json:release.sole_unit","duty":7}
+{"id":"setting:door.json:release.sole_unit_dir","duty":7}
+{"id":"setting:fab-release.json:exportfollow.argv","duty":7}
+{"id":"setting:fab-release.json:exportfollow.every","duty":7}
+{"id":"setting:fab-release.json:exportfollow.memory_max_bytes","duty":7}
+{"id":"setting:fab-release.json:exportfollow.timeout_s","duty":7}
+{"id":"setting:fab-release.json:exportfollow.tmp_dir","duty":7}
+{"id":"setting:fab-release.json:releasefollow.argv","duty":7}
+{"id":"setting:fab-release.json:releasefollow.breakglass_intent_ttl_s","duty":7}
+{"id":"setting:fab-release.json:releasefollow.breakglass_lock_wait_s","duty":7}
+{"id":"setting:fab-release.json:releasefollow.every","duty":7}
+{"id":"setting:fab-release.json:releasefollow.min_interval_s","duty":7}
+{"id":"setting:fab-release.json:releasefollow.spread","duty":7}
+{"id":"setting:fab-release.json:releasefollow.timeout_s","duty":7}
+{"id":"setting:fabd.json:fabd_node.keep_releases","duty":7}
+{"id":"setting:hub-cost.json:hub_cost.deploy_clones","duty":7}
+{"id":"setting:hub-cost.json:hub_cost.start_light_in_deploy_clone","duty":7}
+{"id":"setting:landmeter.json:land.meter.release_behind_commits","duty":7}
+{"id":"setting:landmeter.json:land.meter.release_behind_grace_cycles","duty":7}
+{"id":"setting:landmeter.json:land.meter.release_behind_min","duty":7}
+{"id":"state:setting:door.json:release.sole_ready_file","duty":7}
+{"id":"state:setting:door.json:release.sole_unit_dir","duty":7}
+{"id":"state:setting:fab-release.json:exportfollow.tmp_dir","duty":7}
+{"id":"py_file:fleetd/bones/cutover.py","duty":7}
+{"id":"py_file:fleetd/releasehealth.py","duty":7}
+{"id":"gen4_rs:rust/crates/fleetd-bin/src/cli_release.rs","duty":7}
+{"id":"gen4_rs:rust/crates/fleetd-bin/src/cutover.rs","duty":7}
+{"id":"routes_domain:fab-release","duty":7}
+{"id":"routes_domain:fab-release-run","duty":7}
+{"id":"routes_domain:fab-release-timer","duty":7}
+{"id":"socket_op:fleetd:work.release","duty":7}
+{"id":"outside_unit_clock:unit:fab-release-nightly.timer","duty":7}
+{"id":"go_file:client/cmd/fabc/release.go","duty":7}
+{"id":"env_var:FLEET_ARTIFACT_ROOT","duty":7}
+{"id":"env_var:FLEET_CREDENTIAL_HOME","duty":7}
+{"id":"env_var:FLEET_OWN_RELEASE","duty":7}
+{"id":"env_var:FLEET_RELEASE","duty":7}
+{"id":"env_var:FLEET_RELEASE_KEEP_N","duty":7}
+{"id":"env_var:FLEET_RELEASE_RESTART_UNITS","duty":7}
+{"id":"env_var:FLEET_RUST_FRONT_BIN","duty":7}
+{"id":"env_var:FLEET_USER_UNIT_DIR","duty":7}
+{"id":"test_module:tests/door/__init__.py","duty":7}
+{"id":"test_module:tests/door/_fixture_deploy.py","duty":7}
+{"id":"test_module:tests/door/_fixture_guard_deploy.py","duty":7}
+{"id":"test_module:tests/door/resident_process_fixture.py","duty":7}
+{"id":"test_module:tests/door/support.py","duty":7}
+{"id":"test_module:tests/door/test_agent_roster.py","duty":7}
+{"id":"test_module:tests/door/test_budget_capture.py","duty":7}
+{"id":"test_module:tests/door/test_budget_contract.py","duty":7}
+{"id":"test_module:tests/door/test_budget_fixture.py","duty":7}
+{"id":"test_module:tests/door/test_budget_host_ceiling.py","duty":7}
+{"id":"test_module:tests/door/test_cli_seat_enrol.py","duty":7}
+{"id":"test_module:tests/door/test_cli_seat_enrol_a.py","duty":7}
+{"id":"test_module:tests/door/test_cli_seat_enrol_b.py","duty":7}
+{"id":"test_module:tests/door/test_cli_seat_enrol_c.py","duty":7}
+{"id":"test_module:tests/door/test_conditional_selection.py","duty":7}
+{"id":"test_module:tests/door/test_deploy.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_a.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_b.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_c.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_d.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_e.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_fabd_enroll.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_fleetd_rs_guard.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_part1.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_part1_a.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_part1_b.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_part1_c.py","duty":7}
+{"id":"test_module:tests/door/test_deploy_part1_d.py","duty":7}
+{"id":"test_module:tests/door/test_door_promotion.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_enroll.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_front.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_node.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_node_a.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_node_b.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_node_delta_failures.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_node_login.py","duty":7}
+{"id":"test_module:tests/door/test_fabd_node_maint_reboot.py","duty":7}
+{"id":"test_module:tests/door/test_front_bindings.py","duty":7}
+{"id":"test_module:tests/door/test_front_kept.py","duty":7}
+{"id":"test_module:tests/door/test_front_mode_rust_sole.py","duty":7}
+{"id":"test_module:tests/door/test_front_not_serving.py","duty":7}
+{"id":"test_module:tests/door/test_front_python.py","duty":7}
+{"id":"test_module:tests/door/test_front_ready_unit.py","duty":7}
+{"id":"test_module:tests/door/test_front_shared_links.py","duty":7}
+{"id":"test_module:tests/door/test_front_socket_unit.py","duty":7}
+{"id":"test_module:tests/door/test_front_swap_bed.py","duty":7}
+{"id":"test_module:tests/door/test_front_swap_bed_a.py","duty":7}
+{"id":"test_module:tests/door/test_front_swap_bed_b.py","duty":7}
+{"id":"test_module:tests/door/test_front_swap_bed_c.py","duty":7}
+{"id":"test_module:tests/door/test_front_swap_line.py","duty":7}
+{"id":"test_module:tests/door/test_front_swap_meter.py","duty":7}
+{"id":"test_module:tests/door/test_front_swap_task_read.py","duty":7}
+{"id":"test_module:tests/door/test_front_unit_failed.py","duty":7}
+{"id":"test_module:tests/door/test_front_unit_preflight.py","duty":7}
+{"id":"test_module:tests/door/test_gc_custody.py","duty":7}
+{"id":"test_module:tests/door/test_gc_trash.py","duty":7}
+{"id":"test_module:tests/door/test_help_artifact.py","duty":7}
+{"id":"test_module:tests/door/test_hook_admission.py","duty":7}
+{"id":"test_module:tests/door/test_keeper_units.py","duty":7}
+{"id":"test_module:tests/door/test_launch_hook_repair.py","duty":7}
+{"id":"test_module:tests/door/test_manifest_names_older_doors_know.py","duty":7}
+{"id":"test_module:tests/door/test_move_activation.py","duty":7}
+{"id":"test_module:tests/door/test_move_budget_caller_review.py","duty":7}
+{"id":"test_module:tests/door/test_move_front_ready.py","duty":7}
+{"id":"test_module:tests/door/test_move_idle_seat.py","duty":7}
+{"id":"test_module:tests/door/test_move_remote_seat.py","duty":7}
+{"id":"test_module:tests/door/test_move_role_backfill.py","duty":7}
+{"id":"test_module:tests/door/test_move_role_backfill_a.py","duty":7}
+{"id":"test_module:tests/door/test_move_role_backfill_b.py","duty":7}
+{"id":"test_module:tests/door/test_move_role_backfill_c.py","duty":7}
+{"id":"test_module:tests/door/test_move_role_backfill_d.py","duty":7}
+{"id":"test_module:tests/door/test_move_role_client.py","duty":7}
+{"id":"test_module:tests/door/test_move_role_grants.py","duty":7}
+{"id":"test_module:tests/door/test_move_seat.py","duty":7}
+{"id":"test_module:tests/door/test_move_seat_hooks.py","duty":7}
+{"id":"test_module:tests/door/test_move_waiter_notice.py","duty":7}
+{"id":"test_module:tests/door/test_node_release.py","duty":7}
+{"id":"test_module:tests/door/test_old_residents.py","duty":7}
+{"id":"test_module:tests/door/test_old_seat_units.py","duty":7}
+{"id":"test_module:tests/door/test_old_timers.py","duty":7}
+{"id":"test_module:tests/door/test_one_tree_door.py","duty":7}
+{"id":"test_module:tests/door/test_pair.py","duty":7}
+{"id":"test_module:tests/door/test_postcheck_pair.py","duty":7}
+{"id":"test_module:tests/door/test_release_census.py","duty":7}
+{"id":"test_module:tests/door/test_release_gate.py","duty":7}
+{"id":"test_module:tests/door/test_release_ledger.py","duty":7}
+{"id":"test_module:tests/door/test_release_pair_e2e.py","duty":7}
+{"id":"test_module:tests/door/test_restart_debt_interrupted.py","duty":7}
+{"id":"test_module:tests/door/test_route_call_bytes.py","duty":7}
+{"id":"test_module:tests/door/test_rust_binary_carry.py","duty":7}
+{"id":"test_module:tests/door/test_rust_debuginfo.py","duty":7}
+{"id":"test_module:tests/door/test_seat_enrol_plan.py","duty":7}
+{"id":"test_module:tests/door/test_seat_launchers.py","duty":7}
+{"id":"test_module:tests/door/test_seats_follow_front.py","duty":7}
+{"id":"test_module:tests/door/test_service_state_base.py","duty":7}
+{"id":"test_module:tests/door/test_start_rehearsal.py","duty":7}
+{"id":"test_module:tests/door/test_timer_drain.py","duty":7}
+{"id":"test_module:tests/door/test_timer_units.py","duty":7}
+{"id":"test_module:tests/door/test_unit_drain_private_bus.py","duty":7}
+{"id":"test_module:tests/door/test_unit_duties.py","duty":7}
+{"id":"test_module:tests/door/test_unit_identity.py","duty":7}
+{"id":"test_module:tests/door/test_units_to_flip.py","duty":7}
+{"id":"test_module:tests/door/test_watch_callers.py","duty":7}
+{"id":"test_module:tests/door/test_watch_release.py","duty":7}
+{"id":"test_module:tests/fleetd/release_night_nov25.py","duty":7}
+{"id":"test_module:tests/fleetd/test_boxweight.py","duty":7}
+{"id":"test_module:tests/fleetd/test_followdoor.py","duty":7}
+{"id":"test_module:tests/parity/test_cli_run_native_shared_ff.py","duty":7}
+{"id":"test_module:tests/parity/test_cli_run_release_reads_native.py","duty":7}
+{"id":"test_module:tests/repoexport.py","duty":7}
+{"id":"test_module:tests/test_export.py","duty":7}
+{"id":"test_module:tests/test_export_a.py","duty":7}
+{"id":"test_module:tests/test_export_b.py","duty":7}
+{"id":"test_module:tests/test_export_c.py","duty":7}
+{"id":"test_module:tests/test_export_d.py","duty":7}
+{"id":"test_module:tests/test_export_manifest.py","duty":7}
+{"id":"test_module:tests/test_export_readme.py","duty":7}
+{"id":"test_module:tests/test_fab_infra.py","duty":7}
+{"id":"test_module:tests/test_host_files.py","duty":7}
+{"id":"test_module:tests/test_linux_release_guards.py","duty":7}
+{"id":"test_module:tests/test_native_guard_venue.py","duty":7}
+{"id":"test_module:tests/test_release_proof_priority.py","duty":7}
+{"id":"test_module:tests/test_repo_export.py","duty":7}
+{"id":"test_module:tests/test_repo_export_birth.py","duty":7}
+{"id":"test_module:tests/test_route_table_door.py","duty":7}
+{"id":"invocation:routes:fleet pieces","duty":7}

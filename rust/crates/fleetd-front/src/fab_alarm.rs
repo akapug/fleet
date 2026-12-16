@@ -1,0 +1,2150 @@
+//! `fleetd fab-alarm --kind queue [--settings PATH] [--dry-run]`: the fab queue alarm, a one-shot site reader over the
+//! fab client's `capacity --json`, `status --json --limit 0` and `job get`, paging a chat room through `fleet chat
+//! post`. It ports `fab/bin/fab-queue-alarm-native.py` (the fab-queue-alarm-native timer, every 2 min)
+//! whole (task/13713): the same settings file, the same state file, the same pages, keys, CLEARED lines, UNKNOWN streaks
+//! and exit codes, so the timer's ExecStart moves from `python3 -I .../fab-queue-alarm-native.py` to this verb with no
+//! page repeated or lost at the switch. tests/fab_alarm_parity.rs holds every pass of
+//! tests/fixtures/fab_alarm/scenarios.json to the Python's own output (tests/fixtures/fab_alarm/oracle.py).
+//!
+//! The judgement the Python asked of `fleetd fab-eval stack` (the queue age and its reading) is the same function here,
+//! called in process (crate::fab_eval::eval_stack). The overflow kind is not ported: no unit runs it, and the routing page
+//! it judged is `fleet utilization run` (the fab-utilization timer, crate::utilization).
+//!
+//! Exit: 0 clear, 1 a measured alarm (or a page held on churn), 2 UNKNOWN or an undelivered page.
+
+#[path = "fab_alarm_defaults.rs"]
+mod defaults;
+
+use defaults::{FAB_CLIENT_ENV, FLEET_CLI_ENV, GEN5_RELEASE_ENV, NODE_ASLEEP_DEFAULT, PUSH_KEY_FILE_ENV};
+use fleetd_infra::pyjson::{dumps_value, float_repr};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const USAGE: &str = "usage: fleetd fab-alarm --kind queue [--settings PATH] [--dry-run]
+  One pass of the fab queue alarm (fab-queue-alarm-native timer): reads the fab client, pages the settings' room
+  through fleet chat post, keeps its receipts in the settings' state_file. --dry-run reads only: no state, no post.
+  exit 0 clear, 1 alarm, 2 UNKNOWN or undelivered";
+
+/// The page heading and the stderr name the Python used: a reader that greps either keeps reading them.
+const HEAD: &str = "FAB ALARM (native site reader):";
+const NAME: &str = "fab-queue-alarm-native";
+
+const GATE_PREFIX: &str = "gate-blocked:";
+const FAST_IDLE_PREFIX: &str = "fast-idle:";
+const UNPARSED_KEY: &str = "unparsed-refusal";
+const FINAL_STATES: [&str; 3] = ["SUCCEEDED", "FAILED", "CANCELLED"];
+const GLOBAL_WAITS: [&str; 6] = ["PROJECT_NODE_CAP:", "NO_NODE_NOW:", "NODE_UNREACHABLE:", "waiting for node authority isolation",
+    "CORE_BLOCKED: placement: pinned to ", "CORE_BLOCKED: placement: waiting for "];
+/// fabcap.KEPT_OFF: words of a host's refusal that keep the job off that node whatever its load.
+const KEPT_OFF: [&str; 8] = ["is under the floor", "is not the pinned host", "does not hold the required", "is excluded",
+    "takes only pinned jobs", "is too small for the ask", "declares no volume", "is the box fabd runs on"];
+const PIN_PHRASE: &str = " is not the pinned host ";
+
+/// The Python's DEFAULTS, in its order (a settings error names the first bad key in this order).
+fn defaults() -> Vec<(&'static str, Value)> {
+    vec![
+        ("fab_argv", json!([])), ("read_timeout_s", json!(120)), ("capacity_read_timeout_s", json!(120)),
+        ("max_read_bytes", json!(4194304)), ("max_age_s", json!(300)), ("unknown_passes", json!(2)),
+        ("future_skew_s", json!(10)), ("max_job_reads", json!(100)), ("queue_wait_min", json!(10)),
+        ("pinned_wait_min", json!(60)), ("idle_wait_s", json!(180)), ("fast_idle_wait_min", json!(5)),
+        ("holders_per_node", json!(3)), ("long_run_min", json!(90)), ("declared_factor", json!(1.5)),
+        ("busy_cpu_s_per_min", json!(1)), ("repeat_min", json!(30)), ("long_repeat_min", json!(120)),
+        ("overflow_min_job_min", json!(30)), ("overflow_repeat_min", json!(50)), ("overflow_max_gap_s", json!(4200)),
+        ("routing_order", json!([])), ("room", json!("")), ("owner", json!("")), ("chat_name", json!("fab-alarm")),
+        ("gate_blocked_page_s", json!(180)), ("gate_room", json!("")), ("gate_seats", json!([])),
+        ("state_file", json!("~/.local/state/fab-native-alarm.json")), ("post_timeout_s", json!(60)),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Python's readings of values.
+
+/// An UNKNOWN pass: its words and the cause its streak is keyed by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unknown {
+    pub msg: String,
+    pub cause: String,
+}
+
+fn unk(msg: impl Into<String>) -> Unknown {
+    Unknown { msg: msg.into(), cause: "unread".into() }
+}
+
+fn unk_c(msg: impl Into<String>, cause: &str) -> Unknown {
+    Unknown { msg: msg.into(), cause: cause.into() }
+}
+
+type Res<T> = Result<T, Unknown>;
+
+/// Python's `number`: an int or a finite float (never a bool).
+fn number(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64).filter(|f| f.is_finite())
+}
+
+fn is_int(v: Option<&Value>) -> bool {
+    v.is_some_and(|v| v.is_i64() || v.is_u64())
+}
+
+use fleetd_infra::json::truthy_opt as truthy;
+
+fn get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    v.as_object().and_then(|m| m.get(k))
+}
+
+/// `(v.get(k) or {})` read as an object: a missing or non-object value reads as empty.
+fn sub<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    get(v, k).filter(|x| x.is_object())
+}
+
+fn s_of(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+}
+
+/// `v or "default"` as text: a truthy value's str(), else the default.
+fn or_text(v: Option<&Value>, default: &str) -> String {
+    if truthy(v) { py_opt(v) } else { default.to_owned() }
+}
+
+/// Python's repr of a str.
+fn repr_str(s: &str) -> String {
+    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let mut out = String::new();
+    out.push(q);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == q => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push(q);
+    out
+}
+
+/// Python's repr of a value.
+fn py_repr(v: &Value) -> String {
+    match v {
+        Value::String(s) => repr_str(s),
+        Value::Array(a) => format!("[{}]", a.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) => format!(
+            "{{{}}}",
+            o.iter().map(|(k, v)| format!("{}: {}", repr_str(k), py_repr(v))).collect::<Vec<_>>().join(", ")
+        ),
+        other => py_str(other),
+    }
+}
+
+/// Python's str() of a value (`%s`).
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => i.to_string(),
+            (_, Some(u)) => u.to_string(),
+            _ => float_repr(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => s.clone(),
+        other => py_repr(other),
+    }
+}
+
+fn py_opt(v: Option<&Value>) -> String {
+    v.map_or_else(|| "None".to_owned(), py_str)
+}
+
+/// Python's type(v).__name__ of a JSON value.
+fn type_name(v: Option<&Value>) -> &'static str {
+    match v {
+        None | Some(Value::Null) => "NoneType",
+        Some(Value::Bool(_)) => "bool",
+        Some(Value::Number(n)) if n.is_f64() => "float",
+        Some(Value::Number(_)) => "int",
+        Some(Value::String(_)) => "str",
+        Some(Value::Array(_)) => "list",
+        Some(Value::Object(_)) => "dict",
+    }
+}
+
+/// Python's `%g`.
+fn g(x: f64) -> String {
+    fleetd_planner::contextcost::py_g(x)
+}
+
+/// `%g` of a value (an int or a float).
+fn gv(v: Option<&Value>) -> String {
+    g(number(v).unwrap_or(f64::NAN))
+}
+
+/// Python's `%.0f`.
+fn f0(x: f64) -> String {
+    format!("{x:.0}")
+}
+
+/// Python's `s[:n]`.
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+pub(crate) fn expanduser(p: &str) -> PathBuf {
+    match p.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(p)),
+        None if p == "~" => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(p)),
+        None => PathBuf::from(p),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// fabcap (fab/bin/fabcap.py): fabd's placement refusal read against the census's host names. Its patterns are
+// fixed, so they are hand scanners here (fleetd_infra::regex is for patterns a setting holds).
+
+/// fabcap._SCALAR (`[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?`) at the start of `s`, greedy: its length.
+fn scalar(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let digits = |from: usize| b.get(from..).map_or(0, |t| t.iter().take_while(|c| c.is_ascii_digit()).count());
+    let mut i = digits(0);
+    if i == 0 {
+        return None;
+    }
+    if b.get(i) == Some(&b'.') && digits(i + 1) > 0 {
+        i += 1 + digits(i + 1);
+    }
+    if b.get(i) == Some(&b'e') {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+') | Some(b'-')) {
+            j += 1;
+        }
+        let d = digits(j);
+        if d > 0 {
+            i = j + d;
+        }
+    }
+    Some(i)
+}
+
+/// fabcap.NEEDS at the start of `s` -> (least, most when named). `full` asks the whole of `s` (fullmatch).
+fn needs_at(s: &str, full: bool) -> Option<(f64, Option<f64>)> {
+    let mut rest = s.strip_prefix("needs ")?;
+    let n = scalar(rest)?;
+    let least: f64 = rest[..n].parse().ok()?;
+    rest = &rest[n..];
+    let mut most = None;
+    if let Some(r) = rest.strip_prefix(" of up to ") {
+        if let Some(m) = scalar(r) {
+            most = r[..m].parse().ok();
+            rest = &r[m..];
+        }
+    }
+    rest = rest.strip_prefix(" cores, ")?;
+    let n = scalar(rest)?;
+    rest = rest[n..].strip_prefix(" free on the ")?;
+    if !rest.as_bytes().first().is_some_and(|c| (b'1'..=b'9').contains(c)) {
+        return None;
+    }
+    let d = rest.bytes().take_while(u8::is_ascii_digit).count();
+    rest = rest[d..].strip_prefix(" node")?;
+    rest = rest.strip_prefix('s').unwrap_or(rest);
+    rest = rest.strip_prefix(" it may use")?;
+    (!full || rest.is_empty()).then_some((least, most))
+}
+
+/// fabcap.CALLER_HEAD.match: the caller's own waits.
+fn caller_head(clause: &str) -> bool {
+    if let Some(r) = clause.strip_prefix("floor ") {
+        if let Some(n) = scalar(r) {
+            if matches!(r.as_bytes().get(n), Some(b' ') | Some(b',')) {
+                return true;
+            }
+        }
+    }
+    for lead in ["pinned to ", "excluding ", "preferring ", "waiting for "] {
+        if let Some(r) = clause.strip_prefix(lead) {
+            if r.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                return true;
+            }
+        }
+    }
+    clause.starts_with("top blocker: ")
+}
+
+/// fabcap.JUDGED.sub: drop a trailing " (judged T)".
+fn strip_judged(text: &str) -> &str {
+    if let Some(at) = text.rfind(" (judged ") {
+        if let Some(body) = text[at + " (judged ".len()..].strip_suffix(')') {
+            if !body.is_empty() && body.chars().all(|c| c.is_ascii_digit() || "TZ:.-".contains(c)) {
+                return &text[..at];
+            }
+        }
+    }
+    text
+}
+
+/// A refusal code head `^[A-Z][A-Z_]*: `: (code, the text after it).
+fn code_head(text: &str) -> Option<(&str, &str)> {
+    let b = text.as_bytes();
+    if !b.first().is_some_and(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let n = b.iter().take_while(|c| c.is_ascii_uppercase() || **c == b'_').count();
+    text[n..].strip_prefix(": ").map(|rest| (&text[..n], rest))
+}
+
+/// fabcap.refusal's reading.
+#[derive(Debug, Clone, Default)]
+struct Refusal {
+    code: Option<String>,
+    least: Option<f64>,
+    most: Option<f64>,
+    head: Vec<String>,
+    unread: Vec<String>,
+    /// host -> its whole refusal (continuations joined back with "; "), in the order the reason names them.
+    hosts: Vec<(String, String)>,
+}
+
+impl Refusal {
+    fn host(&self, h: &str) -> Option<&str> {
+        self.hosts.iter().find(|(k, _)| k == h).map(|(_, v)| v.as_str())
+    }
+}
+
+/// fabcap.refusal: None for a reason that is no text.
+fn refusal(reason: Option<&Value>, hosts: &BTreeSet<String>) -> Option<Refusal> {
+    let reason = s_of(reason)?;
+    if reason.trim().is_empty() {
+        return None;
+    }
+    let mut text = strip_judged(reason.trim());
+    let mut out = Refusal::default();
+    if let Some((code, rest)) = code_head(text) {
+        out.code = Some(code.to_owned());
+        text = rest;
+    }
+    text = text.strip_prefix("placement: ").unwrap_or(text);
+    let mut last: Option<String> = None;
+    for clause in text.split("; ").map(str::trim) {
+        if clause.is_empty() {
+            continue;
+        }
+        let host = clause.split(' ').next().unwrap_or("");
+        if hosts.contains(host) && clause.contains(' ') {
+            last = Some(host.to_owned());
+            match out.hosts.iter_mut().find(|(k, _)| k == host) {
+                Some((_, v)) => {
+                    v.push_str("; ");
+                    v.push_str(clause);
+                }
+                None => out.hosts.push((host.to_owned(), clause.to_owned())),
+            }
+        } else if let Some(l) = &last {
+            if let Some((_, v)) = out.hosts.iter_mut().find(|(k, _)| k == l) {
+                v.push_str("; ");
+                v.push_str(clause);
+            }
+        } else {
+            out.head.push(clause.to_owned());
+            match needs_at(clause, true) {
+                Some((least, most)) if out.least.is_none() => {
+                    out.least = Some(least);
+                    out.most = Some(most.unwrap_or(least));
+                }
+                _ if !caller_head(clause) => out.unread.push(clause.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
+/// fabcap.refusal_kind: what one host's refusal keeps the job off that node for, "disk", "io" or None.
+fn refusal_kind(clause: &str) -> Option<&'static str> {
+    let token = clause.split(char::is_whitespace).next().unwrap_or("");
+    let rest = &clause[token.len()..];
+    if !token.is_empty() {
+        // DISK_REFUSAL: `\S+ has [0-9]+ MB (?:free on its hot disk, under |of job scratch)`
+        if let Some(r) = rest.strip_prefix(" has ") {
+            let d = r.bytes().take_while(u8::is_ascii_digit).count();
+            if d > 0 {
+                if let Some(r) = r[d..].strip_prefix(" MB ") {
+                    if r.starts_with("free on its hot disk, under ") || r.starts_with("of job scratch") {
+                        return Some("disk");
+                    }
+                }
+            }
+        }
+        // IO_REFUSAL, first arm: `\S+ is stalled \((?:[^)]*\band )?I/O `
+        if let Some(r) = rest.strip_prefix(" is stalled (") {
+            if r.starts_with("I/O ") {
+                return Some("io");
+            }
+            let upto = r.find(')').unwrap_or(r.len());
+            let mut from = 0;
+            while let Some(at) = r[from..].find("and I/O ").map(|a| a + from) {
+                if at > upto {
+                    break;
+                }
+                if !r[..at].chars().next_back().is_some_and(is_word) {
+                    return Some("io");
+                }
+                from = at + 1;
+            }
+        }
+    }
+    // IO_REFUSAL, second arm: `.*\bI/O pressure [0-9.]+% (?:and [^;]* )?is past placement\.admit_io_pressure_max_pct`
+    const PAST: &str = "is past placement.admit_io_pressure_max_pct";
+    let line = clause.split('\n').next().unwrap_or("");
+    let mut from = 0;
+    while let Some(at) = line[from..].find("I/O pressure ").map(|a| a + from) {
+        from = at + 1;
+        if line[..at].chars().next_back().is_some_and(is_word) {
+            continue;
+        }
+        let r = &line[at + "I/O pressure ".len()..];
+        let n = r.bytes().take_while(|c| c.is_ascii_digit() || *c == b'.').count();
+        let Some(r) = r[n..].strip_prefix("% ").filter(|_| n > 0) else { continue };
+        if r.starts_with(PAST) {
+            return Some("io");
+        }
+        if let Some(a) = r.strip_prefix("and ") {
+            let mut k = 0;
+            while let Some(p) = a[k..].find(PAST).map(|p| p + k) {
+                if p >= 1 && a.as_bytes()[p - 1] == b' ' && !a[..p - 1].contains(';') {
+                    return Some("io");
+                }
+                k = p + 1;
+            }
+        }
+    }
+    None
+}
+
+/// fabcap.waiter's strict pin: the pinned host when the caller's pin is strict, else None (a row waiter() refuses
+/// reads None too, as hard_pin's except does).
+fn hard_pin(q: &Value) -> Option<String> {
+    let cpu_millicores = match q.as_object() {
+        Some(m) if m.contains_key("cpu_millicores") => m.get("cpu_millicores"),
+        _ => sub(q, "resources").and_then(|r| get(r, "cpu_millicores")),
+    };
+    if !is_int(cpu_millicores) || cpu_millicores.and_then(Value::as_i64).is_none_or(|m| m < 0) {
+        return None;
+    }
+    let (placement, resources) = (get(q, "placement"), get(q, "resources"));
+    if (truthy(placement) && !placement.is_some_and(Value::is_object))
+        || (truthy(resources) && !resources.is_some_and(Value::is_object))
+    {
+        return None;
+    }
+    let host = s_of(placement.and_then(|p| get(p, "host")))?;
+    truthy(placement.and_then(|p| get(p, "strict"))).then(|| host.to_owned())
+}
+
+/// PIN_CLAUSE.fullmatch: "X is not the pinned host H" -> (X, H).
+fn pin_clause(clause: &str) -> Option<(&str, &str)> {
+    let x = clause.split(char::is_whitespace).next().filter(|x| !x.is_empty())?;
+    let h = clause[x.len()..].strip_prefix(PIN_PHRASE)?;
+    (!h.is_empty() && !h.contains(char::is_whitespace)).then_some((x, h))
+}
+
+/// PIN_CLAUSE.finditer's X words: "X is not the pinned host H" anywhere in `text`, leftmost first, never overlapping.
+fn pin_clause_hosts(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(PIN_PHRASE).map(|a| a + from) {
+        let x = text[from..at].chars().rev().take_while(|c| !c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+        let after = at + PIN_PHRASE.len();
+        let h = text[after..].chars().take_while(|c| !c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+        if x > 0 && h > 0 {
+            out.push(text[at - x..at].to_owned());
+            from = after + h;
+        } else {
+            from = at + 1;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The world a pass touches: the fab client, fleet chat post, the clock and node-down-watch. `SystemHost` is the real one;
+// the parity test answers each from a fixture, as the Python's oracle answers its subprocess calls.
+
+/// Why a child gave no exit: Python's exception class name (FileNotFoundError, PermissionError, OSError) or a timeout.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunErr {
+    Os(String),
+    Timeout,
+}
+
+pub trait Host {
+    /// Run `argv` with `env` added to this process's environment, `stdin` fed (None: /dev/null), bounded by `timeout`
+    /// -> (exit code, stdout, stderr).
+    fn run(&mut self, argv: &[String], stdin: Option<&str>, env: &[(String, String)], timeout: Duration) -> Result<(i32, String, String), RunErr>;
+    /// The wall clock, epoch seconds (Python's time.time()).
+    fn now(&mut self) -> f64;
+    /// node_asleep.down_owner(host): why node-down-watch owns this node's outage, or "".
+    fn down_owner(&mut self, host: &str) -> String;
+    /// An environment variable.
+    fn env(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok().filter(|v| !v.is_empty())
+    }
+    /// shutil.which(name).
+    fn which(&self, name: &str) -> Option<String> {
+        which(name)
+    }
+}
+
+/// shutil.which: a name with a slash is itself when executable, else the first executable on PATH.
+pub fn which(name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        return exe(Path::new(name)).then(|| name.to_owned());
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| exe(p)).map(|p| p.to_string_lossy().into_owned())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Settings: the Python's DEFAULTS under the settings file, refused whole on an unknown key or a wrong type.
+
+pub struct Settings(Map<String, Value>);
+
+impl Settings {
+    fn num(&self, k: &str) -> f64 {
+        number(self.0.get(k)).unwrap_or(0.0)
+    }
+    fn text(&self, k: &str) -> String {
+        s_of(self.0.get(k)).unwrap_or("").to_owned()
+    }
+    fn words(&self, k: &str) -> Vec<String> {
+        self.0.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    }
+    fn val(&self, k: &str) -> Option<&Value> {
+        self.0.get(k)
+    }
+}
+
+/// settings(path): the settings file over DEFAULTS. Err carries the Python's words.
+pub fn settings(doc: Option<&Value>) -> Result<Settings, String> {
+    let defaults = defaults();
+    let known: BTreeSet<&str> = defaults.iter().map(|(k, _)| *k).collect();
+    let empty = Map::new();
+    let doc = match doc {
+        None => &empty,
+        Some(Value::Object(m)) if m.keys().all(|k| known.contains(k.as_str())) => m,
+        Some(_) => return Err("settings must be an object of known keys".into()),
+    };
+    let mut s = Map::new();
+    for (key, default) in &defaults {
+        let value = doc.get(*key).unwrap_or(default);
+        if number(Some(default)).is_some() {
+            if !number(Some(value)).is_some_and(|v| v > 0.0) {
+                return Err(format!("{key} must be a positive finite number"));
+            }
+        } else if type_name(Some(value)) != type_name(Some(default)) {
+            return Err(format!("{key} has the wrong type"));
+        }
+        s.insert((*key).to_owned(), value.clone());
+    }
+    for key in ["fab_argv", "routing_order", "gate_seats"] {
+        let items = s.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        if items.iter().any(|x| !x.as_str().is_some_and(|w| !w.is_empty())) {
+            return Err(format!("{key} must contain nonempty strings"));
+        }
+    }
+    let order: Vec<String> = s.get("routing_order").and_then(Value::as_array).map(|a| a.iter().map(py_str).collect()).unwrap_or_default();
+    if order.iter().collect::<BTreeSet<_>>().len() != order.len() {
+        return Err("duplicate routing_order".into());
+    }
+    Ok(Settings(s))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// homeroots (fab/bin/homeroots.py): where fabd runs, from fleet's settings, and the fab client in fabd's
+// domain-admin scope there. Read only when the settings name no fab_argv.
+
+const FABD_KEYS: [&str; 5] = ["fabd_node.front_host", "fabd_node.host", "fabd_node.root", "fabd_node.admin_token", "fabd_node.ssh"];
+const GEN5_RELEASE_DEFAULT: &str = "~/.fleet/_global/artifacts/fleet/gen5/live";
+
+/// homeroots.fleet_cli(): resolve the CLI override or find `fleet` on PATH.
+pub(crate) fn fleet_cli(host: &dyn Host) -> Result<String, String> {
+    let name = host.env(FLEET_CLI_ENV).unwrap_or_else(|| "fleet".into());
+    host.which(&expanduser(&name).to_string_lossy()).ok_or_else(|| {
+        format!("the fleet CLI {} is not on PATH (setting {FLEET_CLI_ENV}, default 'fleet')", repr_str(&name))
+    })
+}
+
+/// homeroots.root("arc"): ARC_HOME, else ~/.arc once established, else ~/.helm.
+fn arc_root(host: &dyn Host) -> PathBuf {
+    if let Some(over) = host.env("ARC_HOME") {
+        return expanduser(&over);
+    }
+    let own = expanduser("~/.arc");
+    if own.join(".root-established").is_file() { own } else { expanduser("~/.helm") }
+}
+
+/// homeroots.push_key(service): the key file a sessionless call signs with, or None.
+fn push_key(host: &dyn Host, service: &str) -> Option<PathBuf> {
+    if host.env("FLEETD_KEY_FILE").is_some() {
+        return None;
+    }
+    let key = match host.env(PUSH_KEY_FILE_ENV) {
+        Some(named) => expanduser(&named),
+        None if !service.is_empty() => arc_root(host).join("_global").join("keys").join(format!("{service}.json")),
+        None => return None,
+    };
+    key.is_file().then_some(key)
+}
+
+/// ast.literal_eval of what `fleet settings get` prints: a str, a number, None, a bool or a list of those.
+fn literal(text: &str) -> Option<Value> {
+    fn parse(c: &[char], i: &mut usize) -> Option<Value> {
+        while c.get(*i).is_some_and(|x| x.is_whitespace()) {
+            *i += 1;
+        }
+        match *c.get(*i)? {
+            q @ ('\'' | '"') => {
+                *i += 1;
+                let mut s = String::new();
+                loop {
+                    let ch = *c.get(*i)?;
+                    *i += 1;
+                    if ch == q {
+                        return Some(Value::String(s));
+                    }
+                    if ch == '\\' {
+                        let e = *c.get(*i)?;
+                        *i += 1;
+                        s.push(match e {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            other => other,
+                        });
+                    } else {
+                        s.push(ch);
+                    }
+                }
+            }
+            '[' => {
+                *i += 1;
+                let mut items = Vec::new();
+                loop {
+                    while c.get(*i).is_some_and(|x| x.is_whitespace()) {
+                        *i += 1;
+                    }
+                    if c.get(*i) == Some(&']') {
+                        *i += 1;
+                        return Some(Value::Array(items));
+                    }
+                    items.push(parse(c, i)?);
+                    while c.get(*i).is_some_and(|x| x.is_whitespace()) {
+                        *i += 1;
+                    }
+                    match c.get(*i) {
+                        Some(',') => *i += 1,
+                        Some(']') => {}
+                        _ => return None,
+                    }
+                }
+            }
+            _ => {
+                let start = *i;
+                while c.get(*i).is_some_and(|x| x.is_alphanumeric() || "._+-".contains(*x)) {
+                    *i += 1;
+                }
+                let word: String = c[start..*i].iter().collect();
+                match word.as_str() {
+                    "None" => Some(Value::Null),
+                    "True" => Some(Value::Bool(true)),
+                    "False" => Some(Value::Bool(false)),
+                    w => w.parse::<i64>().map(Value::from).ok().or_else(|| w.parse::<f64>().ok().map(Value::from)),
+                }
+            }
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let v = parse(&chars, &mut i)?;
+    chars[i..].iter().all(|c| c.is_whitespace()).then_some(v)
+}
+
+/// homeroots.fleet_setting(key, seat): one fleet setting's value. Err: FabdUnknown's words, or the CLI's absence
+/// (FileNotFoundError), which the caller reads the same way.
+fn fleet_setting(host: &mut dyn Host, key: &str, seat: &str) -> Result<Value, String> {
+    let cli = fleet_cli(host)?;
+    let env: Vec<(String, String)> = push_key(host, seat)
+        .map(|k| vec![("FLEETD_KEY_FILE".to_owned(), k.to_string_lossy().into_owned())])
+        .unwrap_or_default();
+    let argv = vec![cli, "settings".into(), "get".into(), key.into()];
+    let (rc, out, err) = host.run(&argv, None, &env, Duration::from_secs(30)).map_err(|e| {
+        format!("fleet settings get {key}: {}", match e { RunErr::Os(t) => t, RunErr::Timeout => "TimeoutExpired".into() })
+    })?;
+    let line = out.trim();
+    let lead = format!("{key} = ");
+    let parsed = line.strip_prefix(&lead).and_then(|rest| {
+        let open = rest.rfind(" (")?;
+        let tail = &rest[open + 2..];
+        (tail.ends_with(')') && !tail[..tail.len() - 1].contains(['(', ')'])).then(|| &rest[..open])
+    });
+    let Some(value) = parsed.filter(|_| rc == 0) else {
+        let words = if err.trim().is_empty() { out.trim() } else { err.trim() };
+        let tail: String = words.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+        return Err(format!("fleet settings get {key}: rc {rc}: {tail}"));
+    };
+    literal(value).ok_or_else(|| format!("fleet settings get {key}: unreadable value {}", repr_str(&cut(value, 80))))
+}
+
+/// shlex.quote.
+fn shquote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".into();
+    }
+    if s.chars().all(|c| c.is_alphanumeric() || "_@%+=:,./-".contains(c)) {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// A file's text through fleetd-infra's state-file door (the final component not followed, a FIFO refused).
+fn read_text(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(fleetd_infra::fs::read_regular(path)?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn hostname() -> String {
+    read_text(Path::new("/proc/sys/kernel/hostname")).unwrap_or_default().trim().split('.').next().unwrap_or("").to_owned()
+}
+
+/// homeroots.fabd_admin_argv(homeroots.fabd(seat)): the fab client in fabd's domain-admin scope, where fabd runs.
+fn fabd_admin_argv(host: &mut dyn Host, seat: &str) -> Result<Vec<String>, String> {
+    let mut conf = Map::new();
+    for key in FABD_KEYS {
+        conf.insert(key.to_owned(), fleet_setting(host, key, seat)?);
+    }
+    let front = conf.get("fabd_node.front_host").cloned().unwrap_or(Value::Null);
+    let fhost = if truthy(Some(&front)) { front.clone() } else { conf.get("fabd_node.host").cloned().unwrap_or(Value::Null) };
+    let raw = conf.get("fabd_node.root").cloned().unwrap_or(Value::Null);
+    // The root as fabd_node.rs renders the unit's --state-root: the shipped `{global}/fabd` resolves under this host's
+    // fleet-global directory (expand_fleet_path), never read as the literal (eb99dcc2).
+    let global = crate::listen::global_dir_with(|k| host.env(k).map(PathBuf::from)).ok();
+    let root = match (raw.as_str(), global) {
+        (Some(r), Some(g)) => Value::String(fleetd_fab::fabd_node::expand_fleet_path(r, &g)),
+        _ => raw.clone(),
+    };
+    let (Some(h), Some(r)) = (fhost.as_str().filter(|h| !h.is_empty()), root.as_str().filter(|r| r.starts_with('/'))) else {
+        return Err(format!(
+            "fleet names no fabd host and absolute root (fabd_node.front_host={}, fabd_node.host={}, fabd_node.root={})",
+            py_repr(&front), py_repr(conf.get("fabd_node.host").unwrap_or(&Value::Null)), py_repr(&raw)
+        ));
+    };
+    let ssh = conf.get("fabd_node.ssh").cloned().unwrap_or(Value::Null);
+    let ssh_words: Vec<String> = match ssh.as_array() {
+        Some(a) if !a.is_empty() && a.iter().all(|w| w.as_str().is_some_and(|w| !w.is_empty())) => {
+            a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()
+        }
+        _ => return Err(format!("fabd_node.ssh is not an argv: {}", py_repr(&ssh))),
+    };
+    let token = s_of(conf.get("fabd_node.admin_token")).unwrap_or("");
+    let token = if token.starts_with('/') { token.to_owned() } else { Path::new(r).join(token).to_string_lossy().into_owned() };
+    let client = host.env(FAB_CLIENT_ENV).unwrap_or_else(|| {
+        format!("{}/entry-points/fab", host.env(GEN5_RELEASE_ENV).unwrap_or_else(|| GEN5_RELEASE_DEFAULT.into()).trim_end_matches('/'))
+    });
+    let env = [
+        format!("FABD_SOCKET={}", Path::new(r).join("state").join("run").join("fabd.sock").display()),
+        format!("FABD_TOKEN_FILE={token}"),
+    ];
+    if h == hostname() {
+        let mut argv = vec!["env".to_owned()];
+        argv.extend(env);
+        argv.push(expanduser(&client).to_string_lossy().into_owned());
+        return Ok(argv);
+    }
+    let mut argv = ssh_words;
+    argv.push(h.to_owned());
+    argv.extend(env.iter().map(|w| shquote(w)));
+    argv.push(match client.strip_prefix("~/") {
+        Some(rest) => format!("\"$HOME\"/{}", shquote(rest)),
+        None => shquote(&client),
+    });
+    Ok(argv)
+}
+
+/// The pass's fab client, resolved once (the Python's FAB cache): settings fab_argv, else fabd's domain-admin client.
+struct Fab {
+    argv: Option<Vec<String>>,
+}
+
+impl Fab {
+    fn argv(&mut self, s: &Settings, host: &mut dyn Host) -> Res<Vec<String>> {
+        let named = s.words("fab_argv");
+        if !named.is_empty() {
+            return Ok(named);
+        }
+        if self.argv.is_none() {
+            let got = fabd_admin_argv(host, &s.text("chat_name")).map_err(|e| unk_c(format!("where fabd runs: {e}"), "fabd-reach"))?;
+            self.argv = Some(got);
+        }
+        Ok(self.argv.clone().unwrap_or_default())
+    }
+
+    /// read_json(s, args): one fab client read, bounded in time and bytes, as an object.
+    fn read(&mut self, s: &Settings, host: &mut dyn Host, args: &[&str]) -> Res<Value> {
+        let verb = args.first().copied().unwrap_or("");
+        let timeout = if verb == "capacity" { s.num("capacity_read_timeout_s") } else { s.num("read_timeout_s") };
+        let mut argv = self.argv(s, host)?;
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        let (rc, out, _) = host.run(&argv, None, &[], fleetd_infra::time::safe_duration_secs(timeout)).map_err(|e| {
+            unk_c(format!("{verb}: {}", match e { RunErr::Os(t) => t, RunErr::Timeout => "TimeoutExpired".into() }), "fab-read")
+        })?;
+        if rc != 0 || out.len() as f64 > s.num("max_read_bytes") {
+            return Err(unk_c(format!("{verb}: exit {rc} or oversized answer"), "fab-read"));
+        }
+        let doc: Value = serde_json::from_str(&out).map_err(|_| unk_c(format!("{verb}: invalid JSON"), "fab-read"))?;
+        if !doc.is_object() {
+            return Err(unk_c(format!("{verb}: not an object"), "fab-read"));
+        }
+        Ok(doc)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The census: both reads validated, each judged node's probe current, the running jobs and the queue matched.
+
+fn fresh(at: Option<&Value>, now: f64, s: &Settings) -> bool {
+    number(at).is_some_and(|at| -s.num("future_skew_s") <= now - at && now - at <= s.num("max_age_s"))
+}
+
+fn host_of(n: &Value) -> String {
+    py_opt(get(n, "host"))
+}
+
+fn state_of(n: &Value) -> Option<&str> {
+    s_of(get(n, "state"))
+}
+
+/// A node row's probe is an object or absent (null).
+fn probe_shaped(n: &Value) -> bool {
+    get(n, "probe").is_none_or(|p| p.is_null() || p.is_object())
+}
+
+fn probe_error(n: &Value) -> String {
+    s_of(get(n, "probe_error")).filter(|w| !w.is_empty()).unwrap_or("").to_owned()
+}
+
+/// late_readable: a LATE row is read like an UP row of its last success's age, else UNKNOWN naming fabd's pending probe.
+fn late_readable(n: &Value, now: f64, s: &Settings) -> Res<()> {
+    let p = sub(n, "probe");
+    let age = match p.and_then(|p| get(p, "stale_s")) {
+        a if number(a).is_some() => a,
+        _ => get(n, "stale_s"),
+    };
+    let why = probe_error(n);
+    let why = if why.is_empty() { String::new() } else { format!(" ({})", cut(&why, 200)) };
+    let host = host_of(n);
+    let Some(age) = number(age) else {
+        return Err(unk_c(format!("{host}: fab daemon probe pending, no completed result yet{why}"), "probe-pending-no-result"));
+    };
+    if !(0.0 <= age && age <= s.num("max_age_s")) {
+        return Err(unk_c(format!("{host}: fab daemon probe pending, last result {} s old{why}", g(age)), "probe-stale"));
+    }
+    if truthy(get(n, "probe")) && !fresh(p.and_then(|p| get(p, "sampled_at")), now, s) {
+        return Err(unk_c(format!("{host}: fab daemon probe pending, last result sampled at a stale or missing time{why}"), "probe-stale"));
+    }
+    Ok(())
+}
+
+/// probe_judgement: Err when fabd's probe of the node cannot be read as current.
+fn probe_judgement(n: &Value, now: f64, s: &Settings) -> Res<()> {
+    let host = host_of(n);
+    if !probe_shaped(n) {
+        return Err(unk_c(format!("{host}: malformed node probe ({})", type_name(get(n, "probe"))), "probe-malformed"));
+    }
+    let p = sub(n, "probe");
+    let stale = p.and_then(|p| get(p, "stale_s")).filter(|v| !v.is_null());
+    if state_of(n) == Some("LATE") {
+        return late_readable(n, now, s);
+    }
+    let stale_bad = stale.is_some_and(|v| !number(Some(v)).is_some_and(|x| 0.0 <= x && x <= s.num("max_age_s")));
+    if state_of(n) != Some("UP") || !fresh(p.and_then(|p| get(p, "sampled_at")), now, s) || stale_bad {
+        let why = probe_error(n);
+        let tail = if why.is_empty() {
+            String::new()
+        } else {
+            format!("; {} ({})", or_text(get(n, "state"), "no state"), cut(&why, 200))
+        };
+        return Err(unk_c(format!("{host}: UNKNOWN or stale node probe{tail}"), "probe-stale"));
+    }
+    Ok(())
+}
+
+/// probe_unread: two or more unreadable probes in one pass are paged as one, naming every node.
+fn probe_unread(nodes: &[&Value], now: f64, s: &Settings) -> Res<()> {
+    let mut failed = Vec::new();
+    let mut causes = BTreeSet::new();
+    for n in nodes {
+        if !probe_shaped(n) {
+            continue;
+        }
+        if let Err(e) = probe_judgement(n, now, s) {
+            causes.insert(e.cause.clone());
+            let why = if truthy(get(n, "probe_error")) {
+                py_opt(get(n, "probe_error"))
+            } else if truthy(get(n, "unread_reason")) {
+                py_opt(get(n, "unread_reason"))
+            } else {
+                e.msg.split_once(": ").map_or(e.msg.clone(), |(_, rest)| rest.to_owned())
+            };
+            failed.push(format!("{} {} ({})", host_of(n), or_text(get(n, "state"), "no state"), cut(&why, 120)));
+        }
+    }
+    if failed.len() < 2 {
+        return Ok(());
+    }
+    let hosts: Vec<&str> = failed.iter().map(|f| f.split(' ').next().unwrap_or("")).collect();
+    let every = if failed.len() == nodes.len() { " every judged node at once (a shared probe round);" } else { "" };
+    let cause = if causes.len() == 1 { causes.into_iter().next().unwrap_or_default() } else { "probe-mixed".into() };
+    Err(unk_c(format!("{}: UNKNOWN or stale node probe;{every} {}", hosts.join(", "), failed.join("; ")), &cause))
+}
+
+fn off(n: &Value) -> bool {
+    truthy(get(n, "excluded")) || truthy(get(n, "held")) || matches!(state_of(n), Some("EXCLUDED") | Some("MAINT"))
+}
+
+/// The census's reading: the running jobs (each with its host), the churn seen and the nodes node-down-watch owns.
+struct Census {
+    jobs: Vec<Value>,
+    /// Churn seen: running jobs moved under the census read, the queue moved under it.
+    churn_running: bool,
+    churn_queue: bool,
+    /// host -> why, in node order.
+    down: Vec<(String, String)>,
+}
+
+fn ident(v: &Value) -> (String, String) {
+    (py_opt(get(v, "project_id")), py_opt(get(v, "job_id")))
+}
+
+fn census(capacity: &Value, status: &Value, now: f64, s: &Settings, tolerate_churn: bool, host: &mut dyn Host) -> Res<Census> {
+    for (name, doc, key) in [("capacity", capacity, "nodes"), ("status", status, "executors")] {
+        if !doc.is_object() || !fresh(get(doc, "now"), now, s) || !get(doc, key).is_some_and(Value::is_array)
+            || !get(doc, "queued").is_some_and(Value::is_array)
+        {
+            return Err(unk(format!("{name}: missing, malformed or stale census")));
+        }
+        if s_of(get(doc, "scope")) != Some("all") {
+            return Err(unk(format!("{name}: grant-scoped visibility cannot prove a fleet-wide alarm clear")));
+        }
+    }
+    let nodes: Vec<&Value> = get(capacity, "nodes").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
+    if nodes.is_empty() || nodes.iter().any(|n| !n.is_object() || !truthy(get(n, "host"))) {
+        return Err(unk("capacity: empty or malformed nodes"));
+    }
+    if nodes.iter().map(|n| host_of(n)).collect::<BTreeSet<_>>().len() != nodes.len() {
+        return Err(unk("capacity: duplicate hosts"));
+    }
+    let mut down: Vec<(String, String)> = Vec::new();
+    for n in &nodes {
+        if !off(n) && !matches!(state_of(n), Some("UP") | Some("LATE")) {
+            let why = host.down_owner(&host_of(n));
+            if !why.is_empty() {
+                down.push((host_of(n), why));
+            }
+        }
+    }
+    let is_down = |h: &str| down.iter().any(|(d, _)| d == h);
+    let mut jobs = Vec::new();
+    let mut status_hosts = BTreeSet::new();
+    for executor in get(status, "executors").and_then(Value::as_array).into_iter().flatten() {
+        let Some(enodes) = get(executor, "nodes").and_then(Value::as_array).filter(|_| executor.is_object()) else {
+            return Err(unk("status: malformed executor"));
+        };
+        for n in enodes {
+            let Some(inflight) = get(n, "inflight").and_then(Value::as_array).filter(|_| truthy(get(n, "node"))) else {
+                return Err(unk("status: missing node/inflight"));
+            };
+            let node = py_opt(get(n, "node"));
+            status_hosts.insert(node.clone());
+            if is_down(&node) {
+                continue;
+            }
+            for job in inflight {
+                if !job.is_object() || !truthy(get(job, "project_id")) || !truthy(get(job, "job_id")) {
+                    return Err(unk("status: missing job identity"));
+                }
+                if !matches!(s_of(get(job, "state")), Some("RUNNING") | Some("DISPATCHED") | Some("CANCEL_REQUESTED")) {
+                    return Err(unk(format!("{}: running state {}", py_opt(get(job, "job_id")), py_opt(get(job, "state")))));
+                }
+                let mut j = job.clone();
+                if let Some(m) = j.as_object_mut() {
+                    m.insert("host".into(), Value::String(node.clone()));
+                }
+                jobs.push(j);
+            }
+        }
+    }
+    if jobs.iter().map(ident).collect::<BTreeSet<_>>().len() != jobs.len() {
+        return Err(unk("status: duplicate running job identities"));
+    }
+    let (mut churn_running, mut churn_queue) = (false, false);
+    let judged: Vec<&Value> = nodes.iter().copied().filter(|n| !off(n) && !is_down(&host_of(n))).collect();
+    probe_unread(&judged, now, s)?;
+    for n in &judged {
+        probe_judgement(n, now, s)?;
+        let h = host_of(n);
+        if !status_hosts.contains(&h) {
+            return Err(unk(format!("{h}: no status row")));
+        }
+        let native: Vec<&Value> = jobs.iter().filter(|j| s_of(get(j, "host")) == Some(h.as_str())).collect();
+        let running = sub(n, "running");
+        let counted = number(running.and_then(|r| get(r, "jobs")));
+        if counted != Some(native.len() as f64) {
+            churn_running = true;
+            if !tolerate_churn {
+                return Err(unk(format!("{h}: running census changed; no absence judgement")));
+            }
+        }
+        if native.iter().any(|j| !number(get(j, "cpu_millicores")).is_some_and(|m| m > 0.0)) {
+            return Err(unk(format!("{h}: missing running job grant")));
+        }
+        let free = sub(n, "free");
+        // free.slots is gone from capacity.read (fleet-gen5 c8534239f5, 12-11): admission never read it, so a node's room
+        // is its free cores alone (e372da499b).
+        for v in [free.and_then(|f| get(f, "cores")), running.and_then(|r| get(r, "jobs"))] {
+            if !number(v).is_some_and(|x| x >= 0.0) {
+                return Err(unk(format!("{h}: missing capacity counts")));
+            }
+        }
+        if !is_int(running.and_then(|r| get(r, "jobs"))) {
+            return Err(unk(format!("{h}: noninteger running count")));
+        }
+    }
+    let queues: Vec<&Vec<Value>> = [capacity, status].iter().filter_map(|d| get(d, "queued").and_then(Value::as_array)).collect();
+    for q in &queues {
+        if q.iter().any(|x| !x.is_object() || !truthy(get(x, "project_id")) || !truthy(get(x, "job_id"))) {
+            return Err(unk("queue: missing project-qualified identity"));
+        }
+    }
+    let ids: Vec<BTreeSet<(String, String)>> = queues.iter().map(|q| q.iter().map(ident).collect()).collect();
+    if ids.iter().zip(&queues).any(|(i, q)| i.len() != q.len()) {
+        return Err(unk("queue: duplicate project-qualified identity"));
+    }
+    if ids.first() != ids.get(1) {
+        churn_queue = true;
+        if !tolerate_churn {
+            return Err(unk("queue changed between censuses; retry on the next scheduled pass"));
+        }
+    }
+    Ok(Census { jobs, churn_running, churn_queue, down })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The queue judgements.
+
+enum Read {
+    /// An authoritative global or caller constraint, never unused eligible room.
+    Global,
+    /// A per-node refusal this reader judges.
+    Refused(Refusal),
+    /// No reason, or a code this reader does not judge.
+    Unknown,
+    /// A CORE_BLOCKED reason of a shape this reader does not know: why.
+    Unparsed(String),
+}
+
+fn census_hosts(nodes: &[Value]) -> BTreeSet<String> {
+    nodes.iter().map(host_of).collect()
+}
+
+/// read_refusal: fabd's refusal of a queued job read against the census.
+fn read_refusal(q: &Value, nodes: &[Value]) -> Read {
+    let Some(reason) = s_of(get(q, "reason")).filter(|r| !r.trim().is_empty()) else { return Read::Unknown };
+    if GLOBAL_WAITS.iter().any(|w| reason.starts_with(w)) {
+        return Read::Global;
+    }
+    if !reason.starts_with("CORE_BLOCKED: placement: ") {
+        return Read::Unknown;
+    }
+    let Some(r) = refusal(get(q, "reason"), &census_hosts(nodes)) else { return Read::Unknown };
+    let Some(least) = r.least else {
+        return Read::Unparsed("no \"needs N cores, F free on the N nodes it may use\" clause".into());
+    };
+    if !r.unread.is_empty() {
+        return Read::Unparsed(format!(
+            "head clause{} of no known shape: {}",
+            if r.unread.len() == 1 { "" } else { "s" },
+            cut(&r.unread.join("; "), 200)
+        ));
+    }
+    if r.hosts.is_empty() {
+        return Read::Unparsed("no clause names a census host".into());
+    }
+    if !least.is_finite() || least <= 0.0 || !number(get(q, "cores")).is_some_and(|c| least <= c) {
+        return Read::Unparsed(format!("least {} is past the ask {}", g(least), py_opt(get(q, "cores"))));
+    }
+    Read::Refused(r)
+}
+
+fn free_of(n: &Value, k: &str) -> Option<f64> {
+    number(sub(n, "free").and_then(|f| get(f, k)))
+}
+
+/// idle_candidates: Some(hosts with room fabd did not refuse), Some([]) for a global constraint, None for evidence that
+/// cannot clear a page.
+fn idle_candidates(q: &Value, nodes: &[Value]) -> Option<Vec<String>> {
+    let r = match read_refusal(q, nodes) {
+        Read::Global => return Some(Vec::new()),
+        Read::Refused(r) => r,
+        _ => return None,
+    };
+    let least = r.least.unwrap_or(f64::INFINITY);
+    let rejected: BTreeSet<&str> = r.hosts.iter().map(|(h, _)| h.as_str()).collect();
+    let pools: BTreeSet<String> = nodes.iter()
+        .filter(|n| rejected.contains(host_of(n).as_str()) && truthy(get(n, "executor")))
+        .map(|n| py_opt(get(n, "executor"))).collect();
+    let room = |n: &Value, state: &str| {
+        state_of(n) == Some(state) && !rejected.contains(host_of(n).as_str())
+            && (pools.is_empty() || pools.contains(&py_opt(get(n, "executor"))))
+            && !truthy(get(n, "excluded")) && !truthy(get(n, "held"))
+            && free_of(n, "cores").is_some_and(|c| c >= least)
+    };
+    let up: Vec<String> = nodes.iter().filter(|n| room(n, "UP")).map(host_of).collect();
+    if up.is_empty() && nodes.iter().any(|n| room(n, "LATE")) {
+        return None;
+    }
+    Some(up)
+}
+
+/// claimed(n): a node's claimed cores (running.claimed_cores, else running.cores), or None unread.
+fn claimed(n: &Value) -> Option<f64> {
+    let run = sub(n, "running");
+    let v = match run.and_then(Value::as_object) {
+        Some(m) if m.contains_key("claimed_cores") => m.get("claimed_cores"),
+        Some(m) => m.get("cores"),
+        None => None,
+    };
+    number(v)
+}
+
+fn waited(q: &Value) -> f64 {
+    number(get(q, "waited_s")).unwrap_or(0.0)
+}
+
+/// Python's sort key `(-waited_s, job_id)`.
+fn by_wait(a: &&Value, b: &&Value) -> std::cmp::Ordering {
+    waited(b).total_cmp(&waited(a)).then_with(|| py_opt(get(a, "job_id")).cmp(&py_opt(get(b, "job_id"))))
+}
+
+/// disk_holders: the claims holding `host`'s hot disk in a job.get's placement_disk, largest unpaid first, as words.
+fn disk_holders(doc: &Value, host: &str, s: &Settings) -> Option<String> {
+    let records = get(doc, "placement_disk").and_then(Value::as_array)?;
+    let record = records.iter().find(|r| r.is_object() && s_of(get(r, "host")) == Some(host))?;
+    let mut claims: Vec<&Value> = get(record, "claims").and_then(Value::as_array).into_iter().flatten().filter(|c| c.is_object()).collect();
+    claims.sort_by(|a, b| {
+        let key = |c: &Value| number(get(c, "unpaid_bytes")).map_or(0.0, |u| -u);
+        key(a).total_cmp(&key(b))
+    });
+    let top = s.num("holders_per_node") as usize;
+    let mb = |v: Option<&Value>| if is_int(v) { v.and_then(Value::as_i64).unwrap_or(0) >> 20 } else { 0 };
+    let words: Vec<String> = claims.iter().take(top).map(|c| {
+        let name = if truthy(get(c, "job_id")) { py_opt(get(c, "job_id")) } else { or_text(get(c, "key"), "UNKNOWN") };
+        format!("{name} ({}, {}, {} MB unpaid of {} MB claimed, {})", or_text(get(c, "kind"), "kind UNKNOWN"),
+            or_text(get(c, "source"), "source UNKNOWN"), mb(get(c, "unpaid_bytes")), mb(get(c, "claim_bytes")),
+            or_text(get(c, "reading"), "reading UNKNOWN"))
+    }).collect();
+    if words.is_empty() {
+        return Some("no claim listed".into());
+    }
+    let more = claims.len() as i64 - top as i64;
+    Some(format!("{}{}", words.join(", "), if more > 0 { format!("; {more} more") } else { String::new() }))
+}
+
+/// fast_idle_alarms: a node faster than the one carrying the most claimed cores, with room for a job's least, that fabd
+/// refuses only for its hot disk or I/O pressure. -> (alarms, job.get reads made).
+fn fast_idle_alarms(capacity: &Value, s: &Settings, get_job: &mut dyn FnMut(&Value) -> Res<Value>) -> (Vec<(String, String)>, u64) {
+    let all: Vec<Value> = get(capacity, "nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let nodes: Vec<&Value> = all.iter()
+        .filter(|n| state_of(n) == Some("UP") && !truthy(get(n, "excluded")) && !truthy(get(n, "held")) && number(get(n, "core_speed")).is_some())
+        .collect();
+    let speed = |n: &Value| number(get(n, "core_speed")).unwrap_or(0.0);
+    let mut slow: Option<&Value> = None;
+    for n in nodes.iter().copied().filter(|n| claimed(n).is_some()) {
+        let better = match slow {
+            None => true,
+            Some(m) => {
+                let (a, b) = ((claimed(n), -speed(n), host_of(n)), (claimed(m), -speed(m), host_of(m)));
+                a.0.unwrap_or(0.0).total_cmp(&b.0.unwrap_or(0.0)).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)).is_gt()
+            }
+        };
+        if better {
+            slow = Some(n);
+        }
+    }
+    let Some(slow) = slow else { return (Vec::new(), 0) };
+    let mut queued: Vec<&Value> = get(capacity, "queued").and_then(Value::as_array).into_iter().flatten().collect();
+    queued.sort_by(by_wait);
+    let mut found: Found = Vec::new();
+    for q in queued {
+        if waited(q) < s.num("fast_idle_wait_min") * 60.0 {
+            continue;
+        }
+        let Read::Refused(r) = read_refusal(q, &all) else { continue };
+        for (host, clause) in &r.hosts {
+            let Some(n) = nodes.iter().find(|n| host_of(n) == *host) else { continue };
+            let Some(kind) = refusal_kind(clause) else { continue };
+            let least = r.least.unwrap_or(f64::INFINITY);
+            if speed(n) <= speed(slow) || !free_of(n, "cores").is_some_and(|c| c >= least) {
+                continue;
+            }
+            let item = (q, r.clone(), kind, clause.clone());
+            match found.iter_mut().find(|(h, _)| h == host) {
+                Some((_, v)) => v.push(item),
+                None => found.push((host.clone(), vec![item])),
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut alarms = Vec::new();
+    let mut reads = 0u64;
+    let mut docs: Vec<((String, String), Value)> = Vec::new();
+    for (host, waiting) in &found {
+        let Some(n) = nodes.iter().find(|n| host_of(n) == *host) else { continue };
+        let (q, _, kind, clause) = &waiting[0];
+        let mut holders = None;
+        if *kind == "disk" && !clause.contains("(placement.disk_claims)") {
+            holders = Some(if clause.contains(" placement floor ") {
+                "no job claim: its free disk is under the placement floor itself".to_owned()
+            } else {
+                "no job claim: its free disk is short of this job's own scratch need and the floor".to_owned()
+            });
+        } else if *kind == "disk" {
+            let key = ident(q);
+            if !docs.iter().any(|(k, _)| *k == key) {
+                reads += 1;
+                let doc = get_job(q).unwrap_or_else(|e| json!({"error": e.msg}));
+                docs.push((key.clone(), doc));
+            }
+            let doc = docs.iter().find(|(k, _)| *k == key).map(|(_, d)| d.clone()).unwrap_or(Value::Null);
+            holders = Some(disk_holders(&doc, host, s).unwrap_or_else(|| {
+                let why = if truthy(get(&doc, "error")) { py_opt(get(&doc, "error")) } else { format!("no placement_disk record for {host}") };
+                format!("UNKNOWN (job.get {}: {why})", py_opt(get(q, "job_id")))
+            }));
+        }
+        let jobs: Vec<String> = waiting.iter().map(|(j, jr, _, _)| format!("{} ({}, least {} of {}, {}m)",
+            py_opt(get(j, "job_id")), py_opt(get(j, "project_id")), g(jr.least.unwrap_or(f64::NAN)), g(jr.most.unwrap_or(f64::NAN)),
+            f0(waited(j) / 60.0))).collect();
+        let mut lines = vec![
+            format!("{host} (core speed {}) has {} free cores but fabd refuses it only for {}, while {} (core speed {}) carries the most claimed cores ({}); {} job(s) queued {}m or more fit there: {}",
+                g(speed(n)), g(free_of(n, "cores").unwrap_or(f64::NAN)),
+                if *kind == "disk" { "its hot disk" } else { "I/O pressure" }, host_of(slow), g(speed(slow)),
+                g(claimed(slow).unwrap_or(f64::NAN)), waiting.len(), gv(s.val("fast_idle_wait_min")), jobs.join(", ")),
+            format!("fabd on {host} for {}: {}", py_opt(get(q, "job_id")), cut(clause, 600)),
+        ];
+        if let Some(h) = holders {
+            lines.push(format!("disk held by: {h}"));
+        }
+        alarms.push((format!("{FAST_IDLE_PREFIX}{host}"), lines.join("\n  ")));
+    }
+    (alarms, reads)
+}
+
+/// gate_job: fabd's own reading of land work, p0 or a LAND job.
+fn gate_job(q: &Value) -> bool {
+    s_of(get(q, "priority")) == Some("p0") || s_of(get(q, "kind")) == Some("LAND")
+}
+
+/// gate_line: one gate's page.
+fn gate_line(q: &Value, nodes: &[Value], s: &Settings) -> String {
+    let r = refusal(get(q, "reason"), &census_hosts(nodes)).unwrap_or_default();
+    let (mut may, mut kept) = (Vec::new(), Vec::new());
+    for (host, clause) in &r.hosts {
+        let why = clause.split_once(' ').map_or("", |(_, w)| w);
+        let item = (host.clone(), cut(why, 240));
+        if KEPT_OFF.iter().any(|w| why.contains(w)) { kept.push(item) } else { may.push(item) }
+    }
+    let terms: Vec<String> = r.head.iter().map(|c| cut(c, 240)).collect();
+    let w = waited(q).trunc() as i64;
+    let mut said = vec![format!("land gate {} ({}, {} {}) unplaced {}m{:02}s, past gate_blocked_page_s {}; fabd {}{}",
+        py_opt(get(q, "job_id")), py_opt(get(q, "project_id")), or_text(get(q, "priority"), "no priority"),
+        or_text(get(q, "kind"), "no kind"), w.div_euclid(60), w.rem_euclid(60), gv(s.val("gate_blocked_page_s")),
+        r.code.clone().unwrap_or_else(|| "gave no refusal code".into()),
+        if terms.is_empty() { String::new() } else { format!(": {}", terms.join("; ")) })];
+    said.push(if may.is_empty() {
+        "may use: UNKNOWN, fabd's reason names no node it may use".to_owned()
+    } else {
+        format!("may use ({}): {}", may.len(), may.iter().map(|(h, w)| format!("{h}: {w}")).collect::<Vec<_>>().join("; "))
+    });
+    if !kept.is_empty() {
+        said.push(format!("kept off by its floor, pin or requires: {}",
+            kept.iter().map(|(h, w)| format!("{h} ({w})")).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(doc) = sub(q, "queue") {
+        if let Some(b) = get(doc, "blocker").filter(|b| b.is_object()) {
+            let shown = if truthy(get(b, "refused")) { py_opt(get(b, "refused")) } else { py_str(b) };
+            said.push(format!("queue.blocker: {}", cut(&shown, 300)));
+        }
+        if let Some(w) = s_of(get(doc, "waiting_on")).filter(|w| !w.is_empty()) {
+            said.push(format!("waiting on: {}", cut(w, 240)));
+        }
+    }
+    said.join("\n    ")
+}
+
+/// A pin wait: (host, "held"|"excluded"|..., owner).
+type PinWait = (String, String, String);
+
+/// pin_wait: a queued job waiting only on its pin to a held or excluded node, from fabd's queue.blocker when the reply
+/// carries the key, else from its reason (reason_pin_wait).
+fn pin_wait(q: &Value) -> Option<PinWait> {
+    if let Some(doc) = sub(q, "queue") {
+        if let Some(b) = doc.as_object().and_then(|m| m.get("blocker")) {
+            if !b.is_object() {
+                return None;
+            }
+            return Some((py_opt(get(b, "host")), or_text(get(b, "node"), "held"), or_text(get(b, "owner"), "owner unknown")));
+        }
+    }
+    reason_pin_wait(get(q, "reason"))
+}
+
+/// reason_pin_wait: fabd's exact placement shape for a pin to a held node, read from its reason.
+fn reason_pin_wait(reason: Option<&Value>) -> Option<PinWait> {
+    let mut text = strip_judged(s_of(reason)?.trim());
+    if let Some((_, rest)) = code_head(text) {
+        if rest.starts_with("placement: ") {
+            text = rest;
+        }
+    }
+    let clauses: Vec<&str> = text.strip_prefix("placement: ")?.split("; ").collect();
+    let pinned: BTreeSet<&str> = clauses.iter().filter_map(|c| pin_clause(c)).map(|(_, h)| h).collect();
+    if pinned.len() != 1 {
+        return None;
+    }
+    let host = pinned.into_iter().next()?;
+    let mut kept = None;
+    for clause in &clauses {
+        if pin_clause(clause).is_some_and(|(x, _)| x != host) {
+            continue;
+        }
+        if *clause == format!("{host} is held") {
+            kept = Some("held");
+        } else if clause.starts_with(&format!("{host} is excluded by this fabd's configuration")) {
+            kept = Some("excluded");
+        } else if !(clause.split(' ').next() != Some(host) && clause.contains(" is excluded ")) {
+            return None;
+        }
+    }
+    kept.map(|k| (host.to_owned(), k.to_owned(), "owner not on this fabd release's wire".to_owned()))
+}
+
+/// pin_line, naming what holds the node by the hold's kind (capacity's §holds§ on that node), never the holder's seat:
+/// a bare seat name in a page addresses that seat and wakes it for nothing (row c8a388a6). The Python named fabd's
+/// queue.blocker owner here ("held by local-ai-claude"), the one deliberate departure from its words.
+/// Per idle node: its host and each queued job it could run, with the refusal, its kind and the job's line.
+type Found<'a> = Vec<(String, Vec<(&'a Value, Refusal, &'static str, String)>)>;
+/// A held job: its wait, its line, the cores it needs at least and at most, and the nodes that hold it.
+type Held<'a> = (f64, String, Option<f64>, Option<f64>, Vec<&'a Value>);
+/// One post destination (room, seats) with the alarm keys and texts it carries.
+type Group<'a> = ((String, Vec<String>), (Vec<&'a String>, Vec<String>));
+
+fn pin_line(q: &Value, w: &PinWait, nodes: &[Value]) -> String {
+    let hold = nodes.iter().find(|n| host_of(n) == w.0)
+        .and_then(|n| get(n, "holds").and_then(Value::as_array).and_then(|h| h.first().cloned()));
+    let by = match hold.as_ref().and_then(|h| s_of(get(h, "source"))) {
+        Some("book") => "a fab book booking",
+        Some("maint") => "a fab maint hold",
+        Some(_) => "a hold",
+        None if hold.is_some() => "a hold",
+        None => "a holder not named here",
+    };
+    format!("waiting on its pin, not paged: {} ({}) {}m, pinned to {} ({} by {by})", py_opt(get(q, "job_id")),
+        py_opt(get(q, "project_id")), f0(waited(q) / 60.0), w.0, w.1)
+}
+
+/// The seat names a page must not carry bare: every hold's holder and every queue.blocker owner in the reads, and the
+/// settings' owner and gate seats (they are woken by the @mention a post leads with, never by the body).
+fn seat_names(docs: &[&Value], s: &Settings) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    names.insert(s.text("owner"));
+    names.extend(s.words("gate_seats"));
+    for doc in docs {
+        for n in get(doc, "nodes").and_then(Value::as_array).into_iter().flatten() {
+            for h in get(n, "holds").and_then(Value::as_array).into_iter().flatten() {
+                names.extend(s_of(get(h, "holder")).map(str::to_owned));
+            }
+        }
+        for q in get(doc, "queued").and_then(Value::as_array).into_iter().flatten() {
+            names.extend(sub(q, "queue").and_then(|d| sub(d, "blocker")).and_then(|b| s_of(get(b, "owner"))).map(str::to_owned));
+        }
+    }
+    names.retain(|n| n.len() >= 3 && n.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)));
+    names
+}
+
+/// §text§ with every bare seat name (a whole token: no letter, digit, '-', '_' or '.' beside it) said as "its holder".
+pub fn deaddress(text: &str, names: &BTreeSet<String>) -> String {
+    let tokenish = |c: char| c.is_alphanumeric() || "-_.@".contains(c);
+    let mut out = text.to_owned();
+    for name in names {
+        let mut from = 0;
+        while let Some(at) = out[from..].find(name.as_str()).map(|a| a + from) {
+            let end = at + name.len();
+            let before = out[..at].chars().next_back();
+            let after = out[end..].chars().next();
+            if before.is_some_and(tokenish) || after.is_some_and(|c| c.is_alphanumeric() || "-_".contains(c)) {
+                from = end;
+                continue;
+            }
+            out.replace_range(at..end, "its holder");
+            from = at + "its holder".len();
+        }
+    }
+    out
+}
+
+/// pin_policy: the clauses of fabd's reason that name the pinned host's own refusal, else waiting_on.
+fn pin_policy(q: &Value, host: &str) -> String {
+    let reason = s_of(get(q, "reason")).unwrap_or("");
+    let mut hosts: BTreeSet<String> = pin_clause_hosts(reason).into_iter().collect();
+    hosts.insert(host.to_owned());
+    let r = refusal(Some(&Value::String(reason.to_owned())), &hosts).unwrap_or_default();
+    if let Some(kept) = r.host(host).filter(|k| !k.is_empty()) {
+        return cut(kept, 300);
+    }
+    match sub(q, "queue").and_then(|d| s_of(get(d, "waiting_on"))).filter(|w| !w.is_empty()) {
+        Some(w) => cut(w, 300),
+        None => "policy UNKNOWN (fabd gave no reason)".into(),
+    }
+}
+
+fn hard_pin_line(q: &Value, host: &str) -> String {
+    format!("hard-pinned by its caller, judged apart: {} ({}) {}m, pinned to {host}; {}", py_opt(get(q, "job_id")),
+        py_opt(get(q, "project_id")), f0(waited(q) / 60.0), pin_policy(q, host))
+}
+
+/// cores_of: a running job's claimed cores, its grant, else its cpu_millicores.
+fn cores_of(j: &Value) -> f64 {
+    match number(get(j, "grant")) {
+        Some(g) if g > 0.0 => g,
+        _ => number(get(j, "cpu_millicores")).unwrap_or(0.0) / 1000.0,
+    }
+}
+
+/// holder_lines: why an old queue is old, per node that holds cores, then the oldest job's reason and the pin lines.
+fn holder_lines(capacity: &Value, jobs: &[Value], s: &Settings, pins: &[String]) -> Vec<String> {
+    let top_n = s.num("holders_per_node") as usize;
+    let mut held: Vec<Held> = Vec::new();
+    for n in get(capacity, "nodes").and_then(Value::as_array).into_iter().flatten() {
+        let host = host_of(n);
+        let here: Vec<&Value> = jobs.iter().filter(|j| s_of(get(j, "host")) == Some(host.as_str())).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let c = claimed(n);
+        let busy = number(sub(n, "running").and_then(|r| get(r, "busy_cores")));
+        held.push((c.unwrap_or(0.0), host, c, busy, here));
+    }
+    held.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut lines = Vec::new();
+    for (_, host, c, busy, mut here) in held {
+        here.sort_by(|a, b| {
+            cores_of(b).total_cmp(&cores_of(a))
+                .then_with(|| number(get(b, "age_s")).unwrap_or(0.0).total_cmp(&number(get(a, "age_s")).unwrap_or(0.0)))
+                .then_with(|| py_opt(get(a, "job_id")).cmp(&py_opt(get(b, "job_id"))))
+        });
+        let named: Vec<String> = here.iter().take(top_n).map(|j| format!("{} ({} by {}, {} cores, {}m)", py_opt(get(j, "job_id")),
+            py_opt(get(j, "project_id")), or_text(get(j, "submitted_by"), "UNKNOWN"), g(cores_of(j)),
+            f0(number(get(j, "age_s")).unwrap_or(f64::NAN) / 60.0))).collect();
+        let more = here.len() as i64 - top_n as i64;
+        lines.push(format!("{host}: {} claimed, {} busy cores, {} job(s); top: {}{}", c.map_or("UNKNOWN".into(), g),
+            busy.map_or("UNKNOWN".into(), g), here.len(), named.join(", "), if more > 0 { format!("; {more} more") } else { String::new() }));
+    }
+    let queued: Vec<&Value> = get(capacity, "queued").and_then(Value::as_array).into_iter().flatten().collect();
+    let mut oldest: Option<&Value> = None;
+    for q in &queued {
+        let better = oldest.is_none_or(|o| waited(q).total_cmp(&waited(o)).then_with(|| py_opt(get(q, "job_id")).cmp(&py_opt(get(o, "job_id")))).is_gt());
+        if better {
+            oldest = Some(q);
+        }
+    }
+    if let Some(o) = oldest {
+        lines.push(format!("oldest queued {} ({}) {}m: {}", py_opt(get(o, "job_id")), py_opt(get(o, "project_id")),
+            f0(waited(o) / 60.0), or_text(get(o, "reason"), "reason UNKNOWN")));
+    }
+    lines.extend(pins.iter().cloned());
+    lines
+}
+
+/// The pass's alarms, in the order the Python inserted them (its posts list them in this order).
+type Alarms = Vec<(String, String)>;
+
+fn put(alarms: &mut Alarms, key: String, text: String) {
+    match alarms.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, t)) => *t = text,
+        None => alarms.push((key, text)),
+    }
+}
+
+/// queue_alarms: every queue judgement over the census. `pin_waiting` collects the pin lines as they are found (an
+/// UNKNOWN later in the pass keeps them, as the Python's list does).
+#[allow(clippy::too_many_arguments)]
+fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_job: &mut dyn FnMut(&Value) -> Res<Value>,
+    uncertain_idle: &mut BTreeSet<String>, pin_waiting: &mut Vec<String>) -> Res<Alarms> {
+    let mut alarms: Alarms = Vec::new();
+    let queued: Vec<Value> = get(capacity, "queued").and_then(Value::as_array).cloned().unwrap_or_default();
+    let nodes: Vec<Value> = get(capacity, "nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+    for q in &queued {
+        if !truthy(get(q, "job_id")) || !number(get(q, "waited_s")).is_some_and(|w| w >= 0.0) {
+            return Err(unk("queue: missing identity or wait age"));
+        }
+    }
+    for q in queued.iter().filter(|q| gate_job(q) && waited(q) >= s.num("gate_blocked_page_s")) {
+        put(&mut alarms, format!("{GATE_PREFIX}{}:{}", py_opt(get(q, "project_id")), py_opt(get(q, "job_id"))), gate_line(q, &nodes, s));
+    }
+    let mut order: Vec<(usize, &Value)> = queued.iter().enumerate().collect();
+    order.sort_by(|a, b| by_wait(&a.1, &b.1));
+    let mut pins: Vec<(usize, String)> = order.iter().filter_map(|(i, q)| pin_wait(q).map(|w| (*i, pin_line(q, &w, &nodes)))).collect();
+    let held: BTreeSet<usize> = pins.iter().map(|(i, _)| *i).collect();
+    let hard: Vec<(usize, String)> = order.iter().filter(|(i, _)| !held.contains(i))
+        .filter_map(|(i, q)| hard_pin(q).map(|h| (*i, hard_pin_line(q, &h)))).collect();
+    pins.extend(hard.iter().cloned());
+    let pinned: BTreeSet<usize> = pins.iter().map(|(i, _)| *i).collect();
+    let open: Vec<Value> = queued.iter().enumerate().filter(|(i, _)| !pinned.contains(i)).map(|(_, q)| q.clone()).collect();
+    let mut cap = capacity.clone();
+    if let Some(m) = cap.as_object_mut() {
+        m.insert("queued".into(), Value::Array(open.clone()));
+    }
+    pin_waiting.extend(pins.iter().map(|(_, l)| l.clone()));
+    let late: Vec<&String> = hard.iter().filter(|(i, _)| waited(&queued[*i]) >= s.num("pinned_wait_min") * 60.0).map(|(_, l)| l).collect();
+    if !late.is_empty() {
+        let mut lines = vec![format!("{} hard-pinned job(s) waited {}m or more on their pinned node's own policy; no other node may take them (the caller's pin):",
+            late.len(), gv(s.val("pinned_wait_min")))];
+        lines.extend(late.iter().map(|l| (*l).clone()));
+        put(&mut alarms, "pinned-wait".into(), lines.join("\n  "));
+    }
+    // The queue age is gen 5's own judgement (crate::fab_eval's stack door, the one the Python called as a child).
+    let mut req = Map::new();
+    req.insert("capacity".into(), cap.clone());
+    req.insert("now".into(), json!(now));
+    req.insert("at".into(), json!(now));
+    req.insert("queue_wait_max_min".into(), s.val("queue_wait_min").cloned().unwrap_or(Value::Null));
+    let judged = crate::fab_eval::eval_stack(&req)
+        .map_err(|why| unk_c(format!("fab-eval stack: exit 2: fleetd fab-eval stack: {why}"), "fab-eval"))?;
+    let summary = get(&judged, "summary").cloned().unwrap_or(Value::Null);
+    let Some(item) = get(&judged, "items").and_then(Value::as_array).into_iter().flatten().find(|i| s_of(get(i, "item")) == Some("unplaced jobs")) else {
+        return Err(unk_c("", "error:StopIteration"));
+    };
+    let Some(oldest_wait) = number(get(&summary, "oldest_wait_s")) else {
+        return Err(unk_c("fab-eval stack: no oldest wait in its summary", "fab-eval"));
+    };
+    if !open.is_empty() {
+        if oldest_wait >= s.num("queue_wait_min") * 60.0 {
+            let pin_lines: Vec<String> = pins.iter().map(|(_, l)| l.clone()).collect();
+            let mut lines = vec![format!("{}; core holders by node:", py_opt(get(item, "reading")))];
+            lines.extend(holder_lines(&cap, jobs, s, &pin_lines));
+            put(&mut alarms, "old-queue".into(), lines.join("\n  "));
+        }
+        let mut unparsed = Vec::new();
+        for q in &open {
+            if waited(q) < s.num("idle_wait_s") {
+                continue;
+            }
+            if let Read::Unparsed(why) = read_refusal(q, &nodes) {
+                unparsed.push(format!("{} ({}) {}m: {why}; fabd reason: {}", py_opt(get(q, "job_id")), py_opt(get(q, "project_id")),
+                    f0(waited(q) / 60.0), cut(s_of(get(q, "reason")).unwrap_or(""), 400)));
+            }
+            let key = format!("idle-capacity:{}:{}", py_opt(get(q, "project_id")), py_opt(get(q, "job_id")));
+            match idle_candidates(q, &nodes) {
+                None => {
+                    uncertain_idle.insert(key);
+                }
+                Some(c) if !c.is_empty() => put(&mut alarms, key, format!(
+                    "{} waits while {} have candidate cores; fabd reason: {}. Check placement requirements; free cores alone do not prove eligibility.",
+                    py_opt(get(q, "job_id")), c.join(","), or_text(get(q, "reason"), "UNKNOWN"))),
+                Some(_) => {}
+            }
+        }
+        if !unparsed.is_empty() {
+            let mut lines = vec![format!("{} queued job(s) carry a CORE_BLOCKED reason this alarm cannot read, so their idle-capacity and fast-idle checks are UNKNOWN; teach fabcap.refusal the shape:", unparsed.len())];
+            lines.extend(unparsed);
+            put(&mut alarms, UNPARSED_KEY.into(), lines.join("\n  "));
+        }
+    }
+    let (fast, mut reads) = if open.is_empty() { (Vec::new(), 0) } else { fast_idle_alarms(&cap, s, get_job) };
+    for (k, t) in fast {
+        put(&mut alarms, k, t);
+    }
+    for j in jobs {
+        let Some(age) = number(get(j, "age_s")).filter(|a| *a >= 0.0) else {
+            return Err(unk(format!("{}: missing job age", py_opt(get(j, "job_id")))));
+        };
+        if age < s.num("long_run_min") * 60.0 {
+            continue;
+        }
+        reads += 1;
+        if reads as f64 > s.num("max_job_reads") {
+            return Err(unk("long-job read budget exhausted; prior alarms retained"));
+        }
+        let d = get_job(j)?;
+        if ident(&d) != ident(j) {
+            return Err(unk("job.get identity mismatch"));
+        }
+        if get(&d, "terminal") == Some(&Value::Bool(true)) || s_of(get(&d, "state")).is_some_and(|st| FINAL_STATES.contains(&st)) {
+            continue;
+        }
+        if s_of(get(&d, "state")) != Some("RUNNING") {
+            return Err(unk(format!("{}: no current running observation", py_opt(get(j, "job_id")))));
+        }
+        let wall = number(sub(&d, "resources").and_then(|r| get(r, "wall_ms")));
+        let declared = wall.filter(|w| *w > 0.0).map(|w| w / 1000.0);
+        if declared.is_some_and(|dcl| age < s.num("declared_factor") * dcl) {
+            continue;
+        }
+        let busy = sub(&d, "busy");
+        let cores = number(busy.and_then(|b| get(b, "cores")));
+        let over = number(busy.and_then(|b| get(b, "over_s")));
+        let working = matches!((cores, over), (Some(c), Some(o)) if o > 0.0 && c >= s.num("busy_cpu_s_per_min") / 60.0);
+        let hint = if working {
+            "Still using CPU, so probably working; ask its launcher for its expected length and declare --wall-min for the next run. Do not infer a wedge or kill it."
+        } else {
+            "CPU progress UNKNOWN or low; inspect fab job get and fab log. The native silence watchdog owns hang decisions; this alarm never kills."
+        };
+        put(&mut alarms, format!("long-run:{}:{}", py_opt(get(j, "project_id")), py_opt(get(j, "job_id"))),
+            format!("{} on {}, launched by {}, out {} min. {hint}", py_opt(get(j, "job_id")), py_opt(get(j, "host")),
+                or_text(get(j, "submitted_by"), "UNKNOWN"), f0(age / 60.0)));
+    }
+    Ok(alarms)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One pass, its state, and its delivery.
+
+fn set(state: &mut Map<String, Value>, k: &str, v: Value) {
+    state.insert(k.to_owned(), v);
+}
+
+fn strings(v: impl IntoIterator<Item = String>) -> Value {
+    Value::Array(v.into_iter().map(Value::String).collect())
+}
+
+/// pass_once (the queue kind): -> (the kind's new state, the alarms, UNKNOWN).
+fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Value>, Alarms, bool) {
+    let mut state = old.as_object().cloned().unwrap_or_default();
+    for k in ["retained", "churn", "pin_waiting", "down"] {
+        set(&mut state, k, json!([]));
+    }
+    let mut pin_waiting: Vec<String> = Vec::new();
+    let mut fab = Fab { argv: None };
+    let mut names = seat_names(&[], s);
+    let result = (|| -> Res<Alarms> {
+        let cap = fab.read(s, host, &["capacity", "--json"])?;
+        let status = fab.read(s, host, &["status", "--json", "--limit", "0"])?;
+        names = seat_names(&[&cap, &status], s);
+        let now = host.now();
+        let c = census(&cap, &status, now, s, true, host)?;
+        let mut down = c.down.clone();
+        down.sort();
+        set(&mut state, "down", strings(down.iter().map(|(h, why)| format!("{h}: UNKNOWN, not judged ({why})"))));
+        let churn = [("queue", c.churn_queue), ("running", c.churn_running)];
+        set(&mut state, "churn", strings(churn.iter().filter(|(_, on)| *on).map(|(k, _)| (*k).to_owned())));
+        let posted: Vec<String> = state.get("posted").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        let held_on = |k: &str| (c.churn_running && k.starts_with("long-run:"))
+            || (c.churn_queue && (["old-queue", "pinned-wait", UNPARSED_KEY].contains(&k)
+                || k.starts_with("idle-capacity:") || k.starts_with(GATE_PREFIX) || k.starts_with(FAST_IDLE_PREFIX)));
+        let mut retained: BTreeSet<String> = posted.iter().filter(|k| held_on(k)).cloned().collect();
+        set(&mut state, "retained", strings(retained.iter().cloned()));
+        let common: BTreeSet<(String, String)> = get(&status, "queued").and_then(Value::as_array).into_iter().flatten().map(ident).collect();
+        let mut cap = cap;
+        if let Some(m) = cap.as_object_mut() {
+            let kept: Vec<Value> = m.get("queued").and_then(Value::as_array).into_iter().flatten().filter(|q| common.contains(&ident(q))).cloned().collect();
+            m.insert("queued".into(), Value::Array(kept));
+        }
+        let mut uncertain = BTreeSet::new();
+        let mut get_job = |j: &Value| fab.read(s, host, &["job", "get", &py_opt(get(j, "job_id")), "--project", &py_opt(get(j, "project_id"))]);
+        let alarms = queue_alarms(&cap, &c.jobs, s, now, &mut get_job, &mut uncertain, &mut pin_waiting);
+        // pin_waiting is the Python's state list, filled as found: an UNKNOWN after it keeps what was found.
+        let alarms = alarms?;
+        retained.extend(posted.iter().filter(|k| uncertain.contains(*k)).cloned());
+        set(&mut state, "retained", strings(retained));
+        Ok(alarms)
+    })();
+    set(&mut state, "pin_waiting", strings(pin_waiting.iter().map(|l| deaddress(l, &names))));
+    let result = result.map(|alarms| alarms.into_iter().map(|(k, t)| (k, deaddress(&t, &names))).collect::<Alarms>());
+    match result {
+        Ok(alarms) => {
+            set(&mut state, "unknown", json!(false));
+            set(&mut state, "unknown_passes", json!(0));
+            state.remove("unknown_cause");
+            (state, alarms, false)
+        }
+        Err(e) => {
+            let same = s_of(state.get("unknown_cause")) == Some(e.cause.as_str());
+            let passes = if same { state.get("unknown_passes").and_then(Value::as_i64).unwrap_or(0) + 1 } else { 1 };
+            set(&mut state, "unknown", json!(true));
+            set(&mut state, "unknown_passes", json!(passes));
+            set(&mut state, "unknown_cause", json!(e.cause));
+            let text = deaddress(&format!("UNKNOWN: {}; held {passes} consecutive pass{}; prior alarms retained, not cleared", e.msg,
+                if passes == 1 { "" } else { "es" }), &names);
+            (state, vec![("unknown".to_owned(), text)], true)
+        }
+    }
+}
+
+/// load_state: the receipts file, refused whole when any part is malformed (no alarm is cleared on it).
+fn load_state(path: &Path) -> Result<Value, String> {
+    let doc: Value = match read_text(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Some(m) = doc.as_object() else { return Err("state is not an object; no alarm was cleared".into()) };
+    for kind in ["queue", "overflow"] {
+        let empty = json!({});
+        let part = m.get(kind).unwrap_or(&empty);
+        let posted = part.as_object().map(|p| p.get("posted").unwrap_or(&empty));
+        let Some(posted) = posted.and_then(Value::as_object) else {
+            return Err(format!("invalid {kind} state; no alarm was cleared"));
+        };
+        if posted.values().any(|v| number(Some(v)).is_none()) {
+            return Err("invalid delivery timestamp; no alarm was cleared".into());
+        }
+        let job_min = get(part, "job_min").unwrap_or(&json!(0)).clone();
+        if !number(Some(&job_min)).is_some_and(|j| j >= 0.0) {
+            return Err("invalid overflow total; no alarm was cleared".into());
+        }
+        if !get(part, "overflow").unwrap_or(&empty).is_object() {
+            return Err("invalid overflow observations; no alarm was cleared".into());
+        }
+        let streak = get(part, "unknown_passes").cloned().unwrap_or(json!(0));
+        if !is_int(Some(&streak)) || streak.as_i64().is_none_or(|n| n < 0) {
+            return Err("invalid UNKNOWN streak; no alarm was cleared".into());
+        }
+    }
+    Ok(doc)
+}
+
+/// destination: a gate's page and clear go to the gate seats in the gate room, the rest to the owner.
+fn destination(key: &str, s: &Settings) -> (String, Vec<String>) {
+    if key.starts_with(GATE_PREFIX) {
+        let room = if s.text("gate_room").is_empty() { s.text("room") } else { s.text("gate_room") };
+        let seats = s.words("gate_seats");
+        return (room, if seats.is_empty() { vec![s.text("owner")] } else { seats });
+    }
+    (s.text("room"), vec![s.text("owner")])
+}
+
+/// post: one page, `fleet chat post --room ROOM --stdin` as chat_name. Ok(delivered).
+fn post(text: &str, s: &Settings, room: &str, seats: &[String], host: &mut dyn Host) -> Result<bool, String> {
+    if room.is_empty() || seats.iter().any(String::is_empty) {
+        return Err("room and owner must be named before posting".into());
+    }
+    let wake: String = if text.trim_start().starts_with("CLEARED:") { String::new() } else { seats.iter().map(|s| format!("@{s} ")).collect() };
+    let argv = vec![fleet_cli(host)?, "chat".into(), "post".into(), "--room".into(), room.to_owned(), "--stdin".into()];
+    let body = format!("{wake}{HEAD}\n{text}");
+    let env = vec![("FLEET_CHAT_NAME".to_owned(), s.text("chat_name"))];
+    match host.run(&argv, Some(&body), &env, fleetd_infra::time::safe_duration_secs(s.num("post_timeout_s"))) {
+        Ok((rc, _, _)) => Ok(rc == 0),
+        Err(_) => Ok(false),
+    }
+}
+
+fn line(v: &Value) -> String {
+    format!("{}\n", dumps_value(v, None, true))
+}
+
+fn alarm_map(alarms: &Alarms) -> Value {
+    Value::Object(alarms.iter().map(|(k, t)| (k.clone(), Value::String(t.clone()))).collect())
+}
+
+/// What a pass printed and its exit (the Python's main()).
+pub struct Outcome {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn with_suffix_added(path: &Path, add: &str) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(add);
+    path.with_file_name(name)
+}
+
+fn os_words(e: &std::io::Error, path: &Path) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!("[Errno 2] No such file or directory: {}", repr_str(&path.to_string_lossy())),
+        std::io::ErrorKind::PermissionDenied => format!("[Errno 13] Permission denied: {}", repr_str(&path.to_string_lossy())),
+        _ => e.to_string(),
+    }
+}
+
+/// The Python's main(): one pass of `--kind queue`, its post and its receipts. Every effect goes through `host` and the
+/// state file the settings name.
+pub fn main_with(args: &[String], host: &mut dyn Host) -> Outcome {
+    let (mut kind, mut settings_path, mut dry_run) = (None::<String>, None::<String>, false);
+    let mut words = args.iter();
+    while let Some(w) = words.next() {
+        match w.as_str() {
+            "--kind" => kind = words.next().cloned(),
+            "--settings" => settings_path = words.next().cloned(),
+            "--dry-run" => dry_run = true,
+            "--help" | "-h" => return Outcome { code: 0, stdout: format!("{USAGE}\n"), stderr: String::new() },
+            other => return Outcome { code: 2, stdout: String::new(), stderr: format!("fleetd fab-alarm: unknown argument {other:?}\n{USAGE}\n") },
+        }
+    }
+    match kind.as_deref() {
+        None | Some("queue") => {}
+        Some("overflow") => {
+            return Outcome { code: 2, stdout: String::new(), stderr: "fleetd fab-alarm: --kind overflow is not ported: the routing page it judged is fleet utilization run (the fab-utilization timer)\n".into() };
+        }
+        Some(other) => return Outcome { code: 2, stdout: String::new(), stderr: format!("fleetd fab-alarm: --kind {other:?}: choose queue\n{USAGE}\n") },
+    }
+    match run_pass(settings_path.as_deref(), dry_run, host) {
+        Ok((code, stdout)) => Outcome { code, stdout, stderr: String::new() },
+        Err(why) => Outcome { code: 2, stdout: String::new(), stderr: format!("{NAME}: UNKNOWN: {why}\n") },
+    }
+}
+
+fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> Result<(i32, String), String> {
+    let doc = match settings_path {
+        None => None,
+        Some(p) => {
+            let path = Path::new(p);
+            let text = read_text(path).map_err(|e| os_words(&e, path))?;
+            Some(serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?)
+        }
+    };
+    let s = settings(doc.as_ref())?;
+    let path = expanduser(&s.text("state_file"));
+    if dry_run {
+        let state = load_state(&path)?;
+        let _ = host.now();
+        let old = get(&state, "queue").cloned().unwrap_or(json!({}));
+        let (result, alarms, unknown) = pass_once(&s, &old, host);
+        let field = |k: &str| result.get(k).cloned().unwrap_or(json!([]));
+        let out = json!({"kind": "queue", "unknown": unknown, "alarms": alarm_map(&alarms), "dry_run": true,
+            "retained": field("retained"), "churn": field("churn"), "pin_waiting": field("pin_waiting"), "down": field("down")});
+        let retained = result.get("retained").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        return Ok((if unknown { 2 } else { i32::from(!alarms.is_empty() || retained) }, line(&out)));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| os_words(&e, parent))?;
+    }
+    let lock_path = with_suffix_added(&path, ".lock");
+    // The Python's fcntl.flock(LOCK_EX) on <state>.lock, through fleetd-infra's flock door (one inode for both while
+    // the two run side by side at cutover); it waits up to ten minutes where the Python waited for good.
+    let lock = fleetd_infra::fs::LockGuard::exclusive_until(&lock_path, std::time::Instant::now() + Duration::from_secs(600),
+        Duration::from_millis(100)).map_err(|e| os_words(&e, &lock_path))?;
+    let mut state = load_state(&path)?;
+    let now = host.now();
+    let old = get(&state, "queue").cloned().unwrap_or(json!({}));
+    let (mut result, alarms, unknown) = pass_once(&s, &old, host);
+    let mut posted: Map<String, Value> = get(&old, "posted").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut due: Vec<(&String, &String)> = Vec::new();
+    for (key, text) in &alarms {
+        if key == "unknown" && result.get("unknown_passes").and_then(Value::as_f64).unwrap_or(0.0) < s.num("unknown_passes") {
+            continue;
+        }
+        if key.starts_with(GATE_PREFIX) {
+            if !posted.contains_key(key) {
+                due.push((key, text));
+            }
+            continue;
+        }
+        let repeat = if key.starts_with("long-run:") { s.num("long_repeat_min") } else { s.num("repeat_min") };
+        if number(posted.get(key)).is_none_or(|at| now - at >= repeat * 60.0) {
+            due.push((key, text));
+        }
+    }
+    let retained: BTreeSet<String> = result.get("retained").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned)).collect();
+    let cleared: Vec<String> = if unknown {
+        Vec::new()
+    } else {
+        posted.keys().filter(|k| !alarms.iter().any(|(a, _)| a == *k) && !retained.contains(*k)).cloned().collect()
+    };
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group = |dest: (String, Vec<String>)| -> usize {
+        match groups.iter().position(|(d, _)| *d == dest) {
+            Some(i) => i,
+            None => {
+                groups.push((dest, (Vec::new(), Vec::new())));
+                groups.len() - 1
+            }
+        }
+    };
+    let mut slots = Vec::new();
+    for (key, _) in &due {
+        slots.push((group(destination(key, &s)), Some(*key), None));
+    }
+    for key in &cleared {
+        slots.push((group(destination(key, &s)), None, Some(key.clone())));
+    }
+    for (i, k, c) in slots {
+        if let Some(k) = k {
+            groups[i].1 .0.push(k);
+        }
+        if let Some(c) = c {
+            groups[i].1 .1.push(c);
+        }
+    }
+    let mut delivery_failed = false;
+    let (mut sent, mut cleared_sent) = (Vec::new(), Vec::new());
+    for ((room, seats), (keys, clears)) in &groups {
+        let mut text = keys.iter().map(|k| format!("- {}", due.iter().find(|(d, _)| d == k).map_or("", |(_, t)| t.as_str()))).collect::<Vec<_>>().join("\n");
+        if !clears.is_empty() {
+            text.push_str(&format!("\nCLEARED: {}", clears.join(", ")));
+        }
+        if post(&text, &s, room, seats, host).unwrap_or(false) {
+            for k in keys {
+                posted.insert((*k).clone(), json!(now));
+            }
+            for k in clears {
+                posted.remove(k);
+            }
+            sent.extend(keys.iter().map(|k| (*k).clone()));
+            cleared_sent.extend(clears.iter().cloned());
+        } else {
+            delivery_failed = true;
+        }
+    }
+    result.insert("posted".into(), Value::Object(posted));
+    if let Some(m) = state.as_object_mut() {
+        m.insert("queue".into(), Value::Object(result.clone()));
+    }
+    let tmp = with_suffix_added(&path, ".tmp");
+    std::fs::write(&tmp, line(&state)).map_err(|e| os_words(&e, &tmp))?;
+    std::fs::rename(&tmp, &path).map_err(|e| os_words(&e, &path))?;
+    drop(lock);
+    let field = |k: &str| result.get(k).cloned().unwrap_or(json!([]));
+    let out = json!({"kind": "queue", "unknown": unknown, "alarms": alarm_map(&alarms), "delivery_failed": delivery_failed,
+        "posted": strings(sent), "cleared": strings(cleared_sent), "retained": strings(retained.iter().cloned()),
+        "churn": field("churn"), "pin_waiting": field("pin_waiting"), "down": field("down")});
+    let code = if unknown || delivery_failed { 2 } else { i32::from(!alarms.is_empty() || !retained.is_empty()) };
+    Ok((code, line(&out)))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The live host.
+
+/// The machine this runs on: real children, the wall clock, node-down-watch's state file.
+pub struct SystemHost;
+
+impl Host for SystemHost {
+    fn run(&mut self, argv: &[String], stdin: Option<&str>, env: &[(String, String)], timeout: Duration) -> Result<(i32, String, String), RunErr> {
+        use std::os::unix::process::ExitStatusExt;
+        let (prog, rest) = argv.split_first().ok_or_else(|| RunErr::Os("IndexError".into()))?;
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(rest);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let done = fleetd_infra::child::bounded(&mut cmd, stdin.map(str::as_bytes), timeout).map_err(|e| RunErr::Os(match e.kind() {
+            std::io::ErrorKind::NotFound => "FileNotFoundError".into(),
+            std::io::ErrorKind::PermissionDenied => "PermissionError".into(),
+            _ => "OSError".into(),
+        }))?;
+        let status = done.status.ok_or(RunErr::Timeout)?;
+        let code = status.code().unwrap_or_else(|| -status.signal().unwrap_or(0));
+        Ok((code, done.out_text(), done.err_text()))
+    }
+
+    fn now(&mut self) -> f64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    }
+
+    fn down_owner(&mut self, host: &str) -> String {
+        let now = self.now();
+        down_owner(host, now)
+    }
+}
+
+/// node_asleep.down_owner(host): why node-down-watch owns this node's outage (a down clock in its fresh state file),
+/// else "". NODE_ASLEEP_SETTINGS selects node-asleep.json. A blank down_watch_state falls back to
+/// $NODE_DOWN_WATCH_STATE, then ~/.local/state/node-down-watch. down_watch_fresh_s defaults to 900.
+pub fn down_owner(host: &str, now: f64) -> String {
+    let settings_path = std::env::var("NODE_ASLEEP_SETTINGS").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| NODE_ASLEEP_DEFAULT.into());
+    let conf: Value = read_text(&expanduser(&settings_path)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+    let dir = s_of(get(&conf, "down_watch_state")).filter(|d| !d.is_empty()).map(str::to_owned)
+        .or_else(|| std::env::var("NODE_DOWN_WATCH_STATE").ok().filter(|d| !d.is_empty()))
+        .unwrap_or_else(|| "~/.local/state/node-down-watch".into());
+    let fresh_s = number(get(&conf, "down_watch_fresh_s")).unwrap_or(900.0);
+    let path = expanduser(&dir).join("state.json");
+    let Ok(meta) = std::fs::metadata(&path) else { return String::new() };
+    let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+    let Some(doc) = read_text(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return String::new() };
+    let rec = get(&doc, "down").and_then(|d| get(d, host));
+    let Some(since) = rec.filter(|r| r.is_object()).and_then(|r| number(get(r, "since"))) else { return String::new() };
+    let age = now - mtime;
+    if !(0.0 <= age && age <= fresh_s) {
+        return String::new();
+    }
+    let rec = rec.unwrap_or(&Value::Null);
+    format!("node-down-watch owns it: down since {}{} ({})", utc_minute(since),
+        if truthy(get(rec, "pushed")) { ", owner paged" } else { "" }, cut(&or_text(get(rec, "reason"), "no reason"), 160))
+}
+
+/// time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t)).
+fn utc_minute(t: f64) -> String {
+    let secs = t.floor() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = fleetd_infra::time::civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}Z", rem / 3600, rem % 3600 / 60)
+}
+
+/// `fleetd fab-alarm ...` entry point.
+pub fn cli(args: &[String]) -> i32 {
+    use std::io::Write as _;
+    let out = main_with(args, &mut SystemHost);
+    let _ = std::io::stdout().write_all(out.stdout.as_bytes());
+    let _ = std::io::stderr().write_all(out.stderr.as_bytes());
+    out.code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hosts(h: &[&str]) -> BTreeSet<String> {
+        h.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn refusal_reads_fabcaps_shapes() {
+        let r = refusal(Some(&json!("CORE_BLOCKED: placement: needs 8 of up to 24 cores, 4 free on the 3 nodes it may use; floor 0.38, waited 60 s; build1 has 4 free cores; claims 1 MB; build2 is under the floor 0.38 (judged 2026-12-11T12:00:00Z)")), &hosts(&["build1", "build2"])).unwrap();
+        assert_eq!(r.code.as_deref(), Some("CORE_BLOCKED"));
+        assert_eq!((r.least, r.most), (Some(8.0), Some(24.0)));
+        assert!(r.unread.is_empty(), "{:?}", r.unread);
+        assert_eq!(r.hosts, vec![("build1".to_owned(), "build1 has 4 free cores; claims 1 MB".to_owned()), ("build2".to_owned(), "build2 is under the floor 0.38".to_owned())]);
+        assert_eq!(refusal_kind("disk01 has 900 MB free on its hot disk, under the 1024 MB placement floor"), Some("disk"));
+        assert_eq!(refusal_kind("disk01 has 900 MB of job scratch"), Some("disk"));
+        assert_eq!(refusal_kind("build1 is stalled (I/O 30%, memory 2%)"), Some("io"));
+        assert_eq!(refusal_kind("build1 is stalled (memory 2% and I/O 30%)"), Some("io"));
+        assert_eq!(refusal_kind("build1 is stalled (memory 2%)"), None);
+        assert_eq!(refusal_kind("io01 I/O pressure 31.5% is past placement.admit_io_pressure_max_pct"), Some("io"));
+        assert_eq!(refusal_kind("io01 I/O pressure 31.5% and memory 4% is past placement.admit_io_pressure_max_pct"), Some("io"));
+        assert_eq!(pin_clause_hosts("placement: build1 is not the pinned host build2; io01 is not the pinned host build2; build2 is held"), vec!["build1", "io01"]);
+        assert_eq!(reason_pin_wait(Some(&json!("NO_NODE_NOW: placement: build1 is not the pinned host build2; build2 is held (judged 2026-12-11T12:00:00Z)"))).map(|w| w.1), Some("held".to_owned()));
+        assert_eq!(utc_minute(1_796_990_519.4), "2026-12-11T12:01Z");
+        assert_eq!(literal("['ssh', '-o', \"BatchMode=yes\"]"), Some(json!(["ssh", "-o", "BatchMode=yes"])));
+        assert_eq!(literal("None"), Some(Value::Null));
+    }
+
+    use std::collections::BTreeMap;
+
+    /// A host answering `fleet settings get KEY` from a table, with only the environment it names.
+    struct Settings1(BTreeMap<&'static str, &'static str>, BTreeMap<&'static str, &'static str>);
+    impl Host for Settings1 {
+        fn run(&mut self, argv: &[String], _stdin: Option<&str>, _env: &[(String, String)], _t: Duration) -> Result<(i32, String, String), RunErr> {
+            let key = argv.get(3).cloned().unwrap_or_default();
+            Ok(self.0.get(key.as_str()).map_or((1, String::new(), "no key".into()), |v| (0, format!("{key} = {v} (default)\n"), String::new())))
+        }
+        fn now(&mut self) -> f64 { 0.0 }
+        fn down_owner(&mut self, _host: &str) -> String { String::new() }
+        fn env(&self, key: &str) -> Option<String> { self.1.get(key).map(|v| (*v).to_owned()) }
+        fn which(&self, name: &str) -> Option<String> { (name != "absent-cli").then(|| format!("/bin/{name}")) }
+    }
+
+    #[test]
+    fn profile_selects_the_cli_and_reports_the_same_override_on_failure() {
+        let mut host = Settings1(BTreeMap::new(), BTreeMap::new());
+        assert_eq!(fleet_cli(&host).unwrap(), "/bin/fleet");
+        host.1.insert(FLEET_CLI_ENV, "site-cli");
+        assert_eq!(fleet_cli(&host).unwrap(), "/bin/site-cli");
+        host.1.insert(FLEET_CLI_ENV, "absent-cli");
+        assert!(fleet_cli(&host).unwrap_err() == format!("the fleet CLI 'absent-cli' is not on PATH (setting {FLEET_CLI_ENV}, default 'fleet')"));
+    }
+
+    #[test]
+    fn an_explicit_fleetd_file_still_precedes_the_profile_override() {
+        // Only is_file() matters: use an ordinary file, never a signing key.
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let mut host = Settings1(BTreeMap::new(), BTreeMap::from([(PUSH_KEY_FILE_ENV, file)]));
+        assert_eq!(push_key(&host, ""), Some(PathBuf::from(file)));
+        host.1.insert("FLEETD_KEY_FILE", "explicit");
+        assert_eq!(push_key(&host, ""), None);
+    }
+
+    #[test]
+    fn node_asleep_settings_override_the_profile_fallback() {
+        // Only children run inside the synthetic home. A stale marker alone must not skip either case.
+        const CHILD_HOME: &str = "FLEETD_TEST_FAB_ALARM_HOME";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            assert_eq!(std::env::current_dir().unwrap(), PathBuf::from(&home));
+            assert_eq!(std::env::var_os("HOME"), Some(home));
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+            match std::env::var("NODE_ASLEEP_SETTINGS").unwrap().as_str() {
+                "" => assert!(down_owner("build1", now).starts_with("node-down-watch owns it:")),
+                "~/other.json" => assert!(down_owner("build1", now).is_empty()),
+                _ => panic!("unexpected alarm test case"),
+            }
+            return;
+        }
+
+        let home = std::env::temp_dir().join(format!("fab-alarm-profile-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let settings = home.join(NODE_ASLEEP_DEFAULT.strip_prefix("~/").unwrap());
+        assert!(settings.starts_with(&home));
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(settings, r#"{"down_watch_state":"~/watch"}"#).unwrap();
+        std::fs::create_dir(home.join("watch")).unwrap();
+        std::fs::write(home.join("watch/state.json"), r#"{"down":{"build1":{"since":1}}}"#).unwrap();
+
+        let path = std::any::type_name_of_val(&node_asleep_settings_override_the_profile_fallback);
+        let (_, name) = path.split_once("::").unwrap();
+        let child_home = home.canonicalize().unwrap();
+        let children = ["", "~/other.json"].map(|settings| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1"])
+                .env_clear()
+                .current_dir(&child_home)
+                .env(CHILD_HOME, &child_home)
+                .env("HOME", &child_home)
+                .env("NODE_ASLEEP_SETTINGS", settings)
+                .env("NODE_DOWN_WATCH_STATE", "~/empty")
+                .output();
+            (settings, out)
+        });
+        std::fs::remove_dir_all(home).unwrap();
+        for (case, out) in children {
+            let out = out.unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("test result: ok. 1 passed;"), "{case}: {out:?}");
+        }
+    }
+
+    /// The shipped fabd_node.root `{global}/fabd` reaches fabd's socket where the unit's --state-root runs it
+    /// (fabd_node.rs expand_fleet_path), never as a refusal of the literal (eb99dcc2 on 5df20379b1).
+    #[test]
+    fn the_default_fabd_root_reaches_fabd_where_the_unit_runs_it() {
+        let settings = BTreeMap::from([
+            ("fabd_node.front_host", "'far-box'"), ("fabd_node.host", "''"), ("fabd_node.root", "'{global}/fabd'"),
+            ("fabd_node.admin_token", "'state/credentials/domain-admin.token'"), ("fabd_node.ssh", "['ssh']"),
+        ]);
+        let mut host = Settings1(settings, BTreeMap::from([("FLEET_HOME", "/home/x/.fleet")]));
+        let argv = fabd_admin_argv(&mut host, "").expect("the default root resolves");
+        let want = format!("FABD_SOCKET={}/state/run/fabd.sock", fleetd_fab::fabd_node::expand_fleet_path("{global}/fabd", Path::new("/home/x/.fleet/_global")));
+        assert_eq!(want, "FABD_SOCKET=/home/x/.fleet/_global/fabd/state/run/fabd.sock");
+        assert!(argv.contains(&want), "{argv:?}");
+        assert!(argv.contains(&"FABD_TOKEN_FILE=/home/x/.fleet/_global/fabd/state/credentials/domain-admin.token".to_owned()), "{argv:?}");
+
+        assert!(argv.last().unwrap().ends_with("/artifacts/fleet/gen5/live/entry-points/fab"));
+        host.1.insert(GEN5_RELEASE_ENV, "/opt/release/");
+        assert_eq!(fabd_admin_argv(&mut host, "").unwrap().last().unwrap(), "/opt/release/entry-points/fab");
+        host.1.insert(FAB_CLIENT_ENV, "/opt/bin/fab");
+        assert_eq!(fabd_admin_argv(&mut host, "").unwrap().last().unwrap(), "/opt/bin/fab");
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "fleetd-bones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Duty 5: bones kernel + timers."
+autotests = false
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"

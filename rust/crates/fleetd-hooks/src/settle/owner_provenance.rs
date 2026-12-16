@@ -1,0 +1,1764 @@
+//! Session-bound owner-prompt classification for the transcript backfill.
+//! Extracted from 2d863effd's strict Ledgers reader so the timer reuses the same provenance rules.
+//! This module does not write estate state.
+
+use std::cell::{Cell, OnceCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::heap::Reading;
+use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{Map, Value};
+
+use super::{py_str, truthy};
+
+type Object = Map<String, Value>;
+type Settings = BTreeMap<String, Value>;
+
+/// gen3 punt.py `OWNER`, `MACHINE`, `UNKNOWN`: whose a written prompt record is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provenance {
+    Owner,
+    Machine,
+    Unknown,
+}
+
+/// promptshape.py `OWNER_PROMPT_SOURCES`: the promptSource stamps of the owner's own pane keys. The one list every owner
+/// reader (the record's writers, the power-compact carry, the turn door) reads.
+pub(crate) const OWNER_PROMPT_SOURCES: &[&str] = &["typed", "queued", "suggestion_accepted"];
+/// promptshape.py `MACHINE_OPENERS`: the one list (the carry's and the prompt-time writer's copies are gone, 12-12).
+pub(crate) const MACHINE_OPENERS: &[&str] = &[
+    "<task-notification>",
+    "<agent-message",
+    "<cross-session-message",
+    "<system-reminder>",
+    "[fleet chat",
+    "[Monitor expired",
+    "[from ",
+    "This session is being continued",
+    "<artifact-content-authored-by-others",
+];
+/// seat_reading.py:11 `_upkeep_prompt`'s wires, each without its closing dot.
+const UPKEEP_WIRES: &[&str] = &[
+    "Run `fleet seat boot-brief` and follow it",
+    "Run `fleet seat boot-brief --rearm` and follow it",
+    "Run `fleet sessions resume-brief` and follow it",
+    "Run `fleet seat resume-turn",
+    "You were just RELAUNCHED (fleet seat resume",
+];
+const K_TYPED_WINDOW: &str = "punt.typed_window_s";
+const K_RELAY_WINDOW: &str = "resumeturn.relay_text_window_secs";
+
+/// Python's `str.isspace` for one character (Rust's white space plus the four separators U+001C..U+001F).
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+fn lstrip(s: &str) -> &str {
+    s.trim_start_matches(py_space)
+}
+
+/// `" ".join(s.split())`.
+fn folded(s: &str) -> String {
+    s.split(py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn text<'a>(d: &'a Object, key: &str) -> Option<&'a str> {
+    d.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// promptshape.py `FLEET_NUDGE`: fleet's relayed chat nudge, `\A\s*Rows addressed to you from \S+ are waiting: ...`.
+fn fleet_nudge(s: &str) -> bool {
+    let Some(rest) = lstrip(s).strip_prefix("Rows addressed to you from ") else { return false };
+    let Some(sender_len) = rest.find(' ') else { return false };
+    sender_len > 0
+        && !rest[..sender_len].contains(py_space)
+        && rest[sender_len + 1..].starts_with("are waiting: run fleet chat read, then act on the newest ask.")
+}
+
+/// promptshape.py `opens_a_machine_envelope`.
+pub(crate) fn opens_a_machine_envelope(s: &str) -> bool {
+    MACHINE_OPENERS.iter().any(|p| lstrip(s).starts_with(p)) || fleet_nudge(s)
+}
+
+/// harnesstext.py `FROM_LABEL_RE` (`\s*\[from `) and `GHOST_TIP_RE`, read at the start.
+pub(crate) fn poster_mark(s: &str) -> bool {
+    lstrip(s).starts_with("[from ") || lstrip(s).starts_with("[ghost tip]")
+}
+
+/// seat_reading.py:11 `_upkeep_prompt`: a boot-brief or resume wire, the relaunch prompt, a resume-turn show, a start's
+/// first turn (`first_turn`), or the boot watch's concise typed line (`boot_line_wire`); a leading `[from <seat>]` mark
+/// (harnesstext `unlabeled`, `^\s*\[from [^\]]+\]\s*`) is stripped first. The one reader of fleet's upkeep text: the
+/// owner-words record (both its writers, through `Ledgers`) and the power-compact carry (`powercompact::owners`) call it.
+pub(crate) fn upkeep_prompt(s: &str, settings: &Settings) -> bool {
+    let mut t = lstrip(s);
+    if let Some(rest) = t.strip_prefix("[from ") {
+        if let Some(close) = rest.find(']').filter(|&c| c > 0) {
+            t = lstrip(&rest[close + 1..]);
+        }
+    }
+    UPKEEP_WIRES.iter().any(|w| t.starts_with(w)) || first_turn(t, settings) || boot_line_wire(t)
+}
+
+/// The boot watch's concise typed line (panewake_watches `boot_line`: `{seat}: run \`fleet seat boot-brief --rearm\`.`),
+/// which argv cannot carry and the boot pass types into a fresh pane (task/13891). Recognised by the SAME template the
+/// typer composes — `boot_line` with its seat placeholder matched as one run of non-space characters — so the wire can
+/// never drift from what the typer actually sends. The seat is one word, never empty (a bare `: run ...` is not it).
+fn boot_line_wire(t: &str) -> bool {
+    let template = folded(&fleetd_seats::panewake_watches::boot_line("{seat}"));
+    let Some((head, tail)) = template.split_once("{seat}") else { return false };
+    let Some(rest) = t.strip_prefix(head) else { return false };
+    let Some(seat) = rest.strip_suffix(tail) else { return false };
+    !seat.is_empty() && !seat.contains(py_space)
+}
+
+/// The fewest literal characters a first-turn template's lead holds before it is read as fleet's mark: a lead shorter
+/// than this (a template that opens on a placeholder, or one cut down to a word) recognises nothing.
+const FIRST_TURN_LEAD_MIN: usize = 24;
+
+/// One piece of a first-turn template's lead: its literal words, or the seat's name (`{seat}`).
+enum Lead<'a> {
+    Words(&'a str),
+    Seat,
+}
+
+/// Do these words open with a start's first turn as fleetd-seats composes it (`fleet_wake.first_turn_line` or
+/// `fleet_wake.spawn_first_turn_line`, else the default fleetd_seats::duty::FIRST_TURN_LINES names; duty.rs
+/// `first_turn_of` folds its whitespace)? Only the template's lead is compared: its words up to the first placeholder
+/// other than `{seat}`, a `{seat}` matching one run of non-space characters. 12-12 (meta 15273da4): a relaunch's first
+/// turn rides claude's argv stamped as typed by a human, with no poster mark and no resume-turn digest, so 152 of them
+/// were recorded as the owner's words and listed as his directives; gen3's resume typed a `[from fleet] Run fleet seat
+/// resume-turn` wire the readers knew. The words are his whenever the lead is not where they start.
+fn first_turn(words: &str, settings: &Settings) -> bool {
+    let words = folded(words);
+    fleetd_seats::duty::FIRST_TURN_LINES.iter().any(|(key, default)| {
+        let template = settings.get(*key).and_then(Value::as_str).unwrap_or(default);
+        lead_matches(&folded(template), &words)
+    })
+}
+
+fn lead_matches(template: &str, words: &str) -> bool {
+    let mut lead = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(len) = rest[open + 1..].find('}') else { break };
+        let name = &rest[open + 1..open + 1 + len];
+        if !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') || name.is_empty() {
+            break;
+        }
+        lead.push(Lead::Words(&rest[..open]));
+        if name != "seat" {
+            rest = "";
+            break;
+        }
+        lead.push(Lead::Seat);
+        rest = &rest[open + len + 2..];
+    }
+    lead.push(Lead::Words(rest));
+    if let Some(Lead::Words(last)) = lead.last_mut() {
+        *last = last.trim_end();
+    }
+    let literal: usize = lead.iter().map(|p| if let Lead::Words(w) = p { w.chars().count() } else { 0 }).sum();
+    if literal < FIRST_TURN_LEAD_MIN {
+        return false;
+    }
+    let mut at = words;
+    let mut pieces = lead.iter().peekable();
+    while let Some(piece) = pieces.next() {
+        match piece {
+            Lead::Words(w) => match at.strip_prefix(w) {
+                Some(after) => at = after,
+                None => return false,
+            },
+            Lead::Seat => {
+                let end = match pieces.peek() {
+                    Some(Lead::Words(next)) if !next.is_empty() => match at.find(next) {
+                        Some(n) => n,
+                        None => return false,
+                    },
+                    _ => at.find(py_space).unwrap_or(at.len()),
+                };
+                if end == 0 || at[..end].contains(py_space) {
+                    return false;
+                }
+                at = &at[end..];
+            }
+        }
+    }
+    true
+}
+
+/// promptshape.py `prompt_words`: a non-empty string, or the text blocks joined when every block is text or a pasted image.
+fn prompt_words(content: Option<&Value>) -> Option<String> {
+    let words = match content? {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => {
+            let pane = |b: &Value| match b.get("type").and_then(Value::as_str) {
+                Some("text") => b.get("text").is_some_and(Value::is_string),
+                Some("image") => true,
+                _ => false,
+            };
+            if blocks.is_empty() || !blocks.iter().all(pane) {
+                return None;
+            }
+            let texts: Vec<&str> = blocks.iter().filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten()).collect();
+            texts.join("\n")
+        }
+        _ => return None,
+    };
+    (!words.trim_matches(py_space).is_empty()).then_some(words)
+}
+
+/// promptshape.py `pane_prompt_session`: affirmative native human-pane input.
+fn pane_prompt(d: &Object) -> bool {
+    let msg = d.get("message").and_then(Value::as_object);
+    d.get("type").and_then(Value::as_str) == Some("user")
+        && !["isSidechain", "isMeta", "isCompactSummary", "isSynthetic", "agentId", "agent_id"].iter().any(|k| d.get(*k).is_some_and(truthy))
+        && d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) == Some("human")
+        && d.get("promptSource").and_then(Value::as_str).is_some_and(|s| OWNER_PROMPT_SOURCES.contains(&s))
+        && text(d, "sessionId").is_some()
+        && msg.and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
+        && !d.contains_key("toolUseResult")
+        && prompt_words(msg.and_then(|m| m.get("content"))).is_some_and(|w| !opens_a_machine_envelope(&w))
+}
+
+/// drain.py `_injected_prompt`: a record the harness marks machine-originated, or whose words carry fleet's poster mark.
+pub(crate) fn injected_prompt(d: &Object) -> bool {
+    let kind = d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind"));
+    if d.get("isMeta") == Some(&Value::Bool(true))
+        || d.get("promptSource").and_then(Value::as_str) == Some("system")
+        || kind.is_some_and(|k| truthy(k) && k.as_str() != Some("human"))
+    {
+        return true;
+    }
+    let message = d.get("message").and_then(Value::as_object).unwrap_or(d);
+    match message.get("content") {
+        Some(Value::String(s)) => poster_mark(s),
+        Some(Value::Array(blocks)) => {
+            poster_mark(&blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"))
+        }
+        _ => false,
+    }
+}
+
+/// What the prompt a `UserPromptSubmit` carries is, by its own written record (gen3 punt.py `owner_hook_prompt` and
+/// _whisper.py `_pending_provenance`): the one hook-time reader the owner-ask lane and the posture lane share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookPrompt {
+    /// The record whose promptId is this hook's holds these exact words, and it is the owner's.
+    Owner,
+    /// Not his: a machine-stamped hook, a record that is not his or holds other words, or a machine envelope.
+    Other,
+    /// Words that could be his whose record is not written yet (or does not read): the Stop settles it.
+    Unwritten,
+}
+
+/// The tail window of the hook's own transcript is read once, bounded by `punt.prompt_tail_bytes` (8 MiB shipped), and
+/// searched for this hook's promptId; nothing else is read unless that record is found (then fleet's send ledgers).
+pub(crate) fn hook_prompt(hook: &Object, prompt_text: &str, global: &Path, settings: &Settings) -> HookPrompt {
+    let field = |k: &str| hook.get(k).and_then(Value::as_str);
+    let machine = injected_prompt(hook)
+        || ["isSynthetic", "isSidechain", "isCompactSummary", "agentId", "agent_id"].iter().any(|k| hook.get(*k).is_some_and(truthy))
+        || hook.contains_key("agent_id")
+        || hook.contains_key("agentId")
+        || (!matches!(hook.get("turnOrigin"), None | Some(Value::Null)) && field("turnOrigin") != Some("human"))
+        || (!matches!(hook.get("hook_event_name"), None | Some(Value::Null)) && field("hook_event_name") != Some("UserPromptSubmit"))
+        || prompt_text.trim_matches(py_space).is_empty()
+        || opens_a_machine_envelope(prompt_text)
+        || poster_mark(prompt_text);
+    if machine {
+        return HookPrompt::Other;
+    }
+    let Some(session) = field("session_id").filter(|s| !s.is_empty()) else { return HookPrompt::Unwritten };
+    let Some(path) = field("transcript_path").filter(|p| p.rsplit('/').next() == Some(format!("{session}.jsonl").as_str())) else {
+        return HookPrompt::Unwritten;
+    };
+    let Some(ident) = field("prompt_id").filter(|s| !s.is_empty()) else { return HookPrompt::Unwritten };
+    let limit = settings
+        .get("punt.prompt_tail_bytes")
+        .or_else(|| crate::facts::catalog_default("punt.prompt_tail_bytes"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)))
+        .unwrap_or(8 << 20);
+    if limit <= 0 {
+        return HookPrompt::Unwritten;
+    }
+    let record = match crate::transcript_tail::find_prompt_in_tail(Path::new(path), limit as u64, ident, settings) {
+        crate::transcript_tail::PromptLookup::Found { doc, .. } => {
+            if doc.get("sessionId").and_then(Value::as_str) != Some(session) {
+                return HookPrompt::Other;
+            }
+            doc
+        }
+        crate::transcript_tail::PromptLookup::NotFound { .. } => return HookPrompt::Unwritten,
+        crate::transcript_tail::PromptLookup::Fallback => {
+            let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), limit as u64, settings) else {
+                return HookPrompt::Unwritten;
+            };
+            let (raw, truncated) = (tail.as_slice(), tail.truncated);
+            // Only whole lines are read: a window cut mid-line at its start (the tail) or its end (a record still being written)
+            // drops that line. The whole lines are searched as text (core's substring search), never a byte-window compare per
+            // offset: an 8 MiB tail with no record yet is the common case at hook time (12-08 measured 26.7 ms p50 per typed
+            // prompt with the per-offset compare).
+            let begin = if truncated { raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1) } else { 0 };
+            let end = if raw.ends_with(b"\n") { raw.len() } else { raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin) };
+            let Ok(lines) = std::str::from_utf8(&raw[begin..end]) else { return HookPrompt::Unwritten };
+            let mut found = None;
+            for (at, _) in lines.match_indices(ident) {
+                let lo = lines[..at].rfind('\n').map_or(0, |p| p + 1);
+                let hi = lines[at..].find('\n').map_or(lines.len(), |p| at + p);
+                let line_str = &lines[lo..hi];
+                if pyjson::loads_strict(line_str).is_none() {
+                    return HookPrompt::Unwritten;
+                }
+                let Ok(Value::Object(d)) = serde_json::from_str::<Value>(line_str) else { continue };
+                if d.get("promptId").and_then(Value::as_str) == Some(ident) {
+                    if d.get("sessionId").and_then(Value::as_str) != Some(session) {
+                        return HookPrompt::Other;
+                    }
+                    found = Some(d);
+                    break;
+                }
+            }
+            let Some(record) = found else { return HookPrompt::Unwritten };
+            record
+        }
+    };
+    let Some(msg) = record.get("message").and_then(Value::as_object) else { return HookPrompt::Other };
+    let words = |v: Option<&Value>| match v {
+        Some(x) if truthy(x) => py_str(x),
+        _ => String::new(),
+    };
+    let same_words = match msg.get("content") {
+        Some(Value::String(s)) => s == prompt_text,
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_object).map(|b| words(b.get("text"))).collect::<Vec<_>>().join("\n") == prompt_text,
+        _ => false,
+    };
+    if same_words && Ledgers::new(global, settings).is_proven_owner(&record) {
+        HookPrompt::Owner
+    } else {
+        HookPrompt::Other
+    }
+}
+
+/// The send records fleet's typing leaves under `<global>/.state`, read strictly: a record that does not read proves
+/// nothing, so the words it might explain are UNKNOWN.
+pub(crate) struct Ledgers<'a> {
+    global: &'a Path,
+    settings: &'a Settings,
+    // Each send ledger is cached process-wide by file identity (stat stamp) and held as an Arc per reader so
+    // repeated hook calls (`PreToolUse`/`Stop`/`UserPromptSubmit`) and backfills clone an Arc instead of
+    // re-reading multi-hundred-KiB state files on every call.
+    injections: OnceCell<Result<Arc<BTreeSet<String>>, ()>>,
+    relays: OnceCell<Result<Arc<Relays>, ()>>,
+    sends: OnceCell<Result<Arc<Vec<PaneSend>>, ()>>,
+    // Seat registrations can appear inside existing directories between any two calls.
+    recipients: OnceCell<BTreeMap<String, String>>,
+    unconfirmed: Cell<bool>,
+}
+
+/// Validated compact projection of one gen 1 relay record (`relaytexts.json`).
+struct RelayRecord {
+    to: Option<String>,
+    digest: Option<String>,
+    at: Option<f64>,
+    unextractable: bool,
+}
+
+/// gen 1's relay records and the prune horizons, {recipient: newest pruned send's at}.
+type Relays = (Vec<RelayRecord>, Vec<(String, f64)>);
+/// One pane send (panetyped.py `Ledger`): its at, its recipient, its digest (none when its text did not read), and its
+/// length in characters (none on a row that names none).
+type PaneSend = (f64, Option<String>, Option<String>, Option<usize>);
+
+/// Maximum cached entries per ledger type so tests with many temp dirs never leak unbounded RAM.
+const LEDGER_CACHE_CAP: usize = 64;
+/// Do not reuse or publish a file stamp while a same-length rewrite can share its timestamp,
+/// regardless of the size of the JSON document (as in powercompact/owners.rs).
+const LEDGER_SETTLE_S: f64 = 2.0;
+/// Trailing overlap bytes verified before accepting an incremental append to `panetyped.jsonl`.
+const PANETYPED_PROBE_BYTES: usize = 64;
+/// Exact file identity stamp: `(dev, ino, len, mtime_ns, ctime_ns)`.
+type FileStamp = (u64, u64, u64, i128, i128);
+
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns)
+}
+
+fn is_settled(meta: &fs::Metadata) -> bool {
+    let Some(now_ns) = fleetd_infra::time::unix_now_ns() else {
+        return false;
+    };
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    now_ns - mtime_ns.max(ctime_ns) >= (LEDGER_SETTLE_S * 1e9) as i128
+}
+
+struct PaneSendsEntry {
+    stamp: FileStamp,
+    parsed_end: u64,
+    tail_probe: Vec<u8>,
+    sends: Arc<Vec<PaneSend>>,
+    approx_bytes: u64,
+}
+
+#[derive(Default)]
+struct LedgerCache {
+    injections: Vec<(PathBuf, FileStamp, Arc<BTreeSet<String>>, u64)>,
+    relays: Vec<(PathBuf, FileStamp, Arc<Relays>, u64)>,
+    sends: Vec<(PathBuf, PaneSendsEntry)>,
+}
+
+impl LedgerCache {
+    fn entry_count(&self) -> usize {
+        self.injections.len() + self.relays.len() + self.sends.len()
+    }
+
+    fn approx_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for (_, _, _, b) in &self.injections {
+            total = total.saturating_add(*b);
+        }
+        for (_, _, _, b) in &self.relays {
+            total = total.saturating_add(*b);
+        }
+        for (_, e) in &self.sends {
+            total = total.saturating_add(e.approx_bytes);
+        }
+        total
+    }
+}
+
+static LEDGER_CACHE: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
+
+fn ledger_cache() -> &'static Mutex<LedgerCache> {
+    LEDGER_CACHE.get_or_init(Default::default)
+}
+
+/// Non-blocking heap census reading for `owner_provenance`'s bounded stat-keyed ledger caches.
+pub(crate) fn census() -> Vec<Reading> {
+    let Some(cache) = LEDGER_CACHE.get() else {
+        return Vec::new();
+    };
+    vec![Reading::new(
+        "hooks.owner_provenance.ledgers",
+        "settle/owner_provenance.rs:LEDGER_CACHE",
+        "LEDGER_CACHE_CAP (64) per-ledger stat-keyed LRU caches",
+    )
+    .bound(LEDGER_CACHE_CAP * 3)
+    .read(cache, |r, held| r.entries(held.entry_count()).bytes(held.approx_bytes()))]
+}
+
+fn empty_injections() -> Arc<BTreeSet<String>> {
+    static EMPTY: OnceLock<Arc<BTreeSet<String>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(BTreeSet::new())))
+}
+
+fn empty_relays() -> Arc<Relays> {
+    static EMPTY: OnceLock<Arc<Relays>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new((Vec::new(), Vec::new()))))
+}
+
+fn empty_sends() -> Arc<Vec<PaneSend>> {
+    static EMPTY: OnceLock<Arc<Vec<PaneSend>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+fn lru_put<T>(vec: &mut Vec<(PathBuf, T)>, path: PathBuf, entry: T) {
+    vec.retain(|(p, _)| p != &path);
+    while vec.len() >= LEDGER_CACHE_CAP {
+        vec.remove(0);
+    }
+    vec.push((path, entry));
+}
+
+fn lru_put4<A, B, C>(vec: &mut Vec<(PathBuf, A, B, C)>, path: PathBuf, a: A, b: B, c: C) {
+    vec.retain(|(p, _, _, _)| p != &path);
+    while vec.len() >= LEDGER_CACHE_CAP {
+        vec.remove(0);
+    }
+    vec.push((path, a, b, c));
+}
+
+/// gen3 `pk.read_json(path, {}, strict=True)`: a missing file is none, anything else that does not read whole is an error.
+fn read_strict(path: &Path) -> Result<Option<PyJson>, ()> {
+    match read_regular(path) {
+        Ok(bytes) => String::from_utf8(bytes).ok().and_then(|t| pyjson::loads_strict(&t)).map(Some).ok_or(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn number(v: Option<&PyJson>) -> Option<f64> {
+    match v? {
+        PyJson::Int(d) => d.parse().ok(),
+        PyJson::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
+fn object(v: Option<PyJson>) -> Result<Vec<(String, PyJson)>, ()> {
+    match v {
+        None => Ok(Vec::new()),
+        Some(PyJson::Object(pairs)) => Ok(pairs),
+        Some(_) => Err(()),
+    }
+}
+
+fn parse_injections(path: &Path) -> Result<BTreeSet<String>, ()> {
+    let typed = |inj: &PyJson| -> Result<String, ()> {
+        let t = inj.get("text").and_then(PyJson::as_str).filter(|t| !t.is_empty()).ok_or(())?;
+        inj.get("generation").and_then(PyJson::as_str).filter(|g| !g.is_empty()).ok_or(())?;
+        let digest = inj.get("digest").and_then(PyJson::as_str).ok_or(())?;
+        (digest == sha256_hex(t.as_bytes())).then(|| digest.to_owned()).ok_or(())
+    };
+    let mut found = BTreeSet::new();
+    for (_, entry) in object(read_strict(path)?)? {
+        let PyJson::Object(_) = entry else { return Err(()) };
+        let history = match entry.get("typed_injections") {
+            None => Vec::new(),
+            Some(PyJson::Object(pairs)) => pairs.clone(),
+            Some(_) => return Err(()),
+        };
+        for (generation, inj) in &history {
+            found.insert(typed(inj)?);
+            if inj.get("generation").and_then(PyJson::as_str) != Some(generation.as_str()) {
+                return Err(());
+            }
+        }
+        if let Some(inj) = entry.get("injection") {
+            found.insert(typed(inj)?);
+            let generation = inj.get("generation").and_then(PyJson::as_str);
+            if let Some((_, original)) = history.iter().find(|(g, _)| Some(g.as_str()) == generation) {
+                let identity = ["generation", "session", "handle", "text", "digest", "adapter", "pids"];
+                if identity.iter().any(|k| original.get(k) != inj.get(k)) {
+                    return Err(());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn parse_relays(path: &Path) -> Result<Relays, ()> {
+    let store = object(read_strict(path)?)?;
+    let get = |k: &str| store.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+    let raw_records = match get("records") {
+        None => Vec::new(),
+        Some(PyJson::Array(items)) => items,
+        Some(_) => return Err(()),
+    };
+    let mut records = Vec::with_capacity(raw_records.len());
+    for rec in &raw_records {
+        let complete = rec.get("via").and_then(PyJson::as_str).is_some_and(|v| !v.is_empty())
+            && rec.get("to").is_none_or(|t| t.as_str().is_some())
+            && (rec.get("digest").and_then(PyJson::as_str).is_some_and(|d| !d.is_empty())
+                || rec.get("unextractable") == Some(&PyJson::Bool(true)));
+        if !matches!(rec, PyJson::Object(_)) || !complete {
+            return Err(());
+        }
+        records.push(RelayRecord {
+            to: rec.get("to").and_then(PyJson::as_str).map(str::to_owned),
+            digest: rec.get("digest").and_then(PyJson::as_str).map(str::to_owned),
+            at: number(rec.get("at")),
+            unextractable: rec.get("unextractable") == Some(&PyJson::Bool(true)),
+        });
+    }
+    let horizons = object(get("pruned"))?
+        .into_iter()
+        .map(|(to, at)| number(Some(&at)).map(|at| (to, at)).ok_or(()))
+        .collect::<Result<_, _>>()?;
+    Ok((records, horizons))
+}
+
+fn parse_pane_lines(bytes: &[u8], out: &mut Vec<PaneSend>) -> Result<(), ()> {
+    for raw in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let row = std::str::from_utf8(raw).ok().and_then(pyjson::loads).ok_or(())?;
+        let at = match row.get("at") {
+            Some(PyJson::Str(s)) => s.trim().parse().map_err(|_| ())?,
+            other => number(other).ok_or(())?,
+        };
+        let to = match row.get("to") {
+            None | Some(PyJson::Null) => None,
+            Some(PyJson::Str(t)) => Some(t.clone()),
+            Some(_) => return Err(()),
+        };
+        let digest = match row.get("digest") {
+            None | Some(PyJson::Null) => None,
+            Some(PyJson::Str(d)) => Some(d.clone()),
+            Some(_) => return Err(()),
+        };
+        let chars = match row.get("chars") {
+            Some(PyJson::Int(n)) => n.parse().ok(),
+            _ => None,
+        };
+        out.push((at, to, digest, chars));
+    }
+    Ok(())
+}
+
+fn approx_sends_bytes(path: &Path, sends: &[PaneSend]) -> u64 {
+    let base = path.as_os_str().len() as u64 + 128;
+    let rows: u64 = sends
+        .iter()
+        .map(|(_, to, d, _)| {
+            64u64
+                + to.as_ref().map_or(0, |s| s.len() as u64)
+                + d.as_ref().map_or(0, |s| s.len() as u64)
+        })
+        .sum();
+    base.saturating_add(rows)
+}
+
+enum AppendOutcome {
+    Updated(Arc<Vec<PaneSend>>),
+    Fallback,
+}
+
+fn try_append_sends(
+    path: &Path,
+    prev_stamp: FileStamp,
+    prev_parsed_end: u64,
+    prev_probe: &[u8],
+    prev_sends: &Arc<Vec<PaneSend>>,
+) -> Result<AppendOutcome, ()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut fh = match open_no_follow(path, &mut opts, true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(AppendOutcome::Fallback),
+        Err(_) => return Err(()),
+    };
+    let Ok(fmeta) = fh.metadata() else { return Err(()) };
+    if !fmeta.is_file() {
+        return Err(());
+    }
+    if fmeta.dev() != prev_stamp.0 || fmeta.ino() != prev_stamp.1 || fmeta.len() <= prev_stamp.2 || fmeta.len() < prev_parsed_end {
+        return Ok(AppendOutcome::Fallback);
+    }
+    let probe_len = prev_probe.len();
+    let Some(read_start) = prev_parsed_end.checked_sub(probe_len as u64) else {
+        return Ok(AppendOutcome::Fallback);
+    };
+    let delta_total = fmeta.len().saturating_sub(read_start);
+    let Ok(need) = usize::try_from(delta_total) else {
+        return Ok(AppendOutcome::Fallback);
+    };
+    if fh.seek(SeekFrom::Start(read_start)).is_err() {
+        return Ok(AppendOutcome::Fallback);
+    }
+    let mut buf = Vec::with_capacity(need);
+    if fh.by_ref().take(delta_total).read_to_end(&mut buf).is_err() || buf.len() != need {
+        return Ok(AppendOutcome::Fallback);
+    }
+    if &buf[..probe_len] != prev_probe {
+        return Ok(AppendOutcome::Fallback);
+    }
+    let appended = &buf[probe_len..];
+    let delta_end = appended.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+    let (new_sends, new_parsed_end, new_probe) = if delta_end == 0 {
+        (Arc::clone(prev_sends), prev_parsed_end, prev_probe.to_vec())
+    } else {
+        let mut combined = Vec::with_capacity(prev_sends.len() + 8);
+        combined.extend_from_slice(prev_sends);
+        parse_pane_lines(&appended[..delta_end], &mut combined)?;
+        let consumed = probe_len + delta_end;
+        let keep = PANETYPED_PROBE_BYTES.min(consumed);
+        let probe = buf[consumed - keep..consumed].to_vec();
+        (Arc::new(combined), prev_parsed_end + delta_end as u64, probe)
+    };
+    let after_stamp = file_stamp(&fmeta);
+    // A short read or a concurrent rotation is not a verified append. Take the strict full path.
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && file_stamp(&m) == after_stamp) {
+        return Ok(AppendOutcome::Fallback);
+    }
+    if is_settled(&fmeta) {
+        let approx = approx_sends_bytes(path, &new_sends);
+        let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+        lru_put(
+            &mut held.sends,
+            path.to_path_buf(),
+            PaneSendsEntry {
+                stamp: after_stamp,
+                parsed_end: new_parsed_end,
+                tail_probe: new_probe,
+                sends: Arc::clone(&new_sends),
+                approx_bytes: approx,
+            },
+        );
+    }
+    Ok(AppendOutcome::Updated(new_sends))
+}
+
+impl<'a> Ledgers<'a> {
+    pub(crate) fn new(global: &'a Path, settings: &'a Settings) -> Self {
+        Ledgers { global, settings, injections: OnceCell::new(), relays: OnceCell::new(), sends: OnceCell::new(), recipients: OnceCell::new(), unconfirmed: Cell::new(false) }
+    }
+
+    fn window(&self, key: &str) -> Result<f64, ()> {
+        self.settings
+            .get(key)
+            .or_else(|| crate::facts::catalog_default(key))
+            .and_then(Value::as_f64)
+            .ok_or(())
+    }
+
+    /// resumeturn.py:164 `_typed_injection_digests`: every original typed injection's digest, each validated (text, generation,
+    /// digest == sha256(text)), a current injection held to its original's identity.
+    fn typed_injections(&self) -> Result<&BTreeSet<String>, ()> {
+        self.injections.get_or_init(|| self.read_injections()).as_deref().map_err(|_| ())
+    }
+
+    fn read_injections(&self) -> Result<Arc<BTreeSet<String>>, ()> {
+        let path = self.global.join(".state/resumeturn.json");
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.injections.retain(|(p, _, _, _)| p != &path);
+                return Ok(empty_injections());
+            }
+            _ => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.injections.retain(|(p, _, _, _)| p != &path);
+                return Err(());
+            }
+        };
+        let stamp = file_stamp(&meta);
+        let cacheable = is_settled(&meta);
+        if cacheable {
+            let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.injections.iter().position(|(p, s, _, _)| p == &path && *s == stamp) {
+                let val = Arc::clone(&held.injections[pos].2);
+                if pos + 1 < held.injections.len() {
+                    let hit = held.injections.remove(pos);
+                    held.injections.push(hit);
+                }
+                return Ok(val);
+            }
+        }
+        let parsed = match parse_injections(&path) {
+            Ok(set) => Arc::new(set),
+            Err(()) => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.injections.retain(|(p, _, _, _)| p != &path);
+                return Err(());
+            }
+        };
+        if cacheable {
+            if let Ok(post) = fs::symlink_metadata(&path) {
+                if post.is_file() && file_stamp(&post) == stamp {
+                    let approx = path.as_os_str().len() as u64
+                        + 128
+                        + parsed.iter().map(|s| s.len() as u64 + 32).sum::<u64>();
+                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    lru_put4(&mut held.injections, path, stamp, Arc::clone(&parsed), approx);
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// resumeturn.py:254 `_relay_census_read`: gen 1's relay records and the prune horizons, each record complete.
+    fn relays(&self) -> Result<&Relays, ()> {
+        self.relays.get_or_init(|| self.read_relays()).as_deref().map_err(|_| ())
+    }
+
+    fn read_relays(&self) -> Result<Arc<Relays>, ()> {
+        let path = self.global.join(".state/relaytexts.json");
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.relays.retain(|(p, _, _, _)| p != &path);
+                return Ok(empty_relays());
+            }
+            _ => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.relays.retain(|(p, _, _, _)| p != &path);
+                return Err(());
+            }
+        };
+        let stamp = file_stamp(&meta);
+        let cacheable = is_settled(&meta);
+        if cacheable {
+            let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.relays.iter().position(|(p, s, _, _)| p == &path && *s == stamp) {
+                let val = Arc::clone(&held.relays[pos].2);
+                if pos + 1 < held.relays.len() {
+                    let hit = held.relays.remove(pos);
+                    held.relays.push(hit);
+                }
+                return Ok(val);
+            }
+        }
+        let parsed = match parse_relays(&path) {
+            Ok(relays) => Arc::new(relays),
+            Err(()) => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.relays.retain(|(p, _, _, _)| p != &path);
+                return Err(());
+            }
+        };
+        if cacheable {
+            if let Ok(post) = fs::symlink_metadata(&path) {
+                if post.is_file() && file_stamp(&post) == stamp {
+                    let approx = path.as_os_str().len() as u64
+                        + 128
+                        + parsed
+                            .0
+                            .iter()
+                            .map(|r| {
+                                64u64
+                                    + r.to.as_ref().map_or(0, |s| s.len() as u64)
+                                    + r.digest.as_ref().map_or(0, |s| s.len() as u64)
+                            })
+                            .sum::<u64>()
+                        + parsed.1.iter().map(|(k, _)| k.len() as u64 + 32).sum::<u64>();
+                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    lru_put4(&mut held.relays, path, stamp, Arc::clone(&parsed), approx);
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// panetyped.py `Ledger`: each send's (at, to, digest), a send whose text did not read carrying none. A line that does
+    /// not read is the whole record's UNKNOWN; a line still being written waits for its newline.
+    fn pane_sends(&self) -> Result<&Vec<PaneSend>, ()> {
+        self.sends.get_or_init(|| self.read_sends()).as_deref().map_err(|_| ())
+    }
+
+    fn read_sends(&self) -> Result<Arc<Vec<PaneSend>>, ()> {
+        let path = fleetd_infra::panetyped::path(self.global);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.sends.retain(|(p, _)| p != &path);
+                return Ok(empty_sends());
+            }
+            _ => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.sends.retain(|(p, _)| p != &path);
+                return Err(());
+            }
+        };
+        let stamp = file_stamp(&meta);
+        let cacheable = is_settled(&meta);
+        let append_candidate = {
+            let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.sends.iter().position(|(p, _)| p == &path) {
+                if cacheable && held.sends[pos].1.stamp == stamp {
+                    let val = Arc::clone(&held.sends[pos].1.sends);
+                    if pos + 1 < held.sends.len() {
+                        let hit = held.sends.remove(pos);
+                        held.sends.push(hit);
+                    }
+                    return Ok(val);
+                }
+                let e = &held.sends[pos].1;
+                if e.stamp.0 == stamp.0 && e.stamp.1 == stamp.1 && stamp.2 > e.stamp.2 && e.parsed_end <= stamp.2 {
+                    Some((e.stamp, e.parsed_end, e.tail_probe.clone(), Arc::clone(&e.sends)))
+                } else {
+                    // A rotation, rewrite or truncation ends the append chain even if the
+                    // replacement is too recent to cache yet.
+                    held.sends.remove(pos);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((prev_stamp, prev_end, prev_probe, prev_sends)) = append_candidate {
+            match try_append_sends(&path, prev_stamp, prev_end, &prev_probe, &prev_sends) {
+                Ok(AppendOutcome::Updated(sends)) => return Ok(sends),
+                Ok(AppendOutcome::Fallback) => {
+                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    held.sends.retain(|(p, e)| p != &path || e.stamp != prev_stamp);
+                }
+                Err(()) => {
+                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    held.sends.retain(|(p, _)| p != &path);
+                    return Err(());
+                }
+            }
+        }
+        let bytes = match read_regular(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.sends.retain(|(p, _)| p != &path);
+                return Ok(empty_sends());
+            }
+            Err(_) => {
+                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                held.sends.retain(|(p, _)| p != &path);
+                return Err(());
+            }
+        };
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+        let mut out = Vec::new();
+        if parse_pane_lines(&bytes[..end], &mut out).is_err() {
+            let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+            held.sends.retain(|(p, _)| p != &path);
+            return Err(());
+        }
+        let parsed = Arc::new(out);
+        if cacheable {
+            if let Ok(post) = fs::symlink_metadata(&path) {
+                if post.is_file() && file_stamp(&post) == stamp {
+                    let keep = PANETYPED_PROBE_BYTES.min(end);
+                    let tail_probe = bytes[end - keep..end].to_vec();
+                    let approx = approx_sends_bytes(&path, &parsed);
+                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    lru_put(
+                        &mut held.sends,
+                        path,
+                        PaneSendsEntry {
+                            stamp,
+                            parsed_end: end as u64,
+                            tail_probe,
+                            sends: Arc::clone(&parsed),
+                            approx_bytes: approx,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// resumeturn.py:208 `_recipient_map`: {seat name, pane handle, identity or session: that seat's session} over every seat's
+    /// register.json under `<global>/seats` (a family's own, and each seat dir's beneath it). A register that does not read
+    /// names nobody.
+    fn recipients(&self) -> &BTreeMap<String, String> {
+        self.recipients.get_or_init(|| {
+            let mut out = BTreeMap::new();
+            let dirs = |p: &Path| -> Vec<std::fs::DirEntry> {
+                let mut v: Vec<_> = std::fs::read_dir(p).map(|d| d.flatten().collect()).unwrap_or_default();
+                v.sort_by_key(std::fs::DirEntry::file_name);
+                v.into_iter().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).collect()
+            };
+            for family in dirs(&self.global.join("seats")) {
+                let mut found = vec![(family.file_name(), family.path().join("register.json"))];
+                found.extend(dirs(&family.path()).into_iter().map(|c| (c.file_name(), c.path().join("register.json"))));
+                for (name, path) in found {
+                    let Ok(bytes) = read_regular(&path) else { continue };
+                    let Ok(Value::Object(d)) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                    let Some(session) = text(&d, "session").map(str::to_owned) else { continue };
+                    out.insert(session.clone(), session.clone());
+                    for key in ["handle", "seat", "identity"] {
+                        if let Some(v) = text(&d, key) {
+                            out.insert(v.to_owned(), session.clone());
+                        }
+                    }
+                    let name = name.to_string_lossy().into_owned();
+                    if !name.is_empty() {
+                        out.entry(name).or_insert(session);
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// resumeturn.py:236 `_relay_applies`: can a send to `to` have typed `session`'s prompt? A recipient absent or one no
+    /// register resolves applies to every session (the direction where a machine text never reads as the owner's); one that
+    /// resolves to another session does not.
+    fn applies(&self, to: Option<&str>, session: Option<&str>) -> bool {
+        let (Some(session), Some(to)) = (session.filter(|s| !s.is_empty()), to.filter(|t| !t.is_empty())) else { return true };
+        let known = self.recipients();
+        to == session || known.get(to).map(String::as_str) == Some(session) || !known.contains_key(to)
+    }
+
+    /// punt.py:11 `_fleet_typed`: Some(true) fleet typed these words into `session`, None UNKNOWN (no words, or a record that
+    /// does not read, or a send whose text did not read in their window), Some(false) nothing fleet sent explains them.
+    fn fleet_typed(&self, content: Option<&Value>, ts: Option<&Value>, session: Option<&str>) -> Option<bool> {
+        let words = prompt_words(content)?;
+        if poster_mark(&words) || upkeep_prompt(&words, self.settings) {
+            return Some(true);
+        }
+        let digests = [sha256_hex(words.as_bytes()), sha256_hex(folded(&words).as_bytes())];
+        let epoch = ts.and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
+        if self.typed_injections().ok()?.iter().any(|d| digests.contains(d)) {
+            return Some(true);
+        }
+        let relay_window = self.window(K_RELAY_WINDOW).ok()?;
+        let (records, horizons) = self.relays().ok()?;
+        let near = |at: Option<f64>, span: f64| match (epoch, at) {
+            (None, _) => true,
+            (Some(ts), Some(at)) => at - 1.0 <= ts && ts <= at + span,
+            (Some(_), None) => false,
+        };
+        // resumeturn.py:308 `is_relay_text`.
+        let relayed = records.iter().filter(|r| !r.unextractable).any(|r| {
+            r.digest.as_deref().is_some_and(|d| digests.iter().any(|x| x == d))
+                && self.applies(r.to.as_deref(), session)
+                && near(r.at, relay_window)
+        });
+        if relayed {
+            return Some(true);
+        }
+        // panetyped.py `typed`: the words whole and, inside one harness paste envelope, its inner text.
+        let typed_window = self.window(K_TYPED_WINDOW).ok()?;
+        let sends = self.pane_sends().ok()?;
+        let mut forms = vec![sha256_hex(folded(&words).as_bytes())];
+        if let Some(inner) = paste_inner(&words) {
+            forms.push(sha256_hex(folded(inner).as_bytes()));
+        }
+        let reaches = |to: &Option<String>| self.applies(to.as_deref(), session);
+        if sends.iter().any(|(at, to, d, _)| d.as_ref().is_some_and(|d| forms.contains(d)) && near(Some(*at), typed_window) && reaches(to)) {
+            return Some(true);
+        }
+        let blind = typed_window.min(relay_window);
+        if epoch.is_some() && sends.iter().any(|(at, to, d, _)| d.is_none() && near(Some(*at), blind) && reaches(to)) {
+            return None;
+        }
+        // resumeturn.py:331 `relay_tombstone_at`: a pruned pool's horizon, or a send whose text did not read, in the window.
+        let Some(ts) = epoch else { return Some(false) };
+        let tomb = horizons.iter().any(|(to, at)| ts <= at + relay_window && self.applies(Some(to), session))
+            || records.iter().any(|r| {
+                r.unextractable
+                    && r.at.is_some()
+                    && near(r.at, relay_window)
+                    && self.applies(r.to.as_deref(), session)
+            });
+        (!tomb).then_some(false)
+    }
+
+    /// HIS WORDS AFTER A LINE FLEET TYPED (12-12 18:04:31Z): a beacon reach line sat unsent in cred-steward-seat-next's input box,
+    /// and the owner wrote "------ this was stuck in your input box, the system never pressed enter?" after it and pressed
+    /// Enter; the prompt opened with `[from beacons]`, so the whole of it read as fleet's and his words were never recorded.
+    /// The words after the typed line, when `words` opens with a pane send fleet made into this session in its window (the
+    /// send's first `chars` characters, whose folded digest is the send's) and more follows it; the longest such line wins.
+    /// None when nothing fleet typed opens the words, or nothing but white space follows it.
+    fn after_typed(&self, words: &str, ts: Option<&Value>, session: Option<&str>) -> Option<String> {
+        let window = self.window(K_TYPED_WINDOW).ok()?;
+        let epoch = ts.and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
+        let cuts: Vec<usize> = words.char_indices().map(|(i, _)| i).collect();
+        let cut = self
+            .pane_sends()
+            .ok()?
+            .iter()
+            .filter(|(at, to, _, _)| epoch.is_none_or(|ts| at - 1.0 <= ts && ts <= at + window) && self.applies(to.as_deref(), session))
+            .filter_map(|(_, _, digest, chars)| {
+                let cut = *cuts.get((*chars)?)?;
+                (cut > 0 && digest.as_deref() == Some(sha256_hex(folded(&words[..cut]).as_bytes()).as_str())).then_some(cut)
+            })
+            .max()?;
+        let rest = words[cut..].trim_matches(py_space);
+        (!rest.is_empty()).then(|| rest.to_owned())
+    }
+
+    /// The prompt record `d` with its words cut to what follows a line fleet typed ([`Ledgers::after_typed`]), when that
+    /// remainder reads as the owner's own by the same provenance every prompt is read by; else None.
+    fn owner_after_typed(&self, d: &Object) -> Option<Object> {
+        let words = prompt_words(d.get("message").and_then(Value::as_object).and_then(|m| m.get("content")))?;
+        let rest = self.after_typed(&words, d.get("timestamp"), text(d, "sessionId"))?;
+        let mut shaped = d.clone();
+        shaped.get_mut("message")?.as_object_mut()?.insert("content".into(), Value::String(rest));
+        (self.provenance(Some(&shaped)) == Provenance::Owner).then_some(shaped)
+    }
+
+    /// punt.py:79 `_human_user_record`: every field the owner readers require, and nothing fleet typed.
+    /// `pub(crate)` for the turn door's provenance classifier (settle/turn_door.rs), which stands on
+    /// the same field gate gen3's `punt._human_user_record` is.
+    pub(crate) fn human_user_record(&self, d: &Object) -> bool {
+        let flags = ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"];
+        let msg = d.get("message").and_then(Value::as_object);
+        let refused = flags.iter().any(|k| d.get(*k).is_some_and(|v| !v.is_boolean() || truthy(v)))
+            || ["agentId", "agent_id"].iter().any(|k| d.get(*k).is_some_and(truthy))
+            || d.get("type").and_then(Value::as_str) != Some("user")
+            || msg.and_then(|m| m.get("role")).and_then(Value::as_str) != Some("user")
+            || d.contains_key("toolUseResult")
+            || d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
+            || text(d, "promptId").is_none()
+            || text(d, "sessionId").is_none();
+        if refused {
+            return false;
+        }
+        let content = msg.and_then(|m| m.get("content"));
+        if let Some(Value::Array(blocks)) = content {
+            if !blocks.is_empty() && blocks.iter().all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")) {
+                return false;
+            }
+        }
+        match self.fleet_typed(content, d.get("timestamp"), text(d, "sessionId")) {
+            Some(typed) => !typed && !injected_prompt(d),
+            None => {
+                self.unconfirmed.set(true);
+                false
+            }
+        }
+    }
+
+    /// punt.py `record_provenance` over `owner_prompt_identity` (:117): OWNER only for turnOrigin human, a native pane arrival and a
+    /// human user record fleet did not type.
+    fn provenance(&self, record: Option<&Object>) -> Provenance {
+        let Some(d) = record else { return Provenance::Unknown };
+        let owner = d.get("turnOrigin").and_then(Value::as_str) == Some("human") && pane_prompt(d) && self.human_user_record(d);
+        if owner { Provenance::Owner } else { Provenance::Machine }
+    }
+
+    /// punt.py `record_provenance(record) == OWNER`, reused by `ownerask.prompt_lines`.
+    pub(crate) fn is_proven_owner(&self, record: &Object) -> bool {
+        self.provenance(Some(record)) == Provenance::Owner
+    }
+
+    /// punt.py:493 `_delivered_owner`: the delivery id of a harness mid-turn delivery (a queued_command attachment) of the
+    /// owner's own words, decided by the same classifier over the attachment's stamps mapped onto a prompt record's.
+    fn delivered_owner(&self, d: &Object) -> Option<String> {
+        let session = d.get("sessionId").cloned().unwrap_or(Value::Null);
+        let stamped = ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"].iter().any(|k| d.get(*k).is_some_and(truthy));
+        if d.get("type").and_then(Value::as_str) != Some("attachment") || d.get("isSidechain") != Some(&Value::Bool(false)) || stamped {
+            return None;
+        }
+        let att = d.get("attachment").and_then(Value::as_object)?;
+        let human = att.get("origin") == Some(&serde_json::json!({"kind": "human"}));
+        if att.get("type").and_then(Value::as_str) != Some("queued_command")
+            || att.get("commandMode").and_then(Value::as_str) != Some("prompt")
+            || att.get("humanTurn") != Some(&Value::Bool(true))
+            || !human
+            || att.get("isMeta").is_some_and(truthy)
+        {
+            return None;
+        }
+        let ident = att.get("delivery_id").filter(|v| truthy(v)).or_else(|| d.get("uuid")).and_then(Value::as_str).filter(|i| !i.is_empty())?;
+        let stamp = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp")).and_then(Value::as_str)?;
+        let shaped = serde_json::json!({"type": "user", "isSidechain": false, "sessionId": session, "promptId": ident,
+                                        "uuid": d.get("uuid"), "timestamp": stamp, "origin": {"kind": "human"},
+                                        "promptSource": "queued", "turnOrigin": "human",
+                                        "message": {"role": "user", "content": att.get("prompt")}});
+        let Value::Object(shaped) = shaped else { return None };
+        (self.provenance(Some(&shaped)) == Provenance::Owner).then(|| ident.to_owned())
+    }
+
+    /// ownerwords.py:803 `owner_row`: the record row of a transcript record that is the owner's own words, else None: a prompt
+    /// record `record_provenance` reads OWNER, or a message he typed while a turn ran (`_delivered_owner`). A row read from a
+    /// transcript says `seat: null`.
+    pub(crate) fn backfill_row(&self, record: &Value) -> Result<Option<Object>, ()> {
+        self.unconfirmed.set(false);
+        let row = self.owner_row(record);
+        if self.unconfirmed.get() { Err(()) } else { Ok(row) }
+    }
+
+    fn owner_row(&self, record: &Value) -> Option<Object> {
+        let d = record.as_object()?;
+        if d.get("type").and_then(Value::as_str) != Some("attachment") {
+            if self.provenance(Some(d)) == Provenance::Owner {
+                return row_of(d, None, self.settings);
+            }
+            return row_of(&self.owner_after_typed(d)?, None, self.settings);
+        }
+        // A message he typed while a turn ran, after a line fleet typed into the same box, is his from where the line ends.
+        let cut;
+        let (d, ident) = match self.delivered_owner(d) {
+            Some(ident) => (d, ident),
+            None => {
+                let att = d.get("attachment").and_then(Value::as_object)?;
+                let words = prompt_words(att.get("prompt"))?;
+                let at = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp"));
+                let rest = self.after_typed(&words, at, text(d, "sessionId"))?;
+                let mut shaped = d.clone();
+                shaped.get_mut("attachment")?.as_object_mut()?.insert("prompt".into(), Value::String(rest));
+                cut = shaped;
+                (&cut, self.delivered_owner(&cut)?)
+            }
+        };
+        let att = d.get("attachment").and_then(Value::as_object)?;
+        // The attachment's words, stamp and id onto row_of's fields: its id is the delivery's, its at the queue time.
+        let at = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp")).cloned().unwrap_or(Value::Null);
+        let shaped = serde_json::json!({"uuid": ident, "timestamp": at, "sessionId": d.get("sessionId"),
+                                        "message": {"content": att.get("prompt")}});
+        row_of(shaped.as_object()?, None, self.settings)
+    }
+}
+
+/// panetyped.py `_PASTE`: the inner text of one harness paste envelope that is the whole of the words.
+fn paste_inner(words: &str) -> Option<&str> {
+    let rest = lstrip(words).strip_prefix("<pasted_content id=\"")?;
+    let id_len = rest.find('"')?;
+    let id = &rest[..id_len];
+    let body = rest[id_len..].strip_prefix("\">\n")?;
+    let body = body.trim_end_matches(py_space);
+    let close = format!("\n</pasted_content id=\"{id}\">");
+    body.strip_suffix(close.as_str()).or_else(|| body.strip_suffix("\n</pasted_content>"))
+}
+
+fn row_of(record: &Object, seat: Option<&str>, settings: &Settings) -> Option<Object> {
+    let words = match record.get("message").and_then(Value::as_object).and_then(|m| m.get("content")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .map(|b| b.get("text").filter(|t| truthy(t)).map(py_str).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    if words.trim_matches(py_space).is_empty() {
+        return None;
+    }
+    let or = |a: &str, b: &str| record.get(a).filter(|v| truthy(v)).or_else(|| record.get(b).filter(|v| truthy(v))).map(py_str).unwrap_or_default();
+    let field = |k: &str| record.get(k).filter(|v| truthy(v)).map(py_str).unwrap_or_default();
+    let mut row = Object::new();
+    row.insert("id".into(), Value::String(or("uuid", "promptId")));
+    row.insert("at".into(), Value::String(field("timestamp")));
+    row.insert("session".into(), Value::String(field("sessionId")));
+    row.insert("text".into(), Value::String(words.clone()));
+    row.insert("seat".into(), seat.map_or(Value::Null, |s| Value::String(s.to_owned())));
+    row.extend(speaker_fields(&words, settings));
+    Some(row)
+}
+
+/// ownerwords.py:590 `speaker_fields` over `speakers` (:549): each speaker segment's tag and how it was named, from the
+/// `prompt.speakers` table (`tag|name|pronouns|style`). A `{tag}` first or after white space opens a segment; the words
+/// before the first tag are `prompt.default_speaker`'s ("default"); a tag inside a paste names nobody; fleet's own nudge is
+/// `injection`. Nothing when the table is empty.
+fn speaker_fields(words: &str, settings: &Settings) -> Object {
+    let table: BTreeSet<String> = settings
+        .get("prompt.speakers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(py_str(e).split('|').next()?.trim_matches(py_space).trim_matches(['{', '}']).to_lowercase()))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut out = Object::new();
+    if table.is_empty() {
+        return out;
+    }
+    let mut segs: Vec<(String, &str)> = Vec::new();
+    if fleet_nudge(words) {
+        segs.push(("fleet".into(), "injection"));
+    } else {
+        let default = settings.get("prompt.default_speaker").map(py_str).unwrap_or_default();
+        let default = default.trim_matches(['{', '}', ' ']).to_lowercase();
+        let seen = mask_pasted(words);
+        let mut cuts = Vec::new();
+        let mut prev: Option<char> = None;
+        for (i, c) in seen.char_indices() {
+            if c == '{' && prev.is_none_or(py_space) {
+                let rest = &seen[i + 1..];
+                let len = rest.find('}').unwrap_or(0);
+                let tag = &rest[..len];
+                let valid = tag.starts_with(|c: char| c.is_ascii_alphabetic()) && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if valid && table.contains(&tag.to_lowercase()) {
+                    cuts.push((i, tag.to_lowercase()));
+                }
+            }
+            prev = Some(c);
+        }
+        let head = cuts.first().map_or(seen.as_str(), |(at, _)| &seen[..*at]);
+        if (!head.trim_matches(py_space).is_empty() || cuts.is_empty()) && !default.is_empty() {
+            segs.push((default, "default"));
+        }
+        for (_, tag) in cuts {
+            if segs.last().is_none_or(|(t, by)| *t != tag || *by != "tag") {
+                segs.push((tag, "tag"));
+            }
+        }
+    }
+    let field = |pick: fn(&(String, &str)) -> Value| match segs.len() {
+        1 => pick(&segs[0]),
+        _ => Value::Array(segs.iter().map(pick).collect()),
+    };
+    if !segs.is_empty() {
+        out.insert("speaker".into(), field(|s| Value::String(s.0.clone())));
+        out.insert("speaker_by".into(), field(|s| Value::String(s.1.to_owned())));
+    }
+    out
+}
+
+/// ownerwords.py `_PASTED`: each `<pasted_content ...>...</pasted_content ...>` (to the end when unclosed) masked to spaces,
+/// one per character, so a tag inside a paste opens nothing.
+pub(crate) fn mask_pasted(words: &str) -> String {
+    let mut out = String::with_capacity(words.len());
+    let mut rest = words;
+    while let Some(at) = rest.find("<pasted_content") {
+        let after = &rest[at + "<pasted_content".len()..];
+        if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            out.push_str(&rest[..at + "<pasted_content".len()]);
+            rest = after;
+            continue;
+        }
+        let Some(open) = after.find('>') else { break };
+        let body = &after[open + 1..];
+        let end = body.find("</pasted_content").and_then(|c| {
+            let close = &body[c + "</pasted_content".len()..];
+            (!close.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')).then_some(c + "</pasted_content".len())
+                .and_then(|from| body[from..].find('>').map(|g| from + g + 1))
+        });
+        let whole = "<pasted_content".len() + open + 1 + end.unwrap_or(body.len());
+        out.push_str(&rest[..at]);
+        out.extend(rest[at..at + whole].chars().map(|_| ' '));
+        rest = &rest[at + whole..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod first_turn_tests {
+    use super::*;
+
+    fn composed(template: &str, seat: &str) -> String {
+        folded(&template.replace("{seat}", seat).replace("{purpose}", "Hold the fold.").replace("{held}", "2").replace("{width}", "4"))
+    }
+
+    #[test]
+    fn a_start_first_turn_is_fleets_from_its_template_and_nothing_else_is() {
+        let none = Settings::new();
+        for (_, template) in fleetd_seats::duty::FIRST_TURN_LINES {
+            let line = composed(template, "fleet-seats-expert");
+            assert!(upkeep_prompt(&line, &none), "{line}");
+            assert!(upkeep_prompt(&format!("{line}\n\nSTANDING GRANTS: x"), &none), "a card after it");
+            assert!(upkeep_prompt(&format!("[from fleet] {line}"), &none), "a poster label before it");
+            assert!(!upkeep_prompt(&format!("he wrote: {line}"), &none), "quoted inside his words");
+        }
+        assert!(!upkeep_prompt("restart the seat after a restart of your process", &none));
+        assert!(!upkeep_prompt("You are starting fresh as seat ", &none), "a seat name is one word, never empty");
+        // task/13891: the boot watch's concise typed line (panewake_watches `boot_line`) is fleet's, never the owner's.
+        // It is `{seat}: run \`fleet seat boot-brief --rearm\`.` — absent from UPKEEP_WIRES, so it used to record as his words.
+        let boot = fleetd_seats::panewake_watches::boot_line("fleet-rebuild-qwen-2");
+        assert!(upkeep_prompt(&boot, &none), "the boot watch's typed line is fleet's: {boot}");
+        assert!(upkeep_prompt(&format!("[from fleet] {boot}"), &none), "a poster label before it");
+        assert!(!upkeep_prompt(&format!("he wrote: {boot}"), &none), "quoted inside his words");
+        // A configured template is the one recognised; a lead too short to be a mark recognises nothing.
+        let mut set = Settings::new();
+        set.insert("fleet_wake.first_turn_line".into(), Value::from("Hello again {seat}, the pass restarted you. {purpose}"));
+        set.insert("fleet_wake.spawn_first_turn_line".into(), Value::from("{purpose} hi"));
+        assert!(upkeep_prompt("Hello again neon, the pass restarted you. Hold the fold.", &set));
+        assert!(!upkeep_prompt(&composed(fleetd_seats::duty::RESTART_FIRST_TURN_DEFAULT, "x"), &set), "the default no longer runs");
+        assert!(!upkeep_prompt("Hold the fold. hi", &set));
+    }
+}
+
+#[cfg(test)]
+mod ledger_cache_tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_global(tag: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("g5-owner-prov-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        dir
+    }
+
+    fn thread_rchar() -> u64 {
+        fleetd_infra::proc::thread_read_bytes().expect("read /proc/thread-self/io rchar")
+    }
+
+    #[test]
+    fn recipients_see_registration_in_existing_large_family_on_next_read() {
+        let global = temp_global("new-recipient");
+        let family = global.join("seats/family");
+        for n in 0..40 {
+            fs::create_dir_all(family.join(format!("seat-{n}"))).unwrap();
+        }
+        let settings = Settings::new();
+        let first = Ledgers::new(&global, &settings);
+        assert!(first.recipients().is_empty());
+        fs::write(family.join("seat-1/register.json"), br#"{"session":"fresh","seat":"new-seat"}"#).unwrap();
+        let next = Ledgers::new(&global, &settings);
+        assert_eq!(next.recipients().get("new-seat").map(String::as_str), Some("fresh"));
+        assert!(next.applies(Some("new-seat"), Some("fresh")));
+        assert!(!next.applies(Some("new-seat"), Some("other")));
+        fs::remove_dir_all(global).unwrap();
+    }
+
+    #[test]
+    fn ledgers_cache_cuts_rchar_and_invalidates_on_mutate_append_truncate_and_register_edit() {
+        let global = temp_global("rchar-and-invalidation");
+        let state = global.join(".state");
+
+        // 1. ~400 KiB resumeturn.json
+        let mut resume_root = Map::new();
+        for i in 0..160usize {
+            let text = format!("resume-inj-{i:04}-{}", "a".repeat(2300));
+            let digest = sha256_hex(text.as_bytes());
+            resume_root.insert(
+                format!("seat-{i:03}"),
+                serde_json::json!({
+                    "typed_injections": {
+                        format!("gen-{i}"): {
+                            "generation": format!("gen-{i}"),
+                            "text": text,
+                            "digest": digest,
+                        }
+                    }
+                }),
+            );
+        }
+        let resume_path = state.join("resumeturn.json");
+        fs::write(&resume_path, serde_json::to_vec(&Value::Object(resume_root.clone())).unwrap()).unwrap();
+
+        // 2. ~360 KiB relaytexts.json (recipient lookup is lazy on digest match)
+        let mut relay_records = Vec::with_capacity(200);
+        for i in 0..200usize {
+            relay_records.push(serde_json::json!({
+                "via": "relay",
+                "to": "other-seat",
+                "digest": sha256_hex(format!("relay-msg-{i}").as_bytes()),
+                "at": 1_700_000_000.0 + i as f64,
+                "pad": "b".repeat(1650),
+            }));
+        }
+        let relay_path = state.join("relaytexts.json");
+        let mut relay_doc = serde_json::json!({
+            "records": relay_records,
+            "pruned": {"other-seat": 1_600_000_000.0},
+        });
+        fs::write(&relay_path, serde_json::to_vec(&relay_doc).unwrap()).unwrap();
+
+        // 3. ~440 KiB panetyped.jsonl
+        let pane_path = fleetd_infra::panetyped::path(&global);
+        let mut pane_buf = String::with_capacity(460_000);
+        for i in 0..220usize {
+            let line = serde_json::json!({
+                "at": 1_700_000_000.0 + i as f64,
+                "chars": 16,
+                "digest": sha256_hex(format!("pane-send-{i}").as_bytes()),
+                "to": "other-seat",
+                "via": "tmux",
+                "pad": "c".repeat(1850),
+            });
+            pane_buf.push_str(&line.to_string());
+            pane_buf.push('\n');
+        }
+        fs::write(&pane_path, pane_buf.as_bytes()).unwrap();
+
+        // 4. Seat registers under <global>/seats/<family>/<seat>/register.json
+        for i in 0..10usize {
+            let sdir = global.join(format!("seats/fam-{i}/seat-{i}"));
+            fs::create_dir_all(&sdir).unwrap();
+            fs::write(
+                sdir.join("register.json"),
+                serde_json::json!({
+                    "session": format!("sess-other-{i}"),
+                    "seat": format!("other-seat-{i}"),
+                    "handle": format!("h-{i}"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let target_reg_dir = global.join("seats/fam-target/target-seat");
+        fs::create_dir_all(&target_reg_dir).unwrap();
+        let target_reg = target_reg_dir.join("register.json");
+        fs::write(
+            &target_reg,
+            serde_json::json!({"session": "sess-other-mapped", "seat": "alias-seat", "handle": "h-target"}).to_string(),
+        )
+        .unwrap();
+
+        let mut settings = Settings::new();
+        settings.insert(K_RELAY_WINDOW.into(), Value::from(600.0));
+        settings.insert(K_TYPED_WINDOW.into(), Value::from(600.0));
+
+        let owner_prompt = Value::String("genuine owner prompt not sent by fleet".into());
+        let ts_val = Value::String("2026-12-14T18:00:00Z".into());
+        let ts_epoch = UtcTimestamp::parse_iso_utc("2026-12-14T18:00:00Z").unwrap().as_unix_f64();
+
+        // Large documents must not enter the stamp cache during the same racy-write window
+        // as small ones. Start the cold/warm measurement on a stable fixture.
+        let recent = Ledgers::new(&global, &settings);
+        assert_eq!(recent.pane_sends().unwrap().len(), 220);
+        if !is_settled(&fs::metadata(&pane_path).unwrap()) {
+            let held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!held.sends.iter().any(|(p, _)| p == &pane_path));
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        // Cold fill (1 call)
+        let r_cold_0 = thread_rchar();
+        let t_cold_0 = Instant::now();
+        let cold_ans = Ledgers::new(&global, &settings).fleet_typed(Some(&owner_prompt), Some(&ts_val), Some("sess-target"));
+        let cold_ms = t_cold_0.elapsed().as_secs_f64() * 1000.0;
+        let cold_rchar = thread_rchar().saturating_sub(r_cold_0);
+        assert_eq!(cold_ans, Some(false), "genuine prompt must read as not fleet-typed");
+        assert!(cold_rchar >= 1_000_000, "cold fill must read >= 1 MiB of ledgers, got {cold_rchar}");
+
+        // 20 warm calls
+        let r_warm_0 = thread_rchar();
+        let t_warm_0 = Instant::now();
+        for _ in 0..20 {
+            let ans = Ledgers::new(&global, &settings).fleet_typed(Some(&owner_prompt), Some(&ts_val), Some("sess-target"));
+            assert_eq!(ans, Some(false));
+        }
+        let warm_total_ms = t_warm_0.elapsed().as_secs_f64() * 1000.0;
+        let warm_avg_ms = warm_total_ms / 20.0;
+        let warm_total_rchar = thread_rchar().saturating_sub(r_warm_0);
+        let warm_per_call = warm_total_rchar / 20;
+        eprintln!(
+            "AB_OWNER_PROV_LEDGER_CACHE: cold_rchar={cold_rchar}B ({cold_ms:.2}ms) warm_20_rchar={warm_total_rchar}B ({warm_per_call}B/call, {warm_avg_ms:.3}ms/call)"
+        );
+        // Cold-vs-warm per-call rchar must drop by >15x (total across 20 warm calls < cold_rchar).
+        assert!(
+            warm_total_rchar * 15 < cold_rchar * 20 && warm_per_call < cold_rchar / 15,
+            "expected >15x rchar reduction: cold={cold_rchar}B/call warm={warm_per_call}B/call (20-call total={warm_total_rchar}B)"
+        );
+
+        // Heap census must register the bounded ledger cache with live entries and byte accounting.
+        let readings = crate::heap_census();
+        let ledger_reading = readings
+            .iter()
+            .find(|r| r.owner == "hooks.owner_provenance.ledgers")
+            .expect("heap_census must report hooks.owner_provenance.ledgers");
+        assert!(ledger_reading.entries >= 3, "expected live ledger cache entries: {ledger_reading:?}");
+        assert!(ledger_reading.bytes.is_some_and(|b| b > 0) && ledger_reading.bound.is_some(), "expected bounded byte accounting: {ledger_reading:?}");
+
+        drop(_clk); // Later writes must be fresh, not three seconds old.
+        // Mutation 1: atomic replacement of resumeturn.json invalidates immediately.
+        let inj_prompt = "newly injected resume prompt text";
+        let inj_digest = sha256_hex(inj_prompt.as_bytes());
+        resume_root.insert(
+            "seat-new".into(),
+            serde_json::json!({
+                "typed_injections": {
+                    "gen-new": {"generation": "gen-new", "text": inj_prompt, "digest": inj_digest}
+                }
+            }),
+        );
+        fleetd_infra::fs::replace_atomic(
+            &resume_path,
+            &serde_json::to_vec(&Value::Object(resume_root.clone())).unwrap(),
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        )
+        .unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(Some(&Value::String(inj_prompt.into())), Some(&ts_val), Some("sess-target")),
+            Some(true),
+            "atomic replace of resumeturn.json must invalidate immediately"
+        );
+
+        // Mutation 2: rewrite of relaytexts.json invalidates immediately.
+        let relay_prompt = "newly relayed machine text";
+        let relay_digest = sha256_hex(relay_prompt.as_bytes());
+        relay_doc["records"].as_array_mut().unwrap().push(serde_json::json!({
+            "via": "relay",
+            "to": "sess-target",
+            "digest": relay_digest,
+            "at": ts_epoch - 5.0,
+        }));
+        fs::write(&relay_path, serde_json::to_vec(&relay_doc).unwrap()).unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(Some(&Value::String(relay_prompt.into())), Some(&ts_val), Some("sess-target")),
+            Some(true),
+            "rewrite of relaytexts.json must invalidate immediately"
+        );
+
+        // Mutation 3: append to panetyped.jsonl invalidates immediately AND reads only the delta (< 16 KiB).
+        let pane_prompt = "freshly pane typed line";
+        let pane_digest = sha256_hex(folded(pane_prompt).as_bytes());
+        {
+            let mut f = OpenOptions::new().append(true).open(&pane_path).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "at": ts_epoch - 3.0,
+                    "chars": pane_prompt.chars().count(),
+                    "digest": pane_digest,
+                    "to": "alias-seat",
+                    "via": "tmux",
+                })
+            )
+            .unwrap();
+            f.flush().unwrap();
+        }
+        // Currently alias-seat maps to sess-other-mapped (not sess-target), so it does NOT apply to sess-target yet.
+        // Isolate the append read from the just-rewritten injection and relay documents, which
+        // must still be reread until settled. Keep the end-to-end classification assertion below.
+        let ledgers = Ledgers::new(&global, &settings);
+        ledgers.typed_injections().unwrap();
+        ledgers.relays().unwrap();
+        let r_inc_0 = thread_rchar();
+        let ans_other = ledgers.fleet_typed(
+            Some(&Value::String(pane_prompt.into())),
+            Some(&ts_val),
+            Some("sess-target"),
+        );
+        let inc_rchar = thread_rchar().saturating_sub(r_inc_0);
+        assert_eq!(ans_other, Some(false), "send to alias-seat (mapped to sess-other-mapped) must not apply to sess-target");
+        eprintln!("AB_OWNER_PROV_PANETYPED_APPEND: delta_rchar={inc_rchar}B (file ~440 KiB)");
+        assert!(
+            inc_rchar < 16 * 1024,
+            "panetyped.jsonl append should incrementally read < 16 KiB, read {inc_rchar}B"
+        );
+
+        // Mutation 4: in-place mutation of register.json twice in the same millisecond immediately updates recipients().
+        fs::write(
+            &target_reg,
+            serde_json::json!({"session": "sess-target", "seat": "alias-seat", "handle": "h-target"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(
+                Some(&Value::String(pane_prompt.into())),
+                Some(&ts_val),
+                Some("sess-target"),
+            ),
+            Some(true),
+            "in-place edit of register.json must immediately map alias-seat -> sess-target"
+        );
+        // Second immediate in-place edit (exact same byte length as the first!)
+        fs::write(
+            &target_reg,
+            serde_json::json!({"session": "sess-other2", "seat": "alias-seat", "handle": "h-target"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(
+                Some(&Value::String(pane_prompt.into())),
+                Some(&ts_val),
+                Some("sess-target"),
+            ),
+            Some(false),
+            "second same-length in-place edit of register.json must immediately invalidate"
+        );
+
+        // Mutation 5: truncation/rewrite of panetyped.jsonl removing the appended send falls back cleanly.
+        fs::write(&pane_path, pane_buf.as_bytes()).unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(
+                Some(&Value::String(pane_prompt.into())),
+                Some(&ts_val),
+                Some("sess-other-mapped"),
+            ),
+            Some(false),
+            "truncating panetyped.jsonl must immediately invalidate cached sends"
+        );
+
+        // Mutation 6: fail-closed on corrupt resumeturn.json (never caches errors) and recovers on restore.
+        fs::write(&resume_path, b"{corrupt json").unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(Some(&owner_prompt), Some(&ts_val), Some("sess-target")),
+            None,
+            "corrupt resumeturn.json must fail closed as UNKNOWN (None)"
+        );
+        fs::write(&resume_path, serde_json::to_vec(&Value::Object(resume_root)).unwrap()).unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(Some(&owner_prompt), Some(&ts_val), Some("sess-target")),
+            Some(false),
+            "restoring valid resumeturn.json must immediately recover"
+        );
+
+        // Mutation 7: symlink fails closed (never follows symlinks).
+        let link_target = state.join("real_resume.json");
+        fs::write(&link_target, b"{}").unwrap();
+        fs::remove_file(&resume_path).unwrap();
+        std::os::unix::fs::symlink(&link_target, &resume_path).unwrap();
+        assert_eq!(
+            Ledgers::new(&global, &settings).fleet_typed(Some(&owner_prompt), Some(&ts_val), Some("sess-target")),
+            None,
+            "symlink resumeturn.json must fail closed as UNKNOWN (None)"
+        );
+
+        let _ = fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn turn_door_short_circuits_non_command_prompts_without_reading_ledgers() {
+        let global = temp_global("turn-door-short-circuit");
+        let state = global.join(".state");
+        let chat = global.join("chat");
+        fs::create_dir_all(&chat).unwrap();
+
+        // Populate a cold ~400 KiB resumeturn.json that would be read if turn_door ran provenance first.
+        let mut resume_root = Map::new();
+        for i in 0..160usize {
+            let text = format!("td-inj-{i:04}-{}", "z".repeat(2300));
+            let digest = sha256_hex(text.as_bytes());
+            resume_root.insert(
+                format!("seat-{i:03}"),
+                serde_json::json!({
+                    "typed_injections": {
+                        format!("gen-{i}"): {"generation": format!("gen-{i}"), "text": text, "digest": digest}
+                    }
+                }),
+            );
+        }
+        fs::write(
+            state.join("resumeturn.json"),
+            serde_json::to_vec(&Value::Object(resume_root)).unwrap(),
+        )
+        .unwrap();
+
+        let session = "td-short-sess";
+        let transcript = global.join(format!("{session}.jsonl"));
+        let non_cmd = serde_json::json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": session,
+            "promptId": "pid-plain",
+            "uuid": "u-plain",
+            "timestamp": "2026-12-14T18:00:00Z",
+            "origin": {"kind": "human"},
+            "promptSource": "typed",
+            "turnOrigin": "human",
+            "message": {"role": "user", "content": "just a normal coding prompt"},
+        });
+        let away_cmd = serde_json::json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": session,
+            "promptId": "pid-away",
+            "uuid": "u-away",
+            "timestamp": "2026-12-14T18:00:01Z",
+            "origin": {"kind": "human"},
+            "promptSource": "typed",
+            "turnOrigin": "human",
+            "message": {"role": "user", "content": "/away stepping out"},
+        });
+        fs::write(&transcript, format!("{non_cmd}\n{away_cmd}\n")).unwrap();
+
+        let env = BTreeMap::from([
+            ("FLEET_CHAT_NAME".to_string(), "test-seat".to_string()),
+            ("FLEET_CHAT_ROOM".to_string(), "main".to_string()),
+        ]);
+        let settings = Settings::new();
+        let make_payload = |pid: &str| {
+            let Value::Object(m) = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": session,
+                "prompt_id": pid,
+                "transcript_path": transcript.to_string_lossy(),
+            }) else {
+                unreachable!()
+            };
+            m
+        };
+
+        // Non-command prompt must short-circuit BEFORE reading the cold 400 KiB resumeturn.json.
+        let r0 = thread_rchar();
+        let none_eff = super::super::turn_door::effect(&global, &make_payload("pid-plain"), &chat, &env, &settings);
+        let non_cmd_rchar = thread_rchar().saturating_sub(r0);
+        assert!(none_eff.is_none(), "normal prompt must emit no turn_door effect");
+        assert!(
+            non_cmd_rchar < 16 * 1024,
+            "non-command PreToolUse read {non_cmd_rchar}B (must not read cold 400 KiB resumeturn.json)"
+        );
+
+        // Actual `/away` command must still run provenance and emit the turn_door effect.
+        let away_eff = super::super::turn_door::effect(&global, &make_payload("pid-away"), &chat, &env, &settings);
+        assert!(away_eff.is_some(), "owner /away prompt must still emit turn_door effect");
+
+        let _ = fs::remove_dir_all(&global);
+    }
+}

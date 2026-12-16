@@ -1,0 +1,252 @@
+Gen3 00e392d4c8: restore bounded process cost for kept Fleet and Fab commands.
+At the end of the overlay, keep all existing unanswered-hook accounting and defer only signal registration.
+
+diff --git a/cmd/fabc/main.go b/cmd/fabc/main.go
+--- a/cmd/fabc/main.go
++++ b/cmd/fabc/main.go
+@@ -31,2 +31,3 @@
+         "github.com/akapug/fleet/client/internal/fabd"
++	_ "github.com/akapug/fleet/client/internal/procs" // size this short-lived process before main
+         "github.com/akapug/fleet/client/internal/proto"
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -49,2 +49,3 @@
+         "github.com/akapug/fleet/client/internal/hookcount"
++	_ "github.com/akapug/fleet/client/internal/procs" // size this short-lived process before main
+         "github.com/akapug/fleet/client/internal/projectmap"
+@@ -233,3 +234,10 @@
+         killed := make(chan os.Signal, 1)
+-	signal.Notify(killed, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
++	// Fast calls do not need os/signal to start its watcher threads. Zero preserves eager registration.
++	armKill := func() { signal.Notify(killed, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP) }
++	if wait := envMs(killArmEnv, killArmDefault); wait > 0 {
++		timer := time.AfterFunc(wait, armKill)
++		defer timer.Stop()
++	} else {
++		armKill()
++	}
+         go func() {
+@@ -708,2 +716,6 @@
+         unreadyStepDefault = 250 * time.Millisecond
++
++	// killArmEnv is the delay before a hook starts watching for caller signals.
++	killArmEnv     = "FLEET_HOOK_KILL_ARM_MS"
++	killArmDefault = 250 * time.Millisecond
+ )
+diff --git a/cmd/fleet/gen5_hookthreads_linux_test.go b/cmd/fleet/gen5_hookthreads_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_hookthreads_linux_test.go
+@@ -0,0 +1,130 @@
++package main
++
++import (
++	"fmt"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"slices"
++	"strings"
++	"syscall"
++	"testing"
++
++	"github.com/akapug/fleet/client/internal/procs"
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// hookThreadSlack is what a hook call holds beyond its Ps once the runtime is up, while it waits on its answer: the main
++// thread, sysmon, and the thread the runtime hands its P to while init parks the locked main goroutine. os/signal's
++// threads are not in it: runHook arms them late.
++const hookThreadSlack = 3
++
++// preInitWakes is what the runtime itself births before any package init can cap the Ps (procs): with a P per CPU, the
++// goroutines runtime.main starts (gcenable's sweeper and scavenger) each wake a spinning thread onto an idle P. Only an
++// exported GOMAXPROCS reaches the runtime before them. Measured 12-06 on fab nodes (go1.27.1, 7 calls per point, the
++// child's CPUs set by taskset): 0 at 1 CPU, 1 at 2, 2 from 3 through 128 CPUs.
++const preInitWakes = 2
++
++// THE 12-04 BIRTHS BAR (row c32d15d0): every hook call is a fresh fleetc process, and the hub's task births ran 295-600/s
++// against a bar of 150/s. A call sized its runtime for a long-lived program (a P per CPU, each idle one woken onto a new
++// spinning thread) and armed os/signal on every call, answered or not. The front here counts the caller's threads
++// (/proc/<peer>/task) when the request arrives, the high-water mark of a call that waits on its answer, and each bound
++// holds the median of seven calls. Two calls are measured, because the runtime's own pre-init wakes hide the client's:
++//   - GOMAXPROCS=1 exported: the runtime is capped before it starts, so this counts only what the client births (4 on
++//     every fab node from 3 to 128 CPUs; 5 with the kill handler armed at once, the os/signal tooth, which the
++//     pre-init wakes' idle threads absorb in the default call).
++//   - the default call, as the harness runs it: the client's births plus preInitWakes (6 on the same nodes; 37 on a
++//     128-CPU node with the procs cap off, the P-per-CPU tooth).
++func TestHookCallBirthsFewThreads(t *testing.T) {
++	if runtime.NumCPU() < 3 {
++		t.Skipf("%d CPUs: the runtime's own wakes are measured from 3 CPUs (preInitWakes)", runtime.NumCPU())
++	}
++	bin := buildClient(t)
++	state := t.TempDir()
++	sockPath := filepath.Join(state, "run", "fleetd.sock")
++	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	ln, err := net.Listen("unix", sockPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	counts := make(chan int, 16)
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(c net.Conn) {
++				defer c.Close()
++				var hello map[string]any
++				if proto.ReadFrame(c, &hello) != nil {
++					return
++				}
++				_ = proto.WriteFrame(c, proto.HelloAck{OK: true, MinProto: proto.Version, MaxProto: proto.Version,
++					Server: "fake", DomainID: "fake-domain", Challenge: "00112233"})
++				var req map[string]any
++				if proto.ReadFrame(c, &req) != nil {
++					return
++				}
++				counts <- peerThreads(t, c)
++				_ = proto.WriteFrame(c, proto.Response{OK: true, Action: "{}"})
++			}(c)
++		}
++	}()
++	// heldMedian runs seven hook calls with env added to a bare one and returns the median threads they held.
++	heldMedian := func(env ...string) (int, []int) {
++		var held []int
++		for range 7 {
++			cmd := exec.Command(bin, "hook", "--sock", sockPath, "--timeout", "5000")
++			cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + state}, env...)
++			cmd.Stdin = strings.NewReader(`{"hook_event_name":"PreToolUse","session_id":"t-1","tool_name":"Bash","tool_input":{"command":"ls"}}`)
++			out, err := cmd.CombinedOutput()
++			if err != nil {
++				t.Fatalf("hook call: %v: %s", err, out)
++			}
++			n := <-counts
++			if n <= 0 {
++				t.Fatalf("read no threads of the caller (%d): the instrument is broken, not the client", n)
++			}
++			held = append(held, n)
++		}
++		slices.Sort(held)
++		return held[len(held)/2], held
++	}
++	own, ownHeld := heldMedian("GOMAXPROCS=1")
++	if bound := 1 + hookThreadSlack; own > bound {
++		t.Errorf("with the runtime capped at exec (GOMAXPROCS=1), a hook call held a median %d threads (%v); want at most %d "+
++			"(1 P plus %d): the client births threads of its own while it waits", own, ownHeld, bound, hookThreadSlack)
++	}
++	got, gotHeld := heldMedian()
++	if bound := procs.Default + hookThreadSlack + preInitWakes; got > bound {
++		t.Errorf("a hook call held a median %d threads while it waited on its answer (%v); want at most %d (%s=%d plus %d, "+
++			"plus the runtime's %d pre-init wakes)", got, gotHeld, bound, procs.Env, procs.Default, hookThreadSlack, preInitWakes)
++	}
++	t.Logf("threads a hook call held: GOMAXPROCS=1 %v, default %v", ownHeld, gotHeld)
++}
++
++// peerThreads counts the threads of the process on the far end of a unix connection.
++func peerThreads(t *testing.T, c net.Conn) int {
++	raw, err := c.(*net.UnixConn).SyscallConn()
++	if err != nil {
++		return -1
++	}
++	var cred *syscall.Ucred
++	var credErr error
++	if err := raw.Control(func(fd uintptr) {
++		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
++	}); err != nil || credErr != nil {
++		return -1
++	}
++	tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", cred.Pid))
++	if err != nil {
++		return -1
++	}
++	return len(tasks)
++}
+diff --git a/internal/procs/procs.go b/internal/procs/procs.go
+new file mode 100644
+--- /dev/null
++++ b/internal/procs/procs.go
+@@ -0,0 +1,50 @@
++// Package procs caps the Go runtime's processor count in the compiled clients, fleetc and fabc. Each main package
++// imports it for effect, so its init runs before the main package's own: as early as a program's code can run.
++//
++// WHY. Every hook call, `fab` and `fleet` verb is a fresh, short process, and the runtime sizes itself for a long one:
++// GOMAXPROCS Ps from the CPU count (24 on the hub, or the cgroup's cpu.max), and each goroutine made runnable while a P
++// sits idle wakes a spinning OS thread for it. Measured 12-04 on the hub (strace -f -e clone,clone3 over a fake front,
++// go1.27.1 `fleetc hook`): 6-8 thread births per call at the default against 4-5 at one P, with no GC cycle in a hook
++// call to need a second one. The hub's task-births bar (< 150/s) pays for each of them; these clients forward a call and
++// wait on a socket, and parallel CPU is not what they are for.
++//
++// SETTING. FLEET_CLIENT_GOMAXPROCS (Default 1) is read from the environment like the client's other FLEET_HOOK_*
++// settings, because it must be known before anything else runs; 0 leaves the runtime's own choice (the rollback). A
++// GOMAXPROCS the caller exported wins over both: the runtime already applied it, and this package leaves it alone.
++// The cap is this process's own: it is not exported, so a child the client starts sizes itself.
++package procs
++
++import (
++	"os"
++	"runtime"
++	"strconv"
++)
++
++const (
++	// Env names the setting.
++	Env = "FLEET_CLIENT_GOMAXPROCS"
++	// Default is the cap when Env is unset or unreadable.
++	Default = 1
++)
++
++func init() {
++	if n := Cap(os.Getenv); n > 0 {
++		runtime.GOMAXPROCS(n)
++	}
++}
++
++// Cap is the processor count the environment asks for, 0 for the runtime's own choice.
++func Cap(getenv func(string) string) int {
++	if getenv("GOMAXPROCS") != "" {
++		return 0
++	}
++	raw := getenv(Env)
++	if raw == "" {
++		return Default
++	}
++	n, err := strconv.Atoi(raw)
++	if err != nil || n < 0 {
++		return Default
++	}
++	return n
++}
+diff --git a/internal/procs/procs_test.go b/internal/procs/procs_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/procs/procs_test.go
+@@ -0,0 +1,21 @@
++package procs
++
++import "testing"
++
++func TestCap(t *testing.T) {
++	for _, c := range []struct {
++		env  map[string]string
++		want int
++	}{
++		{map[string]string{}, Default},
++		{map[string]string{Env: "4"}, 4},
++		{map[string]string{Env: "0"}, 0},
++		{map[string]string{Env: "x"}, Default},
++		{map[string]string{Env: "-1"}, Default},
++		{map[string]string{"GOMAXPROCS": "8", Env: "2"}, 0},
++	} {
++		if got := Cap(func(k string) string { return c.env[k] }); got != c.want {
++			t.Errorf("Cap(%v) = %d, want %d", c.env, got, c.want)
++		}
++	}
++}

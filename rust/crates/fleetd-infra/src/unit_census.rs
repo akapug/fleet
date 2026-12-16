@@ -1,0 +1,128 @@
+//! Shared user-unit file census for release and worktree custody. Read files, never run them; the one exception is
+//! [`user_units`], the user manager's live unit list, which the estate doctor and the seat-exemption review both read.
+use crate::fs::read_no_follow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const MAX_CENSUS_BYTES: u64 = 8 << 20;
+const UNIT_SUFFIXES: [&str; 6] = [".service", ".timer", ".socket", ".path", ".target", ".mount"];
+
+fn absent(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+pub fn text(path: &Path) -> io::Result<Option<String>> {
+    Ok(source(path)?.map(|(_, body)| body))
+}
+
+/// Keep the file's own location distinct from the references parsed from its contents.
+pub fn source(path: &Path) -> io::Result<Option<(PathBuf, String)>> {
+    let real = match fs::canonicalize(path) {
+        Ok(r) => r,
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // A masked unit (systemctl mask) is an empty reference set, not an unreadable device.
+    if real == Path::new("/dev/null") {
+        return Ok(Some((real, String::new())));
+    }
+    match read_no_follow(&real, MAX_CENSUS_BYTES, false) {
+        Ok((bytes, _)) => Ok(Some((real, String::from_utf8_lossy(&bytes).into_owned()))),
+        Err(e) if absent(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Include dormant units, drop-ins and enabled links to out-of-tree units. Deduplicate by target.
+pub fn blobs(dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let names = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let is_unit = |name: &str| UNIT_SUFFIXES.iter().any(|s| name.ends_with(s));
+    let mut paths = BTreeSet::new();
+    let mut add = |path: PathBuf| -> io::Result<()> {
+        match fs::canonicalize(path) {
+            Ok(real) => { paths.insert(real); }
+            Err(e) if absent(&e) => (), // dangling enablement link
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    };
+    for entry in names {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_unit(&name) {
+            add(entry.path())?;
+            continue;
+        }
+        let drop_in = name.strip_suffix(".d").is_some_and(is_unit);
+        if drop_in || name.ends_with(".wants") || name.ends_with(".requires") {
+            for leaf in fs::read_dir(entry.path())? {
+                let leaf = leaf?;
+                let n = leaf.file_name();
+                let n = n.to_string_lossy();
+                if if drop_in { n.ends_with(".conf") } else { is_unit(&n) } {
+                    add(leaf.path())?;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        if let Some((real, raw)) = source(&path)? {
+            let joined = raw.lines().filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with('#') && !t.starts_with(';')
+            }).collect::<Vec<_>>().join("\n");
+            out.push((real, joined));
+        }
+    }
+    Ok(out)
+}
+
+/// The user manager's unit census: {unit: (load, active, sub)} (gen3 doctor.py `user_units`), or why it did not read.
+pub type Units = Result<BTreeMap<String, (String, String, String)>, String>;
+
+/// gen3 doctor.py LIVE_UNIT: the active states a unit counts as running in.
+pub const LIVE_UNIT: [&str; 3] = ["active", "activating", "reloading"];
+
+/// The exception class Python names an I/O error with, as gen3's doctor words an unread fact.
+pub fn io_class(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::NotFound => "FileNotFoundError",
+        io::ErrorKind::PermissionDenied => "PermissionError",
+        io::ErrorKind::IsADirectory => "IsADirectoryError",
+        io::ErrorKind::NotADirectory => "NotADirectoryError",
+        _ => "OSError",
+    }
+}
+
+/// gen3 doctor.py `user_units`: one `systemctl --user list-units --all --plain --no-legend --no-pager`, bounded at 20 s.
+pub fn user_units() -> Units {
+    let argv = ["--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager"];
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(argv);
+    let got = match crate::child::bounded(&mut cmd, None, std::time::Duration::from_secs(20)) {
+        Ok(got) => got,
+        Err(e) => return Err(format!("the user manager did not answer ({})", io_class(&e))),
+    };
+    let Some(status) = got.status else { return Err("the user manager did not answer (TimeoutExpired)".into()) };
+    let code = status.code().unwrap_or(-1);
+    if code != 0 {
+        return Err(format!("systemctl --user list-units exited {code}"));
+    }
+    let mut units = BTreeMap::new();
+    for line in String::from_utf8_lossy(&got.out).lines() {
+        let fields: Vec<&str> = line.split_whitespace().take(4).collect();
+        if fields.len() >= 4 {
+            let name = fields[0].trim_start_matches(['\u{25cf}', '*', ' ']);
+            units.insert(name.to_string(), (fields[1].into(), fields[2].into(), fields[3].into()));
+        }
+    }
+    Ok(units)
+}

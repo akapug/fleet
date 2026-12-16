@@ -1,0 +1,42 @@
+Normalize the portable examples to the same final comment and test fixtures
+as the private overlay. No executable client code differs.
+
+diff --git a/cmd/fleet/chatfacts.go b/cmd/fleet/chatfacts.go
+index b6a4edbd7f..bbd9ad0242 100644
+--- a/cmd/fleet/chatfacts.go
++++ b/cmd/fleet/chatfacts.go
+@@ -85,7 +85,7 @@ func chatWaitDown(sockPath, keyFile, seat, waiter string) {
+ 
+ // chatOtherSeat is `seat` when it names a seat other than the one the caller's key proves (session.whoami), else "". A key waits only
+ // as its own seat, so `--replace --seat S` or `--down --seat S` for another S takes S's waits down by name instead of rotating the
+-// caller's own (11-08: the example seat's `--replace --seat <project seat>` rotated the example seat's beacon, since the name was never sent).
++// caller's own (11-08: the lead seat's `--replace --seat <project seat>` rotated the lead seat's beacon, since the name was never sent).
+ func chatOtherSeat(sockPath, keyFile, seat string) (string, error) {
+ 	if seat == "" {
+ 		return "", nil
+diff --git a/cmd/fleet/launchkey_test.go b/cmd/fleet/launchkey_test.go
+index 48341183fc..ccc1961a08 100644
+--- a/cmd/fleet/launchkey_test.go
++++ b/cmd/fleet/launchkey_test.go
+@@ -6,7 +6,7 @@ import "testing"
+ // read only for a --seat word before `--` that is a seat name.
+ func TestLaunchSeatReadsOnlyTheSeatWordBeforeTheDoubleDash(t *testing.T) {
+ 	cases := map[string][]string{
+-		"example-seat": {"--seat", "example-seat", "--", "--model", "m"},
++		"lead-seat": {"--seat", "lead-seat", "--", "--model", "m"},
+ 		"s.1":         {"--cwd", "/x", "--seat=s.1"},
+ 		"":            {"--", "--seat", "after-dash"},
+ 	}
+diff --git a/cmd/fleet/unitkey_test.go b/cmd/fleet/unitkey_test.go
+index 795ca3656a..6ccc33bd86 100644
+--- a/cmd/fleet/unitkey_test.go
++++ b/cmd/fleet/unitkey_test.go
+@@ -90,7 +90,7 @@ func TestNoKeyForAnyoneElse(t *testing.T) {
+ 	}{
+ 		"already names a key":          {gcCgroup, map[string]string{"INVOCATION_ID": "a", "FLEETD_KEY_FILE": "/k.json"}},
+ 		"a unit nobody enrolled":       {"0::/user.slice/user@1000.service/app.slice/other.service\n", map[string]string{"INVOCATION_ID": "a"}},
+-		"a seat inside the unit":       {gcCgroup, map[string]string{"INVOCATION_ID": "a", "FLEET_CHAT_NAME": "example-seat"}},
++		"a seat inside the unit":       {gcCgroup, map[string]string{"INVOCATION_ID": "a", "FLEET_CHAT_NAME": "lead-seat"}},
+ 		"a scope, not a service":       {"0::/user.slice/user@1000.service/agents.slice/run-r9.scope\n", map[string]string{"INVOCATION_ID": "a"}},
+ 		"the record is somewhere else": {gcCgroup, map[string]string{"INVOCATION_ID": "a"}},
+ 	}

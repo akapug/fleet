@@ -1,0 +1,1592 @@
+//! The agy (Antigravity) family's account adapter on the switch engine (gen3 fleetd/agyswitch.py, owner 12-04 04:52-06:16
+//! PT): one agy seat, several Google accounts, each used to its last drop. Per seat in autoswitch.agy_seats: its account is
+//! the one its record's agent_cmd names by its leading env (HOME), its gauge agy's own weekly bucket (agy usage --json under
+//! that account's env); over autoswitch.agy_weekly_floor it holds; AT the floor it switches only once the seat is WALLED
+//! (its wall park, or agy's quota banner on its own pane: the banner alone cannot tell the 5-hour wall from the weekly).
+//! A wall is in force only while the seat's conversation store is quiet (autoswitch.agy_wall_quiet_s) AND its own process
+//! runs no work (duty 2's verdict, `fleet seat state`: a turn mid, or a live tool process of its own — its helpers, a fab
+//! job): a park or banner left from an earlier wall does not hold a working seat, and a seat waiting on its helpers writes
+//! nothing to its own conversation. Walled OVER the floor: its 5-hour bucket spent is the 5-hour
+//! wall, held when it refills before the weekly reset so the weekly left is used then (owner 12-04 "the 5-hour bucket never
+//! switches an account", 12-12 21:27Z "strive to use that 1% fully before it switches"), else moved; walled with both
+//! buckets reading room is a measured wall at a remainder and moves as at the floor; a 5-hour bucket that did not read
+//! holds. The target is the first other account in registry order over the floor whose 5-hour bucket reads room, one whose
+//! 5-hour bucket did not read only when none measured room (one at its 5-hour wall holds the seat, nothing rested), and a
+//! move never lands on less room: a target holds more weekly room than the seat's own, unless the seat's own 5-hour bucket
+//! is spent (it cannot work there); when every account with room has less, the seat holds on its own remainder. A
+//! switch: the target's HOME furnished and its conversation store shared, the record's recipe moved (compare-and-swap), and the seat relaunched --no-drain on the same conversation with
+//! autoswitch.agy_resume_prompt as its first turn. Every account at the floor: parked until the earliest weekly reset. A
+//! relaunch refused before stop puts the recipe back. After a queued stop, only proved absence permits a recipe put-back
+//! and restart; unknown presence keeps the target recipe and does not authorize either effect.
+//! agy reads its token once at start, so a credential is never changed under a running agy; no token is read here.
+//! Where the pane host (Orca) holds the logins, its selection governs the default home alone, and it re-reads only the
+//! selected login (12-15: a seat pinned to a private HOME was relaunched onto its own old login, and the other login stayed
+//! UNKNOWN after its weekly reset passed). So a seat there is gauged by the login its own home holds; a move selects the
+//! target login and takes the recipe to the default home; and a login last read before a weekly reset that has since passed
+//! is proved by selecting it and reading the default home, the selection put back when the proof or the move fails.
+//! OVER the floor, a seat that is the one working seat on its account's pool in SIP is paced (`pace`, owner 12-10, row
+//! af9993d1): SIP caps only child lanes, so a lone main session past the pace that reaches the next refill of any account
+//! rests until its overspend is paid back (crate::modes::MainPace), told with its lead, and the rest ends early when an
+//! account refills or the owner allows a burst (`pace.main_burst`).
+//! OVER the floor and at no wall, an idle seat is moved between the homes by the same `switch` where another login's week
+//! should be used first (`pick`, task/13915; autoswitch.agy_pick).
+
+use super::rule::{self, Reading};
+use super::{Pass, Relaunch};
+use crate::agymeter::{weekly_identity, Identity, OrcaAccount, OrcaListing};
+use serde_json::{json, Map, Value};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+
+mod pick;
+
+/// One registry account: its name and the env words a seat on it runs with (none: the ambient login).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    pub name: String,
+    pub env: Vec<(String, String)>,
+}
+
+impl Account {
+    pub fn home(&self) -> Option<&str> {
+        self.env.iter().find(|(k, _)| k == "HOME").map(|(_, v)| v.as_str())
+    }
+}
+
+fn is_name(k: &str) -> bool {
+    let mut c = k.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
+/// autoswitch.agy_accounts: one name=ENV words per account, in fallback order; a word that does not parse is skipped.
+pub fn accounts(words: &[String]) -> Vec<Account> {
+    words.iter().filter_map(|w| {
+        let (name, rest) = w.split_once('=')?;
+        let parts = fleetd_seats::recipe::split_words(rest).ok()?;
+        let env = parts.iter().filter_map(|p| p.split_once('=')).filter(|(k, _)| is_name(k))
+            .map(|(k, v)| (k.to_owned(), crate::meters::expand(v).display().to_string())).collect();
+        (!name.trim().is_empty()).then(|| Account { name: name.trim().to_owned(), env })
+    }).collect()
+}
+
+/// A command line's leading env words and the rest.
+type Words = (Vec<(String, String)>, Vec<String>);
+
+/// A command line's leading env words and the rest (gen3 harnesses._vendor_command_tokens).
+fn leading(cmd: &str) -> Result<Words, String> {
+    let words = fleetd_seats::recipe::split_words(cmd).map_err(|e| format!("agent_cmd does not parse ({e})"))?;
+    let mut env = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i].split_once('=') {
+            _ if words[i] == "env" => {}
+            Some((k, v)) if is_name(k) => env.push((k.to_owned(), v.to_owned())),
+            _ => break,
+        }
+        i += 1;
+    }
+    Ok((env, words[i..].to_vec()))
+}
+
+/// A path as typed, ~ expanded and its . and .. folded (gen3 os.path.normpath; no filesystem read).
+fn norm(p: &str) -> String {
+    let mut out = PathBuf::new();
+    for c in crate::meters::expand(p).components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out.display().to_string()
+}
+
+fn base(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+/// The account a seat's agent_cmd runs on: the one whose HOME its leading env names, else the ambient one. A HOME no
+/// account names is None: UNKNOWN, never a guess.
+pub fn account_of<'a>(accts: &'a [Account], cmd: &str) -> Option<&'a Account> {
+    let (env, _) = leading(cmd).ok()?;
+    let named = env.iter().find(|(k, _)| k == "HOME").map(|(_, v)| norm(v));
+    accts.iter().find(|a| a.home().map(norm) == named)
+}
+
+pub fn binary_of(cmd: &str) -> Option<String> {
+    let (_, tail) = leading(cmd).ok()?;
+    tail.first().filter(|b| base(b) == "agy").cloned()
+}
+
+/// The command with its leading env words for the registry's names replaced by the target's. A shell line is refused.
+pub fn with_account(cmd: &str, accts: &[Account], target: &Account) -> Result<String, String> {
+    if cmd.trim().is_empty() {
+        return Err("the record names no agent_cmd".into());
+    }
+    if ["&&", "||", ";", "\n"].iter().any(|t| cmd.contains(t)) {
+        return Err(format!("agent_cmd is a shell line ({:?}); the switch rewrites only a plain command", cmd.chars().take(80).collect::<String>()));
+    }
+    let (env, tail) = leading(cmd)?;
+    if tail.first().is_none_or(|b| base(b) != "agy") {
+        return Err(format!("agent_cmd does not run agy ({:?})", cmd.chars().take(80).collect::<String>()));
+    }
+    let managed: Vec<&str> = accts.iter().flat_map(|a| a.env.iter().map(|(k, _)| k.as_str())).collect();
+    let mut words: Vec<(String, String)> = env.into_iter().filter(|(k, _)| !managed.contains(&k.as_str())).collect();
+    words.extend(target.env.iter().cloned());
+    let head = if words.is_empty() { vec![] } else { std::iter::once("env".to_owned()).chain(words.iter().map(|(k, v)| format!("{k}={v}"))).collect() };
+    Ok(head.iter().chain(tail.iter()).map(|w| fleetd_seats::recipe::quote(w)).collect::<Vec<_>>().join(" "))
+}
+
+/// One agy usage --json answer -> the bucket's reading (used % from remaining_fraction; the 5h bucket as the session).
+pub fn parse_usage(doc: &Value, bucket: &str) -> Result<Reading, String> {
+    if doc["status"] != "SUCCESS" {
+        return Err(format!("agy usage answered {}", doc["status"].as_str().unwrap_or("no status")));
+    }
+    let groups = doc["command"]["data"]["groups"].as_array().ok_or("agy usage named no groups")?;
+    for buckets in groups.iter().filter_map(|g| g["buckets"].as_array()) {
+        if let Some(b) = buckets.iter().find(|b| b["id"] == bucket) {
+            let frac = b["remaining_fraction"].as_f64().filter(|f| (0.0..=1.0).contains(f)).ok_or(format!("bucket {bucket} has no remaining fraction"))?;
+            let five_bucket = buckets.iter().find(|x| x["window"] == "5h");
+            let five = five_bucket.and_then(|x| x["remaining_fraction"].as_f64());
+            let iso = |v: &Value| v["reset_time"].as_str().and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc).map(|t| t.as_unix_f64());
+            return Ok(Reading { percent: Some(100.0 * (1.0 - frac)), remaining: Some(frac), resets_at: iso(b), session_percent: five.map(|f| 100.0 * (1.0 - f)),
+                                session_resets_at: five_bucket.and_then(iso), ..Reading::default() });
+        }
+    }
+    Err(format!("agy usage named no bucket {bucket}"))
+}
+
+/// The named bucket's group name and its group's 5h remaining fraction in one agy usage --json answer (gen3
+/// agyswitch.parse_usage `group`, `five_hour`): what the usage record keeps beside the weekly reading.
+pub fn bucket_group(doc: &Value, bucket: &str) -> (Option<String>, Option<f64>) {
+    for g in doc["command"]["data"]["groups"].as_array().into_iter().flatten() {
+        let Some(buckets) = g["buckets"].as_array() else { continue };
+        if buckets.iter().any(|b| b["id"] == bucket) {
+            let five = buckets.iter().find(|x| x["window"] == "5h").and_then(|x| x["remaining_fraction"].as_f64());
+            return (g["name"].as_str().map(str::to_owned), five);
+        }
+    }
+    (None, None)
+}
+
+/// The env one agy usage --json runs under for account `a`: every registry-managed key but HOME unset (an empty value,
+/// the exec's unset), HOME the user's own (the ambient login reads the keyring from it), then the account's own words.
+pub fn usage_env(accts: &[Account], a: &Account) -> (Vec<(String, String)>, PathBuf) {
+    let unset: Vec<String> = accts.iter().flat_map(|x| x.env.iter().map(|(k, _)| k.clone())).collect();
+    let mut env: Vec<(String, String)> = unset.iter().filter(|k| *k != "HOME").map(|k| (k.clone(), String::new())).collect();
+    env.push(("HOME".into(), user_home().display().to_string()));
+    env.extend(a.env.iter().cloned());
+    (env, a.home().map_or_else(user_home, PathBuf::from))
+}
+
+/// One external read: (argv, env, cwd, timeout s) -> stdout, or why it did not answer; an empty env value unsets the key.
+pub type ExecFn<'a> = dyn Fn(&[String], &[(String, String)], &Path, f64) -> Result<String, String> + 'a;
+
+/// One agy usage --json answer for account `a` through `exec`: the vendor CLI reading its own login. The one read both
+/// the switch (its seam) and the usage meter (crate::agymeter) make. No token is read here.
+pub fn usage_doc(exec: &ExecFn, accts: &[Account], a: &Account, binary: &str, timeout_s: f64) -> Result<Value, String> {
+    let (env, cwd) = usage_env(accts, a);
+    let out = exec(&[binary.into(), "usage".into(), "--json".into()], &env, &cwd, timeout_s)?;
+    serde_json::from_str(&out).map_err(|_| "agy usage printed no JSON".to_owned())
+}
+
+fn left(r: &Reading) -> f64 {
+    r.remaining.unwrap_or_else(|| 1.0 - r.percent.unwrap_or(100.0) / 100.0)
+}
+
+/// Whether a reading's 5-hour bucket is spent (agy's 5h remaining reads none): Some(true) spent, Some(false) room, None
+/// unread. A weekly-walled account's 5-hour bucket reads disabled at full, so it says room.
+fn five_hour_spent(r: &Reading) -> Option<bool> {
+    r.session_percent.map(|used| used >= 100.0)
+}
+
+/// When the conversation store under `root` last wrote `session` (its .db or its write-ahead log), as epoch seconds; None
+/// when neither reads.
+fn store_written(root: &str, session: &str) -> Option<f64> {
+    if session.is_empty() || session.contains(['/', '\\', '\0']) || session == "." || session == ".." {
+        return None;
+    }
+    let dir = Path::new(root).join("conversations");
+    [format!("{session}.db"), format!("{session}.db-wal")].iter()
+        .filter_map(|f| dir.join(f).metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64()).reduce(f64::max)
+}
+
+fn pct(r: &Reading) -> String {
+    if r.remaining.is_none() && r.percent.is_none() {
+        return "UNKNOWN".into();
+    }
+    format!("{:.1}%", 100.0 * left(r))
+}
+
+fn user_home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// The record's generation: a digest of what it says, the register's own stamps and the wall park the switch lifts aside.
+pub fn generation(rec: &Value) -> String {
+    let kept: Map<String, Value> = rec.as_object().into_iter().flatten()
+        .filter(|(k, _)| !["updated", "source", "error", "wall_park"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    fleetd_infra::crypto::sha256_hex(fleetd_infra::json::encode_compact_sorted(&Value::Object(kept)).unwrap_or_default().as_bytes())
+}
+
+fn is_safe_shared_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+impl Pass<'_> {
+    fn data_dir(&self, a: &Account) -> PathBuf {
+        a.home().map_or_else(user_home, PathBuf::from).join(self.s.text("autoswitch.agy_data_dir"))
+    }
+
+    fn holds(&self, a: &Account, session: &str) -> bool {
+        if session.is_empty() || session == "." || session == ".." || session.contains(['/', '\\', '\0']) {
+            return false;
+        }
+        self.data_dir(a).join("conversations").join(format!("{session}.db")).is_file()
+    }
+
+    /// agy usage --json under the account's env: the vendor CLI reading its own login.
+    fn agy_usage(&self, accts: &[Account], a: &Account, binary: &str) -> Result<Reading, String> {
+        let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, t: f64| self.seams.exec(argv, env, cwd, t);
+        let doc = usage_doc(&exec, accts, a, binary, self.num("autoswitch.agy_usage_timeout_s"))?;
+        parse_usage(&doc, &self.s.text("autoswitch.agy_weekly_bucket"))
+    }
+
+    /// Whether two readings' identities are one Google login (crate::agymeter `same_login`, the settings' tolerances).
+    fn one_login(&self, a: Option<Identity>, b: Option<Identity>) -> bool {
+        a.zip(b).is_some_and(|(a, b)| crate::agymeter::same_login(&a, &b, self.num("autoswitch.agy_same_account_reset_s"), self.num("autoswitch.agy_same_account_fraction")))
+    }
+
+    fn agy_wall(&self, seat: &str, rec: &Value) -> (bool, String) {
+        match self.wall_evidence(seat, rec) {
+            Ok(Some(why)) => (true, why),
+            Ok(None) => (false, "no quota banner on its pane".into()),
+            Err(e) => (false, format!("pane UNKNOWN ({e})")),
+        }
+    }
+
+    // An unreadable pane neither establishes a wall nor proves a previous one cleared.
+    fn wall_evidence(&self, seat: &str, rec: &Value) -> Result<Option<String>, String> {
+        let ep = &rec[fleetd_seats::lifecycle::PARK_FIELD];
+        if let (Some(id), Some(phase)) = (ep["id"].as_str(), ep["phase"].as_str()) {
+            if !fleetd_seats::lifecycle::PARK_TERMINAL.contains(&phase) {
+                return Ok(Some(format!("wall park {} {phase}", fleetd_seats::lifecycle::short_id(id))));
+            }
+        }
+        Ok(self.seams.pane_wall(seat)?.map(|banner| format!("its pane: {}", banner.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())))
+    }
+
+    fn stamp(&self) -> String {
+        crate::clock::utc_stamp(self.now).chars().filter(char::is_ascii_digit).skip(4).take(8).collect()
+    }
+
+    /// Move what is at path aside to <path>.pre-share-<stamp>: kept, never deleted.
+    fn aside(&self, path: &Path) -> std::io::Result<()> {
+        match path.symlink_metadata() {
+            Ok(_) => std::fs::rename(path, format!("{}.pre-share-{}", path.display(), self.stamp())),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Link the target's store entries named by autoswitch.agy_shared to the ambient account's (the ambient is never changed).
+    fn share(&self, accts: &[Account], a: &Account) -> Vec<String> {
+        let Some(ambient) = accts.iter().find(|x| x.home().is_none()).filter(|_| a.home().is_some()) else { return vec![] };
+        let (src_root, dst_root) = (self.data_dir(ambient), self.data_dir(a));
+        let mut lines = Vec::new();
+        for name in self.s.words("autoswitch.agy_shared") {
+            if !is_safe_shared_name(&name) {
+                lines.push(format!("agy store {}: skipped unsafe shared entry {name:?}", a.name));
+                continue;
+            }
+            let (src, dst) = (src_root.join(&name), dst_root.join(&name));
+            if src.symlink_metadata().is_err() || std::fs::read_link(&dst).is_ok_and(|l| l == src) {
+                continue;
+            }
+            if self.dry {
+                lines.push(format!("agy store {}: WOULD link {} -> {}", a.name, dst.display(), src.display()));
+                continue;
+            }
+            let done = std::fs::create_dir_all(&dst_root).and_then(|()| self.aside(&dst)).and_then(|()| std::os::unix::fs::symlink(&src, &dst));
+            lines.push(match done {
+                Ok(()) => format!("agy store {}: linked {} -> {}", a.name, dst.display(), src.display()),
+                Err(e) => format!("agy store {}: {} NOT linked ({e})", a.name, dst.display()),
+            });
+        }
+        lines
+    }
+
+    /// Make the target's HOME the ambient home everywhere but the entries it keeps as its own (autoswitch.agy_home_own),
+    /// so its hooks, fab, git, gh and ssh resolve as the ambient account's do.
+    fn furnish(&self, accts: &[Account], a: &Account) -> Vec<String> {
+        let (Some(_), Some(home)) = (accts.iter().find(|x| x.home().is_none()), a.home()) else { return vec![] };
+        let own: Vec<String> = self.s.words("autoswitch.agy_home_own").iter().map(|p| norm(p).trim_start_matches(&format!("{}/", user_home().display())).to_owned()).collect();
+        let mut done = Vec::new();
+        self.furnish_in(&user_home(), Path::new(home), "", &own, &mut done);
+        if done.is_empty() {
+            return vec![];
+        }
+        let shown: Vec<&str> = done.iter().take(6).map(String::as_str).collect();
+        vec![format!("agy home {}: {} {} entr{} of the ambient home ({}{})", a.name, if self.dry { "WOULD link" } else { "linked" }, done.len(),
+                     if done.len() == 1 { "y" } else { "ies" }, shown.join(", "), if done.len() > 6 { ", ..." } else { "" })]
+    }
+
+    fn furnish_in(&self, src_root: &Path, dst_root: &Path, rel: &str, own: &[String], done: &mut Vec<String>) {
+        let Ok(names) = std::fs::read_dir(src_root.join(rel)) else { return };
+        let mut names: Vec<String> = names.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        for name in names.into_iter().filter(|n| !rel.is_empty() || n.starts_with('.')) {
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if own.contains(&path) {
+                continue;
+            }
+            let (src, dst) = (src_root.join(&path), dst_root.join(&path));
+            if own.iter().any(|o| o.starts_with(&format!("{path}/"))) {
+                // A parent of an own entry is a directory of the account's: a link here would hand it the ambient's entry.
+                let is_dir = dst.symlink_metadata().is_ok_and(|m| m.is_dir());
+                if !is_dir {
+                    done.push(format!("{path}/"));
+                    if self.dry || self.aside(&dst).and_then(|()| std::fs::create_dir_all(&dst)).is_err() {
+                        continue;
+                    }
+                }
+                self.furnish_in(src_root, dst_root, &path, own, done);
+                continue;
+            }
+            if std::fs::read_link(&dst).is_ok_and(|l| l == src) {
+                continue;
+            }
+            done.push(path);
+            if !self.dry {
+                let _ = std::fs::create_dir_all(dst.parent().unwrap_or(dst_root)).and_then(|()| self.aside(&dst)).and_then(|()| std::os::unix::fs::symlink(&src, &dst));
+            }
+        }
+    }
+
+    fn agy_save(&mut self, seat: &str, entry: Value) {
+        let mut doc = self.get("agy").as_object().cloned().unwrap_or_default();
+        doc.insert(seat.into(), entry);
+        self.set("agy", Value::Object(doc));
+    }
+
+    fn resume_prompt(&self, was: &str, now_on: &str, at: f64) -> String {
+        self.s.text("autoswitch.agy_resume_prompt").replace("{at}", &format!("{} UTC", &crate::clock::utc_stamp(at)[11..16]))
+            .replace("{from}", was).replace("{account}", now_on)
+    }
+}
+
+/// The agy pass over every seat in autoswitch.agy_seats, under the Claude pass's lock.
+pub fn pass(p: &mut Pass) -> Vec<String> {
+    if p.s.get("autoswitch.agy_enabled").as_bool() == Some(false) {
+        return vec!["agy switch: off (autoswitch.agy_enabled)".into()];
+    }
+    let seats: Vec<String> = p.s.words("autoswitch.agy_seats").into_iter().filter(|s| !s.trim().is_empty()).collect();
+    if seats.is_empty() {
+        return vec![];
+    }
+    if let Some((orca_cfg, force_orca)) = crate::agymeter::orca_config(&p.s, true) {
+        let orca_exe = p.s.text("seats.orca_exe");
+        let timeout = p.num("autoswitch.agy_usage_timeout_s");
+        let bucket = p.s.text("autoswitch.agy_weekly_bucket");
+        let exec = |argv: &[String], _env: &[(String, String)], cwd: &Path, t: f64| orca_exec(p, force_orca, argv, cwd, t);
+        match crate::agymeter::orca_list(&exec, &orca_exe, timeout, &orca_cfg, &bucket) {
+            Ok(mut listing) if listing.accounts.len() >= 2 => {
+                // gen3 read every candidate fresh each pass: an account Orca no longer re-reads is read under the home the
+                // settings bind it to (crate::agymeter `reread_old`), else it stays old and `orca_seat_pass` says why.
+                let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, t: f64| p.seams.exec(argv, env, cwd, t);
+                let notes = crate::agymeter::reread_old(&exec, &p.s, &mut listing, p.now);
+                let held = Orca::new(&p.s, &listing, &notes, &orca_exe, force_orca);
+                return orca_pass(p, &seats, &held);
+            }
+            Ok(listing) if force_orca => {
+                return vec![format!("agy switch: orca names {} antigravity account(s); a switch needs two", listing.accounts.len())];
+            }
+            Err(e) if force_orca => {
+                return vec![format!("agy switch UNKNOWN: orca account list failed ({e}): nothing switched")];
+            }
+            Ok(_) | Err(_) => {
+                // Graceful compatibility fallback to legacy autoswitch.agy_accounts when Orca is absent/unbound.
+            }
+        }
+    }
+    let accts = accounts(&p.s.words("autoswitch.agy_accounts"));
+    if accts.len() < 2 {
+        return vec![format!("agy switch: autoswitch.agy_accounts names {} account(s); a switch needs two", accts.len())];
+    }
+    let records = match p.seams.records() {
+        Ok(r) => r,
+        Err(e) => return vec![format!("agy switch UNKNOWN: the seat register is {e}: nothing switched")],
+    };
+    let mut lines = Vec::new();
+    for seat in seats {
+        if let Some((_, rec)) = records.iter().find(|(s, _)| *s == seat) {
+            lines.extend(seat_pass(p, &accts, &seat, rec));
+        }
+    }
+    lines
+}
+
+/// One Orca account verb through the front's Orca door; a source forced to Orca falls to the plain exec where none is bound.
+fn orca_exec(p: &Pass, force: bool, argv: &[String], cwd: &Path, timeout_s: f64) -> Result<String, String> {
+    match p.seams.orca_exec(argv, timeout_s) {
+        Err(e) if force && e == super::NOT_BOUND => p.seams.exec(argv, &[], cwd, timeout_s),
+        got => got,
+    }
+}
+
+fn orca_pass(p: &mut Pass, seats: &[String], o: &Orca) -> Vec<String> {
+    let records = match p.seams.records() {
+        Ok(r) => r,
+        Err(e) => return vec![format!("agy switch UNKNOWN: the seat register is {e}: nothing switched")],
+    };
+    if let Some(id) = o.listing.active_id.as_deref() {
+        note_selection(p, id);
+    }
+    let mut lines = Vec::new();
+    for seat in seats {
+        // All seats share this listing. A successful restore makes it usable again; otherwise wait for a fresh pass.
+        if o.listing.active_id.as_deref().is_some_and(|id| id != o.selected.borrow().as_str()) {
+            lines.push(format!("agy {seat}: Orca's selection changed this pass; judged at the next one"));
+            continue;
+        }
+        if let Some((_, rec)) = records.iter().find(|(s, _)| *s == *seat) {
+            lines.extend(orca_seat_pass(p, o, seat, rec));
+        }
+    }
+    lines
+}
+
+/// The notes `reread_old` left on each Orca account it could not re-read: why its reading is old.
+type Notes = std::collections::BTreeMap<String, crate::agymeter::RowNote>;
+
+/// One Orca account's reading as the switch may judge it: Orca's, unless it is past `autoswitch.agy_usage_max_age_s`
+/// (Orca re-reads only the active account), when it is unread with why (`notes`' reason, else its age), never a level to
+/// switch or rest on (gen3 read every account fresh each pass).
+fn orca_reading(p: &Pass, o: &Orca, a: &OrcaAccount) -> Result<Reading, String> {
+    let bound = p.s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
+    match o.listing.readings.get(&a.id) {
+        Some(Ok(r)) => match crate::agymeter::orca_old(a, r, p.now, bound) {
+            None => Ok(r.to_reading()),
+            Some(old) => Err(o.notes.get(&a.id).and_then(|n| n.why.clone()).unwrap_or(old)),
+        },
+        Some(Err(e)) => Err(e.clone()),
+        None => Err("orca returned no per-account usage".into()),
+    }
+}
+
+/// The most selections of Orca's kept (`agy_selected`): enough for a process that outlives a few of them.
+const SELECTIONS_KEPT: usize = 8;
+
+/// Keep when each login was seen selected in Orca, as `[id, first seen, last seen]`, the newest last.
+fn note_selection(p: &mut Pass, id: &str) {
+    let mut kept: Vec<Value> = p.get("agy_selected").as_array().cloned().unwrap_or_default();
+    match kept.last_mut().filter(|e| e[0] == id) {
+        Some(now_on) => now_on[2] = json!(p.now),
+        None => kept.push(json!([id, p.now, p.now])),
+    }
+    kept.drain(..kept.len().saturating_sub(SELECTIONS_KEPT));
+    p.set("agy_selected", Value::Array(kept));
+}
+
+/// The login a process of the default home started on when Orca has selected another since, and when that one was first
+/// seen: agy reads its login once, at start. None: it started on the one selected now, or no pass saw what was selected.
+fn started_on_earlier(p: &Pass, o: &Orca, rec: &Value, active: &str) -> Option<(OrcaAccount, f64)> {
+    let (at, kept) = (rec["started_at"].as_f64()?, p.get("agy_selected").as_array()?);
+    let seen = kept.iter().position(|e| e[1].as_f64().is_some_and(|t| t <= at) && e[2].as_f64().is_some_and(|t| at <= t))?;
+    let (id, next) = (kept[seen][0].as_str().filter(|id| *id != active)?, kept.get(seen + 1)?[1].as_f64()?);
+    Some((o.listing.accounts.iter().find(|a| a.id == id)?.clone(), next))
+}
+
+/// The Orca-held logins one pass works with: the listing it read, the registry's homes, and which login Orca has selected
+/// now (one selection, shared by every seat of the pass).
+struct Orca<'a> {
+    listing: &'a OrcaListing,
+    notes: &'a Notes,
+    exe: &'a str,
+    force: bool,
+    /// autoswitch.agy_accounts, with the default home (no HOME word) among them even where the setting names none.
+    homes: Vec<Account>,
+    default_home: Account,
+    selected: RefCell<String>,
+}
+
+impl<'a> Orca<'a> {
+    fn new(s: &crate::settings::Settings, listing: &'a OrcaListing, notes: &'a Notes, exe: &'a str, force: bool) -> Self {
+        let mut homes = accounts(&s.words("autoswitch.agy_accounts"));
+        let default_home = homes.iter().find(|a| a.home().is_none()).cloned().unwrap_or_else(|| {
+            homes.push(Account { name: "the default home".into(), env: vec![] });
+            homes[homes.len() - 1].clone()
+        });
+        Orca { listing, notes, exe, force, homes, default_home, selected: RefCell::new(listing.active_id.clone().unwrap_or_default()) }
+    }
+
+    /// Ask Orca to select `id`. A refused or unanswered select may still have taken, so `selected` is what was asked last.
+    fn select(&self, p: &Pass, id: &str) -> Result<(), String> {
+        self.selected.replace(id.to_owned());
+        let exec = |argv: &[String], _env: &[(String, String)], cwd: &Path, t: f64| orca_exec(p, self.force, argv, cwd, t);
+        crate::agymeter::orca_select(&exec, self.exe, id, p.num("autoswitch.agy_usage_timeout_s"))
+    }
+
+    /// Put the selection back on `was`, saying so; None when it never left. One that fails is RED and names the login left.
+    fn restore(&self, p: &Pass, was: &str) -> Option<String> {
+        let left = self.selected.borrow().clone();
+        if left == was {
+            return None;
+        }
+        Some(match self.select(p, was) {
+            Ok(()) => format!("Orca's antigravity selection is back on {was}"),
+            Err(e) => {
+                self.selected.replace(left.clone());
+                let red = format!("fleet-autoswitch RED: Orca's antigravity selection was NOT put back on {was} ({e}); it is left on {left}");
+                p.say(&red);
+                red
+            }
+        })
+    }
+
+    /// Keep when and why a move to the unread login `id` failed: no pass selects it again inside autoswitch.agy_proof_retry_s.
+    fn wait_to_prove(&self, p: &mut Pass, id: &str, why: &str) {
+        let mut doc = p.get("agy_proof").as_object().cloned().unwrap_or_default();
+        doc.insert(id.to_owned(), json!({"at": p.now, "why": why}));
+        p.set("agy_proof", Value::Object(doc));
+    }
+
+    /// The Orca login a private home's own reading is, by the weekly reset both name (where logins share one, by every
+    /// fact of the reading). Orca's reading of an unselected login is old, but its reset stands until it passes.
+    fn login_of(&self, p: &Pass, r: &Reading) -> Result<OrcaAccount, String> {
+        let same = |id: &dyn Fn(&Reading) -> Option<Identity>| {
+            let hits: Vec<&OrcaAccount> = self.listing.accounts.iter().filter(|a| {
+                let theirs = self.listing.readings.get(&a.id).and_then(|g| g.as_ref().ok()).map(crate::agymeter::OrcaReading::to_reading);
+                theirs.is_some_and(|t| t.resets_at.is_some_and(|at| at > p.now) && p.one_login(id(r), id(&t)))
+            }).collect();
+            hits.first().filter(|f| hits.iter().all(|h| h.id == f.id)).map(|f| (*f).clone())
+        };
+        same(&weekly_identity).or_else(|| same(&|r| crate::agymeter::identity_from_reading(r, None)))
+            .ok_or_else(|| format!("no Orca login is known by its weekly reset {}", rule::short(r.resets_at)))
+    }
+
+    /// When `a`'s recorded weekly reset passed, for a login Orca's last reading of it predates: it has refilled since, and
+    /// only a selection can read it.
+    fn refilled(&self, p: &Pass, a: &OrcaAccount) -> Option<f64> {
+        self.listing.readings.get(&a.id)?.as_ref().ok()?.resets_at.filter(|at| *at <= p.now)
+    }
+
+    /// The wait a failed move to login `id` still owes, as words; None when none stands.
+    fn waits(&self, p: &Pass, id: &str) -> Option<String> {
+        let (failed, wait) = (&p.get("agy_proof")[id], p.num("autoswitch.agy_proof_retry_s"));
+        let at = failed["at"].as_f64().filter(|at| p.now - at < wait)?;
+        Some(format!("the move to it at {} failed ({}); tried again from {} (autoswitch.agy_proof_retry_s {})", rule::short(Some(at)),
+                     failed["why"].as_str().unwrap_or("no reason kept"), rule::short(Some(at + wait)), rule::g(wait)))
+    }
+
+    /// The default home read fresh after a select: the reading, once it is none of the `known` logins (the seat's own
+    /// first) and has the weekly and 5-hour room a move needs; else why it proves nothing. `listed` is Orca's own fresh
+    /// reading of the target where it has one: it says the login has room, never that the home holds it, and where it
+    /// names no 5-hour bucket the proof need not.
+    fn prove(&self, p: &Pass, binary: &str, known: &[Reading], listed: Option<&Reading>) -> Result<Reading, String> {
+        let got = p.agy_usage(&self.homes, &self.default_home, binary).map_err(|e| format!("the default home did not read ({e})"))?;
+        if got.resets_at.is_none() {
+            return Err("the default home names no weekly reset, so whose login it holds is UNKNOWN".into());
+        }
+        if let Some(i) = known.iter().position(|k| p.one_login(weekly_identity(k), weekly_identity(&got))) {
+            return Err(format!("the default home still reads {} login", if i == 0 { "the seat's own" } else { "another known" }));
+        }
+        let own = known.first().cloned().unwrap_or_default();
+        if left(&got) <= p.num("autoswitch.agy_weekly_floor") || (five_hour_spent(&own) != Some(true) && left(&got) <= left(&own)) {
+            return Err(format!("it has no weekly room to move to ({} left)", pct(&got)));
+        }
+        match five_hour_spent(&got) {
+            Some(false) => Ok(got),
+            Some(true) => Err("its 5-hour bucket is spent".into()),
+            None if listed.is_some_and(|l| five_hour_spent(l).is_none()) => Ok(got),
+            None => Err("its 5-hour bucket did not read".into()),
+        }
+    }
+}
+
+/// A fresh usage read can take long enough for another turn to start. Do not rely on the earlier idle verdict.
+fn hold_after_proof(p: &Pass, seat: &str) -> Option<String> {
+    let why = match p.seams.working(seat) {
+        Ok(reason) => reason?,
+        Err(e) => format!("seat activity UNKNOWN ({e})"),
+    };
+    Some(format!("agy {seat}: hold after proof: {why}; no relaunch"))
+}
+
+fn orca_seat_pass(p: &mut Pass, o: &Orca, seat: &str, rec: &Value) -> Vec<String> {
+    if let Some(e) = rec.get("error") {
+        return vec![format!("agy {seat}: its record does not read ({e}): UNKNOWN, nothing switched")];
+    }
+    let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
+    let Some(binary) = binary_of(cmd) else {
+        return vec![format!("agy {seat}: its agent_cmd runs no agy: UNKNOWN, nothing switched")];
+    };
+    let Some(home) = account_of(&o.homes, cmd).cloned() else {
+        return vec![format!("agy {seat}: its agent_cmd names a HOME that is no account in autoswitch.agy_accounts, so its login is UNKNOWN: nothing switched")];
+    };
+    let Some(active_id) = o.listing.active_id.as_deref() else {
+        return vec![format!("agy {seat}: orca names no active antigravity account id: UNKNOWN, nothing switched")];
+    };
+    let Some(active) = o.listing.accounts.iter().find(|a| a.id == active_id).cloned() else {
+        return vec![format!("agy {seat}: orca active account id {active_id} is not in the configured Orca account list: UNKNOWN, nothing switched")];
+    };
+    let held = p.get("agy")[seat].clone();
+    let live = Live::read(p, &o.homes, seat, rec);
+    let in_default = home == o.default_home;
+    if held["recovery_pending"] == true {
+        if held["same_home"] == true {
+            // A stopped agy leaves its pane at a shell, which shows no quota banner: a clear pane says nothing of a seat
+            // whose process is proved absent.
+            if live.root.is_none() && live.why.is_none() {
+                return vec![format!("agy {seat}: RED: recovery pending and no agy process of it runs: no automatic restart, it needs a hand relaunch")];
+            }
+            // Activity can settle the stop, but the shared store cannot establish which login started the process.
+            let running = live.holds(&home, &held) && matches!(p.seams.working(seat), Ok(Some(_)));
+            if running || matches!(p.wall_evidence(seat, rec), Ok(None)) {
+                let mut entry = held;
+                entry["recovery_pending"] = json!(false);
+                entry["relaunch"] = json!("stop settled; login unproved");
+                p.agy_save(seat, entry);
+                return vec![format!("agy {seat}: stop settled; login unproved, no relaunch")];
+            }
+        } else if in_default && held["to"].as_str() == Some(&active.id) {
+            return vec![still_pending(p, seat, held, &active.name, &home, &live)];
+        } else if !in_default && held["home"].as_str() == Some(&home.name) {
+            // A private home holds its own login whatever Orca selects, so the store its process holds proves the move.
+            return vec![still_pending(p, seat, held, &home.name, &home, &live)];
+        }
+        return vec![format!("agy {seat}: RED: recovery pending; the process cannot prove the move, no automatic restart")];
+    }
+    if let Some(elsewhere) = live.account.as_ref().filter(|a| a.name != home.name) {
+        return vec![format!("agy {seat}: its record names {} and its process still runs {}: which login to judge is UNKNOWN, nothing switched", home.name, elsewhere.name)];
+    }
+    let Live { account: runs_on, session: live_session, root: live_root, .. } = live;
+    let session = live_session.clone().or_else(|| rec["session"].as_str().map(str::to_owned)).unwrap_or_default();
+    // A login's name and key to the choice (`pick`): the default home holds the one Orca has selected, a private home the one
+    // its weekly reset names, else it is told by the home.
+    let name_of = |p: &Pass, a: &Account, r: &Reading| {
+        let login = if *a == o.default_home { Some(active.clone()) } else { o.login_of(p, r).ok() };
+        login.map_or_else(|| (a.name.clone(), a.name.clone()), |l| (l.name, l.id))
+    };
+    let choose = |p: &mut Pass, name: &str, key: &str, reading: &Reading| {
+        let on = Side { home: &home, name, key };
+        pick::pick(p, &o.homes, &pick::Seat { name: seat, rec, binary: &binary, session: &session, runs: runs_on.as_ref() == Some(&home), on: &on, reading }, false, &name_of)
+    };
+    // The default home runs on the login Orca has selected; a private home on its own, whatever Orca selects.
+    let orcas = if in_default { orca_reading(p, o, &active).ok() } else { None };
+    let reading = match orcas.map_or_else(|| p.agy_usage(&o.homes, &home, &binary), Ok) {
+        Ok(r) => r,
+        Err(e) => return vec![format!("agy {seat} on {}: weekly UNKNOWN ({e}): nothing switched or rested", if in_default { &active.name } else { &home.name })],
+    };
+    let active = if in_default { active.clone() } else {
+        match o.login_of(p, &reading) {
+            Ok(login) => login,
+            // The wall's move needs the Orca login; the choice goes by the homes' own readings, so it alone can leave here.
+            Err(why) => {
+                let mut lines = vec![format!("agy {seat} on {}: weekly {} left, but {why}: its login is UNKNOWN, nothing rested and no wall judged", home.name, pct(&reading))];
+                lines.extend(choose(p, &home.name, &home.name, &reading).lines);
+                return lines;
+            }
+        }
+    };
+    let floor = p.num("autoswitch.agy_weekly_floor");
+    let gauge = format!("agy {seat} on {}: weekly {} left, resets {} (5h {})", active.name, pct(&reading), rule::short(reading.resets_at),
+                        reading.session_percent.map_or("?".into(), |s| format!("{:.0}%", 100.0 - s)));
+    let (walled, hit_why) = p.agy_wall(seat, rec);
+    let quiet_s = p.num("autoswitch.agy_wall_quiet_s");
+    let wrote = walled.then(|| live_root.as_deref().zip(live_session.as_deref()).and_then(|(root, s)| store_written(root, s)))
+        .flatten().map(|at| p.now - at).filter(|age| *age < quiet_s);
+    let busy = match walled.then(|| p.seams.working(seat)) {
+        Some(Err(e)) => return vec![format!("{gauge} -> hold: seat activity UNKNOWN ({e}); nothing switched or rested")],
+        Some(Ok(why)) => why,
+        None => None,
+    };
+    let working = busy.or_else(|| wrote.map(|age| format!("its conversation was written {}s ago (autoswitch.agy_wall_quiet_s {})", age.max(0.0) as i64,
+                                                           rule::g(quiet_s))));
+    let hit = walled && working.is_none();
+    let hit_why = match working {
+        Some(why) => format!("{hit_why} is not in force: {why}"),
+        None => hit_why,
+    };
+    // agy reads its token once, at start, and the default home is shared: a seat walled there, which fleet did not start on
+    // the login the home now holds, runs on an earlier one. With room in the home, a relaunch in place is its whole move.
+    let started_on_it = held["ok"] == true && held["to"].as_str() == Some(&active.id) && held["session"].as_str() == Some(&session);
+    if in_default && hit && !started_on_it && left(&reading) > floor && five_hour_spent(&reading) == Some(false) {
+        if let Ok(now_in) = p.agy_usage(&o.homes, &home, &binary) {
+            if left(&now_in) > floor && five_hour_spent(&now_in) == Some(false) {
+                if let Some(hold) = hold_after_proof(p, seat) {
+                    return vec![hold];
+                }
+                let from = Side { home: &home, name: "an earlier login of the default home", key: "" };
+                let to = Side { home: &home, name: &active.name, key: &active.id };
+                let mut lines = vec![format!("{gauge} -> WALLED ({hit_why}) while that login has room: it runs on an earlier one, so it is relaunched in place")];
+                lines.extend(switch(p, &o.homes, seat, rec, &from, &to, &session, &Reading::default(), &now_in, &Cause::Wall, &|_| None));
+                return lines;
+            }
+        }
+    }
+    if let Some((was, since)) = started_on_earlier(p, o, rec, &active.id).filter(|_| in_default && !hit) {
+        let level = orca_reading(p, o, &was).map_or_else(|e| format!("weekly UNKNOWN ({e})"), |r| format!("weekly {} left, resets {}", pct(&r), rule::short(r.resets_at)));
+        let mut lines = vec![
+            format!("agy {seat} on {}: {level} -> hold: its process started on that login, and agy reads its login once, at start", was.name),
+            format!("agy {seat} choice: to {} at its next start: Orca has it selected since {}, {}; no turn is cut for it", active.name, rule::short(Some(since)),
+                gauge.split_once(": ").map_or(gauge.as_str(), |(_, level)| level)),
+        ];
+        lines.extend(pace_named(p, seat, &was.name, Some(&was.id)));
+        return lines;
+    }
+    let mut lines = if left(&reading) > floor {
+        if !hit {
+            let mut lines = vec![format!("{gauge} -> hold{}", if walled { format!(" ({hit_why})") } else { String::new() })];
+            let picked = choose(p, &active.name, &active.id, &reading);
+            lines.extend(picked.lines);
+            if !picked.acted {
+                // A login with no private home is reached by Orca's selection alone, which only a wall turns.
+                for a in o.listing.accounts.iter().filter(|a| in_default && a.id != active.id && o.homes.iter().find(|h| h.name == a.name).is_none_or(|h| *h == o.default_home)) {
+                    lines.push(pick::unhomed(p, seat, &active.name, &reading, &a.name, &orca_reading(p, o, a)));
+                }
+                lines.extend(pace_named(p, seat, &active.name, Some(&active.id)));
+            }
+            return lines;
+        }
+        match five_hour_spent(&reading) {
+            None => return vec![format!("{gauge} -> hold: walled with weekly left and its 5-hour bucket UNKNOWN ({hit_why}); no switch")],
+            Some(false) => vec![format!("{gauge} -> WALLED with {} weekly left and its 5-hour bucket not spent ({hit_why}): it moves as at the floor", pct(&reading))],
+            Some(true) => match reading.session_resets_at.zip(reading.resets_at) {
+                Some((five, week)) if five >= week => vec![format!("{gauge} -> WALLED at its 5-hour wall ({hit_why}), which refills no sooner than its weekly \
+reset: it moves as at the floor")],
+                _ => return vec![format!("{gauge} -> hold: its 5-hour wall ({hit_why}); no switch: its weekly left is used once the 5-hour refills{}",
+                                         reading.session_resets_at.map_or(String::new(), |at| format!(" at {}", rule::short(Some(at)))))],
+            },
+        }
+    } else if !hit {
+        return vec![format!("{gauge} -> at the floor (autoswitch.agy_weekly_floor {}), no wall yet ({hit_why}): it works on until agy refuses", rule::g(floor))];
+    } else {
+        vec![format!("{gauge} -> WALLED at the floor (autoswitch.agy_weekly_floor {}; {hit_why})", rule::g(floor))]
+    };
+
+    let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
+    let frac = p.s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let active_ident = crate::agymeter::identity_from_reading(&reading, Some(active.id.clone()));
+    let from = Side { home: &home, name: &active.name, key: &active.id };
+    let mut same_group = vec![active.name.clone()];
+    let stranded = five_hour_spent(&reading) == Some(true);
+    let roomier = |r: &Reading| stranded || left(r) > left(&reading);
+    let mut seen: Vec<(OrcaAccount, Result<Reading, String>)> = Vec::new();
+    let (mut target, mut waiting) = (None, Vec::new());
+
+    for a in &o.listing.accounts {
+        if a.name == active.name && a.id == active.id {
+            continue;
+        }
+        if a.id == active.id {
+            same_group.push(a.name.clone());
+            continue;
+        }
+        let got = orca_reading(p, o, a);
+        let is_same = active_ident.as_ref().zip(
+            got.as_ref().ok().and_then(|r| crate::agymeter::identity_from_reading(r, Some(a.id.clone())))
+        ).is_some_and(|(l, r)| crate::agymeter::same_login(l, &r, reset_s, frac));
+        if is_same {
+            same_group.push(a.name.clone());
+            continue;
+        }
+        let room = got.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r) == Some(false));
+        let waits = o.waits(p, &a.id);
+        seen.push((a.clone(), got));
+        if room && waits.is_none() {
+            target = Some(seen.len() - 1);
+            break;
+        }
+        waiting.extend(waits.filter(|_| room).map(|why| format!("agy {seat}: {} has room, but {why}: hold, nothing rested", a.name)));
+    }
+    if let Some(note) = crate::agymeter::same_account_note_at(&same_group, reading.resets_at) {
+        lines.push(format!("  {note}"));
+    }
+    let unmeasured = seen.iter().position(|(_, g)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r).is_none()));
+    for (a, got) in &seen {
+        lines.push(format!("  {}: {}", a.name, got.as_ref().map_or_else(|e| format!("UNKNOWN ({e})"), |r| format!("weekly {} left, resets {} (5h {})", pct(r),
+            rule::short(r.resets_at), r.session_percent.map_or("UNKNOWN".into(), |s| format!("{:.0}%", 100.0 - s))))));
+    }
+    if let Some(i) = target {
+        let (to, onto) = (seen[i].0.clone(), seen[i].1.clone().unwrap_or_default());
+        lines.extend(orca_switch(p, o, seat, rec, &from, &to, &session, std::slice::from_ref(&reading), Some(&onto)));
+        return lines;
+    }
+    // No fresh reading has room. A login Orca last read before a weekly reset that has passed has refilled unread: one is
+    // proved a pass, never one whose last proof failed inside autoswitch.agy_proof_retry_s.
+    let known: Vec<Reading> = std::iter::once(&reading).chain(seen.iter().filter_map(|(_, g)| g.as_ref().ok())).cloned().collect();
+    for a in seen.iter().filter(|(_, g)| g.is_err()).map(|(a, _)| a) {
+        let Some(reset) = o.refilled(p, a) else { continue };
+        if let Some(why) = o.waits(p, &a.id) {
+            lines.push(format!("  {}: its weekly reset passed at {}, but {why}", a.name, rule::short(Some(reset))));
+            continue;
+        }
+        lines.push(format!("  {}: its weekly reset passed at {}, after Orca last read it: to prove by selecting it", a.name, rule::short(Some(reset))));
+        lines.extend(orca_switch(p, o, seat, rec, &from, a, &session, &known, None));
+        return lines;
+    }
+    if !waiting.is_empty() {
+        lines.append(&mut waiting);
+        return lines;
+    }
+    let unknown: Vec<&str> = seen.iter().filter(|(_, g)| g.is_err()).map(|(a, _)| a.name.as_str()).collect();
+    if !unknown.is_empty() {
+        lines.push(format!("agy {seat}: {} UNKNOWN, so nothing switched and nothing rested (never on a guess)", unknown.join(", ")));
+        return lines;
+    }
+    if let Some(why) = unmeasured.and_then(|i| o.waits(p, &seen[i].0.id)) {
+        lines.push(format!("agy {seat}: {} has weekly room, but {why}: hold, nothing rested", unmeasured.map_or("", |i| &seen[i].0.name)));
+        return lines;
+    }
+    if let Some(i) = unmeasured {
+        lines.push(format!("agy {seat}: no account measured 5-hour room; {} has weekly room and its 5-hour bucket UNKNOWN, so it is taken", seen[i].0.name));
+        let (to, onto) = (seen[i].0.clone(), seen[i].1.clone().unwrap_or_default());
+        lines.extend(orca_switch(p, o, seat, rec, &from, &to, &session, std::slice::from_ref(&reading), Some(&onto)));
+        return lines;
+    }
+    let five_walled: Vec<&str> = seen.iter().filter(|(_, g)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r) == Some(true)))
+        .map(|(a, _)| a.name.as_str()).collect();
+    if !five_walled.is_empty() {
+        lines.push(format!("agy {seat}: {} {} weekly left but {} 5-hour wall: hold, nothing rested; the pass after it refills switches",
+            five_walled.join(", "), if five_walled.len() == 1 { "has" } else { "have" }, if five_walled.len() == 1 { "is at its" } else { "are at their" }));
+        return lines;
+    }
+    let less: Vec<String> = seen.iter().filter_map(|(a, g)| g.as_ref().ok().filter(|r| left(r) > floor).map(|r| format!("{} ({})", a.name, pct(r)))).collect();
+    if !less.is_empty() {
+        lines.push(format!("agy {seat}: {} {} no more weekly room than {}'s {}: hold, nothing moved and nothing rested (a move never lands on less room)",
+            less.join(", "), if less.len() == 1 { "has" } else { "have" }, active.name, pct(&reading)));
+        return lines;
+    }
+    let Some(until) = std::iter::once(&reading).chain(seen.iter().filter_map(|(_, g)| g.as_ref().ok())).filter_map(|r| r.resets_at).reduce(f64::min) else {
+        lines.push(format!("agy {seat}: every account is at the floor and none names a reset: nothing rested"));
+        return lines;
+    };
+    let why = if left(&reading) > floor {
+        format!("{} is walled with {} weekly left and every other agy account is at its weekly floor; the earliest reset is {}", active.name, pct(&reading), rule::short(Some(until)))
+    } else {
+        format!("every agy account is at its weekly floor; the earliest reset is {}", rule::short(Some(until)))
+    };
+    if held["rested_until"].as_f64() == Some(until) {
+        lines.push(format!("agy {seat}: {why}; resting until then (recorded: {})", held["rest"].as_str().unwrap_or_default()));
+    } else if p.dry {
+        lines.push(format!("agy {seat}: {why}: WOULD rest it until then"));
+    } else {
+        let detail = p.seams.park(seat, until, &why).unwrap_or_else(|e| format!("park REFUSED ({e})"));
+        let mut entry = held.as_object().cloned().unwrap_or_default();
+        entry.extend([("rested_until".into(), json!(until)), ("rested_at".into(), json!(p.now)), ("rest".into(), json!(detail))]);
+        p.agy_save(seat, Value::Object(entry));
+        p.say(&format!("fleet-autoswitch: {seat}: {why}; it rests until then ({detail})."));
+        lines.push(format!("agy {seat}: {why}: rest {detail}"));
+    }
+    lines
+}
+
+/// Move a seat onto the Orca login `to`: Orca selects it, and the seat runs in the default home the selection governs, its
+/// recipe moved there by `switch` where it names a private one. `onto` is the target's own fresh reading; None is a login
+/// nobody can read until it is selected, proved first. `known` is every login read this pass, the seat's own first. Whatever
+/// fails puts the selection back, but a relaunch whose process is UNKNOWN.
+#[allow(clippy::too_many_arguments)]
+fn orca_switch(p: &mut Pass, o: &Orca, seat: &str, rec: &Value, from: &Side, to: &OrcaAccount, session: &str, known: &[Reading], onto: Option<&Reading>) -> Vec<String> {
+    let was = known.first().cloned().unwrap_or_default();
+    let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
+    let target = Side { home: &o.default_home, name: &to.name, key: &to.id };
+    // What would refuse the move after a selection is asked before one.
+    let refused = if from.home == target.home {
+        None
+    } else {
+        with_account(cmd, &o.homes, target.home).err().or_else(|| (!session.is_empty() && !p.holds(target.home, session)).then(|| no_conversation(session)))
+    };
+    let refused = refused.or_else(|| was.resets_at.is_none()
+        .then(|| "the seat's own reading names no weekly reset, so a proof could not tell the two logins apart".into()));
+    if let Some(why) = refused {
+        return vec![format!("agy {seat}: switch to {} REFUSED: {why}; nothing selected", to.name)];
+    }
+    let before = o.selected.borrow().clone();
+    let select = format!("`orca account select --agent antigravity --account {}`", to.id);
+    if p.dry {
+        let mut lines = match onto {
+            None => vec![format!("agy {seat}: WOULD prove {} ({select}, then the default home read fresh) and, unless it reads another login with weekly and 5-hour \
+room, put the selection back on {before}; proven:", to.name)],
+            Some(_) if before != to.id => vec![format!("agy {seat}: WOULD select Orca antigravity account {} ({}) via {select}", to.id, to.name)],
+            Some(_) => vec![],
+        };
+        lines.extend(switch(p, &o.homes, seat, rec, from, &target, session, &was, onto.unwrap_or(&Reading::default()), &Cause::Wall, &|_| None));
+        return lines;
+    }
+    let mut lines = Vec::new();
+    let selected = if before == to.id { Ok(()) } else { o.select(p, &to.id).map_err(|e| format!("Orca did not select it ({e})")) };
+    let onto = match selected.and_then(|()| o.prove(p, &binary_of(cmd).unwrap_or_default(), known, onto)) {
+        Ok(r) => {
+            lines.push(format!("agy {seat}: {} is proven: selected, the default home reads weekly {} left, resets {}", to.name, pct(&r), rule::short(r.resets_at)));
+            r
+        }
+        Err(why) => {
+            o.wait_to_prove(p, &to.id, &why);
+            lines.push(format!("agy {seat}: {} is not proven: {why}; nothing moved", to.name));
+            lines.extend(o.restore(p, &before).map(|said| format!("agy {seat}: {said}")));
+            return lines;
+        }
+    };
+    if let Some(hold) = hold_after_proof(p, seat) {
+        lines.push(hold);
+        lines.extend(o.restore(p, &before));
+    } else {
+        lines.extend(switch(p, &o.homes, seat, rec, from, &target, session, &was, &onto, &Cause::Wall, &|p| o.restore(p, &before)));
+    }
+    if before != to.id && *o.selected.borrow() == before {
+        // A refusal that stands would otherwise turn Orca's selection there and back every pass.
+        o.wait_to_prove(p, &to.id, "it was proven, and the seat did not move");
+    }
+    lines
+}
+
+/// What duty 2 reads of the seat's own process: the registry account whose store it holds, its conversation and store
+/// root, and why the read did not answer.
+struct Live {
+    account: Option<Account>,
+    session: Option<String>,
+    why: Option<String>,
+    root: Option<String>,
+}
+
+impl Live {
+    fn holds(&self, home: &Account, held: &Value) -> bool {
+        self.account.as_ref() == Some(home) && self.session.as_deref().is_some_and(|s| !s.is_empty() && held["session"] == s)
+    }
+
+    fn read(p: &Pass, accts: &[Account], seat: &str, rec: &Value) -> Live {
+        let (found, why) = match p.seams.agy_live(seat, rec) {
+            Ok(found) => (found, None),
+            Err(e) => (None, Some(e)),
+        };
+        let (root, session) = found.unzip();
+        let account = root.as_ref().and_then(|root| accts.iter().find(|a| norm(&p.data_dir(a).display().to_string()) == norm(root)).cloned());
+        Live { account, session, why, root }
+    }
+}
+
+/// A relaunch left unproved after a queued stop (`recover`'s Pending), on a later pass: closed once the seat's process is
+/// read on the target home with the same conversation, else left alone.
+fn still_pending(p: &mut Pass, seat: &str, held: Value, name: &str, home: &Account, live: &Live) -> String {
+    if live.holds(home, &held) {
+        let mut entry = held;
+        entry["ok"] = json!(true);
+        entry["recovery_pending"] = json!(false);
+        entry["relaunch"] = json!("a later read proved the target process holds the same conversation");
+        p.agy_save(seat, entry);
+        return format!("agy {seat}: later read proved the relaunch onto {name} holds the same conversation");
+    }
+    // This pass has no custody of the original recipe CAS or stop. A later absence is not a new switch's go-ahead.
+    format!("agy {seat}: RED: recovery onto {name} still pending after a queued stop; no recipe change or restart without switch custody")
+}
+
+/// Cached reading for `acct` from `.state/agy-usage.json` when the record and row are fresh
+/// (`0 <= now - at <= autoswitch.agy_usage_max_age_s`), carry no error `why`, match the configured
+/// weekly bucket, and hold a valid `remaining` fraction.
+fn cached_reading(p: &Pass, acct: &str) -> Option<Reading> {
+    let max_age = p.num("autoswitch.agy_usage_max_age_s");
+    if !max_age.is_finite() || max_age < 0.0 {
+        return None;
+    }
+    let doc = crate::agymeter::load(&p.root, &p.s).ok().flatten()?;
+    let bucket = p.s.text("autoswitch.agy_weekly_bucket");
+    if doc["bucket"].as_str().is_some_and(|b| b != bucket) {
+        return None;
+    }
+    let at = doc["at"].as_f64().filter(|f| f.is_finite())?;
+    if !(0.0..=max_age).contains(&(p.now - at)) {
+        return None;
+    }
+    let row = doc["accounts"]
+        .as_array()?
+        .iter()
+        .find(|r| r["name"].as_str() == Some(acct))?;
+    if row["why"].as_str().is_some_and(|w| !w.is_empty()) {
+        return None;
+    }
+    let read_at = crate::agymeter::read_at(row, &doc)?;
+    if !(0.0..=max_age).contains(&(p.now - read_at)) {
+        return None;
+    }
+    let rem = row["remaining"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f))?;
+    let resets_at = row["resets_at"].as_f64().filter(|f| f.is_finite());
+    let five_hour = row["five_hour"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f));
+    let session_resets_at = row["five_resets_at"].as_f64().filter(|f| f.is_finite());
+    Some(Reading {
+        percent: Some(100.0 * (1.0 - rem)),
+        remaining: Some(rem),
+        resets_at,
+        session_percent: five_hour.map(|f| 100.0 * (1.0 - f)),
+        session_resets_at,
+        ..Reading::default()
+    })
+}
+
+fn seat_pass(p: &mut Pass, accts: &[Account], seat: &str, rec: &Value) -> Vec<String> {
+    if let Some(e) = rec.get("error") {
+        return vec![format!("agy {seat}: its record does not read ({e}): UNKNOWN, nothing switched")];
+    }
+    let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
+    let (Some(active), Some(binary)) = (account_of(accts, cmd).cloned(), binary_of(cmd)) else {
+        return vec![format!("agy {seat}: its agent_cmd names no account in autoswitch.agy_accounts or runs no agy: UNKNOWN, nothing switched")];
+    };
+    let held = p.get("agy")[seat].clone();
+    let live = Live::read(p, accts, seat, rec);
+    if held["recovery_pending"] == true && held["to"].as_str() == Some(&active.name) {
+        return vec![still_pending(p, seat, held, &active.name, &active, &live)];
+    }
+    let Live { account: running, session: live_session, why: live_why, root: live_root } = live;
+    let session = live_session.clone().or_else(|| rec["session"].as_str().map(str::to_owned)).unwrap_or_default();
+    let on = Side::of(&active);
+    // The seat stands at no wall: the choice between the homes, else the pace of the login it stays on.
+    let stands = |p: &mut Pass, reading: &Reading| {
+        let at = pick::Seat { name: seat, rec, binary: &binary, session: &session, runs: running.as_ref() == Some(&active), on: &on, reading };
+        let mut picked = pick::pick(p, accts, &at, true, &|_, a, _| (a.name.clone(), a.name.clone()));
+        if !picked.acted {
+            picked.lines.extend(pace_named(p, seat, &active.name, None));
+        }
+        picked.lines
+    };
+    let (settle, age) = (p.num("autoswitch.agy_settle_s"), p.now - held["at"].as_f64().unwrap_or_default());
+    let elsewhere = running.as_ref().is_some_and(|r| r.name != active.name);
+    if held["to"].as_str() == Some(&active.name) && (live_why.is_some() || elsewhere) {
+        let observed = running.as_ref().map_or_else(|| "its process observation is UNKNOWN".into(), |r| format!("its process still runs {}", r.name));
+        if age < settle {
+            return vec![format!("agy {seat}: relaunch onto {} pending (asked {}s ago; autoswitch.agy_settle_s {}s); {observed}", active.name, age as i64, settle as i64)];
+        }
+        return vec![format!("agy {seat}: relaunch retry REFUSED: its record names {} and {observed}; a retry needs custody of the old process, which \
+fleet 0.1 does not carry: relaunch it by hand; old pane left alone", active.name)];
+    }
+    if elsewhere {
+        return vec![format!("agy {seat}: relaunch retry REFUSED: no switch custody for this old process and conversation; old pane left alone")];
+    }
+    let floor = p.num("autoswitch.agy_weekly_floor");
+    let wall_check = |p: &Pass| {
+        let (walled, hit_why) = p.agy_wall(seat, rec);
+        // A wall park or banner left from an earlier wall outlives it (12-12: neon worked acct1's last 0.8% under a park its
+        // wall-wake set 19 h before): a seat whose conversation store wrote inside autoswitch.agy_wall_quiet_s is working, and
+        // so is one whose own process still runs work (duty 2's verdict: a turn mid, or a live tool process of its own — its
+        // helpers, a fab job), so the wall it shows is not in force. The store alone is quiet while a seat waits on helpers,
+        // which is how a busy seat read as walled (12-12 23:55Z: fleet-rebuild-neon, 7 helpers running, was to be moved off
+        // acct2 at 98.8% left by a park 19 h old). The verdict is asked only where a wall stands: a quiet store and no work.
+        let quiet_s = p.num("autoswitch.agy_wall_quiet_s");
+        let wrote = walled
+            .then(|| live_root.as_deref().zip(live_session.as_deref()).and_then(|(root, s)| store_written(root, s)))
+            .flatten()
+            .map(|at| p.now - at)
+            .filter(|age| *age < quiet_s);
+        let busy = walled.then(|| p.seams.working(seat)).and_then(Result::ok).flatten();
+        let working = busy.or_else(|| {
+            wrote.map(|age| {
+                format!(
+                    "its conversation was written {}s ago (autoswitch.agy_wall_quiet_s {})",
+                    age.max(0.0) as i64,
+                    rule::g(quiet_s)
+                )
+            })
+        });
+        let hit = walled && working.is_none();
+        let hit_why = match working {
+            Some(why) => format!("{hit_why} is not in force: {why}"),
+            None => hit_why,
+        };
+        (walled, hit, hit_why)
+    };
+    let mut cached_wall = None;
+    if let Some(cached) = cached_reading(p, &active.name).filter(|r| left(r) > floor) {
+        let (walled, hit, hit_why) = wall_check(p);
+        if !hit {
+            let gauge = format!(
+                "agy {seat} on {}: weekly {} left, resets {} (5h {})",
+                active.name,
+                pct(&cached),
+                rule::short(cached.resets_at),
+                cached.session_percent.map_or("?".into(), |s| format!("{:.0}%", 100.0 - s))
+            );
+            let mut lines = vec![format!("{gauge} -> hold{}", if walled { format!(" ({hit_why})") } else { String::new() })];
+            lines.extend(stands(p, &cached));
+            return lines;
+        }
+        cached_wall = Some((walled, hit, hit_why));
+    }
+    let reading = match p.agy_usage(accts, &active, &binary) {
+        Ok(r) => r,
+        Err(e) => return vec![format!("agy {seat} on {}: weekly UNKNOWN ({e}): nothing switched or rested", active.name)],
+    };
+    let gauge = format!("agy {seat} on {}: weekly {} left, resets {} (5h {})", active.name, pct(&reading), rule::short(reading.resets_at),
+                        reading.session_percent.map_or("?".into(), |s| format!("{:.0}%", 100.0 - s)));
+    let (walled, hit, hit_why) = cached_wall.unwrap_or_else(|| wall_check(p));
+    let mut lines = if left(&reading) > floor {
+        if !hit {
+            let mut lines = vec![format!("{gauge} -> hold{}", if walled { format!(" ({hit_why})") } else { String::new() })];
+            lines.extend(stands(p, &reading));
+            return lines;
+        }
+        match five_hour_spent(&reading) {
+            None => return vec![format!("{gauge} -> hold: walled with weekly left and its 5-hour bucket UNKNOWN ({hit_why}); no switch")],
+            // Walled while both buckets read room: a measured wall at a remainder, never a floor constant.
+            Some(false) => vec![format!("{gauge} -> WALLED with {} weekly left and its 5-hour bucket not spent ({hit_why}): it moves as at the floor", pct(&reading))],
+            // Its 5-hour wall: held when the 5-hour refills before the weekly reset, so its weekly left is used then
+            // (owner 12-12 21:27Z: "it should strive to use that 1% fully before it switches, it's fine if there's a
+            // temporary wallin between"); one refilling no sooner saves nothing, so it moves.
+            Some(true) => match reading.session_resets_at.zip(reading.resets_at) {
+                Some((five, week)) if five >= week => vec![format!("{gauge} -> WALLED at its 5-hour wall ({hit_why}), which refills no sooner than its weekly \
+reset: it moves as at the floor")],
+                _ => return vec![format!("{gauge} -> hold: its 5-hour wall ({hit_why}); no switch: its weekly left is used once the 5-hour refills{}",
+                                         reading.session_resets_at.map_or(String::new(), |at| format!(" at {}", rule::short(Some(at)))))],
+            },
+        }
+    } else if !hit {
+        return vec![format!("{gauge} -> at the floor (autoswitch.agy_weekly_floor {}), no wall yet ({hit_why}): it works on until agy refuses", rule::g(floor))];
+    } else {
+        vec![format!("{gauge} -> WALLED at the floor (autoswitch.agy_weekly_floor {}; {hit_why})", rule::g(floor))]
+    };
+    // The target: the first other account in registry order over the floor whose 5-hour bucket reads room (gen3
+    // agyswitch.py:43, 563-568); one whose 5-hour bucket did not read is taken only when no account measured room, and said
+    // so. A MOVE NEVER LANDS ON LESS ROOM (12-12 23:55Z: the pass would have moved fleet-rebuild-neon off acct2 at 98.8% left
+    // onto acct1 at 0.8%, stopping it mid-work, because acct1 was the first account over the floor): a target holds more
+    // weekly room than the seat's own, unless the seat's own 5-hour bucket is spent (it cannot work where it is, so any
+    // account with room now is better). Never switch between two configured accounts that read the same login (12-13, 58fb86b2).
+    let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
+    let frac = p.s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let active_ident = crate::agymeter::identity_from_reading(&reading, None);
+    let mut same_group = vec![active.name.clone()];
+    let stranded = five_hour_spent(&reading) == Some(true);
+    let roomier = |r: &Reading| stranded || left(r) > left(&reading);
+    let mut seen: Vec<(Account, Result<Reading, String>)> = Vec::new();
+    let mut target = None;
+    for a in accts.iter().filter(|a| a.name != active.name) {
+        let got = p.agy_usage(accts, a, &binary);
+        let is_same = active_ident.as_ref().zip(
+            got.as_ref().ok().and_then(|r| crate::agymeter::identity_from_reading(r, None))
+        ).is_some_and(|(l, r)| crate::agymeter::same_login(l, &r, reset_s, frac));
+        if is_same {
+            same_group.push(a.name.clone());
+            continue;
+        }
+        let room = got.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r) == Some(false));
+        seen.push((a.clone(), got));
+        if room {
+            target = Some(seen.len() - 1);
+            break;
+        }
+    }
+    if let Some(note) = crate::agymeter::same_account_note_at(&same_group, reading.resets_at) {
+        lines.push(format!("  {note}"));
+    }
+    let unmeasured = seen.iter().position(|(_, g)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r).is_none()));
+    for (a, got) in &seen {
+        lines.push(format!("  {}: {}", a.name, got.as_ref().map_or_else(|e| format!("UNKNOWN ({e})"), |r| format!("weekly {} left, resets {} (5h {})", pct(r),
+            rule::short(r.resets_at), r.session_percent.map_or("UNKNOWN".into(), |s| format!("{:.0}%", 100.0 - s))))));
+    }
+    if let Some(i) = target {
+        let (to, onto) = (seen[i].0.clone(), seen[i].1.clone().unwrap_or_default());
+        lines.extend(switch(p, accts, seat, rec, &Side::of(&active), &Side::of(&to), &session, &reading, &onto, &Cause::Wall, &|_| None));
+        return lines;
+    }
+    let unknown: Vec<&str> = seen.iter().filter(|(_, g)| g.is_err()).map(|(a, _)| a.name.as_str()).collect();
+    if !unknown.is_empty() {
+        lines.push(format!("agy {seat}: {} UNKNOWN, so nothing switched and nothing rested (never on a guess)", unknown.join(", ")));
+        return lines;
+    }
+    if let Some(i) = unmeasured {
+        lines.push(format!("agy {seat}: no account measured 5-hour room; {} has weekly room and its 5-hour bucket UNKNOWN, so it is taken", seen[i].0.name));
+        let (to, onto) = (seen[i].0.clone(), seen[i].1.clone().unwrap_or_default());
+        lines.extend(switch(p, accts, seat, rec, &Side::of(&active), &Side::of(&to), &session, &reading, &onto, &Cause::Wall, &|_| None));
+        return lines;
+    }
+    let five_walled: Vec<&str> = seen.iter().filter(|(_, g)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r) == Some(true)))
+        .map(|(a, _)| a.name.as_str()).collect();
+    if !five_walled.is_empty() {
+        lines.push(format!("agy {seat}: {} {} weekly left but {} 5-hour wall: hold, nothing rested; the pass after it refills switches",
+            five_walled.join(", "), if five_walled.len() == 1 { "has" } else { "have" }, if five_walled.len() == 1 { "is at its" } else { "are at their" }));
+        return lines;
+    }
+    // Every other account with weekly room has no more of it than the seat's own: a move would land on less room, so the
+    // seat holds on its own remainder; nothing is rested, since the seat is not at its floor.
+    let less: Vec<String> = seen.iter().filter_map(|(a, g)| g.as_ref().ok().filter(|r| left(r) > floor).map(|r| format!("{} ({})", a.name, pct(r)))).collect();
+    if !less.is_empty() {
+        lines.push(format!("agy {seat}: {} {} no more weekly room than {}'s {}: hold, nothing moved and nothing rested (a move never lands on less room)",
+            less.join(", "), if less.len() == 1 { "has" } else { "have" }, active.name, pct(&reading)));
+        return lines;
+    }
+    let Some(until) = std::iter::once(&reading).chain(seen.iter().filter_map(|(_, g)| g.as_ref().ok())).filter_map(|r| r.resets_at).reduce(f64::min) else {
+        lines.push(format!("agy {seat}: every account is at the floor and none names a reset: nothing rested"));
+        return lines;
+    };
+    let why = if left(&reading) > floor {
+        format!("{} is walled with {} weekly left and every other agy account is at its weekly floor; the earliest reset is {}", active.name, pct(&reading), rule::short(Some(until)))
+    } else {
+        format!("every agy account is at its weekly floor; the earliest reset is {}", rule::short(Some(until)))
+    };
+    if held["rested_until"].as_f64() == Some(until) {
+        lines.push(format!("agy {seat}: {why}; resting until then (recorded: {})", held["rest"].as_str().unwrap_or_default()));
+    } else if p.dry {
+        lines.push(format!("agy {seat}: {why}: WOULD rest it until then"));
+    } else {
+        let detail = p.seams.park(seat, until, &why).unwrap_or_else(|e| format!("park REFUSED ({e})"));
+        let mut entry = held.as_object().cloned().unwrap_or_default();
+        entry.extend([("rested_until".into(), json!(until)), ("rested_at".into(), json!(p.now)), ("rest".into(), json!(detail))]);
+        p.agy_save(seat, Value::Object(entry));
+        p.say(&format!("fleet-autoswitch: {seat}: {why}; it rests until then ({detail})."));
+        lines.push(format!("agy {seat}: {why}: rest {detail}"));
+    }
+    lines
+}
+
+/// What every pace rest's `because` starts with: how the pass knows a standing rest is its own.
+pub const PACE_HEAD: &str = "agy pace: ";
+
+/// The main-seat pace (crate::modes::MainPace, row af9993d1): a seat that is the one working seat on its account's pool in
+/// SIP, burning past the pace that reaches the next refill of any account, rests until its overspend is paid back
+/// (`fleet seat rest --until` through the rest door), with a notice row to it and its lead; a rest this pass wrote ends when
+/// the target moves (an account refilled) or the owner allows a burst. A rest another hand wrote is never touched, and an
+/// UNKNOWN reading rests and lifts nothing.
+fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&str>) -> Vec<String> {
+    let modes = match crate::reading::switch_modes_at(&p.root, p.now) {
+        Ok(m) => m,
+        Err(e) => return vec![format!("agy {seat} pace UNKNOWN (the modes did not read: {e}): nothing rested")],
+    };
+    let matches_acct = |x: &crate::modes::MainPace| {
+        x.account.as_deref() == Some(active_name)
+            || x.members.iter().any(|m| m == active_name)
+            || active_id.is_some_and(|id| x.account.as_deref() == Some(id) || x.members.iter().any(|m| m == id))
+    };
+    let Some(mp) = modes.values().flat_map(|m| m.paces.iter()).find(|x| matches_acct(x)) else {
+        return vec![format!("agy {seat} pace UNKNOWN: no judged pool reads account {active_name}: nothing rested")];
+    };
+    let held = p.get("agy_pace")[seat].clone();
+    let standing = match fleetd_seats::lifecycle::read_rest(&p.root, seat) {
+        fleetd_seats::lifecycle::RestReading::Read(r) => r.filter(|r| !fleetd_seats::wake::rest::over(r, p.now)),
+        fleetd_seats::lifecycle::RestReading::Unreadable(why) => return vec![format!("agy {seat} pace: its rest record does not read ({why}): nothing rested or lifted")],
+    };
+    let ours = standing.as_ref().is_some_and(|r| r.because.starts_with(PACE_HEAD) && r.until.is_some() && r.until == held["until"].as_f64());
+    if ours {
+        let (at, b, w) = (held["at"].as_f64().unwrap_or(p.now), held["burn"].as_f64().unwrap_or_default(), held["window_s"].as_f64().unwrap_or_default());
+        let Some(why) = mp.lift(seat, at, b, w, &p.s, p.now) else {
+            return vec![format!("agy {seat} pace: resting until {} (recorded: {})", rule::short(held["until"].as_f64()), held["rest"].as_str().unwrap_or_default())];
+        };
+        if p.dry {
+            return vec![format!("agy {seat} pace: {why}: WOULD end its rest")];
+        }
+        return match p.seams.unrest(seat, &format!("{PACE_HEAD}{why}")) {
+            Ok(detail) => {
+                p.set_pace(seat, Value::Null);
+                let text = format!("fleet-autoswitch: {seat}'s pace rest ended early: {why} ({detail}).");
+                let told = p.notify(seat, &text, "lifted");
+                vec![format!("agy {seat} pace: {why}: rest ended ({detail}; {told})")]
+            }
+            Err(e) => vec![format!("agy {seat} pace: {why}, but its rest did NOT end ({e}); it ends by itself at {}", rule::short(held["until"].as_f64()))],
+        };
+    }
+    if standing.is_some() {
+        return vec![format!("agy {seat} pace: it rests by another hand; the pace never writes over that rest")];
+    }
+    match mp.verdict(seat, &p.s, p.now) {
+        crate::modes::Verdict::Within(why) => vec![format!("agy {seat} pace: {why}")],
+        crate::modes::Verdict::Unknown(why) => vec![format!("agy {seat} pace UNKNOWN: {why}: nothing rested")],
+        crate::modes::Verdict::Rest { until, why } if p.dry => vec![format!("agy {seat} pace: {why}: WOULD rest it until {}", rule::short(Some(until)))],
+        crate::modes::Verdict::Rest { until, why } => match p.seams.park(seat, until, &format!("{PACE_HEAD}{why}")) {
+            Ok(detail) => {
+                let (window, b, w) = mp.burn.clone().unwrap_or_default();
+                p.set_pace(seat, json!({"until": until, "at": p.now, "burn": b, "window": window, "window_s": w, "pool": mp.pool, "rest": detail}));
+                let told = p.notify(seat, &format!("fleet-autoswitch: {why}."), "rest");
+                vec![format!("agy {seat} pace: {why}: rest {detail} ({told})")]
+            }
+            Err(e) => vec![format!("agy {seat} pace: {why}: rest REFUSED ({e}); nothing recorded")],
+        },
+    }
+}
+
+impl Pass<'_> {
+    fn set_pace(&mut self, seat: &str, entry: Value) {
+        let mut doc = self.get("agy_pace").as_object().cloned().unwrap_or_default();
+        if entry.is_null() {
+            doc.remove(seat);
+        } else {
+            doc.insert(seat.into(), entry);
+        }
+        self.set("agy_pace", Value::Object(doc));
+    }
+
+    /// One keyed row to the seat and one to each registered lead of its project (the register's `role`), as the mode edges
+    /// tell (crate::modetell): what was told, or why not.
+    fn notify(&self, seat: &str, text: &str, kind: &str) -> String {
+        let room = self.s.text("autoswitch.chat_room");
+        let project = |r: &Value| r["project"].as_str().filter(|x| !x.is_empty()).map(str::to_owned);
+        let (leads, why) = match self.seams.records() {
+            Ok(recs) => {
+                let mine = recs.iter().find(|(s, _)| s == seat).and_then(|(_, r)| project(r));
+                (recs.iter().filter(|(s, r)| s != seat && r["role"] == "lead" && mine.is_some() && project(r) == mine)
+                    .map(|(s, _)| s.clone()).collect::<Vec<_>>(), None)
+            }
+            Err(e) => (Vec::new(), Some(format!("its lead UNKNOWN ({e})"))),
+        };
+        let key = format!("agy-pace/{seat}/{kind}@{}", self.now as i64);
+        let said: Vec<String> = std::iter::once(seat.to_owned()).chain(leads).map(|to| match self.seams.say(&room, text, Some(&to), Some(&key)) {
+            Ok(()) => format!("told {to}"),
+            Err(e) => format!("{to} NOT told ({e})"),
+        }).collect();
+        said.into_iter().chain(why).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// One end of a move: the home whose env words the recipe carries, and the login's name and record key (the registry's name
+/// for both, or Orca's account and id).
+struct Side<'a> {
+    home: &'a Account,
+    name: &'a str,
+    key: &'a str,
+}
+
+impl<'a> Side<'a> {
+    fn of(a: &'a Account) -> Self {
+        Side { home: a, name: &a.name, key: &a.name }
+    }
+}
+
+fn no_conversation(session: &str) -> String {
+    format!("its store does not hold conversation {session}, so a resume would open a fresh one")
+}
+
+/// Why a seat is moved, for its record, its first turn and the room.
+enum Cause {
+    /// It stands at a wall.
+    Wall,
+    /// Both logins have room, and `why` the other is used first; `finish`: the reset it is to be used up before.
+    Choice { why: String, finish: Option<f64> },
+}
+
+/// What puts back a selection made for a move that did not happen, and says so (None: nothing to put back).
+type Undo<'a> = dyn Fn(&Pass) -> Option<String> + 'a;
+
+/// Stop the seat and start it on `to`, resuming `session`: its recipe moved by compare-and-swap (a seat already in the
+/// target's home keeps it), and both the recipe and `undo`'s selection put back when the relaunch does not start.
+#[allow(clippy::too_many_arguments)]
+fn switch(p: &mut Pass, accts: &[Account], seat: &str, rec: &Value, from: &Side, to: &Side, session: &str, was: &Reading, onto: &Reading, cause: &Cause, undo: &Undo) -> Vec<String> {
+    let stays = from.home == to.home;
+    let recorded = rec["agent_cmd"].as_str().unwrap_or_default();
+    let command = match if stays { Ok(recorded.to_owned()) } else { with_account(recorded, accts, to.home) } {
+        Ok(c) => c,
+        Err(why) => return std::iter::once(format!("agy {seat}: switch to {} REFUSED: {why}", to.name)).chain(undo(p)).collect(),
+    };
+    let (why, prompt, finish) = match cause {
+        Cause::Wall => (format!("agy account switch: {} walled at its weekly floor ({} left); {} has {}", from.name, pct(was), to.name, pct(onto)),
+                        p.resume_prompt(from.name, to.name, p.now), None),
+        Cause::Choice { why, finish } => (format!("agy account choice: {} ({} left) before {} ({} left): {why}", to.name, pct(onto), from.name, pct(was)),
+            format!("Fleet moved you between turns from agy account {} to account {}, whose week is to be used first, on this same conversation. \
+No turn was interrupted. Re-arm your beacon; if a turn's work is open, continue it, else there is nothing to do.", from.name, to.name), *finish),
+    };
+    let mut lines = p.furnish(accts, to.home);
+    if p.dry {
+        lines.extend(p.share(accts, to.home));
+        let act = if stays { "keep its record, " } else { "move its record onto " };
+        lines.push(format!("agy {seat}: WOULD {act}{}stop it now and relaunch it resuming {}: {command}", if stays { String::new() } else { format!("{}, ", to.name) },
+                           if session.is_empty() { "(no session)" } else { session }));
+        lines.push(format!("agy {seat}: its first turn WOULD be: {prompt}"));
+        return lines;
+    }
+    let moved = match take_recipe(p, accts, seat, rec, to, stays, &command, session, &why, &mut lines) {
+        Ok(moved) => moved,
+        Err(why) => {
+            lines.push(format!("agy {seat}: {why}"));
+            lines.extend(undo(p).map(|said| format!("agy {seat}: {said}")));
+            return lines;
+        }
+    };
+    let ask = Relaunch { why: why.clone(), first_turn: Some(prompt), no_drain: true, turn_end: matches!(cause, Cause::Choice { .. }), session: Some(session.to_owned()) };
+    let st = p.seams.relaunch(seat, &ask).unwrap_or_else(|e| super::Started { ok: false, queued: false, detail: e, old_gone: None });
+    let turn_started = st.detail.find(super::TURN_STARTED).filter(|_| !st.ok);
+    let (outcome, detail) = if st.ok { (Recovery::Started, st.detail) } else { recover(p, seat, rec, &moved, from, to, session, &st, undo) };
+    if let Some(at) = turn_started.filter(|_| detail.ends_with(PUT_BACK) || detail.ends_with(KEPT)) {
+        // Nothing was stopped and the record is as it was, so this is no move and no failure: the next pass asks again.
+        lines.push(format!("agy {seat} choice: stays: {}; a later pass asks again", &detail[at..]));
+        return lines;
+    }
+    let ok = outcome == Recovery::Started;
+    let before = p.get("agy")[seat].clone();
+    // A later read can prove a pending start only where the home tells the new process from the old one.
+    p.agy_save(seat, json!({"at": p.now, "from": from.key, "to": to.key, "why": why, "session": session, "relaunch": detail, "ok": ok,
+                          "home": to.home.name, "finish": finish, "recovery_pending": outcome == Recovery::Pending, "same_home": stays}));
+    let said = match outcome {
+        Recovery::Started => format!("fleet-autoswitch: {seat} moved from agy account {} ({} weekly left) to {} ({} left); it was stopped and relaunched on conversation {session} \
+with the resumption prompt requested ({detail})", from.name, pct(was), to.name, pct(onto)),
+        Recovery::Dark => format!("fleet-autoswitch RED: {seat} is DARK: the switch from agy account {} to {} stopped its pane and no start followed ({detail}); it needs a hand relaunch", from.name, to.name),
+        Recovery::Pending => format!("fleet-autoswitch RED: {seat}'s relaunch onto agy account {} is unproved ({detail})", to.name),
+        Recovery::Failed => format!("fleet-autoswitch RED: {seat} {} agy account {} and {} has {} left, but the relaunch did not start it ({detail}){}",
+                if matches!(cause, Cause::Wall) { "is at its weekly floor on" } else { "was to leave" }, from.name, to.name, pct(onto), if detail.contains(PUT_BACK) || detail.contains(KEPT) { "; a later pass tries again" } else { "" }),
+    };
+    if ok || before["ok"] != false || before["relaunch"].as_str() != Some(&detail) {
+        p.say(&said); // a refusal repeated pass after pass is one row, not one per tick
+    }
+    lines.push(format!("agy {said}"));
+    lines
+}
+
+/// What a failed relaunch's detail says of the recipe: put back, or (a seat that stayed in its home) never moved.
+const PUT_BACK: &str = "its record was put back";
+const KEPT: &str = "its record kept its recipe";
+
+/// What a move does to the seat before its relaunch: the target's store proved to hold the conversation, its wall park
+/// lifted, its record read again unchanged, and its recipe written by compare-and-swap (where its home `stays`, so does the
+/// recipe). -> the record as the relaunch finds it, or why nothing was written.
+#[allow(clippy::too_many_arguments)]
+fn take_recipe(p: &Pass, accts: &[Account], seat: &str, rec: &Value, to: &Side, stays: bool, command: &str, session: &str, why: &str, lines: &mut Vec<String>) -> Result<Value, String> {
+    if !stays && !session.is_empty() && !p.holds(to.home, session) {
+        lines.extend(p.share(accts, to.home));
+        if !p.holds(to.home, session) {
+            return Err(format!("switch to {} REFUSED: {}", to.name, no_conversation(session)));
+        }
+    }
+    let ep = &rec[fleetd_seats::lifecycle::PARK_FIELD];
+    if let (Some(id), Some(phase)) = (ep["id"].as_str(), ep["phase"].as_str()) {
+        if !fleetd_seats::lifecycle::PARK_TERMINAL.contains(&phase) {
+            let short = fleetd_seats::lifecycle::short_id(id);
+            lines.push(match p.seams.lift(seat, id, why) {
+                Ok(how) => format!("agy {seat}: wall park {short} lifted ({how})"),
+                Err(e) => format!("agy {seat}: wall park {short} NOT lifted ({e})"),
+            });
+        }
+    }
+    let current = match p.seams.records().map(|r| r.into_iter().find(|(s, _)| s == seat)) {
+        Ok(Some((_, c))) if c.get("error").is_none() => c,
+        _ => return Err("its record stopped reading; nothing was written".into()),
+    };
+    if generation(&current) != generation(rec) {
+        return Err(format!("switch to {} REFUSED: its record changed since this pass read it; nothing was written", to.name));
+    }
+    if stays {
+        return Ok(current);
+    }
+    let mut moved = current.clone();
+    moved["agent_cmd"] = json!(command);
+    match to.home.env.iter().find(|(k, _)| k == "XDG_CONFIG_HOME") {
+        Some((_, x)) => moved["config_home"] = json!(x),
+        None => {
+            moved.as_object_mut().map(|m| m.remove("config_home"));
+        }
+    }
+    p.seams.put_record(seat, &current, &moved).map_err(|e| format!("switch to {} REFUSED: {e}; nothing was written", to.name))?;
+    Ok(moved)
+}
+
+#[derive(PartialEq, Eq)]
+enum Recovery {
+    Started,
+    Failed,
+    Dark,
+    Pending,
+}
+
+/// A failed relaunch (gen3 _recover and _put_back): a late start must prove both the target and the conversation.
+/// Otherwise a refusal before stop or a proved absence can permit restoring the recipe by CAS, and the selection with it;
+/// only the latter may restart.
+#[allow(clippy::too_many_arguments)]
+fn recover(p: &Pass, seat: &str, rec: &Value, moved: &Value, old: &Side, to: &Side, session: &str,
+           st: &super::Started, undo: &Undo) -> (Recovery, String) {
+    let detail = &st.detail;
+    let stays = old.home == to.home;
+    if st.queued {
+        match p.seams.agy_live(seat, moved) {
+            // In one home the old process reads as the new one does: only a proved end of the old one tells them apart.
+            Ok(Some((root, live))) if !session.is_empty() && live == session && norm(&p.data_dir(to.home).display().to_string()) == norm(&root)
+                && (!stays || st.old_gone == Some(true)) => {
+                return (Recovery::Started, format!("{detail}; but a process on {} holds its conversation now: it started late", to.name));
+            }
+            Ok(None) => {} // proved absent
+            other => {
+                let why = match other {
+                    Err(e) => format!("process presence UNKNOWN ({e})"),
+                    _ => "a process exists but its store or conversation does not prove this switch".into(),
+                };
+                return (Recovery::Pending, format!("{detail}; {why} after a queued stop; kept the target recipe, no restart"));
+            }
+        }
+    }
+    let recipe = |r: &Value| (r["agent_cmd"].clone(), r["config_home"].clone());
+    let put = match p.seams.records().map(|r| r.into_iter().find(|(s, _)| s == seat)) {
+        Ok(Some((_, cur))) if cur.get("error").is_none() => {
+            if recipe(&cur) != recipe(moved) {
+                Err("another writer changed its recipe since the switch wrote it".into())
+            } else if stays {
+                Ok(KEPT)
+            } else {
+                let mut back = cur.clone();
+                back["agent_cmd"] = rec["agent_cmd"].clone();
+                match rec.get("config_home") {
+                    Some(c) => back["config_home"] = c.clone(),
+                    None => {
+                        back.as_object_mut().map(|m| m.remove("config_home"));
+                    }
+                }
+                p.seams.put_record(seat, &cur, &back).map(|()| PUT_BACK)
+            }
+        }
+        Ok(_) => Err("its record stopped reading".into()),
+        Err(e) => Err(format!("its record stopped reading ({e})")),
+    };
+    // The selection goes back before any restart: the default home starts on whatever login is selected.
+    let undone = undo(p).map_or(String::new(), |said| format!("; {said}"));
+    let recipe = match put {
+        Ok(recipe) => recipe,
+        Err(e) => return (if st.queued { Recovery::Dark } else { Recovery::Failed }, format!("{detail}; {e}, so it was NOT put back{undone}")),
+    };
+    let detail = format!("{detail}; {recipe}{undone}");
+    if !st.queued {
+        return (Recovery::Failed, detail);
+    }
+    let ask = Relaunch { why: format!("agy account switch to {} did not start; back on {}", to.name, old.name),
+        first_turn: Some(format!("An agy account switch to {} did not start, so you were relaunched on account {}, on this same conversation. \
+Re-read your last turn and your in-flight lanes, re-arm your beacon, then continue.", to.name, old.name)),
+        no_drain: true, turn_end: false, session: Some(session.to_owned()) };
+    let back = p.seams.relaunch(seat, &ask).unwrap_or_else(|e| super::Started { detail: e, ..super::Started::default() });
+    (if back.ok { Recovery::Failed } else { Recovery::Dark },
+     format!("{detail}; its old pane was stopped; {} {}: {}", if back.ok { "relaunched on" } else { "recovery did not start on" }, old.name, back.detail))
+}
+
+#[cfg(test)]
+mod audit16_tests {
+    use super::*;
+
+    #[test]
+    fn audit16_agy_holds_rejects_traversal_session() {
+        let dir = std::env::temp_dir().join(format!("g5agy-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let s = crate::settings::Settings::empty();
+        let data_dir = home.join(s.text("autoswitch.agy_data_dir"));
+        std::fs::create_dir_all(data_dir.join("conversations")).unwrap();
+        std::fs::write(data_dir.join("outside.db"), b"x").unwrap();
+        let acct = Account {
+            name: "a1".into(),
+            env: vec![("HOME".into(), home.display().to_string())],
+        };
+        let pass = Pass::new(&dir, s, &super::super::NoDoors, 1000.0, true);
+        let got = pass.holds(&acct, "../outside");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!got, "agy Pass::holds must reject traversal session");
+    }
+}
+
+#[cfg(test)]
+mod hardening_w2_tests {
+    use super::*;
+
+    #[test]
+    fn agy_shared_names_are_one_normal_component() {
+        assert!(is_safe_shared_name("browser-data"));
+        assert!(!is_safe_shared_name(""));
+        assert!(!is_safe_shared_name("."));
+        assert!(!is_safe_shared_name("store/item"));
+    }
+}

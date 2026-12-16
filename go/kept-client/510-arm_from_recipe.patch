@@ -1,0 +1,176 @@
+The waiter texts the client says name the seat's own beacon recipe, never a Claude Code Monitor for every seat (owner
+12-14: "fix the inbox waiter instructions now"; 12-15: an agy seat and a pi seat armed `fleet chat wait --follow` from
+Claude-shaped words and went deaf to DMs for hours, their harness taking a turn only when a background task ends). The
+no_reader text for a dead fd 1 named `Monitor(... --follow)` for any --follow (gen3 client chatfacts.go:212-222, kept by
+490 as chatWarmArm): the client cannot read beacons.arm_recipes, so it now reports why as the client fact no_reader on a
+1 ms chat.wait and says the refusal fleetd renders with the seat's own arm (fleetd-chat duty_ops wait_with_authority,
+beaconcensus::own_arm), and names `fleet seat boot-brief` when fleetd cannot answer. PROTOCOL.md names --follow as the
+beacon only of a seat whose recipe follows, and the one-shot for the rest; the usage's last line names the
+follow_not_this_seats_beacon refusal. After 490: it edits 490's chatNoReaderText and its test's two no_reader asserts.
+
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+index aeba7da..58797cf 100644
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -952,7 +952,9 @@ prove, prints the refusal and joins nothing.
+   for one wait per seat).
+ - **`chat.wait_down` retires a seat's wait and arms nothing.** The parked one answers `superseded`. Its `seat` names whose: the caller's own
+   when absent, another seat's only for a key holding `seats.manage` (`capability_not_held` else). `fleetc chat wait --follow` loops one-shot
+-  waits, `--once` ends a follow after one ring, and `--replace` says what the newest wait does anyway; `--replace --seat S` (or `--down --seat S`)
++  waits and is the beacon only of a seat whose `beacons.arm_recipes` recipe follows (the Claude Code harnesses, whose Monitor
++  streams each ring); any other seat's beacon is the one-shot `fleet chat wait --seat S`, a background task re-armed after each
++  wake, and its `--follow` is refused (`follow_not_this_seats_beacon`). `--once` ends a follow after one ring, and `--replace` says what the newest wait does anyway; `--replace --seat S` (or `--down --seat S`)
+   for an S other than the key's own seat (`session.whoami`) takes S's waits down by name and arms nothing, since a key never waits as another seat.
+   For the key's own seat, `--replace` arms the newest wait and sends `client.replace: true`, which exempts it from the duplicate-beacon refusal
+   (a second live arm on one command is refused, but the caller who asked to replace is not a duplicate).
+diff --git a/cmd/fleet/chatfacts.go b/cmd/fleet/chatfacts.go
+index ac7a8fb..77e2840 100644
+--- a/cmd/fleet/chatfacts.go
++++ b/cmd/fleet/chatfacts.go
+@@ -219,15 +219,36 @@ func chatWarmArm(seat string) string {
+ 		strconv.Itoa(chatBeaconLeaseMS) + ")"
+ }
+ 
+-// chatNoReaderText is fleetd's no_reader sentence (fleetd/chatread/ops.py NO_READER), said by the client for what it sees on its own fd 1.
+-func chatNoReaderText(seat, why string, follow bool) string {
++// chatNoReaderRequest is the one call a wait that sees no reader of its own fd 1 makes: it reports why as the client fact
++// no_reader, and fleetd answers its no_reader refusal naming the seat's own beacon arm (fleetd-chat duty_ops: the seat's
++// beacons.arm_recipes recipe, a Monitor only where that recipe follows), arming nothing. The client cannot read the
++// recipe; naming a Claude Code Monitor for every --follow told an agy or pi seat to arm a follower that never wakes it
++// (12-15). hold_ms 1 bounds a fleetd that predates the fact: it holds a millisecond, and a ring it offers is never
++// recorded, since no chat.rung follows, so no row moves.
++func chatNoReaderRequest(why string, follow bool, session string) proto.Request {
++	client := chatClientFacts()
++	client["no_reader"] = why
++	fields := map[string]any{"client": client, "hold_ms": 1}
++	if follow {
++		fields["follow"] = true
++	}
++	if session != "" {
++		fields["session"] = session
++	}
++	return proto.Request{Op: "chat.wait", Fields: fields}
++}
++
++// chatNoReaderText is what the client says for what it sees on its own fd 1: fleetd's no_reader refusal when it answered
++// one (fleetd/chatread/ops.py NO_READER's words, with the seat's own arm), else the same sentence pointing at the arm the
++// seat's boot brief names, never a harness's arm it cannot read.
++func chatNoReaderText(seat, why string, resp proto.Response, err error) string {
++	if err == nil && !resp.OK && resp.Error == "no_reader" && resp.Detail != "" {
++		return resp.Detail
++	}
+ 	if seat == "" {
+ 		seat = "<your seat>"
+ 	}
+-	arm := "Bash(command: \"fleet chat wait --seat " + seat + "\", run_in_background: true)"
+-	if follow {
+-		arm = chatWarmArm(seat)
+-	}
+ 	return "fleet chat wait for " + seat + ": nothing reads this wait's output (" + why + "), so a row it rang would reach no one. " +
+-		"It took no row and every row stays unread. Arm it as a tool call's own background task, never a shell `&`, `nohup` or a redirect: " + arm
++		"It took no row and every row stays unread. Arm your seat's own beacon as a tool call's own task, never a shell `&`, " +
++		"`nohup` or a redirect: the arm `fleet seat boot-brief` names (a Monitor only where your seat's recipe follows, else the one-shot)"
+ }
+diff --git a/cmd/fleet/commandusage.go b/cmd/fleet/commandusage.go
+index 7990d6f..e0230f8 100644
+--- a/cmd/fleet/commandusage.go
++++ b/cmd/fleet/commandusage.go
+@@ -53,8 +53,9 @@ func localUsage(verb string) (usage string) {
+ 			"Is my beacon armed? fleet beacons --seat SEAT --json reports the seat's verdict (covered, WAKING, DEAF, RESTING or UNPROVEN), " +
+ 			"each live waiter's pid and state, and whether its output reaches a reader (a blind sink proves it refutes), and it changes " +
+ 			"nothing. pgrep/ps are not a census: they match shell wrappers and other seats' waiters.\n" +
+-			"A --follow wait is refused (no_reader) unless a streaming reader takes its output: arm it as a Monitor, never as a Bash " +
+-			"background redirect, whose file is read only on exit and a follower never exits."
++			"A --follow wait is refused (follow_not_this_seats_beacon) for a seat whose recipe is the one-shot, and (no_reader) unless a " +
++			"streaming reader takes its output: arm it as a Monitor, never as a Bash background redirect, whose file is read only on " +
++			"exit and a follower never exits."
+ 	case "fleet chat ack":
+ 		usage = "usage: fleet chat ack ID [ID ...] [done|blocked] [--note TEXT]\nMarks rows sent to you as handled (done by default). Nothing is acked by help."
+ 	case "fleet chat redact":
+diff --git a/cmd/fleet/gen5_arm_from_recipe_test.go b/cmd/fleet/gen5_arm_from_recipe_test.go
+new file mode 100644
+index 0000000..1645b78
+--- /dev/null
++++ b/cmd/fleet/gen5_arm_from_recipe_test.go
+@@ -0,0 +1,52 @@
++package main
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// 12-15: an agy seat and a pi seat armed `fleet chat wait --follow` from Claude-shaped words and went deaf for hours: their
++// harness takes a turn only when a background task ends. The no_reader text the client says for its own fd 1 named a
++// Claude Code Monitor for every --follow. It now reports why to fleetd as the client fact no_reader and says fleetd's
++// refusal, which names the seat's own beacons.arm_recipes recipe; a fleetd that cannot answer leaves a sentence naming no
++// harness's arm.
++func TestChatNoReaderNamesTheSeatsOwnRecipe(t *testing.T) {
++	const why = "its stdout is a pipe whose reader has gone"
++	for _, tc := range []struct{ seat, arm string }{
++		{"agy-ex", "Bash(command: \"fleet chat wait --seat agy-ex\", run_in_background: true)"},
++		{"claude-ex", "Monitor(command: \"fleet chat wait --seat claude-ex --replace --follow\", description: \"inbox beacon\", timeout_ms: 1800000)"},
++	} {
++		key, sock, seen := chatFakeFleetd(t, func(op string, fields map[string]any) proto.Response {
++			client, _ := fields["client"].(map[string]any)
++			if op != "chat.wait" || client["no_reader"] != why {
++				return proto.Response{OK: true}
++			}
++			return proto.Response{Error: "no_reader", Detail: "fleet chat wait for " + tc.seat + ": nothing reads this wait's output (" + why + "): " + tc.arm}
++		})
++		resp, err := callOp(sock, key, 5*time.Second, chatNoReaderRequest(why, true, "s-1"))
++		got := chatNoReaderText(tc.seat, why, resp, err)
++		if !strings.HasSuffix(got, tc.arm) {
++			t.Fatalf("%s: the no_reader text names another arm than the seat's own %q: %s", tc.seat, tc.arm, got)
++		}
++		if tc.seat == "agy-ex" && (strings.Contains(got, "Monitor(") || strings.Contains(got, "--follow")) {
++			t.Fatalf("an agy seat is told a Claude Code Monitor: %s", got)
++		}
++		reqs := seen()
++		if len(reqs) != 1 {
++			t.Fatalf("%s: one call, got %v", tc.seat, reqs)
++		}
++		fields, _ := reqs[0]["fields"].(map[string]any)
++		if hold, _ := fields["hold_ms"].(float64); hold != 1 || fields["follow"] != true || fields["session"] != "s-1" {
++			t.Fatalf("%s: the call is a 1 ms hold of the same wait: %v", tc.seat, fields)
++		}
++	}
++	for _, unread := range []proto.Response{{OK: true}, {Error: "unknown_op", Detail: "x"}} {
++		got := chatNoReaderText("agy-ex", why, unread, nil)
++		if strings.Contains(got, "Monitor(") || strings.Contains(got, "--follow") || !strings.Contains(got, "fleet seat boot-brief") {
++			t.Fatalf("with no fleetd answer the text names a harness's arm, not the boot brief's: %s", got)
++		}
++	}
++}
+diff --git a/cmd/fleet/gen5_warm_beacon_usage_test.go b/cmd/fleet/gen5_warm_beacon_usage_test.go
+index 516ec6d..74d2703 100644
+--- a/cmd/fleet/gen5_warm_beacon_usage_test.go
++++ b/cmd/fleet/gen5_warm_beacon_usage_test.go
+@@ -26,10 +26,4 @@ func TestChatWaitUsageTeachesTheWarmBeaconAndKeepsTheOneShotForVendors(t *testin
+ 	if strings.Contains(usage, "the one-shot above is the beacon") {
+ 		t.Fatalf("fleet chat wait --help still calls the one-shot the beacon:\n%s", usage)
+ 	}
+-	if got := chatNoReaderText("seat-x", "why", true); !strings.Contains(got, chatWarmArm("seat-x")) {
+-		t.Fatalf("a follower's no_reader text names another arm: %s", got)
+-	}
+-	if got := chatNoReaderText("seat-x", "why", false); !strings.Contains(got, "Bash(command: \"fleet chat wait --seat seat-x\", run_in_background: true)") {
+-		t.Fatalf("a one-shot's no_reader text lost its arm: %s", got)
+-	}
+ }
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index 8116c2b..c8ddddd 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -2379,7 +2379,8 @@ func runChatWait(args []string) {
+ 	}
+ 	// A wait that arms, whose ring could reach no one, refuses before it takes one: its rows stay unread for a wait that is read (fleet/446).
+ 	if why := chatWaitNoReader(); why != "" {
+-		fmt.Fprintln(os.Stderr, chatNoReaderText(*seat, why, *follow))
++		resp, err := callOp(*sockPath, *keyFile, 10*time.Second, chatNoReaderRequest(why, *follow, chatSession()))
++		fmt.Fprintln(os.Stderr, chatNoReaderText(*seat, why, resp, err))
+ 		os.Exit(2)
+ 	}
+ 	client := chatClientFacts()

@@ -1,0 +1,398 @@
+// fleetd/hooks/rungs/angle_wait.py as a hosted rule: the wait reflex.
+//
+// Ported line for line from `fleetd/hooks/rungs/angle_wait.py` and `fleetd/hooks/angles.py`,
+// backed by host-owned bounded per-session state (`state.session` fact + `set_state` effect,
+// meld-1795682630). No transcript I/O on the hook path; state resets on front restart as Python's
+// `_SESSIONS` does.
+//
+// A call's command is read off its scalars (facts.command); the tool_input is asked only by a Read tool and a Skill,
+// whose path and name are not scalars. gen3's twin asked it on every call it judged and used nothing else of it
+// (ledger/divergences.jsonl angle-wait-tool-input-only-for-reads, a same-outcome row: every answer is gen3's).
+import type { AngleWaitState, Effect, Facts, Host, Json, RungDescriptor, SessionState, Verdict } from "../host.d.ts";
+
+export const descriptor: RungDescriptor = {
+  id: "angle-wait",
+  events: ["PreToolUse:Bash", "PreToolUse:Monitor", "PostToolUse", "PostToolUseFailure"],
+  phase: "judge",
+  cost: "costly",
+  facts: [
+    "setting:angles.wait_s",
+    "setting:angles.window_s",
+    "setting:angles.min_used",
+    "setting:angles.families",
+    "payload:session_id",
+    "payload:agent_id",
+    "payload:tool_use_id",
+    "payload:tool_input",
+    "payload:tool_response",
+    "seat.of",
+    "state.session",
+  ],
+  effects: ["set_state"],
+};
+
+const WAIT_KEY = "angles.wait_s";
+const WINDOW_KEY = "angles.window_s";
+const MIN_USED_KEY = "angles.min_used";
+const FAMILIES_KEY = "angles.families";
+const OWN_DEFAULT = "claude";
+const MAX_STARTED = 64;
+
+const OBSERVED: readonly string[] = ["read", "history", "upstream", "other-family"];
+const COMMANDS: { readonly [angle: string]: string } = {
+  read: "read: `git grep -n '<suspect name>'`, then Read the file and its callers",
+  history: "history: `git log --since=14.days --oneline -- <suspect path>` and `cv search '<symptom>'`",
+  upstream: "upstream: WebSearch '<runtime or library> <version> <symptom>', cite the fixing version",
+  "other-family": "other-family: `fleet chat meld invite <a seat of another family>` (or /x) to attack the suspect",
+};
+const RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-instrument";
+
+const READ_TOOLS: readonly string[] = ["Read", "Grep", "Glob", "NotebookRead"];
+const JOB_RE = /\bjob_[0-9a-f]{8,}\b|\/tasks\/[A-Za-z0-9_-]+\.output\b/;
+const WAITS_RE = /\bsleep[ \t]+[0-9]|\b(?:until|while)\b[^\n]*?\bdo\b|\b(?:fab|fleet)[ \t]+(?:job[ \t]+)?wait\b|\btail[ \t]+-[A-Za-z]*[fF]|[ \t]--(?:follow|wait)\b/;
+const SCRATCH_RE = /(?:^|\/)(?:tmp|scratch|scratchpad|tasks)(?:\/|$)|\.(?:output|log|jsonl)$/;
+const SHELL_READ_RE = /\b(?:sed|cat|head|tail|less|nl|rg|grep|egrep|awk|bat)\b[^|;&\n]*?(?<![\w/.~-])([\w./~@+-]+\.(?:py|rs|go|ts|tsx|js|mjs|cjs|c|h|cc|cpp|hpp|java|kt|rb|sh|toml|json|ya?ml|md|sql))\b/g;
+const GIT_READ_RE = /\bgit\b(?:[ \t]+-C[ \t]+\S+)?[ \t]+(?:grep\b|show[ \t]+\S+:\S)/;
+const HISTORY_RE = /\bgit\b(?:[ \t]+-C[ \t]+\S+)?[ \t]+(?:blame\b|log\b[^|;&\n]*?(?:[ \t]-[SGLp]|--(?:grep|since|after|follow|all)\b|[ \t]--[ \t]))|\bcv[ \t]+(?:search|touched|pack|blame|events)\b/;
+const UPSTREAM_RE = /\bgh[ \t]+(?:search\b|issue[ \t]+(?:list|view)\b[^|;&\n]*-R\b|api[ \t]+search\/)|\bcurl\b[^|;&\n]*(?:github\.com\/[^ ]*\/issues|bugs\.|\/issues\b)/;
+const ASK_RE = /\bfleet[ \t]+(?:chat[ \t]+)?(?:meld[ \t]+(?:invite|pull|standing)|dm|post|council)\b/;
+const SEATS_RE = /(?:@|--dm[ \t]+|\bdm[ \t]+|\bstanding[ \t]+|\bpull[ \t]+\S+[ \t]+)([a-z][a-z0-9-]{2,63})/g;
+const INVITE_RE = /\binvite[ \t]+([a-z][a-z0-9,-]{2,255})/g;
+const UPSTREAM_TOOLS_RE = /^WebSearch$|^WebFetch$|web_?search|web_?fetch/i;
+const ABSTAIN: Verdict = { kind: "abstain" };
+
+interface MutableState {
+  seen: { [angle: string]: number };
+  asked: { [seat: string]: number };
+  jobs: { [job: string]: [number, number] };
+  current: string | null;
+  said: string[];
+  started: { [toolUseId: string]: number };
+}
+
+function isObject(value: Json): value is { readonly [key: string]: Json } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function pyFloat(value: Json, key: string): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string") {
+    const n = Number(value.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  throw new TypeError(key + " is not a float");
+}
+
+function pyInt(value: Json, key: string): number {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string") {
+    const n = Number(value.trim());
+    if (Number.isFinite(n)) return Math.trunc(n);
+  }
+  throw new TypeError(key + " is not an int");
+}
+
+function hydrate(raw: Json): MutableState {
+  const out: MutableState = { seen: {}, asked: {}, jobs: {}, current: null, said: [], started: {} };
+  if (!isObject(raw)) return out;
+  if (isObject(raw.seen)) {
+    for (const k of Object.keys(raw.seen)) {
+      const v = raw.seen[k];
+      if (typeof v === "number") out.seen[k] = v;
+    }
+  }
+  if (isObject(raw.asked)) {
+    for (const k of Object.keys(raw.asked)) {
+      const v = raw.asked[k];
+      if (typeof v === "number") out.asked[k] = v;
+    }
+  }
+  if (isObject(raw.jobs)) {
+    for (const k of Object.keys(raw.jobs)) {
+      const pair = raw.jobs[k];
+      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "number" && typeof pair[1] === "number") {
+        out.jobs[k] = [pair[0], pair[1]];
+      }
+    }
+  }
+  if (typeof raw.current === "string") out.current = raw.current;
+  if (Array.isArray(raw.said)) {
+    for (const s of raw.said) {
+      if (typeof s === "string") out.said.push(s);
+    }
+  }
+  if (isObject(raw.started)) {
+    for (const k of Object.keys(raw.started)) {
+      const v = raw.started[k];
+      if (typeof v === "number") out.started[k] = v;
+    }
+  }
+  return out;
+}
+
+function serialize(state: MutableState): AngleWaitState {
+  return {
+    seen: state.seen,
+    asked: state.asked,
+    jobs: state.jobs,
+    current: state.current,
+    said: state.said,
+    started: state.started,
+  };
+}
+
+function waitsOn(tool: string, command: string | null): string | null {
+  const text = command ?? "";
+  if (tool !== "Monitor" && !WAITS_RE.test(text)) return null;
+  const found = JOB_RE.exec(text);
+  if (found) return found[0].replace(/^\/+/, "");
+  return tool === "Monitor" ? null : "";
+}
+
+function waitJob(sess: MutableState, job: string, at: number, window: number): string | null {
+  let target: string | null = job;
+  if (!target) {
+    if (sess.current !== null && Object.prototype.hasOwnProperty.call(sess.jobs, sess.current)) {
+      const curRow = sess.jobs[sess.current];
+      target = at - curRow[1] <= window ? sess.current : null;
+    } else {
+      target = null;
+    }
+  }
+  if (!target) return null;
+  let row = sess.jobs[target];
+  if (!row || at - row[1] > window) {
+    row = [at, at];
+    sess.jobs[target] = row;
+  }
+  row[0] = Math.min(row[0], at);
+  row[1] = Math.max(row[1], at);
+  sess.current = target;
+  return target;
+}
+
+function readable(path: Json): boolean {
+  if (typeof path !== "string" || path === "") return false;
+  return !SCRATCH_RE.test(path);
+}
+
+/** The tool_input, asked only by a Read tool (its path) and a Skill (its name): every other call's words are its command,
+ *  a scalar (facts.command), so a Write's or an Edit's content never comes into this rule. */
+function inputsOf(host: Host): { readonly [key: string]: Json } {
+  const raw = host.fact("payload", "tool_input");
+  return isObject(raw) ? raw : {};
+}
+
+function anglesUsed(tool: string, host: Host, command: string | null): [string[], string[]] {
+  if (READ_TOOLS.indexOf(tool) >= 0) {
+    const tin = inputsOf(host);
+    const path = tin.file_path || tin.path || tin.notebook_path || null;
+    return [path === null || readable(path) ? ["read"] : [], []];
+  }
+  if (UPSTREAM_TOOLS_RE.test(tool)) return [["upstream"], []];
+  if (tool === "Skill") {
+    const tin = inputsOf(host);
+    const raw = typeof tin.skill === "string" ? tin.skill : "";
+    const skill = raw.trim().replace(/^\/+/, "").toLowerCase();
+    return [skill === "x" || skill.startsWith("x:") ? ["other-family"] : [], []];
+  }
+  if (command === null || command.trim() === "") return [[], []];
+  const shown: string[] = [];
+  let hasRead = GIT_READ_RE.test(command);
+  if (!hasRead) {
+    SHELL_READ_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = SHELL_READ_RE.exec(command)) !== null) {
+      if (readable(m[1])) {
+        hasRead = true;
+        break;
+      }
+    }
+  }
+  if (hasRead) shown.push("read");
+  if (HISTORY_RE.test(command)) shown.push("history");
+  if (UPSTREAM_RE.test(command)) shown.push("upstream");
+  const askedSet: { [seat: string]: boolean } = {};
+  if (ASK_RE.test(command)) {
+    SEATS_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = SEATS_RE.exec(command)) !== null) {
+      askedSet[m[1]] = true;
+    }
+    INVITE_RE.lastIndex = 0;
+    while ((m = INVITE_RE.exec(command)) !== null) {
+      for (const peer of m[1].split(",")) {
+        if (peer) askedSet[peer] = true;
+      }
+    }
+  }
+  return [shown, Object.keys(askedSet)];
+}
+
+function familyOf(name: string | null, families: Json): string | null {
+  const text = (name ?? "").toLowerCase();
+  const parts = text.split(/[^a-z0-9]+/).filter((p) => p.length > 0);
+  if (!Array.isArray(families)) return null;
+  for (const entry of families) {
+    const s = String(entry ?? "");
+    const eq = s.indexOf("=");
+    const word = (eq >= 0 ? s.slice(0, eq) : s).trim().toLowerCase();
+    const fam = (eq >= 0 ? s.slice(eq + 1) : "").trim().toLowerCase();
+    if (word && parts.some((p) => p.startsWith(word))) {
+      return fam || word;
+    }
+  }
+  return null;
+}
+
+function ownFamily(host: Host, families: Json): string {
+  const ans = host.fact("seat.of");
+  let seat: string | null = null;
+  if (isObject(ans) && "seat" in ans && typeof ans.seat === "string") {
+    seat = ans.seat;
+  }
+  return familyOf(seat, families) ?? OWN_DEFAULT;
+}
+
+function unusedAngles(sess: MutableState, now: number, window: number, host: Host): string[] {
+  const shown: { [a: string]: boolean } = {};
+  for (const a of Object.keys(sess.seen)) {
+    if (now - sess.seen[a] <= window) shown[a] = true;
+  }
+  const recent: string[] = [];
+  for (const seat of Object.keys(sess.asked)) {
+    if (now - sess.asked[seat] <= window) recent.push(seat);
+  }
+  if (recent.length > 0) {
+    const families = host.fact("setting", FAMILIES_KEY);
+    const mine = ownFamily(host, families);
+    for (const seat of recent) {
+      const fam = familyOf(seat, families);
+      if (fam !== null && fam !== mine) {
+        shown["other-family"] = true;
+        break;
+      }
+    }
+  }
+  return OBSERVED.filter((a) => !shown[a]);
+}
+
+function dueLine(sess: MutableState, job: string, now: number, window: number, waitS: number, host: Host): string | null {
+  if (!job || sess.said.indexOf(job) >= 0) return null;
+  const row = sess.jobs[job];
+  if (!row) return null;
+  const waited = now - row[0];
+  if (waited < waitS) return null;
+  const missing = unusedAngles(sess, now, window, host);
+  const minUsed = pyInt(host.fact("setting", MIN_USED_KEY), MIN_USED_KEY);
+  if (OBSERVED.length - missing.length >= minUsed) return null;
+  sess.said.push(job);
+  const used = OBSERVED.filter((a) => missing.indexOf(a) < 0);
+  const usedClause = used.length > 0 ? " (" + used.join(", ") + ")" : "";
+  const commands = missing.map((a) => COMMANDS[a]).join("; ");
+  return "[fleet angles] " + Math.floor(waited / 60) + " min waiting on " + job +
+    ", and this hour's calls show " + used.length + " of " + OBSERVED.length + " angles" + usedClause +
+    ". Start the rest beside it, in parallel: " + commands + ". (store " + RULE + ")";
+}
+
+function responseJob(resp: Json): string | null {
+  let text = "";
+  if (typeof resp === "string") {
+    text = resp;
+  } else if (isObject(resp) && resp.stdout !== undefined && resp.stdout !== null) {
+    text = String(resp.stdout);
+  }
+  const found = JOB_RE.exec(text.slice(0, 65536));
+  return found ? found[0].replace(/^\/+/, "") : null;
+}
+
+export function judge(facts: Facts, host: Host): Verdict {
+  const event = typeof facts.event === "string" && facts.event !== "" ? facts.event : "PreToolUse";
+  const tool = typeof facts.tool === "string" ? facts.tool : "";
+  const isShell = tool === "Bash" || tool === "Monitor";
+  if (event === "PreToolUse" && !isShell) return ABSTAIN;
+
+  // tool_input.command when it is a string, read off the call's scalars: no payload fact is asked for it.
+  const command = isShell ? facts.command : null;
+  const rawUseId = host.fact("payload", "tool_use_id");
+  const useId = rawUseId !== null && rawUseId !== undefined && rawUseId !== false && rawUseId !== 0 && rawUseId !== ""
+    ? String(rawUseId)
+    : "";
+
+  const rawSession = host.fact("payload", "session_id");
+  const session = typeof rawSession === "string" && rawSession !== "" ? rawSession : null;
+  const rawAgent = host.fact("payload", "agent_id");
+  const agent = typeof rawAgent === "string" && rawAgent.trim() !== "" ? rawAgent.trim() : null;
+
+  const window = pyFloat(host.fact("setting", WINDOW_KEY), WINDOW_KEY);
+  const snap = host.fact("state.session", "angle-wait") as SessionState;
+  if (!isObject(snap as unknown as Json) || typeof snap.version !== "number" || typeof snap.now !== "number") {
+    throw new TypeError("state.session is not a SessionState");
+  }
+  const now = snap.now;
+  const sess = hydrate(snap.state);
+
+  const finish = (line: string | null): Verdict => {
+    const effects: Effect[] = [{
+      op: "set_state",
+      args: { rule: "angle-wait", session, agent, expect: snap.version, value: serialize(sess) as unknown as Json },
+    }];
+    return line ? { kind: "note", text: line, effects } : { kind: "abstain", effects };
+  };
+
+  if (event === "PreToolUse") {
+    if (useId) {
+      sess.started[useId] = now;
+      const keys = Object.keys(sess.started);
+      if (keys.length > MAX_STARTED) {
+        for (let i = 0; i < keys.length - MAX_STARTED; i++) {
+          delete sess.started[keys[i]];
+        }
+      }
+    }
+    const waiting = waitsOn(tool, command);
+    const job = waiting !== null ? waitJob(sess, waiting, now, window) : null;
+    if (!job) return finish(null);
+    const waitS = pyFloat(host.fact("setting", WAIT_KEY), WAIT_KEY);
+    return finish(dueLine(sess, job, now, window, waitS, host));
+  }
+
+  const [shown, asked] = anglesUsed(tool, host, facts.command);
+  for (const a of shown) sess.seen[a] = now;
+  for (const s of asked) sess.asked[s] = now;
+  if (Object.keys(sess.asked).length > MAX_STARTED) {
+    const pruned: { [seat: string]: number } = {};
+    for (const s of Object.keys(sess.asked)) {
+      if (now - sess.asked[s] <= window) pruned[s] = sess.asked[s];
+    }
+    sess.asked = pruned;
+  }
+  if (!isShell) return finish(null);
+
+  let started: number | null = null;
+  if (useId && Object.prototype.hasOwnProperty.call(sess.started, useId)) {
+    started = sess.started[useId];
+    delete sess.started[useId];
+  }
+  let job = waitsOn(tool, command);
+  let waitS: number | null = null;
+  if (job === null && started !== null) {
+    waitS = pyFloat(host.fact("setting", WAIT_KEY), WAIT_KEY);
+    if (now - started >= waitS) {
+      const found = JOB_RE.exec(command ?? "");
+      if (found) {
+        job = found[0].replace(/^\/+/, "");
+      } else {
+        job = responseJob(host.fact("payload", "tool_response")) ?? ("call " + useId.slice(-12));
+      }
+    }
+  }
+  if (job === null) return finish(null);
+  job = waitJob(sess, job, started !== null ? started : now, window);
+  if (job) waitJob(sess, job, now, window);
+  if (!job) return finish(null);
+  if (waitS === null) waitS = pyFloat(host.fact("setting", WAIT_KEY), WAIT_KEY);
+  return finish(dueLine(sess, job, now, window, waitS, host));
+}

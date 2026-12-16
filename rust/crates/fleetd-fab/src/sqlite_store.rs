@@ -1,0 +1,2200 @@
+//! gen3's fab database (`fabd.sqlite3`, schema 16) as gen5's `FabStore`, opened in place.
+//!
+//! gen3's schema is the migration contract (PLAN.md 12-03): this store reads and writes gen3's own tables and columns,
+//! so a rollback to gen3 re-points the unit and moves no data. It fails closed: a state root with no gen3 database, an
+//! unreadable one, or one at another schema version refuses to open, and nothing here starts a blank domain on a state
+//! root that has none (`initialize` creates one only when asked, and refuses an existing file).
+//!
+//! What round-trips through gen3's rows (read at open; each `commit` writes what changed since the last one in a
+//! single writer transaction, fenced on gen3's `authority.writer_epoch` as `fabd/store.py` _Tx does): principals with
+//! their ssh keys, bearer credentials, fleet names and domain-admin seats; projects; repos; grants; jobs (jobs,
+//! job_specs, job_queue, job_results, and for a job gen5 admits the operations row, receipt and audit_outbox event
+//! gen3's own job.submit writes); attempts (effects, attempts, with `executor_report` carrying isolation and contention
+//! provenance); node fences (nodes); state-home leases (state_leases); node holds and bookings
+//! (node_holds, one row a node: a booking is the row with its `book`, as server.py op_node_book writes it, a hold is a
+//! `fab-maint/1:` maintenance record as op_node_maintenance writes it, and a booking a hold took the node from waits in
+//! node_displaced, as server.py _displace keeps it); and each booking's end (node_book_ends, as node_maintenance.py
+//! end_booking writes it: who, why, the END_RULES word, the book, whether its holder is still to be told).
+//! The rest of the snapshot lives for the process only, and gen3's rows for it are left as they are: settings,
+//! the gen5 audit chain, forge keys, room relay rows, witness heads, and a node's registered and
+//! probed detail (cores, labels, capabilities, disk: gen3 does not store these either, its executor probes them each
+//! round, executors.py).
+//!
+//! Two tables are gen5's own, beside gen3's. The first is `gen5_wall_samples` (GEN5_WALL_SAMPLES_SQL), the completed-job walls a node's
+//! measured speed is read off (measured_speed). gen3 kept that evidence in its resource book, a file under the state
+//! root that outlived each restart (resourceuse.Book), and gen5's walls lived for the process only until 12-11, so every
+//! restart placed on declared speeds alone. The table is additive: open creates it when it is missing, gen3 never reads
+//! or migrates it (store.py _migrate steps and ROLLBACKS name their own tables only), so a rollback to gen3 leaves it
+//! inert, and dropping it is the down path (the next open makes it again, empty: placement reads declared speeds until
+//! walls come back).
+//!
+//! The second is `gen5_receipts` (GEN5_RECEIPTS_SQL), the answers of the keyed writes whose effect is rows of this
+//! database (store.rs LASTING_OPS). gen3 kept each as its operations row and answered a replay from it for good; gen5 kept
+//! them for the process only until 12-15, so a client that sent a key again after a restart had its write done twice. One
+//! receipt is one row, written in the commit that records it (a submit's in its job's own commit, engine.rs commit_admitted, so
+//! a kill keeps both or neither); no commit reads or writes the others, and no open loads them:
+//! a key the process has not seen is looked up by the table's primary key (`receipt_beyond_snapshot`). The oldest go past
+//! store.receipts_keep_days and store.receipts_max. It is additive and dropped the same way: an older gen5 and gen3 never
+//! name it, and without it a key from before the restart is simply new.
+
+use crate::store::{
+    classify_failure, AttemptRecord, AuditEntry, BookingEndRecord, BookingState, FabStore, Grant, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, Principal,
+    PrincipalKey, PrincipalToken, Project, Receipt, Repo, StateLease, StoreSnapshot, WallSample, ATTEMPT_SEQ_KEY,
+};
+use crate::{now_ms, ErrorCode, FabConfig, FabError, DEFAULT_LOCK_FILE_NAME};
+use fleetd_infra::crypto::{hex_decode_lower, hex_encode, random_bytes, sha256_hex};
+use fleetd_infra::fs::LockGuard;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::Path;
+
+/// gen3's database file under a state root (`fabd/store.py` DB_NAME).
+pub const GEN3_DB_FILE_NAME: &str = "fabd.sqlite3";
+/// gen3's authority row for `fabd check-schema` and `fabd --check`. Read the current SQLite view, including WAL,
+/// without taking a writer epoch or changing the database, so the serving fabd is not fenced.
+pub fn check_domain(state_root: &Path) -> Result<Value, String> {
+    let path = state_root.join(GEN3_DB_FILE_NAME);
+    let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let (domain, schema, floor): (String, i64, i64) = conn
+        .query_row("SELECT domain_id, schema_version, state_model_floor FROM authority WHERE singleton=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| format!("{} holds no fabd authority row ({e})", path.display()))?;
+    if schema != GEN3_SCHEMA_VERSION || !(1..=GEN3_STATE_MODEL_FLOOR).contains(&floor) {
+        return Err(format!("{} is fabd schema {schema} (state model floor {floor}); this fabd reads schema {GEN3_SCHEMA_VERSION} up to floor {GEN3_STATE_MODEL_FLOOR}", path.display()));
+    }
+    Ok(json!({"domain_id": domain, "schema_version": schema, "state_model_floor": floor}))
+}
+
+/// The one gen3 schema this store reads and writes (gen3 `fabd/__init__.py` SCHEMA_VERSION since 09d0190f21, 12-06).
+pub const GEN3_SCHEMA_VERSION: i64 = 16;
+/// gen3's STATE_MODEL_FLOOR: a database whose floor is above it is a newer model, refused.
+pub const GEN3_STATE_MODEL_FLOOR: i64 = 1;
+/// gen3's job.submit key namespace and hash version (`fabd/__init__.py` KEY_NAMESPACE, HASH_VERSION).
+pub const GEN3_KEY_NAMESPACE: &str = "fab.job.submit/1";
+pub const GEN3_HASH_VERSION: &str = "fabd-canon/1";
+/// gen3's wall for a job with no cap (`fabd/schema.py` NO_WALL_MS): the column must be positive.
+pub const GEN3_NO_WALL_MS: i64 = 1 << 62;
+/// The memory a gen5 job records when it asked none: gen3's jobs.memory_bytes must be positive.
+pub const GEN5_DEFAULT_MEMORY_BYTES: i64 = 1 << 30;
+/// The node a gen5 job records when its state needs one (gen3's jobs CHECK) and none ran it: a land the bridge settled.
+pub const UNPLACED_NODE: &str = "gen5-unplaced";
+/// What a gen5 job's spec keeps of its own record, beside gen3's spec fields (gen3 readers ignore it).
+pub const GEN5_SPEC_KEY: &str = "gen5";
+
+/// Gen3 `fabd/engine.py:837` effect key: `fabd-<8 chars of domain tail>-<job tail>`.
+pub fn gen3_effect_key_for(domain_id: &str, job_id: &str) -> String {
+    let dom_tail: String = domain_id.strip_prefix("dom_").unwrap_or(domain_id).chars().take(8).collect();
+    let job_tail = job_id.strip_prefix("job_").unwrap_or(job_id);
+    format!("fabd-{dom_tail}-{job_tail}")
+}
+/// gen3's schema 16, as gen3's own `fabd.store.initialize` creates it (sqlite_master in creation order), made by
+/// blackbox/03-fab/sqlite/make_fixture.py.
+const GEN3_SCHEMA_SQL: &str = include_str!("gen3_schema16.sql");
+/// gen5's own table (see the module doc): one row per completed-job wall, oldest first by `seq`.
+pub const GEN5_WALL_SAMPLES_TABLE: &str = "gen5_wall_samples";
+const GEN5_WALL_SAMPLES_SQL: &str = "CREATE TABLE IF NOT EXISTS gen5_wall_samples (
+    seq INTEGER PRIMARY KEY,
+    host TEXT NOT NULL,
+    project TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    kind TEXT,
+    actual_ms INTEGER NOT NULL CHECK (actual_ms > 0),
+    expected_ms INTEGER CHECK (expected_ms IS NULL OR expected_ms > 0),
+    finished_ms INTEGER NOT NULL CHECK (finished_ms >= 0),
+    family TEXT,
+    cores INTEGER CHECK (cores IS NULL OR cores > 0),
+    used_cores REAL CHECK (used_cores IS NULL OR used_cores >= 0)
+) STRICT";
+/// The columns added to gen5_wall_samples since it was made, added to a table an older gen5 made: 12-14 `family` and
+/// `cores` (fab placement rebuild wave 2 A: a kind's, else its family's, walls by the cores they ran on), 12-15 `used_cores` (a kind's
+/// learned width, placement.learned_claims). Additive and nullable: an older gen5 reads and writes its named columns, so a
+/// revert leaves the column unread and its new rows NULL there.
+const GEN5_WALL_SAMPLES_ADDED: &[(&str, &str)] = &[("family", "TEXT"), ("cores", "INTEGER CHECK (cores IS NULL OR cores > 0)"),
+    ("used_cores", "REAL CHECK (used_cores IS NULL OR used_cores >= 0)")];
+
+/// gen5's receipts (see the module doc), oldest first by `seq`. `created_ms` stands before `response`, so an age read never
+/// walks a long answer's overflow pages.
+pub const GEN5_RECEIPTS_TABLE: &str = "gen5_receipts";
+const GEN5_RECEIPTS_SQL: &str = "CREATE TABLE IF NOT EXISTS gen5_receipts (
+    seq INTEGER PRIMARY KEY,
+    principal TEXT NOT NULL,
+    op TEXT NOT NULL,
+    key TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
+    response TEXT NOT NULL,
+    UNIQUE (principal, op, key)
+) STRICT";
+/// `store.receipts_keep_days`: how long a receipt answers after its write (0: no age bound). Past every client's own
+/// retry, and a week of a release follower's builds.
+pub const RECEIPTS_KEEP_DAYS: &str = "store.receipts_keep_days";
+pub const DEFAULT_RECEIPTS_KEEP_DAYS: u64 = 7;
+/// `store.receipts_max`: the most receipts kept, the oldest going first (0: no count bound).
+pub const RECEIPTS_MAX: &str = "store.receipts_max";
+pub const DEFAULT_RECEIPTS_MAX: u64 = 50_000;
+
+/// The two bounds on gen5_receipts, as the config sets them.
+#[derive(Clone, Copy)]
+struct ReceiptBounds { keep_ms: u64, max: u64 }
+
+impl ReceiptBounds {
+    fn of(config: &FabConfig) -> Self {
+        let read = |key: &str, default: u64| config.extra.get(key).and_then(Value::as_u64).unwrap_or(default);
+        Self { keep_ms: read(RECEIPTS_KEEP_DAYS, DEFAULT_RECEIPTS_KEEP_DAYS).saturating_mul(86_400_000), max: read(RECEIPTS_MAX, DEFAULT_RECEIPTS_MAX) }
+    }
+
+    /// Drop the oldest of `held` receipts past either bound; the count left. Both walks go up from the oldest `seq` and
+    /// stop at the first receipt that stays, so a write pays for what goes, never for the table.
+    fn prune(self, conn: &Connection, held: u64) -> rusqlite::Result<u64> {
+        let int = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let mut held = held;
+        if self.keep_ms > 0 {
+            held = held.saturating_sub(conn.execute("DELETE FROM gen5_receipts WHERE seq < COALESCE(
+                (SELECT seq FROM gen5_receipts WHERE created_ms >= ? ORDER BY seq LIMIT 1), 9223372036854775807)",
+                params![int(now_ms().saturating_sub(self.keep_ms))])? as u64);
+        }
+        if self.max > 0 && held > self.max {
+            held = held.saturating_sub(conn.execute("DELETE FROM gen5_receipts WHERE seq IN (SELECT seq FROM gen5_receipts ORDER BY seq LIMIT ?)",
+                params![int(held - self.max)])? as u64);
+        }
+        Ok(held)
+    }
+}
+
+fn add_wall_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let have: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info('gen5_wall_samples')")?
+        .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for (name, decl) in GEN5_WALL_SAMPLES_ADDED {
+        if !have.iter().any(|h| h == name) {
+            conn.execute_batch(&format!("ALTER TABLE gen5_wall_samples ADD COLUMN {name} {decl}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn sql_err(context: &str) -> impl Fn(rusqlite::Error) -> FabError + '_ {
+    move |e| FabError::internal(format!("{context}: {e}"))
+}
+
+fn refused(msg: String) -> FabError {
+    FabError::new(ErrorCode::Unavailable, format!("REFUSED: {msg}"))
+}
+
+fn secs(ms: u64) -> i64 {
+    i64::try_from(ms / 1000).unwrap_or(i64::MAX)
+}
+
+fn ms(secs: Option<i64>) -> u64 {
+    secs.map_or(0, |s| u64::try_from(s).unwrap_or(0).saturating_mul(1000))
+}
+
+fn new_id(prefix: &str) -> Result<String, FabError> {
+    Ok(format!("{prefix}_{}", hex_encode(&random_bytes::<12>()?)))
+}
+
+/// gen3's canonical bytes (`fabd/canon.py` encode): sorted keys, no whitespace, UTF-8 as is.
+pub fn canon_encode(value: &Value) -> Vec<u8> {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let ordered: BTreeMap<&String, Value> = map.iter().map(|(k, v)| (k, sorted(v))).collect();
+                Value::Object(ordered.into_iter().map(|(k, v)| (k.clone(), v)).collect::<Map<String, Value>>())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sorted(value)).unwrap_or_default()
+}
+
+fn sha256_raw(bytes: &[u8]) -> Vec<u8> {
+    hex_decode_lower(&sha256_hex(bytes)).unwrap_or_default()
+}
+
+/// One node's hold, booking and displaced booking, as `Tx::holds` writes them.
+type NodeRows<'a> = (Option<&'a NodeHold>, Option<&'a NodeBooking>, Option<&'a NodeBooking>);
+
+use crate::engine::booking_notice::attempt_key;
+
+// Snapshot offset -> (Gen3 seq, last tried metadata). Only pending notices can change.
+type PendingEnds = BTreeMap<usize, (i64, Option<Value>)>;
+
+/// The snapshot parts gen3 rows back, as last written: each commit writes only what differs from these.
+#[derive(Clone, Default)]
+struct Written {
+    principals: BTreeMap<String, Principal>,
+    projects: BTreeMap<String, Project>,
+    repos: BTreeMap<String, Repo>,
+    grants: BTreeMap<String, Grant>,
+    jobs: BTreeMap<String, JobRecord>,
+    attempts: BTreeMap<String, AttemptRecord>,
+    nodes: BTreeMap<String, NodeRecord>,
+    state_leases: BTreeMap<String, StateLease>,
+    holds: BTreeMap<String, NodeHold>,
+    bookings: BTreeMap<String, NodeBooking>,
+    displaced: BTreeMap<String, NodeBooking>,
+    /// How many of the snapshot's booking ends are rows already (node_book_ends); the rest are written next commit.
+    ends: usize,
+    pending_ends: PendingEnds,
+    /// The wall samples as gen5_wall_samples holds them, oldest first.
+    walls: Vec<WallSample>,
+}
+
+impl Written {
+    fn of(snap: &StoreSnapshot, pending_ends: PendingEnds) -> Self {
+        Self {
+            principals: snap.principals.clone(), projects: snap.projects.clone(), repos: snap.repos.clone(),
+            grants: snap.grants.iter().map(|g| (g.id.clone(), g.clone())).collect(), jobs: snap.jobs.clone(),
+            attempts: snap.attempts.clone(), nodes: snap.nodes.clone(), state_leases: snap.state_leases.clone(), holds: snap.node_holds.clone(),
+            bookings: snap.bookings.clone(), displaced: snap.displaced_bookings.clone(), ends: snap.booking_ends.len(), pending_ends,
+            walls: snap.wall_samples.clone(),
+        }
+    }
+}
+
+/// One keyed difference between the written rows and the snapshot.
+enum Change<'a, V> {
+    Put(Option<&'a V>, &'a V),
+    Gone(&'a V),
+}
+
+fn changes<'a, V: PartialEq>(old: &'a BTreeMap<String, V>, new: &'a BTreeMap<String, V>) -> Vec<(&'a String, Change<'a, V>)> {
+    let mut out = Vec::new();
+    for (k, v) in new {
+        match old.get(k) {
+            Some(prev) if prev == v => {}
+            prev => out.push((k, Change::Put(prev, v))),
+        }
+    }
+    for (k, v) in old {
+        if !new.contains_key(k) {
+            out.push((k, Change::Gone(v)));
+        }
+    }
+    out
+}
+
+pub struct SqliteStore {
+    conn: Connection,
+    _lock: LockGuard,
+    held_epoch: u64,
+    held_instance: String,
+    snapshot: StoreSnapshot,
+    written: Written,
+    /// The state root, where a gen3 job's results live (`job_beyond_snapshot` reads its record as `load` does).
+    root: std::path::PathBuf,
+    /// gen5_receipts: its bounds, how many rows it holds, and the receipt the commit under way writes (`commit_receipt`).
+    receipt_bounds: ReceiptBounds,
+    receipts_held: u64,
+    receipt_due: Option<String>,
+}
+
+/// Open a gen3 database read-write without ever creating it, with gen3's connection terms (`fabd/store.py` _connect and
+/// _establish_durability): foreign keys on, WAL, synchronous FULL, each read back.
+fn connect(path: &Path, create: bool) -> Result<Connection, FabError> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|e| refused(format!("cannot open the fab database {}: {e}", path.display())))?;
+    let unreadable = |e: rusqlite::Error| refused(format!("the fab database {} does not read: {e}", path.display()));
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(unreadable)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON").map_err(unreadable)?;
+    let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).map_err(unreadable)?;
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).map_err(unreadable)?;
+    conn.execute_batch("PRAGMA synchronous = FULL").map_err(unreadable)?;
+    let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).map_err(unreadable)?;
+    if fk != 1 || !mode.eq_ignore_ascii_case("wal") || sync != 2 {
+        return Err(refused(format!(
+            "durable commit settings not held on {} (foreign_keys={fk} journal={mode} synchronous={sync})",
+            path.display()
+        )));
+    }
+    Ok(conn)
+}
+
+fn take_lock(state_root: &Path) -> Result<LockGuard, FabError> {
+    let lock_path = state_root.join(DEFAULT_LOCK_FILE_NAME);
+    LockGuard::try_exclusive(&lock_path).map_err(|err| {
+        if err.kind() == ErrorKind::WouldBlock {
+            FabError::new(ErrorCode::Locked, format!("exclusive lock '{}' is already held by another writer", lock_path.display()))
+        } else {
+            FabError::from(err)
+        }
+    })
+}
+
+impl SqliteStore {
+    /// Create gen3's schema-16 database under `state_root` (gen3 `fabd.store.initialize`, then service.py's domain-admin
+    /// principal, here named `root` as gen5's init enrols it). Refuses an existing file. Returns the domain id.
+    pub fn initialize(state_root: &Path, domain_name: &str) -> Result<String, FabError> {
+        std::fs::create_dir_all(state_root)?;
+        let path = state_root.join(GEN3_DB_FILE_NAME);
+        if path.symlink_metadata().is_ok() {
+            return Err(refused(format!("{} already holds a domain", path.display())));
+        }
+        let _lock = take_lock(state_root)?;
+        let conn = connect(&path, true)?;
+        let domain = new_id("dom")?;
+        let mut script = String::from("BEGIN;\n");
+        script.push_str(GEN3_SCHEMA_SQL);
+        script.push_str("\nCOMMIT;");
+        conn.execute_batch(&script).map_err(sql_err("create the fabd schema"))?;
+        let ctx = sql_err("seed the fabd domain");
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(&ctx)?;
+        conn.execute("INSERT INTO authority VALUES (1,?,0,'init','gen5',?,?,1)", params![domain, GEN3_SCHEMA_VERSION, GEN3_STATE_MODEL_FLOOR]).map_err(&ctx)?;
+        conn.execute("INSERT INTO commit_counter VALUES (1,0)", []).map_err(&ctx)?;
+        conn.execute("INSERT INTO teams VALUES (?,?)", params![new_id("team")?, domain_name]).map_err(&ctx)?;
+        conn.execute("INSERT INTO principals VALUES ('root','domain-admin')", []).map_err(&ctx)?;
+        conn.execute("INSERT INTO principal_fleets VALUES ('root',?,'domain-admin')", params![domain_name]).map_err(&ctx)?;
+        conn.execute("INSERT INTO domain_admins VALUES ('root')", []).map_err(&ctx)?;
+        conn.execute_batch("COMMIT").map_err(&ctx)?;
+        Ok(domain)
+    }
+
+    /// Open the gen3 database under `config.data_dir` in place, take gen3's writer lock and install the next writer epoch.
+    pub fn open(config: &FabConfig) -> Result<Self, FabError> {
+        let root = &config.data_dir;
+        let db_path = root.join(GEN3_DB_FILE_NAME);
+        match db_path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return Err(refused(format!("{} is not a regular file", db_path.display()))),
+            Err(e) => {
+                return Err(refused(format!(
+                    "no fab database at {} ({e}): fabd opens an existing store in place and never starts a blank \
+                     domain on a state root; restore the database or create one with fabd init",
+                    db_path.display()
+                )))
+            }
+        }
+        let lock = take_lock(root)?;
+        let conn = connect(&db_path, false)?;
+        let unreadable = |e: rusqlite::Error| refused(format!("the fab database {} does not read: {e}", db_path.display()));
+        let (domain_id, epoch, schema, floor): (String, i64, i64, i64) = conn
+            .query_row("SELECT domain_id, writer_epoch, schema_version, state_model_floor FROM authority", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(unreadable)?;
+        if schema != GEN3_SCHEMA_VERSION || floor > GEN3_STATE_MODEL_FLOOR {
+            return Err(refused(format!(
+                "{} is fabd schema {schema} (state model floor {floor}); this fabd reads schema {GEN3_SCHEMA_VERSION} \
+                 floor {GEN3_STATE_MODEL_FLOOR} only, and does not run automatic schema migrations",
+                db_path.display()
+            )));
+        }
+        let held_instance = new_id("inst")?;
+        let held_epoch = u64::try_from(epoch).unwrap_or(0).saturating_add(1);
+        let ctx = sql_err("install the writer epoch");
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(&ctx)?;
+        conn.execute("UPDATE authority SET writer_epoch=?, writer_instance=?, release_id='gen5'", params![held_epoch as i64, held_instance])
+            .map_err(&ctx)?;
+        conn.execute_batch(GEN5_WALL_SAMPLES_SQL).map_err(&ctx)?;
+        add_wall_columns(&conn).map_err(&ctx)?;
+        conn.execute_batch(GEN5_RECEIPTS_SQL).map_err(&ctx)?;
+        let receipt_bounds = ReceiptBounds::of(config);
+        let receipts = conn.query_row(&format!("SELECT COUNT(*) FROM {GEN5_RECEIPTS_TABLE}"), [], |r| r.get::<_, i64>(0)).map_err(&ctx)?;
+        let receipts_held = receipt_bounds.prune(&conn, u64::try_from(receipts).unwrap_or(0)).map_err(&ctx)?;
+        conn.execute_batch("COMMIT").map_err(&ctx)?;
+        let mut snapshot = StoreSnapshot::new(&domain_id, held_epoch, held_instance.clone());
+        snapshot.schema_version = GEN3_SCHEMA_VERSION as u32;
+        snapshot.principals.clear();
+        let finished_bytes = config.extra.get("store.finished_jobs_load_bytes").and_then(Value::as_u64).unwrap_or(DEFAULT_FINISHED_JOBS_LOAD_BYTES);
+        let pending_ends = load(&conn, root, &mut snapshot, finished_bytes).map_err(|e| refused(format!("the fab database {} does not read: {e}", db_path.display())))?;
+        load_walls(&conn, &mut snapshot).map_err(|e| refused(format!("the {GEN5_WALL_SAMPLES_TABLE} rows of {} do not read: {e}", db_path.display())))?;
+        let written = Written::of(&snapshot, pending_ends);
+        Ok(Self { conn, _lock: lock, held_epoch, held_instance, snapshot, written, root: root.clone(), receipt_bounds, receipts_held, receipt_due: None })
+    }
+
+    fn check_fence(conn: &Connection, epoch: u64, instance: &str) -> Result<(), FabError> {
+        let (disk_epoch, disk_instance): (i64, String) = conn
+            .query_row("SELECT writer_epoch, writer_instance FROM authority", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sql_err("read the writer fence"))?;
+        if disk_epoch as u64 != epoch || disk_instance != instance {
+            return Err(FabError::writer_fenced(epoch, disk_epoch as u64));
+        }
+        Ok(())
+    }
+
+    /// Put back every snapshot part a failed write changed, so memory never runs ahead of the database.
+    fn restore(&mut self) {
+        let w = &self.written;
+        let s = &mut self.snapshot;
+        s.principals = w.principals.clone();
+        s.projects = w.projects.clone();
+        s.repos = w.repos.clone();
+        s.grants = w.grants.values().cloned().collect();
+        if s.jobs != w.jobs {
+            s.jobs = w.jobs.clone();
+        }
+        if s.attempts != w.attempts {
+            s.attempts = w.attempts.clone();
+        }
+        s.nodes = w.nodes.clone();
+        s.state_leases = w.state_leases.clone();
+        s.node_holds = w.holds.clone();
+        s.bookings = w.bookings.clone();
+        s.displaced_bookings = w.displaced.clone();
+        s.booking_ends.truncate(w.ends);
+        for (&i, (_, attempt)) in &w.pending_ends {
+            s.booking_ends[i].notice = "pending".to_owned();
+            if let Some(last) = attempt { s.extra.insert(attempt_key(i), last.clone()); }
+            else { s.extra.remove(&attempt_key(i)); }
+        }
+        s.wall_samples = w.walls.clone();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading gen3's rows into the snapshot
+// ---------------------------------------------------------------------------
+
+fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes: u64) -> rusqlite::Result<PendingEnds> {
+    let mut st = conn.prepare(
+        "SELECT p.principal_id, p.display_name, f.fleet, f.name, EXISTS(SELECT 1 FROM domain_admins d WHERE d.principal_id=p.principal_id)
+         FROM principals p LEFT JOIN principal_fleets f ON f.principal_id=p.principal_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        let (id, display): (String, String) = (r.get(0)?, r.get(1)?);
+        let (fleet, name): (Option<String>, Option<String>) = (r.get(2)?, r.get(3)?);
+        let mut extra = BTreeMap::from([("display_name".to_owned(), json!(display))]);
+        if let (Some(fleet), Some(name)) = (fleet, name) {
+            extra.insert("fleet".to_owned(), json!(fleet));
+            extra.insert("fleet_name".to_owned(), json!(name));
+        }
+        Ok(Principal { name: id, domain_admin: r.get(4)?, active: true, keys: Vec::new(), tokens: Vec::new(), created_ms: 0, extra })
+    })?;
+    for p in rows {
+        let p = p?;
+        snap.principals.insert(p.name.clone(), p);
+    }
+    let mut st = conn.prepare("SELECT key_id, principal_id, public_key, added_at, revoked_at FROM ssh_keys ORDER BY rowid")?;
+    for row in st.query_map([], |r| {
+        Ok((r.get::<_, String>(1)?, PrincipalKey {
+            key_id: r.get(0)?, public_key_hex: r.get(2)?, added_ms: ms(r.get(3)?),
+            revoked: r.get::<_, Option<i64>>(4)?.is_some(), extra: BTreeMap::new(),
+        }))
+    })? {
+        let (owner, key) = row?;
+        if let Some(p) = snap.principals.get_mut(&owner) {
+            p.keys.push(key);
+        }
+    }
+    let mut st = conn.prepare("SELECT credential_id, principal_id, token_sha256, revoked_at FROM credentials ORDER BY rowid")?;
+    for row in st.query_map([], |r| {
+        Ok((r.get::<_, String>(1)?, PrincipalToken {
+            token_id: r.get(0)?, token_sha256: r.get(2)?, added_ms: 0,
+            revoked: r.get::<_, Option<i64>>(3)?.is_some(), extra: BTreeMap::new(),
+        }))
+    })? {
+        let (owner, token) = row?;
+        if let Some(p) = snap.principals.get_mut(&owner) {
+            p.tokens.push(token);
+        }
+    }
+    // gen3's project delete keeps the row under "deleted.<id>", a name nobody asks for (server.py op_admin_project_delete).
+    let mut st = conn.prepare("SELECT project_id, team_id, display_name FROM projects WHERE display_name <> 'deleted.' || project_id")?;
+    for row in st.query_map([], |r| {
+        let (id, team, display): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        Ok(Project { name: id, description: String::new(), created_ms: 0,
+            extra: BTreeMap::from([("display_name".to_owned(), json!(display)), ("team_id".to_owned(), json!(team))]) })
+    })? {
+        let p = row?;
+        snap.projects.insert(p.name.clone(), p);
+    }
+    // Each project's latest config override (gen3 server _project_config reads the highest revision): job.submit takes a
+    // kindless request's verb from its suite (kind_identity::suite_kind).
+    // Its revision and doc_hash ride beside it: config.get answers them, and config.set writes the next revision.
+    let mut st = conn.prepare("SELECT c.project_id, c.doc, c.revision, c.doc_hash FROM project_configs c WHERE c.revision = (SELECT MAX(revision) FROM project_configs m WHERE m.project_id = c.project_id)")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))? {
+        let (project, doc, revision, hash) = row?;
+        if let (Some(p), Ok(doc)) = (snap.projects.get_mut(&project), serde_json::from_slice::<Value>(&doc)) {
+            p.extra.insert(crate::kind_identity::PROJECT_CONFIG_KEY.to_owned(), doc);
+            p.extra.insert(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY.to_owned(), json!(revision));
+            p.extra.insert(crate::kind_identity::PROJECT_CONFIG_HASH_KEY.to_owned(), json!(hash));
+        }
+    }
+    let mut st = conn.prepare("SELECT project_id, repo_id, display_name FROM repos")?;
+    for row in st.query_map([], |r| {
+        let display: String = r.get(2)?;
+        Ok(Repo { project: r.get(0)?, name: r.get(1)?, default_branch: "main".to_owned(), created_ms: 0,
+            extra: BTreeMap::from([("display_name".to_owned(), json!(display))]) })
+    })? {
+        let repo = row?;
+        snap.repos.insert(format!("{}/{}", repo.project, repo.name), repo);
+    }
+    let mut st = conn.prepare("SELECT grant_id, principal_id, project_id, repo_id, capability, revision, revoked_at FROM grants ORDER BY rowid")?;
+    for row in st.query_map([], |r| {
+        Ok(Grant {
+            id: r.get(0)?, principal: r.get(1)?, project: Some(r.get(2)?), repo: r.get(3)?, capability: r.get(4)?,
+            granted_by: String::new(), shared: false, revoked: r.get::<_, Option<i64>>(6)?.is_some(), created_ms: 0,
+            extra: BTreeMap::from([("revision".to_owned(), json!(r.get::<_, i64>(5)?))]),
+        })
+    })? {
+        snap.grants.push(row?);
+    }
+    let floor = load_jobs(conn, root, snap, finished_bytes)?;
+    load_attempts(conn, snap, floor)?;
+    let mut st = conn.prepare("SELECT executor_id, node_id, boot_id, fence, observed_at, down_at FROM nodes ORDER BY executor_id, node_id")?;
+    for row in st.query_map([], |r| {
+        let (executor, host, boot, fence, observed, down): (String, String, String, i64, i64, i64) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+        Ok(gen3_node(executor, host, boot, fence, observed, down))
+    })? {
+        let node = row?;
+        snap.nodes.entry(node.host.clone()).or_insert(node);
+    }
+    let mut st = conn.prepare("SELECT name, fence, holder, project_id, expires_at, acquired_at FROM state_leases")?;
+    for row in st.query_map([], |r| {
+        let holder: Option<String> = r.get(2)?;
+        let project: Option<String> = r.get(3)?;
+        let mut extra = BTreeMap::new();
+        if let Some(p) = project {
+            extra.insert("project".to_owned(), json!(p));
+        }
+        Ok(StateLease {
+            key: r.get(0)?, fence_epoch: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1), active: holder.is_some(),
+            owner: holder.unwrap_or_default(), expires_ms: ms(r.get(4)?), acquired_ms: ms(r.get(5)?), extra,
+        })
+    })? {
+        let lease = row?;
+        snap.state_leases.insert(lease.key.clone(), lease);
+    }
+    load_holds(conn, snap)?;
+    load_ends(conn, snap)
+}
+
+/// gen3's maintenance hold record (`fabd/node_maintenance.py` PREFIX, encode); gen3's reboot cordon and power hold
+/// (`maint_reboot.py`, `node_lifecycle.py` PREFIX) are kept verbatim.
+const GEN3_MAINT_PREFIX: &str = "fab-maint/1:";
+const GEN3_VERBATIM_HOLDS: [&str; 3] = [GEN3_MAINT_PREFIX, "node-reboot:", "node-power:"];
+/// A gen5 hold with no end. gen3's `until` is NOT NULL and every reader compares it with now, so an open hold is the
+/// last second gen3's `time.gmtime` formats (9999-12-31T23:59:59Z), read back as no end.
+const GEN3_HOLD_NO_END: i64 = 253_402_300_799;
+
+/// The executor a node's hold, booking and booking end rows name: the one a hold or booking was read under (gen3's rows
+/// are keyed (executor, node), and gen3 writes a nodes row only where it dispatched, so a booked node can have none),
+/// else the node's, else gen5's default.
+/// gen5_wall_samples into the snapshot, oldest first.
+fn load_walls(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("SELECT host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores FROM gen5_wall_samples ORDER BY seq")?;
+    let rows = st.query_map([], |r| {
+        let unsigned = |v: i64| u64::try_from(v).unwrap_or(0);
+        Ok(WallSample {
+            host: r.get(0)?, project: r.get(1)?, repo: r.get(2)?, kind: r.get(3)?,
+            actual_ms: unsigned(r.get(4)?), expected_ms: r.get::<_, Option<i64>>(5)?.map(unsigned), finished_ms: unsigned(r.get(6)?),
+            family: r.get(7)?, cores: r.get::<_, Option<i64>>(8)?.and_then(|c| u32::try_from(c).ok()).filter(|&c| c > 0),
+            used_cores: r.get::<_, Option<f64>>(9)?.filter(|u| u.is_finite() && *u >= 0.0),
+        })
+    })?;
+    snap.wall_samples = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(())
+}
+
+/// How the snapshot's walls follow the rows: (the oldest rows gone, the walls to append). The snapshot only appends
+/// and drops its oldest (JobEngine::record_wall_sample), so this is the rows' tail and the new walls; any other change
+/// reads as every row gone and every wall new.
+fn wall_delta<'a>(was: &[WallSample], now: &'a [WallSample]) -> (usize, &'a [WallSample]) {
+    (0..was.len()).find_map(|gone| now.starts_with(&was[gone..]).then(|| (gone, &now[was.len() - gone..]))).unwrap_or((was.len(), now))
+}
+
+fn executor_of(host: &str, snap: &StoreSnapshot, w: &Written) -> String {
+    let named = |extra: Option<&BTreeMap<String, Value>>| extra.and_then(|x| x.get("executor")).and_then(Value::as_str).map(str::to_owned);
+    [snap.node_holds.get(host).map(|h| &h.extra), snap.bookings.get(host).map(|b| &b.extra), snap.displaced_bookings.get(host).map(|b| &b.extra),
+        w.holds.get(host).map(|h| &h.extra), w.bookings.get(host).map(|b| &b.extra), w.displaced.get(host).map(|b| &b.extra)]
+        .into_iter().find_map(named)
+        .or_else(|| snap.nodes.get(host).and_then(|n| n.executor.clone()))
+        .or_else(|| w.nodes.get(host).and_then(|n| n.executor.clone()))
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+/// The holds and bookings in force, read as gen3's own readers read them (server.py op_node_holds: `until` > now).
+/// A row with a `book` is a booking; one without is a hold. A booking a hold took the node from (node_displaced under a
+/// hold) reads as that node's booking, under its hold; one a higher booking displaced, or one waiting for book_round to
+/// bring it back, reads as the node's displaced booking. Both are kept, each written back where it was.
+fn load_holds(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
+    let now = secs(now_ms());
+    // A holder name to the one principal it names (None where two fleets use the name).
+    let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for p in snap.principals.values() {
+        if let Some(name) = p.extra.get("fleet_name").and_then(Value::as_str) {
+            owners.entry(name.to_owned()).and_modify(|o| *o = None).or_insert_with(|| Some(p.name.clone()));
+        }
+    }
+    for table in ["node_holds", "node_displaced"] {
+        let mut st = conn.prepare(&format!("SELECT executor_id, node_id, until, reason, book FROM {table} WHERE until>? ORDER BY executor_id, node_id"))?;
+        let rows = st.query_map(params![now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
+        })?;
+        for row in rows {
+            let (executor, host, until, reason, book) = row?;
+            match book.as_deref().map(serde_json::from_str::<Map<String, Value>>) {
+                Some(Ok(book)) => {
+                    let into = if table == "node_holds" || snap.node_holds.contains_key(&host) { &mut snap.bookings } else { &mut snap.displaced_bookings };
+                    into.entry(host.clone()).or_insert_with(|| gen3_booking(&executor, &host, until, &reason, book, &owners));
+                }
+                Some(Err(_)) => {}
+                None => {
+                    snap.node_holds.entry(host.clone()).or_insert_with(|| gen3_hold(&executor, &host, until, reason));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// gen3's booking ends (node_book_ends, oldest first) as the engine's record of them (BookingEndRecord).
+fn load_ends(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<PendingEnds> {
+    let mut pending = PendingEnds::new();
+    let mut st = conn.prepare("SELECT node_id, book_id, holder, ended_at, ended_by, why, rule, book, notice, seq, notice_at, notice_note FROM node_book_ends ORDER BY seq")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let i = snap.booking_ends.len();
+        let notice: String = r.get(8)?;
+        let at: Option<i64> = r.get(10)?;
+        let note: Option<String> = r.get(11)?;
+        if at.is_some() || note.is_some() {
+            snap.extra.insert(attempt_key(i), json!({"notice_at": at, "notice_note": note}));
+        }
+        if notice == "pending" { pending.insert(i, (r.get(9)?, snap.extra.get(&attempt_key(i)).cloned())); }
+        snap.booking_ends.push(BookingEndRecord {
+            node: r.get(0)?, book_id: r.get(1)?, holder: r.get(2)?, ended_at: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+            by: r.get(4)?, why: r.get(5)?, rule: r.get(6)?,
+            book: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or(Value::Null), notice,
+        });
+    }
+    Ok(pending)
+}
+
+/// gen3's hold row as gen5's hold: `node_maintenance.display`'s reason, its first holder's name, the row's until.
+fn gen3_hold(executor: &str, host: &str, until: i64, reason: String) -> NodeHold {
+    let meta = reason.strip_prefix(GEN3_MAINT_PREFIX).and_then(|doc| serde_json::from_str::<Value>(doc).ok())
+        .filter(|m| m.get("holders").is_some_and(Value::is_object) && m.get("asks").is_some_and(Value::is_object));
+    let shown = meta.as_ref().and_then(|m| m.get("reason")).and_then(Value::as_str).map_or_else(|| reason.clone(), str::to_owned);
+    let holder = meta.as_ref().and_then(|m| m["holders"].as_object()).and_then(|h| h.iter().next())
+        .map(|(id, h)| h.get("name").and_then(Value::as_str).unwrap_or(id).to_owned()).unwrap_or_default();
+    let mut extra = BTreeMap::from([("executor".to_owned(), json!(executor)), ("gen3_reason".to_owned(), json!(reason))]);
+    // A drain's generation and kind ride in its record (node_lifecycle::MaintDrain): a restart reloads a drain as one.
+    if let Some(drain) = meta.as_ref().and_then(|m| m.get("drain")) {
+        for (field, key) in [("gen", crate::node_drain::GEN_KEY), ("kind", crate::node_drain::KIND_KEY)] {
+            if let Some(v) = drain.get(field).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                extra.insert(key.to_owned(), json!(v));
+            }
+        }
+    }
+    NodeHold {
+        host: host.to_owned(), holder, reason: shown, created_ms: 0,
+        expires_ms: (until < GEN3_HOLD_NO_END).then(|| ms(Some(until))),
+        extra,
+    }
+}
+
+/// gen3's booking (server.py op_node_book's `book`) as gen5's: the engine reads the book's own keys (holder, purpose,
+/// hours, at, id, prio, start, cores, mem_gb, whole, yielded, touched, started) from `extra` (JobEngine::booking_doc), so
+/// they stay there and are written back as they were, with the executor its row is keyed under (`executor`, never
+/// written into the book); state, the row's reason and until become the booking's fields.
+fn gen3_booking(executor: &str, host: &str, until: i64, reason: &str, mut book: Map<String, Value>, owners: &BTreeMap<String, Option<String>>) -> NodeBooking {
+    // gen3's holder is a principal's name (or a caller's --holder text); gen5's owner is the principal that name names
+    // alone, and the name stays in `extra` so it is written back as gen3 wrote it.
+    let holder = book.get("holder").and_then(Value::as_str).map(str::to_owned).unwrap_or_default();
+    let owner = owners.get(&holder).cloned().flatten().unwrap_or_else(|| holder.clone());
+    let state = if book.remove("state").as_ref().and_then(Value::as_str) == Some("DRAINING") { BookingState::Draining } else { BookingState::Active };
+    let ttl_secs = book.get("hours").and_then(Value::as_f64).map_or(0, |h| (h * 3600.0).round().max(0.0) as u64);
+    let created_ms = ms(book.get("at").and_then(Value::as_i64));
+    let displaced_jobs = book.remove("displaced_jobs").and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default();
+    let expires_ms = ms(Some(until));
+    NodeBooking {
+        host: host.to_owned(), owner, reason: reason.to_owned(), state, ttl_secs, created_ms,
+        // gen3 counts an ACTIVE booking's hours from when it turned ACTIVE (engine.py book_round), so it began there.
+        active_since_ms: (state == BookingState::Active).then(|| expires_ms.saturating_sub(ttl_secs.saturating_mul(1000))),
+        drain_until_ms: None, expires_ms, displaced_jobs,
+        extra: book.into_iter().chain([("executor".to_owned(), json!(executor))]).collect(),
+    }
+}
+
+/// The name gen3 gives a principal where it names who holds or ended a booking: its principal_fleets.name (server.py
+/// _operator -> _who), never its prn_ id; a name gen3 does not know (fabd/book_round, a free-text holder) stays as is.
+pub(crate) fn holder_name(who: &str, principals: &BTreeMap<String, Principal>) -> String {
+    principals.get(who).and_then(|p| p.extra.get("fleet_name")).and_then(Value::as_str).unwrap_or(who).to_owned()
+}
+
+/// gen5's booking as gen3's `book` document and `reason` (server.py op_node_book: "book: PURPOSE", else "book"). Its
+/// holder is gen3's name for it (`holder_name`: the name gen3 read it under stays, a principal id becomes its name); the
+/// purpose is the book's own, else a booking made with only a reason names it.
+fn gen3_book(b: &NodeBooking, principals: &BTreeMap<String, Principal>) -> (String, Value) {
+    let mut book: Map<String, Value> = b.extra.clone().into_iter().collect();
+    book.remove("executor");
+    let holder = book.remove("holder").and_then(|h| h.as_str().map(str::to_owned)).unwrap_or_else(|| b.owner.clone());
+    book.insert("holder".to_owned(), json!(holder_name(&holder, principals)));
+    let purpose = book.get("purpose").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_owned)
+        .unwrap_or_else(|| b.reason.strip_prefix("book: ").unwrap_or(if b.reason == "book" { "" } else { &b.reason }).to_owned());
+    book.insert("purpose".to_owned(), json!(purpose));
+    book.insert("state".to_owned(), json!(if b.state == BookingState::Draining { "DRAINING" } else { "ACTIVE" }));
+    // gen3's hours are a whole number from 1 (server.py _book_set refuses any other, and canon.py refuses a float, so a
+    // 0.5 crashed gen3's book_round and its node.book end): a part hour books gen3's next whole hour. The row's
+    // `until` keeps the end gen5 booked; gen3 reads hours only where a DRAINING booking turns ACTIVE.
+    book.insert("hours".to_owned(), json!(b.ttl_secs.div_ceil(3600).max(1)));
+    book.insert("at".to_owned(), json!(secs(b.created_ms)));
+    book.entry("id").or_insert_with(|| json!(b.gen3_id()));
+    book.entry("prio").or_insert_with(|| json!(0));
+    let drained = b.state == BookingState::Draining || b.active_since_ms.is_some_and(|a| a > b.created_ms);
+    book.entry("start").or_insert_with(|| json!(if drained { "drained" } else { "now" }));
+    if !b.displaced_jobs.is_empty() {
+        book.insert("displaced_jobs".to_owned(), json!(b.displaced_jobs));
+    }
+    let reason = if purpose.is_empty() { "book".to_owned() } else { format!("book: {purpose}") };
+    (reason, Value::Object(book))
+}
+
+/// gen5's hold as gen3's `reason` and `until`: the record it was read from if gen5 left it as it was, gen3's reboot and
+/// power holds verbatim, else gen3's maintenance record naming gen5's holder (node_maintenance.encode).
+fn gen3_hold_row(h: &NodeHold) -> (String, i64) {
+    let until = h.expires_ms.map_or(GEN3_HOLD_NO_END, secs);
+    if let Some(raw) = h.extra.get("gen3_reason").and_then(Value::as_str) {
+        if gen3_hold("", &h.host, until, raw.to_owned()).reason == h.reason {
+            return (raw.to_owned(), until);
+        }
+    }
+    if GEN3_VERBATIM_HOLDS.iter().any(|p| h.reason.starts_with(p)) {
+        return (h.reason.clone(), until);
+    }
+    let mut holders = Map::new();
+    holders.insert(h.holder.clone(), json!({"name": h.holder, "until": until}));
+    let doc = json!({"reason": h.reason, "holders": holders, "asks": {}});
+    (format!("{GEN3_MAINT_PREFIX}{}", String::from_utf8_lossy(&canon_encode(&doc))), until)
+}
+
+fn gen3_node(executor: String, host: String, boot: String, fence: i64, observed: i64, down: i64) -> NodeRecord {
+    let mut node: NodeRecord = serde_json::from_value(json!({
+        "host": host, "total_cores": 0, "status": if down > 0 { "down" } else { "online" }, "pinned_project": null,
+        "maintenance_reason": null, "down_reason": null, "labels": {}, "last_seen_ms": ms(Some(observed)),
+        "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0, "executor": executor,
+    }))
+    .expect("a node record from its required fields");
+    node.extra.insert("boot_id".to_owned(), json!(boot));
+    node.extra.insert("fence".to_owned(), json!(fence));
+    node.extra.insert("down_at".to_owned(), json!(down));
+    node
+}
+
+fn state_of(word: &str) -> JobState {
+    serde_json::from_value(json!(word)).unwrap_or(JobState::Unknown)
+}
+
+fn word_of(state: JobState) -> String {
+    serde_json::to_value(state).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "UNKNOWN".to_owned())
+}
+
+fn cores(millicores: i64) -> u32 {
+    u32::try_from((millicores.max(1) + 999) / 1000).unwrap_or(u32::MAX)
+}
+
+/// gen3's finished and unfinished job states (fabd/schema.py TERMINAL, UNFINISHED). A live-work read names the
+/// unfinished ones, `state IN (...)`, so it runs on gen3's jobs_queue index and never scans the retained history.
+const GEN3_TERMINAL: &str = "('SUCCEEDED','FAILED','CANCELLED')";
+const GEN3_UNFINISHED: &str = "('ACCEPTED','DISPATCHED','RUNNING','UNKNOWN','CANCEL_REQUESTED')";
+/// The finished job specs a store open reads, newest first, in bytes (`store.finished_jobs_load_bytes` in the config):
+/// the live gen3 database held 214,538 jobs and 3.25 GB of specs on 12-07, which no open reads whole.
+pub const DEFAULT_FINISHED_JOBS_LOAD_BYTES: u64 = 64 << 20;
+
+/// Every unfinished job, and the newest finished ones whose specs fit in `finished_bytes` together.
+/// Returns the `jobs.rowid` floor so `load_attempts` reads the exact same bounded job window.
+fn load_jobs(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes: u64) -> rusqlite::Result<i64> {
+    // The oldest finished row that still fits, walking back from the newest: the walk stops at the bound.
+    let mut st = conn.prepare(&format!(
+        "SELECT j.rowid, length(s.spec) FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
+         WHERE j.state IN {GEN3_TERMINAL} ORDER BY j.rowid DESC"
+    ))?;
+    let mut walk = st.query([])?;
+    let (mut used, mut floor) = (0u64, i64::MAX);
+    while let Some(r) = walk.next()? {
+        used = used.saturating_add(u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0));
+        if used > finished_bytes {
+            break;
+        }
+        floor = r.get(0)?;
+    }
+    drop(walk);
+    let mut st = conn.prepare(&format!(
+        "{JOB_SELECT} WHERE j.rowid>=?1 UNION ALL {JOB_SELECT} WHERE j.state IN {GEN3_UNFINISHED} AND j.rowid<?1"
+    ))?;
+    read_job_rows(st.query(params![floor])?, root, snap)?;
+    Ok(floor)
+}
+
+/// One job row as `read_job_rows` reads it, before its WHERE.
+const JOB_SELECT: &str = "SELECT j.project_id, j.job_id, j.repo_id, j.state, j.revision, j.kind, j.cpu_millicores, j.scratch_bytes,
+                j.wall_ms, j.selected_node_id, j.op_id, s.spec, s.created_at, o.principal_id,
+                r.exit_code, r.reason, r.log_ref, r.finished_at, q.tries, q.last_reason,
+                (SELECT COUNT(*) FROM attempts a WHERE a.project_id=j.project_id AND a.job_id=j.job_id
+                   AND NOT COALESCE(CASE WHEN json_valid(CAST(a.executor_report AS TEXT))
+                                         THEN json_extract(CAST(a.executor_report AS TEXT), '$.refunded') END, 0)),
+                COALESCE((SELECT a.effect_key FROM attempts a WHERE a.project_id=j.project_id AND a.job_id=j.job_id ORDER BY a.fence DESC LIMIT 1),
+                         (SELECT e.effect_key FROM effects e WHERE e.project_id=j.project_id AND e.job_id=j.job_id AND e.executor_id NOT IN ('forge','forge-land') ORDER BY e.effect_key LIMIT 1),
+                         (SELECT e.effect_key FROM effects e WHERE e.project_id=j.project_id AND e.job_id=j.job_id LIMIT 1)),
+                COALESCE((SELECT e.executor_id FROM effects e WHERE e.project_id=j.project_id AND e.job_id=j.job_id AND e.executor_id NOT IN ('forge','forge-land') ORDER BY e.effect_key LIMIT 1),
+                         (SELECT e.executor_id FROM effects e WHERE e.project_id=j.project_id AND e.job_id=j.job_id LIMIT 1)),
+                (SELECT a.attempt_id FROM attempts a WHERE a.project_id=j.project_id AND a.job_id=j.job_id ORDER BY a.fence DESC, a.attempt_id DESC LIMIT 1),
+                (SELECT MAX(a.fence) FROM attempts a WHERE a.project_id=j.project_id AND a.job_id=j.job_id),
+                EXISTS(SELECT 1 FROM receipts rc WHERE rc.project_id=j.project_id AND rc.op_id=j.op_id AND rc.outcome='WALL_RAISED')
+         FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
+         LEFT JOIN operations o ON o.project_id=j.project_id AND o.op_id=j.op_id
+         LEFT JOIN job_results r ON r.project_id=j.project_id AND r.job_id=j.job_id
+         LEFT JOIN job_queue q ON q.project_id=j.project_id AND q.job_id=j.job_id";
+
+/// Each row of a `JOB_SELECT` query, read into `snap.jobs` as a gen5 record.
+fn read_job_rows(mut rows: rusqlite::Rows<'_>, root: &Path, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
+    while let Some(r) = rows.next()? {
+        let spec: Value = serde_json::from_slice(&r.get::<_, Vec<u8>>(11)?).unwrap_or(Value::Null);
+        let state = state_of(&r.get::<_, String>(3)?);
+        let node: Option<String> = r.get(9)?;
+        let exit: Option<i64> = r.get(14)?;
+        let reason: Option<String> = r.get(15)?;
+        let log_ref: Option<String> = r.get(16)?;
+        let finished: Option<i64> = r.get(17)?;
+        // gen3 job_queue.tries counts placement waits/polls (engine.py _requeue/_not_placed), whereas execution
+        // attempts against dispatch.max_tries come from COUNT(*) on attempts (engine.py:3365).
+        let queue_tries = u32::try_from(r.get::<_, Option<i64>>(18)?.unwrap_or(0)).unwrap_or(0);
+        let queue_reason: Option<String> = r.get(19)?;
+        // Every row but a refunded one is a try (ATTEMPT_REFUNDED_KEY).
+        let sql_attempts = u32::try_from(r.get::<_, i64>(20)?).unwrap_or(0);
+        let effect_key: Option<String> = r.get(21)?;
+        let effect_executor: Option<String> = r.get(22)?;
+        let top_attempt: Option<String> = r.get(23)?;
+        let top_fence = r.get::<_, Option<i64>>(24)?.and_then(|f| u64::try_from(f).ok());
+        let revision = u64::try_from(r.get::<_, i64>(4)?).unwrap_or(1);
+        let mut job = match spec.get(GEN5_SPEC_KEY).cloned().map(serde_json::from_value::<JobRecord>) {
+            Some(Ok(mut job)) => {
+                job.attempt_count = job.attempt_count.max(sql_attempts);
+                job.requeue_count = job.requeue_count.max(queue_tries);
+                job
+            }
+            _ => gen3_job(r, root, &spec, sql_attempts, queue_tries)?,
+        };
+        // The next attempt's number passes every row's, whoever wrote it.
+        if let Some(top) = top_fence.filter(|&t| t > job.extra.get(ATTEMPT_SEQ_KEY).and_then(Value::as_u64).unwrap_or(0)) {
+            job.extra.insert(ATTEMPT_SEQ_KEY.to_owned(), json!(top));
+        }
+        // gen3_effect_key says gen3 placed the job's attempt (its stop, its artifacts, and no re-adoption: engine
+        // recover_orphans), on live and terminal jobs. The effect a gen5 attempt shares with gen3 is no such claim: a job
+        // whose newest attempt row is the one its gen5 record runs is gen5's own, and carries no stamp.
+        let gen5_owned = job.current_attempt_id.is_some() && top_attempt.as_deref() == job.current_attempt_id.as_deref();
+        if gen5_owned {
+            job.extra.remove("gen3_effect_key");
+        } else if let Some(ek) = effect_key.filter(|s| !s.is_empty()) {
+            job.extra.insert("gen3_effect_key".to_owned(), json!(ek));
+        }
+        if let Some(ex) = effect_executor.filter(|s| !s.is_empty()) {
+            if job.extra.get("executor").and_then(Value::as_str).is_none_or(str::is_empty) {
+                job.extra.insert("executor".to_owned(), json!(ex));
+            }
+        }
+        // gen3 counts a placed live job's whole ask on its node (server.py CLAIMED_MILLICORES), whoever placed it: a
+        // gen5 record in the spec was written as gen5 last saw the job, before gen3 dispatched it after a rollback.
+        if node.as_deref().is_some_and(|n| n != UNPLACED_NODE) && job.allocated_cores == 0
+            && matches!(state, JobState::Dispatched | JobState::Running | JobState::CancelRequested | JobState::Unknown) {
+            job.allocated_cores = job.max_cores;
+        }
+        job.state = state;
+        job.assigned_host = node.filter(|n| n != UNPLACED_NODE);
+        job.revision = revision;
+        if let Some(lr) = (state == JobState::Accepted).then_some(queue_reason).flatten().filter(|s| !s.is_empty()) {
+            job.extra.entry("last_reason".to_owned()).or_insert_with(|| json!(lr));
+        }
+        if exit.is_some() || finished.is_some() {
+            job.exit_code = exit.and_then(|e| i32::try_from(e).ok());
+            job.finished_ms = finished.map(|f| ms(Some(f)));
+            job.log_path = log_ref.or(job.log_path.take());
+            if let Some(reason) = reason {
+                job.extra.insert("reason".to_owned(), json!(reason));
+            }
+        }
+        if job.state == JobState::Failed {
+            if job.failure_class().is_none() {
+                let fc = classify_failure(job.exit_code, job.extra.get("reason").and_then(Value::as_str));
+                job.set_failure_class(Some(fc));
+            }
+        } else {
+            job.set_failure_class(None);
+        }
+        snap.jobs.insert(job.job_id.clone(), job);
+    }
+    Ok(())
+}
+
+/// Keys belonging to `AttemptRecord`'s own struct fields (plus the embedded gen5 blob): never copied into `extra`
+/// from `attempts.executor_report`, since `#[serde(flatten)]` on `extra` would duplicate or shadow them.
+const ATTEMPT_STRUCT_FIELDS: &[&str] = &[
+    "attempt_id", "job_id", "attempt_num", "host", "cores", "state",
+    "exit_code", "reason", "log_path", "started_ms", "finished_ms", GEN5_SPEC_KEY,
+];
+
+fn attempt_state_of(word: &str, job_state: Option<JobState>, exit_code: Option<i32>) -> JobState {
+    match word {
+        "STARTING" => JobState::Dispatched,
+        "LAUNCHED" => JobState::Running,
+        "ABORTED" => JobState::Cancelled,
+        "AMBIGUOUS" => JobState::Unknown,
+        "FINISHED" => {
+            if job_state == Some(JobState::Failed) || exit_code.is_some_and(|c| c != 0) {
+                JobState::Failed
+            } else {
+                JobState::Succeeded
+            }
+        }
+        other => state_of(other),
+    }
+}
+
+fn gen3_attempt_state(state: JobState) -> &'static str {
+    match state {
+        JobState::Accepted | JobState::Dispatched => "STARTING",
+        JobState::Running | JobState::CancelRequested => "LAUNCHED",
+        JobState::Succeeded | JobState::Failed => "FINISHED",
+        JobState::Cancelled => "ABORTED",
+        JobState::Unknown => "AMBIGUOUS",
+    }
+}
+
+/// Every attempt belonging to the loaded jobs window (`j.rowid >= floor` or unfinished), ordered oldest fence first.
+fn load_attempts(conn: &Connection, snap: &mut StoreSnapshot, floor: i64) -> rusqlite::Result<()> {
+    let mut st = conn.prepare(&format!(
+        "{ATTEMPT_SELECT} WHERE j.rowid>=?1 UNION ALL {ATTEMPT_SELECT} WHERE j.state IN {GEN3_UNFINISHED} AND j.rowid<?1 ORDER BY 1, 2, 5, 4"
+    ))?;
+    read_attempt_rows(st.query(params![floor])?, snap)?;
+    Ok(())
+}
+
+/// One attempt row as `read_attempt_rows` reads it, before its WHERE.
+const ATTEMPT_SELECT: &str = "SELECT a.project_id, a.job_id, a.effect_key, a.attempt_id, a.fence, a.node_id, a.node_fence,
+                a.lease_until, a.state, a.executor_report, e.executor_id
+         FROM jobs j
+         JOIN attempts a ON a.project_id=j.project_id AND a.job_id=j.job_id
+         LEFT JOIN effects e ON e.project_id=a.project_id AND e.job_id=a.job_id AND e.effect_key=a.effect_key";
+
+/// Each row of an `ATTEMPT_SELECT` query whose job `snap.jobs` holds, oldest fence first, into `snap.attempts`.
+fn read_attempt_rows(mut rows: rusqlite::Rows<'_>, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
+    let mut latest_isolation: BTreeMap<String, Value> = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let project_id: String = r.get(0)?;
+        let job_id: String = r.get(1)?;
+        if !snap.jobs.contains_key(&job_id) {
+            continue;
+        }
+        let effect_key: String = r.get(2)?;
+        let attempt_id: String = r.get(3)?;
+        let fence: i64 = r.get(4)?;
+        let node_id: String = r.get(5)?;
+        let node_fence: i64 = r.get(6)?;
+        let lease_until: i64 = r.get(7)?;
+        let sql_state: String = r.get(8)?;
+        let report_bytes: Option<Vec<u8>> = r.get(9)?;
+        let executor_id: Option<String> = r.get(10)?;
+        let report_map: Option<Map<String, Value>> = report_bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            });
+        let job_ref = snap.jobs.get(&job_id);
+        let job_state = job_ref.map(|j| j.state);
+        let mut att = match report_map
+            .as_ref()
+            .and_then(|m| m.get(GEN5_SPEC_KEY))
+            .cloned()
+            .map(serde_json::from_value::<AttemptRecord>)
+        {
+            Some(Ok(mut att)) => {
+                att.attempt_id = attempt_id.clone();
+                att.job_id = job_id.clone();
+                att.host = node_id.clone();
+                if gen3_attempt_state(att.state) != sql_state.as_str() {
+                    att.state = attempt_state_of(&sql_state, job_state, att.exit_code);
+                }
+                att
+            }
+            _ => {
+                let exit_code = report_map
+                    .as_ref()
+                    .and_then(|m| m.get("exit_code").and_then(Value::as_i64))
+                    .and_then(|c| i32::try_from(c).ok())
+                    .or_else(|| (sql_state == "FINISHED").then(|| job_ref.and_then(|j| j.exit_code)).flatten());
+                let reason = report_map
+                    .as_ref()
+                    .and_then(|m| m.get("reason").and_then(Value::as_str))
+                    .map(str::to_owned);
+                let log_path = report_map
+                    .as_ref()
+                    .and_then(|m| m.get("log_path").or_else(|| m.get("log_ref")).and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .or_else(|| (sql_state == "FINISHED").then(|| job_ref.and_then(|j| j.log_path.clone())).flatten());
+                let att_cores = report_map
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("grant")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .or_else(|| m.get("granted").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()))
+                    })
+                    .or_else(|| job_ref.map(|j| j.allocated_cores.max(j.max_cores)))
+                    .unwrap_or(0);
+                let started_ms = report_map
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("started_at")
+                            .and_then(Value::as_i64)
+                            .map(|s| ms(Some(s)))
+                            .or_else(|| {
+                                m.get("contention")
+                                    .and_then(|c| c.get("admitted_at_us").or_else(|| c.get("started_at_us")))
+                                    .and_then(Value::as_u64)
+                                    .map(|us| us / 1000)
+                            })
+                    })
+                    .unwrap_or_else(|| job_ref.map_or(0, |j| j.created_ms));
+                let finished_ms = report_map
+                    .as_ref()
+                    .and_then(|m| m.get("finished_at").and_then(Value::as_i64).map(|s| ms(Some(s))))
+                    .or_else(|| (sql_state == "FINISHED").then(|| job_ref.and_then(|j| j.finished_ms)).flatten());
+                AttemptRecord {
+                    attempt_id: attempt_id.clone(),
+                    job_id: job_id.clone(),
+                    attempt_num: u32::try_from(fence).unwrap_or(1).max(1),
+                    host: node_id.clone(),
+                    cores: att_cores,
+                    state: attempt_state_of(&sql_state, job_state, exit_code),
+                    exit_code,
+                    reason,
+                    log_path,
+                    started_ms,
+                    finished_ms,
+                    extra: BTreeMap::new(),
+                }
+            }
+        };
+        if let Some(map) = report_map {
+            for (k, v) in map {
+                if !ATTEMPT_STRUCT_FIELDS.contains(&k.as_str()) {
+                    att.extra.insert(k, v);
+                }
+            }
+        }
+        att.extra.insert("project".to_owned(), json!(project_id));
+        att.extra.insert("effect_key".to_owned(), json!(effect_key));
+        att.extra.insert("fence".to_owned(), json!(fence));
+        att.extra.insert("node_fence".to_owned(), json!(node_fence));
+        att.extra.insert("lease_until".to_owned(), json!(lease_until));
+        if let Some(ex) = executor_id.filter(|s| !s.is_empty()) {
+            att.extra.entry("executor".to_owned()).or_insert_with(|| json!(ex));
+        }
+        match att.extra.get("isolation").filter(|v| !v.is_null()) {
+            Some(iso) => {
+                latest_isolation.insert(job_id.clone(), iso.clone());
+            }
+            None => {
+                latest_isolation.remove(&job_id);
+            }
+        }
+        snap.attempts.insert(attempt_id, att);
+    }
+    for (job_id, iso) in latest_isolation {
+        if let Some(job) = snap.jobs.get_mut(&job_id) {
+            if job.extra.get("isolation").is_none_or(Value::is_null) {
+                job.extra.insert("isolation".to_owned(), iso);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The job `job_id` and its attempts, read from its rows alone whatever the load window: gen3 read any job it kept
+/// (server.py _resolved_job_scope), and `load_jobs` holds only the newest finished ones. The job id is found through each
+/// project's primary key, never by a scan of every job. None when the database holds no such job.
+fn load_job(conn: &Connection, root: &Path, job_id: &str) -> rusqlite::Result<Option<StoreSnapshot>> {
+    let project: Option<String> = conn
+        .query_row(
+            "SELECT p.project_id FROM projects p CROSS JOIN jobs j WHERE j.project_id=p.project_id AND j.job_id=?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(project) = project else { return Ok(None) };
+    let mut snap = StoreSnapshot::new("", 0, String::new());
+    let mut st = conn.prepare(&format!("{JOB_SELECT} WHERE j.project_id=?1 AND j.job_id=?2"))?;
+    read_job_rows(st.query(params![project, job_id])?, root, &mut snap)?;
+    let mut st = conn.prepare(&format!("{ATTEMPT_SELECT} WHERE j.project_id=?1 AND j.job_id=?2 ORDER BY 1, 2, 5, 4"))?;
+    read_attempt_rows(st.query(params![project, job_id])?, &mut snap)?;
+    Ok(Some(snap))
+}
+
+/// Gen3's state-home declaration. The record's `state` key is the lifecycle, not the state home.
+pub(crate) const GEN3_STATE_HOME_KEY: &str = "gen3_state_home";
+
+/// A job gen3 admitted, read as a gen5 record: the columns and gen3's spec fields that gen5 schedules on.
+fn gen3_job(r: &rusqlite::Row<'_>, root: &Path, spec: &Value, attempt_count: u32, requeue_count: u32) -> rusqlite::Result<JobRecord> {
+    let project: String = r.get(0)?;
+    let repo: String = r.get(2)?;
+    let resources = spec.get("resources").cloned().unwrap_or(Value::Null);
+    let placement = spec.get("placement").cloned().unwrap_or(Value::Null);
+    let millicores: i64 = r.get(6)?;
+    let min_milli = resources.get("cpu_min_millicores").and_then(Value::as_i64).unwrap_or(millicores);
+    let wall: i64 = r.get(8)?;
+    let created = ms(r.get(12)?);
+    let mut extra = BTreeMap::new();
+    extra.insert("kind".to_owned(), json!(r.get::<_, String>(5)?));
+    extra.insert("gen3_op_id".to_owned(), json!(r.get::<_, String>(10)?));
+    for key in [
+        "tree", "executor", "isolated_home", "supersede_key", "gate", "serves", "compiler_note",
+        "input", "isolated_network", "unsandboxed", "user_manager", "docker", "hub_ports",
+        "threads_max", "suite", "scratch_explicit", "land", "python", "setup", "compile_cache",
+        "min_core_speed_milli", "floor_hard",
+    ] {
+        if let Some(v) = spec.get(key).filter(|v| !v.is_null()) {
+            extra.insert(key.to_owned(), v.clone());
+        }
+    }
+    if let Some(v) = spec.get("state").filter(|v| !v.is_null()) {
+        extra.insert(GEN3_STATE_HOME_KEY.to_owned(), v.clone());
+    }
+    // gen3 resolves bare repos at `<state_root>/repos/<project>/<repo>.git` without writing `source_bare_dir` into
+    // `job_specs.spec`, and writes `"tip": null` for source-less jobs; preserve both for `checkout_provenance`.
+    if let Some(tip) = spec.get("tip") {
+        if let Some(tip_s) = tip.as_str().filter(|s| !s.is_empty()) {
+            extra.insert("tip".to_owned(), json!(tip_s));
+            if let Some(bare_str) = crate::sources::SourceStore::bare_repo_path(&root.join("repos"), &project, &repo)
+                .ok()
+                .and_then(|bare| bare.to_str().map(str::to_owned))
+            {
+                extra.insert("source_bare_dir".to_owned(), json!(bare_str));
+            }
+        } else if tip.is_null() {
+            extra.insert("tip".to_owned(), Value::Null);
+        }
+    }
+    // gen3 server.py op_job_submit + engine.py _exec_spec + nodejob.py slot_max_gb: carry compiler_use,
+    // non-empty secrets (has_secrets), and project target_slot_max_gb so rebook_queued reads leased-slot runs
+    // and dispatch leases a warm target slot when rust has no secrets.
+    if let Some(cu) = spec.get("compiler_use").and_then(Value::as_str).and_then(|s| crate::compiler_use::CompilerUse::parse(s).ok()) {
+        extra.insert("compiler_use".to_owned(), json!(cu.as_str()));
+    }
+    if spec.get("secrets").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        extra.insert("has_secrets".to_owned(), json!(true));
+    }
+    if let Some(gb) = spec.get("target_slot_max_gb").and_then(Value::as_u64) {
+        extra.insert("target_slot_max_gb".to_owned(), json!(gb));
+        extra.insert("target_slot_max_setting".to_owned(), json!("ci.target_slot_max_gb"));
+    }
+    if let Some(m) = resources.get("memory_bytes") {
+        extra.insert("memory_ask_bytes".to_owned(), m.clone());
+    }
+    if let Some(milli) = resources.get("cpu_millicores_asked").and_then(Value::as_u64).filter(|&m| m > 0)
+        .or_else(|| resources.get("cpu_millicores").and_then(Value::as_u64).filter(|&m| m > 0))
+        .or_else(|| u64::try_from(millicores).ok().filter(|&m| m > 0))
+    {
+        extra.insert("cpu_millicores_asked".to_owned(), json!(milli));
+    }
+    // Gen3 raise_wall changes jobs.wall_ms, not the submitted spec.
+    if wall > 0 && wall < GEN3_NO_WALL_MS {
+        extra.insert("wall_ms".to_owned(), json!(wall));
+        if let Some(asked) = resources.get("wall_ms").and_then(Value::as_i64).filter(|&n| n > 0 && n != wall) {
+            // Gen3 _walled: a differing spec alone is not evidence of a raise.
+            let shown = if r.get::<_, bool>(25)? { json!({"wall_ms": wall, "wall_ms_asked": asked}) } else { json!({"wall_ms": asked}) };
+            extra.insert("resources".to_owned(), shown);
+        }
+    }
+    // Replay must see these asks from an imported Gen3 record even when the Gen5 scheduler cannot realize them.
+    for key in ["role", "volumes"] {
+        if let Some(value) = placement.get(key).filter(|v| !v.is_null()) {
+            extra.insert(key.to_owned(), value.clone());
+        }
+    }
+    if let Some(req) = placement.get("requires").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+        extra.insert("requires".to_owned(), req.clone());
+    }
+    if placement.get("quiet").and_then(Value::as_bool) == Some(true) {
+        extra.insert("placement_quiet".to_owned(), json!(true));
+    }
+    let strict = placement.get("strict").and_then(Value::as_str);
+    if let Some(reason) = strict {
+        extra.insert("strict_reason".to_owned(), json!(reason));
+    }
+    if let Some(fl) = (!extra.contains_key("min_core_speed_milli"))
+        .then(|| {
+            placement.get("min_core_speed_milli").filter(|v| !v.is_null()).cloned().or_else(|| {
+                placement
+                    .get("min_core_speed")
+                    .and_then(Value::as_f64)
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| (f * 1000.0).round() as u64)
+                    .filter(|&v| v > 0)
+                    .map(|v| json!(v))
+            })
+        })
+        .flatten()
+    {
+        extra.insert("min_core_speed_milli".to_owned(), fl);
+    }
+    if let Some(hard) = (!extra.contains_key("floor_hard"))
+        .then(|| placement.get("floor_hard").and_then(Value::as_bool))
+        .flatten()
+    {
+        extra.insert("floor_hard".to_owned(), json!(hard));
+    }
+    let strings = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    };
+    let workdir = spec.get("workdir").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let env: BTreeMap<String, String> = spec
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned()))).collect())
+        .unwrap_or_default();
+    Ok(JobRecord {
+        job_id: r.get(1)?, project, repo, submitted_by: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+        command: strings(spec.get("argv")), workdir, env, state: JobState::Unknown,
+        min_cores: cores(min_milli), max_cores: cores(millicores), allocated_cores: 0,
+        pin_host: placement.get("host").and_then(Value::as_str).map(str::to_owned), strict: strict.is_some(),
+        exclude_hosts: strings(placement.get("exclude_hosts")), land_priority: r.get::<_, String>(5)? == "LAND",
+        priority: spec.get("priority").and_then(Value::as_str).unwrap_or(crate::DEFAULT_JOB_PRIORITY).to_owned(),
+        scratch_bytes: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0), assigned_host: None, current_attempt_id: None,
+        attempt_count, exit_code: None, log_path: None,
+        artifacts: strings(spec.get("artifacts")), created_ms: created, queued_ms: created, deadline_ms: None,
+        timeout_secs: if wall >= GEN3_NO_WALL_MS { 0 } else { u64::try_from(wall / 1000).unwrap_or(0) },
+        requeue_count, reserved_cpus: Vec::new(), updated_ms: created, finished_ms: None, displaced_by: None,
+        expected_wall_ms: None, revision: 1, extra,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Writing the snapshot back into gen3's rows
+// ---------------------------------------------------------------------------
+
+struct Tx<'c> {
+    conn: &'c Connection,
+    epoch: u64,
+    domain_id: &'c str,
+    now: i64,
+    /// The principals, for the name gen3 gives a booking's holder and who ended it (`holder_name`).
+    principals: &'c BTreeMap<String, Principal>,
+    jobs: &'c BTreeMap<String, JobRecord>,
+    nodes: &'c BTreeMap<String, NodeRecord>,
+}
+
+impl Tx<'_> {
+    fn exec(&self, sql: &str, args: impl rusqlite::Params) -> Result<usize, FabError> {
+        self.conn.execute(sql, args).map_err(|e| FabError::internal(format!("fab store write ({}): {e}", sql.split_whitespace().take(3).collect::<Vec<_>>().join(" "))))
+    }
+
+    fn principal(&self, change: Change<'_, Principal>) -> Result<(), FabError> {
+        let (prev, p) = match change {
+            Change::Gone(p) => {
+                // gen3's principal delete: keys, tokens, grants and name go; the row stays, receipts name it. A domain
+                // admin stays (server.py op_admin_principal_delete refuses it), so its domain_admins row is never deleted.
+                if p.domain_admin {
+                    return Err(FabError::bad_request(format!("INVALID: a domain admin stays ({})", p.name)));
+                }
+                for table in ["grants", "ssh_keys", "credentials", "principal_fleets"] {
+                    self.exec(&format!("DELETE FROM {table} WHERE principal_id=?"), params![p.name])?;
+                }
+                return Ok(());
+            }
+            Change::Put(prev, p) => (prev, p),
+        };
+        let display = p.extra.get("display_name").and_then(Value::as_str).unwrap_or(&p.name);
+        self.exec("INSERT INTO principals VALUES (?,?) ON CONFLICT(principal_id) DO UPDATE SET display_name=excluded.display_name",
+            params![p.name, display])?;
+        if let (Some(fleet), Some(name)) = (p.extra.get("fleet").and_then(Value::as_str), p.extra.get("fleet_name").and_then(Value::as_str)) {
+            self.exec("INSERT INTO principal_fleets VALUES (?,?,?) ON CONFLICT(principal_id) DO UPDATE SET fleet=excluded.fleet, name=excluded.name",
+                params![p.name, fleet, name])?;
+        }
+        if p.domain_admin {
+            self.exec("INSERT OR IGNORE INTO domain_admins VALUES (?)", params![p.name])?;
+        } else {
+            self.exec("DELETE FROM domain_admins WHERE principal_id=?", params![p.name])?;
+        }
+        for k in &p.keys {
+            let was = prev.and_then(|o| o.keys.iter().find(|x| x.key_id == k.key_id));
+            if was == Some(k) {
+                continue;
+            }
+            self.exec("INSERT INTO ssh_keys VALUES (?,?,?,?,?) ON CONFLICT(key_id) DO UPDATE SET revoked_at=excluded.revoked_at",
+                params![k.key_id, p.name, k.public_key_hex, secs(k.added_ms), k.revoked.then_some(self.now)])?;
+        }
+        for t in &p.tokens {
+            let was = prev.and_then(|o| o.tokens.iter().find(|x| x.token_id == t.token_id));
+            if was == Some(t) {
+                continue;
+            }
+            self.exec("INSERT INTO credentials VALUES (?,?,?,?) ON CONFLICT(credential_id) DO UPDATE SET revoked_at=excluded.revoked_at",
+                params![t.token_id, p.name, t.token_sha256, t.revoked.then_some(self.now)])?;
+        }
+        if let Some(old) = prev {
+            for k in old.keys.iter().filter(|k| !p.keys.iter().any(|x| x.key_id == k.key_id)) {
+                self.exec("DELETE FROM ssh_keys WHERE key_id=?", params![k.key_id])?;
+            }
+            for t in old.tokens.iter().filter(|t| !p.tokens.iter().any(|x| x.token_id == t.token_id)) {
+                self.exec("DELETE FROM credentials WHERE credential_id=?", params![t.token_id])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn project(&self, change: Change<'_, Project>) -> Result<(), FabError> {
+        match change {
+            Change::Gone(p) => {
+                // gen3's project delete: access, source, results and config go; the row stays under a name nobody asks for.
+                for table in ["grants", "job_queue", "job_results", "source_tips", "project_configs", "agreements", "agreement_signers", "forge_credentials"] {
+                    self.exec(&format!("DELETE FROM {table} WHERE project_id=?"), params![p.name])?;
+                }
+                self.exec("UPDATE projects SET display_name='deleted.' || project_id WHERE project_id=?", params![p.name])?;
+            }
+            Change::Put(prev, p) => {
+                let display = p.extra.get("display_name").and_then(Value::as_str).unwrap_or(&p.name);
+                self.exec(
+                    "INSERT INTO projects VALUES (?,(SELECT team_id FROM teams LIMIT 1),?) ON CONFLICT(project_id) DO UPDATE SET display_name=excluded.display_name",
+                    params![p.name, display],
+                )?;
+                // A config doc at a revision the last commit did not hold is gen3's next project_configs row (server.py
+                // op_config_set): rows are never rewritten, so a revision already there refuses on the primary key.
+                let revision = |x: &Project| x.extra.get(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY).and_then(Value::as_u64);
+                if let (Some(rev), Some(doc)) = (revision(p), p.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY)) {
+                    if prev.and_then(revision) != Some(rev) {
+                        let (bytes, hash) = crate::kind_identity::project_config_row(doc)?;
+                        self.exec("INSERT INTO project_configs VALUES (?,?,?,?,?)", params![p.name, rev as i64, bytes, hash, self.now])?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn repo(&self, change: Change<'_, Repo>) -> Result<(), FabError> {
+        match change {
+            Change::Gone(r) => Err(FabError::bad_request(format!(
+                "the fab store keeps every repo ({}/{}): a repo goes with its project", r.project, r.name
+            ))),
+            Change::Put(_, r) => {
+                let display = r.extra.get("display_name").and_then(Value::as_str).unwrap_or(&r.name);
+                self.exec("INSERT INTO repos VALUES (?,?,?) ON CONFLICT(project_id, repo_id) DO UPDATE SET display_name=excluded.display_name",
+                    params![r.project, r.name, display])?;
+                Ok(())
+            }
+        }
+    }
+
+    fn grant(&self, change: Change<'_, Grant>) -> Result<(), FabError> {
+        match change {
+            Change::Gone(g) => {
+                self.exec("UPDATE grants SET revoked_at=COALESCE(revoked_at, ?) WHERE grant_id=?", params![self.now, g.id])?;
+            }
+            Change::Put(None, g) => {
+                let project = g.project.as_deref().ok_or_else(|| FabError::bad_request(format!(
+                    "grant {} names no project; fab grants are project-scoped (a domain admin needs none)", g.id
+                )))?;
+                // gen3's op_admin_grant_add resolves the project and each repo first (server.py _project, _repo) and
+                // refuses DENIED for one it does not have, before any row; the foreign key never answers for it.
+                let has = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<bool, FabError> {
+                    self.conn.query_row(sql, args, |r| r.get(0)).map_err(sql_err("read the grant's project and repo"))
+                };
+                if !has("SELECT EXISTS(SELECT 1 FROM projects WHERE project_id=?)", &[&project])? {
+                    return Err(FabError::new(ErrorCode::Forbidden, format!("DENIED: no project '{project}' here to grant on")));
+                }
+                if let Some(repo) = g.repo.as_deref() {
+                    if !has("SELECT EXISTS(SELECT 1 FROM repos WHERE project_id=? AND repo_id=?)", &[&project, &repo])? {
+                        return Err(FabError::new(ErrorCode::Forbidden, format!("DENIED: project '{project}' has no repo '{repo}' to grant on")));
+                    }
+                }
+                self.exec("INSERT INTO grants VALUES (?,?,?,?,?,1,?)",
+                    params![g.id, g.principal, project, g.repo, g.capability, g.revoked.then_some(self.now)])?;
+            }
+            Change::Put(Some(_), g) => {
+                self.exec(
+                    "UPDATE grants SET capability=?, repo_id=?, revision=revision+1,
+                     revoked_at=CASE WHEN ? THEN COALESCE(revoked_at, ?) ELSE NULL END WHERE grant_id=?",
+                    params![g.capability, g.repo, g.revoked, self.now, g.id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn node(&self, change: Change<'_, NodeRecord>) -> Result<(), FabError> {
+        let row = |n: &NodeRecord| {
+            let executor = n.executor.clone().unwrap_or_else(|| "local".to_owned());
+            let boot = n.extra.get("boot_id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let fence = n.extra.get("fence").and_then(Value::as_i64).filter(|f| *f > 0).unwrap_or(1);
+            let down = if n.status == NodeStatus::Down {
+                n.extra.get("down_at").and_then(Value::as_i64).filter(|d| *d > 0).unwrap_or(self.now)
+            } else {
+                0
+            };
+            (executor, n.host.clone(), boot, fence, secs(n.last_seen_ms), down)
+        };
+        match change {
+            Change::Gone(n) => {
+                let (executor, host, ..) = row(n);
+                self.exec("DELETE FROM nodes WHERE executor_id=? AND node_id=?", params![executor, host])?;
+            }
+            Change::Put(prev, n) => {
+                let now = row(n);
+                // A probe's measured fields change every round; gen3's row holds only the fence and liveness. A fence
+                // only rises and a boot gen5 does not know is kept (gen3 engine.py _bind_node), whatever the record says.
+                if prev.map(row).is_some_and(|p| (&p.0, &p.1, &p.2, p.3, p.5) == (&now.0, &now.1, &now.2, now.3, now.5)) {
+                    return Ok(());
+                }
+                self.exec(
+                    "INSERT INTO nodes (executor_id, node_id, boot_id, fence, observed_at, down_at) VALUES (?,?,?,?,?,?)
+                     ON CONFLICT(executor_id, node_id) DO UPDATE SET
+                     boot_id=CASE WHEN excluded.boot_id='' THEN nodes.boot_id ELSE excluded.boot_id END,
+                     fence=MAX(nodes.fence, excluded.fence), observed_at=excluded.observed_at, down_at=excluded.down_at",
+                    params![now.0, now.1, now.2, now.3, now.4, now.5],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lease(&self, change: Change<'_, StateLease>) -> Result<(), FabError> {
+        match change {
+            // gen3 keeps a home's row for ever, so its fence only rises (fabd/statehome.py): a gone lease is a free home.
+            Change::Gone(l) => {
+                self.exec("UPDATE state_leases SET holder=NULL, expires_at=NULL WHERE name=?", params![l.key])?;
+            }
+            Change::Put(_, l) => {
+                let (holder, expires) = if l.active { (Some(l.owner.as_str()), Some(secs(l.expires_ms))) } else { (None, None) };
+                self.exec(
+                    "INSERT INTO state_leases VALUES (?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET fence=MAX(state_leases.fence, excluded.fence),
+                     holder=excluded.holder, project_id=excluded.project_id, expires_at=excluded.expires_at, acquired_at=excluded.acquired_at",
+                    params![l.key, l.fence_epoch.max(1) as i64, holder, l.extra.get("project").and_then(Value::as_str), expires, secs(l.acquired_ms)],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One node's gen3 rows after its hold or bookings changed (hold, booking, displaced booking): the hold in force in
+    /// node_holds, else the booking; in node_displaced the booking under a hold, else the one a higher booking displaced
+    /// (server.py _displace). A displaced row gen5 did not write is gen3's, kept.
+    fn holds(&self, host: &str, executor: &str, was: NodeRows<'_>, now: NodeRows<'_>) -> Result<(), FabError> {
+        let in_force = match (now.0, now.1) {
+            (Some(h), _) => Some((gen3_hold_row(h), None)),
+            (None, Some(b)) => Some((gen3_book(b, self.principals), b.expires_ms)).map(|((reason, book), until)| ((reason, secs(until)), Some(book))),
+            (None, None) => None,
+        };
+        match in_force {
+            None => {
+                self.exec("DELETE FROM node_holds WHERE executor_id=? AND node_id=?", params![executor, host])?;
+            }
+            Some(((reason, until), book)) => {
+                let book = book.map(|b| String::from_utf8_lossy(&canon_encode(&b)).into_owned());
+                self.exec(
+                    "INSERT INTO node_holds (executor_id, node_id, until, reason, book) VALUES (?,?,?,?,?)
+                     ON CONFLICT(executor_id, node_id) DO UPDATE SET until=excluded.until, reason=excluded.reason, book=excluded.book",
+                    params![executor, host, until, reason, book],
+                )?;
+            }
+        }
+        fn under(rows: NodeRows<'_>) -> Option<&NodeBooking> {
+            if rows.0.is_some() { rows.1.or(rows.2) } else { rows.2 }
+        }
+        match under(now) {
+            Some(b) => {
+                let (reason, book) = gen3_book(b, self.principals);
+                self.exec(
+                    "INSERT INTO node_displaced (executor_id, node_id, until, reason, book) VALUES (?,?,?,?,?)
+                     ON CONFLICT(executor_id, node_id) DO UPDATE SET until=excluded.until, reason=excluded.reason, book=excluded.book",
+                    params![executor, host, secs(b.expires_ms), reason, String::from_utf8_lossy(&canon_encode(&book)).into_owned()],
+                )?;
+            }
+            None if under(was).is_some() => {
+                self.exec("DELETE FROM node_displaced WHERE executor_id=? AND node_id=?", params![executor, host])?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// One booking's end as gen3's node_book_ends row (fabd/node_maintenance.py end_booking): its id and holder, when,
+    /// who ended it, why, the END_RULES word, the book as it stood, and whether its holder is still to be told.
+    /// Drop the `gone` oldest gen5_wall_samples rows and append `new`.
+    fn walls(&self, gone: usize, new: &[WallSample]) -> Result<(), FabError> {
+        let int = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        if gone > 0 {
+            self.exec("DELETE FROM gen5_wall_samples WHERE seq IN (SELECT seq FROM gen5_wall_samples ORDER BY seq LIMIT ?)", params![int(gone as u64)])?;
+        }
+        for s in new {
+            self.exec("INSERT INTO gen5_wall_samples (host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                params![s.host, s.project, s.repo, s.kind, int(s.actual_ms.max(1)), s.expected_ms.filter(|&e| e > 0).map(int), int(s.finished_ms),
+                    s.family, s.cores.filter(|&c| c > 0).map(i64::from), s.used_cores.filter(|u| u.is_finite() && *u >= 0.0)])?;
+        }
+        Ok(())
+    }
+
+    /// One keyed write's answer, in place of an older one under its key, then the bounds; the count of receipts left.
+    fn keep_receipt(&self, r: &Receipt, bounds: ReceiptBounds, held: u64) -> Result<u64, FabError> {
+        let replaced = self.exec("DELETE FROM gen5_receipts WHERE principal=? AND op=? AND key=?", params![r.principal, r.op, r.key])? as u64;
+        self.exec("INSERT INTO gen5_receipts (principal, op, key, payload_hash, created_ms, response) VALUES (?,?,?,?,?,?)",
+            params![r.principal, r.op, r.key, r.payload_hash, i64::try_from(r.created_ms).unwrap_or(i64::MAX), r.response.to_string()])?;
+        bounds.prune(self.conn, held.saturating_sub(replaced).saturating_add(1)).map_err(sql_err("prune gen5_receipts"))
+    }
+
+    fn book_end(&self, executor: &str, end: &BookingEndRecord) -> Result<(), FabError> {
+        // gen3 names the holder and who ended it by name (node_maintenance.end_booking's by: --by, else the caller's
+        // name), never a prn_ id; the book carries that name too.
+        let holder = holder_name(&end.holder, self.principals);
+        let holder = if holder.is_empty() { "unnamed booking".to_owned() } else { holder };
+        let by: String = holder_name(&end.by, self.principals).chars().take(200).collect();
+        let mut book = end.book.clone();
+        if let Some(h) = book.get("holder").and_then(Value::as_str).map(|h| holder_name(h, self.principals)) {
+            book["holder"] = json!(h);
+        }
+        self.exec(
+            "INSERT INTO node_book_ends (executor_id, node_id, book_id, holder, ended_at, ended_by, why, rule, book, notice)
+             VALUES (?,?,?,?,?,?,?,?,?,?)",
+            params![executor, end.node, end.book_id, holder, i64::try_from(end.ended_at).unwrap_or(i64::MAX), by, end.why, end.rule,
+                String::from_utf8_lossy(&canon_encode(&book)).into_owned(), end.notice],
+        )?;
+        Ok(())
+    }
+
+    fn job(&self, change: Change<'_, JobRecord>, cancelled: &mut Vec<JobRecord>) -> Result<(), FabError> {
+        let job = match change {
+            Change::Gone(j) => {
+                return Err(FabError::internal(format!("the fab store keeps every job, and job {} left the snapshot", j.job_id)));
+            }
+            Change::Put(None, j) => {
+                self.insert_job(j)?;
+                j
+            }
+            Change::Put(Some(old), j) => {
+                // Keep gen3's effective wall in the same transaction, without changing the original ask.
+                if let Some(raise) = j.extra.get("wall_raise").filter(|r| Some(*r) != old.extra.get("wall_raise")) {
+                    self.exec("UPDATE jobs SET wall_ms=? WHERE project_id=? AND job_id=?", params![raise["wall_ms"].as_i64(), j.project, j.job_id])?;
+                    self.receipt(j, "WALL_RAISED", raise)?;
+                }
+                if let Some(request) = j.extra.get("cancel_request").filter(|req| Some(*req) != old.extra.get("cancel_request")) {
+                    let receipt = self.cancel_receipt(j, old.state, request)?;
+                    let mut recorded = j.clone();
+                    recorded.extra.get_mut("cancel_request").unwrap()["receipt"] = json!(receipt);
+                    self.settle_job(&recorded)?;
+                    cancelled.push(recorded);
+                    return Ok(());
+                }
+                j
+            }
+        };
+        self.settle_job(job)
+    }
+
+    /// A job gen5 admits, written as gen3's job.submit writes one (server.py _insert_op, _install_job, store.append_receipt).
+    fn insert_job(&self, j: &JobRecord) -> Result<(), FabError> {
+        let spec = gen3_spec(j)?;
+        let encoded = canon_encode(&spec);
+        let kind = spec["kind"].as_str().unwrap_or("TEST").to_owned();
+        let res = &spec["resources"];
+        let op_id = new_id("op")?;
+        let payload_hash = sha256_raw(&canon_encode(&json!({"verb": "job.submit", "project": j.project, "repo": j.repo, "job": j.job_id, "argv": j.command})));
+        let created = secs(j.created_ms);
+        self.exec(
+            "INSERT INTO operations (project_id, op_id, principal_id, repo_id, key_namespace, idempotency_key, verb, hash_version,
+             payload_hash, writer_epoch, state, revision, created_at) VALUES (?,?,?,?,?,?,'job.submit',?,?,?,'ACCEPTED',1,?)",
+            params![j.project, op_id, j.submitted_by, j.repo, GEN3_KEY_NAMESPACE, j.job_id, GEN3_HASH_VERSION, payload_hash, self.epoch as i64, created],
+        )?;
+        let agreement = (kind == "LAND").then(|| canon_encode(&json!({"none": "land.agreement asks for none"})));
+        let artifact = format!("{}:{}", spec["tip"].as_str().unwrap_or(""), spec["tree"].as_str().unwrap_or(""));
+        self.exec(
+            "INSERT INTO jobs (project_id, job_id, op_id, repo_id, state, revision, kind, cpu_millicores, memory_bytes, scratch_bytes,
+             wall_ms, placement_requirement, agreement_ref, artifact_hash) VALUES (?,?,?,?,'ACCEPTED',1,?,?,?,?,?,?,?,?)",
+            params![j.project, j.job_id, op_id, j.repo, kind, res["cpu_millicores"].as_i64(), res["memory_bytes"].as_i64(),
+                res["scratch_bytes"].as_i64(), res["wall_ms"].as_i64().filter(|w| *w > 0).unwrap_or(GEN3_NO_WALL_MS),
+                canon_encode(&spec["placement"]), agreement, artifact.into_bytes()],
+        )?;
+        self.exec("INSERT INTO job_specs VALUES (?,?,?,'gen5',0,?)", params![j.project, j.job_id, encoded, created])?;
+        if kind == "LAND" {
+            self.exec("INSERT INTO job_queue (project_id, job_id, not_before, tries) VALUES (?,?,?,0)", params![j.project, j.job_id, created])?;
+            self.exec("UPDATE jobs SET land_order=(SELECT seq FROM job_queue WHERE project_id=? AND job_id=?) WHERE project_id=? AND job_id=?",
+                params![j.project, j.job_id, j.project, j.job_id])?;
+        }
+        self.receipt(j, "ACCEPTED", &json!({"job_id": j.job_id, "policy_version": "gen5", "config_revision": 0}))
+    }
+
+    /// Gen3 op_job_cancel: the requesting operation and, for a launched job, the submitter's
+    /// CANCEL_REQUESTED receipt point to one another. Both are durable before the executor is signalled.
+    fn cancel_receipt(&self, j: &JobRecord, was: JobState, request: &Value) -> Result<String, FabError> {
+        let op_id = new_id("op")?;
+        let mut body = json!({"verb": "job.cancel", "project": j.project, "repo": j.repo, "job": j.job_id});
+        if !request["generation"].is_null() { body["generation"] = request["generation"].clone(); }
+        let hash = sha256_raw(&canon_encode(&body));
+        // gen3 _existing_op: the process-local receipt cache forgets over a restart, this row does not.
+        let spent: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE project_id=? AND principal_id=? AND key_namespace='fab.job.cancel/1' AND idempotency_key=?)",
+            params![j.project, request["actor"].as_str(), request["key"].as_str()], |r| r.get(0)).map_err(sql_err("read the cancel key"))?;
+        if spent { return Err(FabError::payload_conflict("cancel key reused for a different job")); }
+        self.exec(
+            "INSERT INTO operations (project_id, op_id, principal_id, repo_id, key_namespace, idempotency_key, verb, hash_version,
+             payload_hash, writer_epoch, state, revision, created_at) VALUES (?,?,?,?,'fab.job.cancel/1',?,'job.cancel',?,?,?,?,1,?)",
+            params![j.project, op_id, request["actor"].as_str(), j.repo, request["key"].as_str(), GEN3_HASH_VERSION, hash,
+                self.epoch as i64, word_of(was), self.now],
+        )?;
+        if j.state == JobState::CancelRequested {
+            let mut detail = request["detail"].clone();
+            if let Some(fields) = detail.as_object_mut() { fields.remove("was"); }
+            detail["cancel_op"] = json!(op_id);
+            self.receipt(j, "CANCEL_REQUESTED", &detail)?;
+        }
+        self.op_receipt(j, Some(&op_id), &word_of(j.state), &request["detail"])
+    }
+
+    /// gen3 store.append_receipt: append to the original submit operation (including its original key).
+    fn receipt(&self, j: &JobRecord, outcome: &str, detail: &Value) -> Result<(), FabError> {
+        self.op_receipt(j, None, outcome, detail).map(|_| ())
+    }
+
+    fn op_receipt(&self, j: &JobRecord, cancel_op: Option<&str>, outcome: &str, detail: &Value) -> Result<String, FabError> {
+        let project = &j.project;
+        let (op_id, verb, namespace, key, hash, no): (String, String, String, String, Vec<u8>, i64) = self.conn.query_row(
+            "SELECT o.op_id,o.verb,o.key_namespace,o.idempotency_key,o.payload_hash,
+             (SELECT COALESCE(MAX(receipt_no),0)+1 FROM receipts WHERE project_id=o.project_id AND op_id=o.op_id)
+             FROM jobs j JOIN operations o ON o.project_id=j.project_id AND o.op_id=COALESCE(?3,j.op_id)
+             WHERE j.project_id=?1 AND j.job_id=?2",
+            params![project, j.job_id, cancel_op], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        ).map_err(sql_err("read the receipt's operation"))?;
+        self.exec("UPDATE commit_counter SET seq = seq + 1", [])?;
+        let seq: i64 = self.conn.query_row("SELECT seq FROM commit_counter", [], |r| r.get(0)).map_err(sql_err("read the commit counter"))?;
+        let receipt_id = new_id("rcpt")?;
+        let body = json!({"v": 1, "receipt_id": receipt_id, "receipt_no": no, "domain_id": self.domain_id, "project_id": project,
+            "op_id": op_id, "verb": verb, "key_namespace": namespace, "key": key, "hash_version": GEN3_HASH_VERSION,
+            "payload_hash": hex_encode(&hash), "writer_epoch": self.epoch, "commit_seq": seq, "outcome": outcome,
+            "detail": detail, "at": self.now});
+        let encoded = canon_encode(&body);
+        self.exec("INSERT INTO receipts VALUES (?,?,?,?,?,?)", params![project, op_id, no, receipt_id, outcome, encoded])?;
+        let previous: Vec<u8> = self.conn
+            .query_row("SELECT event_hash FROM audit_outbox ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
+            .optional()
+            .map_err(sql_err("read the audit head"))?
+            .unwrap_or_else(|| vec![0; 32]);
+        let event = sha256_raw(&[previous.as_slice(), encoded.as_slice()].concat());
+        self.exec(
+            "INSERT INTO audit_outbox (event_id, project_id, op_id, receipt_no, event_type, canonical_event, previous_hash, event_hash)
+             VALUES (?,?,?,?,?,?,?,?)",
+            params![new_id("evt")?, project, op_id, no, outcome, encoded, previous, event],
+        )?;
+        String::from_utf8(encoded).map_err(|e| FabError::internal(format!("receipt encoding: {e}")))
+    }
+
+    /// A job's state, node, queue row, result and gen5 record, after any change.
+    fn settle_job(&self, j: &JobRecord) -> Result<(), FabError> {
+        let state = word_of(j.state);
+        let needs_node = !matches!(j.state, JobState::Accepted | JobState::CancelRequested | JobState::Cancelled | JobState::Failed);
+        let node = j.assigned_host.clone().or_else(|| needs_node.then(|| UNPLACED_NODE.to_owned()));
+        let fence: Option<i64> = match &node {
+            None => None,
+            Some(n) => Some(self.conn
+                .query_row(
+                    "SELECT COALESCE((SELECT node_fence FROM jobs WHERE project_id=? AND job_id=? AND selected_node_id=?),
+                     (SELECT MAX(fence) FROM nodes WHERE node_id=?), 1)",
+                    params![j.project, j.job_id, n, n],
+                    |r| r.get(0),
+                )
+                .map_err(sql_err("read the node fence"))?),
+        };
+        self.exec("UPDATE jobs SET state=?, revision=revision+1, selected_node_id=?, node_fence=? WHERE project_id=? AND job_id=?",
+            params![state, node, fence, j.project, j.job_id])?;
+        if j.state == JobState::Accepted {
+            // The waiting row says why, as gen3's engine.py _not_placed writes it on every pass that does not place it: gen3's
+            // readers (its job reads after a rollback, fab-share-check) read last_reason here, never the gen5 record.
+            // 12-11 02:47Z: a strict pin held by measured_slow read "reason UNKNOWN" with the pinned node empty.
+            self.exec("INSERT INTO job_queue (project_id, job_id, not_before, tries, last_reason) VALUES (?,?,?,?,?)
+                 ON CONFLICT(project_id, job_id) DO UPDATE SET last_reason=excluded.last_reason",
+                params![j.project, j.job_id, self.now, j.requeue_count as i64, j.extra.get("last_reason").and_then(Value::as_str)])?;
+        } else {
+            self.exec("DELETE FROM job_queue WHERE project_id=? AND job_id=?", params![j.project, j.job_id])?;
+        }
+        if matches!(j.state, JobState::Succeeded | JobState::Failed | JobState::Cancelled) {
+            self.exec(
+                "INSERT INTO job_results (project_id, job_id, exit_code, reason, log_ref, log_bytes, finished_at) VALUES (?,?,?,?,?,NULL,?)
+                 ON CONFLICT(project_id, job_id) DO UPDATE SET exit_code=excluded.exit_code, reason=excluded.reason,
+                 log_ref=excluded.log_ref, finished_at=excluded.finished_at",
+                params![j.project, j.job_id, j.exit_code, j.extra.get("reason").and_then(Value::as_str), j.log_path,
+                    j.finished_ms.map_or(self.now, secs)],
+            )?;
+        }
+        let stored: Vec<u8> = self.conn
+            .query_row("SELECT spec FROM job_specs WHERE project_id=? AND job_id=?", params![j.project, j.job_id], |r| r.get(0))
+            .map_err(sql_err("read the job spec"))?;
+        let mut spec: Value = serde_json::from_slice(&stored).map_err(|e| FabError::internal(format!("job {} spec: {e}", j.job_id)))?;
+        spec[GEN5_SPEC_KEY] = serde_json::to_value(j)?;
+        self.exec("UPDATE job_specs SET spec=? WHERE project_id=? AND job_id=?", params![canon_encode(&spec), j.project, j.job_id])?;
+        Ok(())
+    }
+
+    fn attempt_project(&self, att: &AttemptRecord) -> Result<Option<String>, FabError> {
+        if let Some(job) = self.jobs.get(&att.job_id) {
+            return Ok(Some(job.project.clone()));
+        }
+        if let Some(p) = self.conn
+            .query_row("SELECT project_id FROM jobs WHERE job_id=? LIMIT 1", params![att.job_id], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(sql_err("read the attempt job project"))?
+        {
+            return Ok(Some(p));
+        }
+        Ok(att.extra
+            .get("project")
+            .or_else(|| att.extra.get("project_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// Persist a new, updated, or removed `AttemptRecord` into gen3's `effects` + `attempts` rows.
+    fn attempt(&self, change: Change<'_, AttemptRecord>) -> Result<(), FabError> {
+        let (prev, att) = match change {
+            Change::Gone(att) => {
+                if let Some(project_id) = self.attempt_project(att)? {
+                    self.exec(
+                        "DELETE FROM attempts WHERE project_id=? AND job_id=? AND attempt_id=?",
+                        params![project_id, att.job_id, att.attempt_id],
+                    )?;
+                } else {
+                    self.exec("DELETE FROM attempts WHERE job_id=? AND attempt_id=?", params![att.job_id, att.attempt_id])?;
+                }
+                return Ok(());
+            }
+            Change::Put(prev, att) => (prev, att),
+        };
+        let project_id = self.attempt_project(att)?
+            .ok_or_else(|| FabError::internal(format!("attempt {} names unknown job {}", att.attempt_id, att.job_id)))?;
+        let effect_key = match att
+            .extra
+            .get("effect_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| prev.and_then(|o| o.extra.get("effect_key")).and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.jobs
+                    .get(&att.job_id)
+                    .and_then(|j| j.extra.get("gen3_effect_key"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            }) {
+            Some(ek) => ek.to_owned(),
+            None => self.conn
+                .query_row(
+                    "SELECT COALESCE(
+                         (SELECT effect_key FROM attempts WHERE project_id=? AND job_id=? AND attempt_id=? LIMIT 1),
+                         (SELECT effect_key FROM effects WHERE project_id=? AND job_id=? AND executor_id NOT IN ('forge','forge-land') ORDER BY effect_key LIMIT 1)
+                     )",
+                    params![project_id, att.job_id, att.attempt_id, project_id, att.job_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .map_err(sql_err("read the attempt effect key"))?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| gen3_effect_key_for(self.domain_id, &att.job_id)),
+        };
+        let node_id = if !att.host.is_empty() {
+            att.host.clone()
+        } else {
+            self.jobs
+                .get(&att.job_id)
+                .and_then(|j| j.assigned_host.clone())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| UNPLACED_NODE.to_owned())
+        };
+        let executor_id = att
+            .extra
+            .get("contention")
+            .and_then(|c| c.get("executor"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| att.extra.get("executor").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.jobs
+                    .get(&att.job_id)
+                    .and_then(|j| j.extra.get("executor"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| self.nodes.get(&node_id).and_then(|n| n.executor.as_deref()).filter(|s| !s.is_empty()))
+            .unwrap_or(if node_id == "local" { "local" } else { "nodes" });
+        let eff_state = match att.state {
+            JobState::Cancelled if self.jobs.get(&att.job_id).is_some_and(|j| !j.state.is_terminal()) => "NOT_STARTED",
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled => "DONE",
+            _ => "STARTED",
+        };
+        let payload_hash = sha256_raw(&canon_encode(&json!({
+            "project": project_id, "job": att.job_id, "effect_key": effect_key, "executor": executor_id,
+        })));
+        self.exec(
+            "INSERT INTO effects (project_id, job_id, effect_key, payload_hash, executor_id, state, result_ref)
+             VALUES (?,?,?,?,?,?,NULL)
+             ON CONFLICT(project_id, job_id, effect_key) DO UPDATE SET state=excluded.state",
+            params![project_id, att.job_id, effect_key, payload_hash, executor_id, eff_state],
+        )?;
+        // An attempt's fence is its identity's, fixed at its first write: a new one is past every fence its effect holds
+        // (gen3 engine.py:3163 MAX+1), so gen3's _attempt_is_current names only the newest.
+        let fence = match att.extra.get("fence").and_then(Value::as_i64).filter(|&f| f > 0) {
+            Some(f) => f,
+            None => self.conn
+                .query_row(
+                    "SELECT COALESCE(MAX(fence),0)+1 FROM attempts WHERE project_id=? AND job_id=? AND effect_key=? AND attempt_id<>?",
+                    params![project_id, att.job_id, effect_key, att.attempt_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(sql_err("read the attempt fence"))?
+                .max(i64::from(att.attempt_num)),
+        };
+        let node_fence: i64 = match att.extra.get("node_fence").and_then(Value::as_i64).filter(|&f| f > 0) {
+            Some(f) => f,
+            None => self.conn
+                .query_row(
+                    "SELECT COALESCE(
+                         (SELECT node_fence FROM attempts WHERE project_id=? AND job_id=? AND effect_key=? AND attempt_id=?),
+                         (SELECT node_fence FROM jobs WHERE project_id=? AND job_id=? AND selected_node_id=?),
+                         (SELECT MAX(fence) FROM nodes WHERE node_id=?),
+                         1
+                     )",
+                    params![project_id, att.job_id, effect_key, att.attempt_id, project_id, att.job_id, node_id, node_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(sql_err("read the attempt node fence"))?
+                .max(1),
+        };
+        let lease_until = att
+            .extra
+            .get("lease_until")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| att.finished_ms.map_or_else(|| self.now.saturating_add(300), secs));
+        let sql_state = gen3_attempt_state(att.state);
+        let report_bytes = canon_encode(&gen3_attempt_report(att)?);
+        self.exec(
+            "INSERT INTO attempts (project_id, job_id, effect_key, attempt_id, fence, node_id, node_fence, lease_until, state, executor_report)
+             VALUES (?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(project_id, job_id, effect_key, attempt_id) DO UPDATE SET
+               node_id=excluded.node_id,
+               node_fence=excluded.node_fence,
+               lease_until=excluded.lease_until,
+               state=excluded.state,
+               executor_report=excluded.executor_report",
+            params![project_id, att.job_id, effect_key, att.attempt_id, fence, node_id, node_fence, lease_until, sql_state, report_bytes],
+        )?;
+        Ok(())
+    }
+}
+
+/// Serialize `AttemptRecord` into gen3's `attempts.executor_report` JSON document, carrying top-level
+/// `isolation`, `contention`, and other `extra` keys alongside the full gen5 record under `gen5`.
+fn gen3_attempt_report(att: &AttemptRecord) -> Result<Value, FabError> {
+    let mut report = Map::new();
+    for (k, v) in &att.extra {
+        if matches!(k.as_str(), "project" | "project_id" | "effect_key" | "fence" | "node_fence" | "lease_until" | GEN5_SPEC_KEY) {
+            continue;
+        }
+        report.insert(k.clone(), v.clone());
+    }
+    // Whole cores, as gen3 reads both (engine.py:3707): grant the attempt's cores now, granted the placement's ceiling.
+    if att.cores > 0 {
+        report.insert("grant".to_owned(), json!(att.cores));
+        if let Some(placed) = att.extra.get("placed_cores").and_then(Value::as_u64).filter(|&c| c > 0) {
+            // Gen5's release can lower placed_cores after a reopen imported an older granted value.
+            report.insert("granted".to_owned(), json!(placed));
+        } else {
+            report.entry("granted".to_owned()).or_insert_with(|| json!(att.cores));
+        }
+    }
+    report.insert(GEN5_SPEC_KEY.to_owned(), serde_json::to_value(att)?);
+    Ok(Value::Object(report))
+}
+
+/// A gen5 job as gen3's spec document: the fields gen3's readers take (job.list, job.get, _submit_reply, finished
+/// history), and the whole gen5 record under `gen5`.
+fn gen3_spec(j: &JobRecord) -> Result<Value, FabError> {
+    let x = &j.extra;
+    let kind = crate::kind_identity::gen3_verb(x, j.land_priority);
+    let memory = ["memory_ask_bytes", "memory_need_bytes", "memory_bytes"]
+        .iter()
+        .find_map(|k| x.get(*k).and_then(Value::as_i64).filter(|m| *m > 0))
+        .unwrap_or(GEN5_DEFAULT_MEMORY_BYTES);
+    let max_milli = i64::from(j.max_cores.max(1)) * 1000;
+    let mut resources = json!({"cpu_millicores": max_milli, "memory_bytes": memory, "scratch_bytes": j.scratch_bytes as i64,
+        "wall_ms": x.get("resources").and_then(|r| r.get("wall_ms")).and_then(Value::as_u64).unwrap_or_else(|| j.timeout_secs.saturating_mul(1000)) as i64});
+    let min_milli = i64::from(j.min_cores.max(1)) * 1000;
+    if min_milli < max_milli {
+        resources["cpu_min_millicores"] = json!(min_milli);
+    }
+    let executor = x.get("executor").and_then(Value::as_str);
+    let mut placement = json!({"executor": executor, "host": j.pin_host, "role": null,
+        "requires": x.get("requires").cloned().unwrap_or_else(|| json!([]))});
+    if !j.exclude_hosts.is_empty() {
+        placement["exclude_hosts"] = json!(j.exclude_hosts);
+    }
+    if j.strict {
+        placement["strict"] = json!(x.get("strict_reason").and_then(Value::as_str).unwrap_or("strict placement"));
+    }
+    if crate::gate_calm::asks_quiet(x) {
+        placement["quiet"] = json!(true);   // gen3 reads placement.quiet (engine.py placement.get("quiet"))
+    }
+    // Every key gen3's job.submit writes (server.py op_job_submit's doc): gen3's dispatch indexes repo_id and
+    // isolated_home (engine.py _exec_spec), so a job gen5 admitted runs under gen3 after a rollback.
+    let flag = |k: &str| x.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let or = |k: &str, d: Value| x.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(d);
+    let mut spec = json!({"v": 1, "repo_id": j.repo, "suite": or("suite", Value::Null), "isolated_home": flag("isolated_home"),
+        "scratch_explicit": flag("scratch_explicit"), "land": or("land", Value::Null), "compiler_use": or("compiler_use", json!("none")),
+        "artifacts": if !j.artifacts.is_empty() { json!(j.artifacts) } else { or("artifacts", json!([])) }, "input": or("input", Value::Null), "threads_max": or("threads_max", Value::Null),
+        "python": or("python", Value::Null), "setup": or("setup", Value::Null), "compile_cache": or("compile_cache", json!("off")),
+        "docker": flag("docker"), "user_manager": flag("user_manager"), "unsandboxed": flag("unsandboxed"),
+        // Gen3 reads this top-level field, not the embedded Gen5 record. Keep explicit restrictions across rollback.
+        "isolated_network": or("isolated_network", Value::Null),
+        "argv": j.command, "kind": kind, "tip": x.get("tip").cloned().unwrap_or(Value::Null),
+        "tree": x.get("tree").or_else(|| x.get("verified_tree")).cloned().unwrap_or(Value::Null),
+        "executor": executor.unwrap_or("local"), "resources": resources, "placement": placement, "priority": j.priority,
+        "agreement_ref": null, GEN5_SPEC_KEY: serde_json::to_value(j)?});
+    if let Some(state_home) = x.get(GEN3_STATE_HOME_KEY) {
+        spec["state"] = state_home.clone();
+    }
+    Ok(spec)
+}
+
+impl FabStore for SqliteStore {
+    fn writer_epoch(&self) -> u64 {
+        self.held_epoch
+    }
+
+    fn writer_instance(&self) -> &str {
+        &self.held_instance
+    }
+
+    fn snapshot(&self) -> &StoreSnapshot {
+        &self.snapshot
+    }
+
+    fn snapshot_mut(&mut self) -> &mut StoreSnapshot {
+        &mut self.snapshot
+    }
+
+    fn job_beyond_snapshot(&self, job_id: &str) -> Result<Option<StoreSnapshot>, FabError> {
+        load_job(&self.conn, &self.root, job_id).map_err(sql_err("read a job beyond the load window"))
+    }
+
+    fn receipt_beyond_snapshot(&self, principal: &str, op: &str, idempotency_key: &str) -> Result<Option<Receipt>, FabError> {
+        let ctx = sql_err("read a receipt");
+        let row: Option<(String, i64, String)> = self.conn
+            .query_row("SELECT payload_hash, created_ms, response FROM gen5_receipts WHERE principal=? AND op=? AND key=?",
+                params![principal, op, idempotency_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional().map_err(&ctx)?;
+        let Some((payload_hash, created_ms, response)) = row else { return Ok(None) };
+        let mut receipt = Receipt::new(principal, op, idempotency_key, &payload_hash, serde_json::from_str(&response)?);
+        receipt.created_ms = u64::try_from(created_ms).unwrap_or(0);
+        Ok(Some(receipt))
+    }
+
+    fn commit_receipt(&mut self, lookup: &str) -> Result<(), FabError> {
+        self.receipt_due = self.snapshot.receipts.get(lookup).is_some_and(Receipt::lasts).then(|| lookup.to_owned());
+        let done = self.commit();
+        self.receipt_due = None;
+        done
+    }
+
+    /// Every snapshot part gen3 rows back that differs from the last write, in one fenced writer transaction. A failed
+    /// write rolls back and puts the snapshot back as the database holds it.
+    fn commit(&mut self) -> Result<(), FabError> {
+        let grants: BTreeMap<String, Grant> = self.snapshot.grants.iter().map(|g| (g.id.clone(), g.clone())).collect();
+        let (snap, w) = (&self.snapshot, &self.written);
+        let principals = changes(&w.principals, &snap.principals);
+        let projects = changes(&w.projects, &snap.projects);
+        let repos = changes(&w.repos, &snap.repos);
+        let grant_changes = changes(&w.grants, &grants);
+        let jobs = changes(&w.jobs, &snap.jobs);
+        let attempts = changes(&w.attempts, &snap.attempts);
+        let nodes = changes(&w.nodes, &snap.nodes);
+        let leases = changes(&w.state_leases, &snap.state_leases);
+        let hold_hosts: BTreeSet<String> = changes(&w.holds, &snap.node_holds).into_iter().map(|(k, _)| k.clone())
+            .chain(changes(&w.bookings, &snap.bookings).into_iter().map(|(k, _)| k.clone()))
+            .chain(changes(&w.displaced, &snap.displaced_bookings).into_iter().map(|(k, _)| k.clone()))
+            .collect();
+        fn keys<V>(v: &[(&String, Change<'_, V>)]) -> Vec<String> {
+            v.iter().map(|(k, _)| (*k).clone()).collect()
+        }
+        let touched = (keys(&principals), keys(&projects), keys(&repos), keys(&grant_changes), keys(&jobs), keys(&attempts), keys(&nodes), keys(&leases));
+        let ends: Vec<BookingEndRecord> = snap.booking_ends.get(w.ends..).map(<[_]>::to_vec).unwrap_or_default();
+        let mut new_pending = PendingEnds::new();
+        let notices: Vec<_> = w.pending_ends.iter().filter_map(|(&i, (seq, last))| {
+            let attempt = snap.extra.get(&attempt_key(i))?;
+            (last.as_ref() != Some(attempt) || snap.booking_ends[i].notice != "pending")
+                .then(|| (i, *seq, attempt.clone(), snap.booking_ends[i].notice.clone()))
+        }).collect();
+        let (walls_gone, walls_new) = wall_delta(&w.walls, &snap.wall_samples);
+        let receipt = self.receipt_due.as_ref().and_then(|lookup| snap.receipts.get(lookup));
+        let mut receipts_held = self.receipts_held;
+        if receipt.is_none() && touched == Default::default() && hold_hosts.is_empty() && ends.is_empty() && notices.is_empty() && walls_gone == 0 && walls_new.is_empty() {
+            return Ok(());
+        }
+        let conn = &self.conn;
+        let mut cancelled = Vec::new();
+        let written = (|| -> Result<(), FabError> {
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_err("begin the writer transaction"))?;
+            Self::check_fence(conn, self.held_epoch, &self.held_instance)?;
+            let tx = Tx { conn, epoch: self.held_epoch, domain_id: &snap.domain_id, now: secs(now_ms()), principals: &snap.principals, jobs: &snap.jobs, nodes: &snap.nodes };
+            // Parents before children: gen3's foreign keys hold on every statement.
+            principals.into_iter().try_for_each(|(_, c)| tx.principal(c))?;
+            projects.into_iter().try_for_each(|(_, c)| tx.project(c))?;
+            repos.into_iter().try_for_each(|(_, c)| tx.repo(c))?;
+            grant_changes.into_iter().try_for_each(|(_, c)| tx.grant(c))?;
+            nodes.into_iter().try_for_each(|(_, c)| tx.node(c))?;
+            jobs.into_iter().try_for_each(|(_, c)| tx.job(c, &mut cancelled))?;
+            attempts.into_iter().try_for_each(|(_, c)| tx.attempt(c))?;
+            leases.into_iter().try_for_each(|(_, c)| tx.lease(c))?;
+            for host in &hold_hosts {
+                let executor = executor_of(host, snap, w);
+                tx.holds(host, &executor, (w.holds.get(host), w.bookings.get(host), w.displaced.get(host)),
+                    (snap.node_holds.get(host), snap.bookings.get(host), snap.displaced_bookings.get(host)))?;
+            }
+            for (offset, end) in ends.iter().enumerate() {
+                // The executor gen3's row of the ended booking is keyed under, as the booking was read or last written.
+                let kept = [w.bookings.get(&end.node), w.displaced.get(&end.node), snap.bookings.get(&end.node)].into_iter().flatten()
+                    .find(|b| b.book_id() == Some(end.book_id.as_str()) || b.gen3_id() == end.book_id);
+                let executor = kept.and_then(|b| b.extra.get("executor")).and_then(Value::as_str)
+                    .map_or_else(|| executor_of(&end.node, snap, w), str::to_owned);
+                tx.book_end(&executor, end)?;
+                if end.notice == "pending" { new_pending.insert(w.ends + offset, (conn.last_insert_rowid(), None)); }
+            }
+            for (_, seq, attempt, state) in &notices {
+                let n = tx.exec("UPDATE node_book_ends SET notice=?, notice_at=?, notice_note=? WHERE seq=? AND notice='pending'",
+                    params![state, attempt["notice_at"].as_i64(), attempt["notice_note"].as_str(), seq])?;
+                if n != 1 { return Err(FabError::internal("booking end notice no longer pending")); }
+            }
+            tx.walls(walls_gone, walls_new)?;
+            if let Some(r) = receipt { receipts_held = tx.keep_receipt(r, self.receipt_bounds, receipts_held)?; }
+            conn.execute_batch("COMMIT").map_err(sql_err("commit the writer transaction"))
+        })();
+        if let Err(err) = written {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.restore();
+            return Err(err);
+        }
+        for job in cancelled { self.snapshot.jobs.insert(job.job_id.clone(), job); }
+        let (pk, prk, rk, gk, jk, ak, nk, lk) = touched;
+        sync(&mut self.written.principals, &self.snapshot.principals, pk);
+        sync(&mut self.written.projects, &self.snapshot.projects, prk);
+        sync(&mut self.written.repos, &self.snapshot.repos, rk);
+        sync(&mut self.written.grants, &grants, gk);
+        sync(&mut self.written.jobs, &self.snapshot.jobs, jk);
+        sync(&mut self.written.attempts, &self.snapshot.attempts, ak);
+        sync(&mut self.written.nodes, &self.snapshot.nodes, nk);
+        sync(&mut self.written.state_leases, &self.snapshot.state_leases, lk);
+        let hosts: Vec<String> = hold_hosts.into_iter().collect();
+        sync(&mut self.written.holds, &self.snapshot.node_holds, hosts.clone());
+        sync(&mut self.written.bookings, &self.snapshot.bookings, hosts.clone());
+        sync(&mut self.written.displaced, &self.snapshot.displaced_bookings, hosts);
+        self.written.ends = self.snapshot.booking_ends.len();
+        for (i, seq, attempt, state) in notices {
+            if state == "pending" { new_pending.insert(i, (seq, Some(attempt))); }
+            else { self.written.pending_ends.remove(&i); }
+        }
+        self.written.pending_ends.append(&mut new_pending);
+        self.written.walls.clone_from(&self.snapshot.wall_samples);
+        self.receipts_held = receipts_held;
+        Ok(())
+    }
+
+    /// gen5's audit chain advances in memory: gen3's audit_outbox rows are receipt-bound, written with the job they record.
+    fn append_audit(&mut self, actor: &str, op: &str, payload_hash: &str) -> Result<AuditEntry, FabError> {
+        let seq = self.snapshot.audit_seq.saturating_add(1);
+        let ts_ms = now_ms();
+        let prev_hash = self.snapshot.audit_head_hash.clone();
+        let entry_hash = AuditEntry::compute_hash(&prev_hash, seq, ts_ms, actor, op, payload_hash);
+        self.snapshot.audit_seq = seq;
+        self.snapshot.audit_head_hash = entry_hash.clone();
+        Ok(AuditEntry { seq, ts_ms, actor: actor.to_owned(), op: op.to_owned(), payload_hash: payload_hash.to_owned(), prev_hash, entry_hash, extra: BTreeMap::new() })
+    }
+
+    fn verify_audit_chain(&self) -> Result<u64, FabError> {
+        Ok(self.snapshot.audit_seq)
+    }
+}
+
+fn sync<V: Clone>(written: &mut BTreeMap<String, V>, now: &BTreeMap<String, V>, keys: Vec<String>) {
+    for k in keys {
+        match now.get(&k) {
+            Some(v) => written.insert(k, v.clone()),
+            None => written.remove(&k),
+        };
+    }
+}
+
+/// The jobs of the gen3 database under `data_dir` (fabd's state root), read on a read-only connection: a WAL reader
+/// never takes the writer's lock and sees one committed state. The land service reads its lane receipts and its gate's
+/// CPU here (DECISIONS 12-04 duty 4 records, call A (3)). It reads every unfinished job and the newest finished ones
+/// whose specs fit in `max_bytes` together, whatever the file's size (the live one is 5.27 GB, so a bound on the file
+/// never read). A database that is missing or does not read is Err, naming why: UNKNOWN, never no jobs.
+pub fn read_jobs(data_dir: &Path, max_bytes: u64) -> Result<Vec<JobRecord>, String> {
+    let path = data_dir.join(GEN3_DB_FILE_NAME);
+    std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut snap = StoreSnapshot::new("", 0, String::new());
+    let _ = load_jobs(&conn, data_dir, &mut snap, max_bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(snap.jobs.into_values().collect())
+}
+
+#[cfg(test)]
+mod drain_hold_tests {
+    use super::*;
+
+    /// A drain hold written as gen3's (reason, until) row and read back keeps its generation, kind, holder and reason.
+    #[test]
+    fn a_drain_hold_survives_the_row_round_trip() {
+        let until = 253_402_300_799;
+        let extra = BTreeMap::from([
+            (crate::node_drain::GEN_KEY.to_owned(), json!("d1797105606679-6fbcd6")),
+            (crate::node_drain::KIND_KEY.to_owned(), json!("maintain")),
+            ("gen3_reason".to_owned(), json!(crate::node_lifecycle::encode_drain_reason("ram swap", "prn_a", until, "d1797105606679-6fbcd6", "maintain"))),
+        ]);
+        let hold = NodeHold { host: "n1".to_owned(), holder: "prn_a".to_owned(), reason: "ram swap".to_owned(), created_ms: 1, expires_ms: None, extra };
+        let (reason, until) = gen3_hold_row(&hold);
+        let back = gen3_hold("nodes", "n1", until, reason);
+        assert_eq!(crate::node_drain::gen_of(&back), crate::node_drain::gen_of(&hold), "{back:?}");
+        assert_eq!(back.extra.get(crate::node_drain::KIND_KEY), Some(&json!("maintain")));
+        assert_eq!((back.holder.as_str(), back.reason.as_str(), back.expires_ms), ("prn_a", "ram swap", None));
+        let plain = gen3_hold("nodes", "n1", until, crate::node_lifecycle::encode_maint_reason("bios", "prn_a", "prn_a", until));
+        assert_eq!(crate::node_drain::gen_of(&plain), None, "a plain fab maint row reloads without a generation");
+    }
+}
+
+#[cfg(test)]
+mod wall_column_tests {
+    use super::*;
+
+    /// 12-15 used_cores: a table an older gen5 made (12-14's columns, no used_cores) gains the column on open, a wall
+    /// written with it reads back with it, an older row reads None (unknown, never 0), and the older gen5's own named
+    /// SELECT and INSERT still run against the widened table: the down path is a revert, the column left unread.
+    #[test]
+    fn used_cores_is_added_to_an_older_table_round_trips_and_an_older_reader_still_runs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE gen5_wall_samples (seq INTEGER PRIMARY KEY, host TEXT NOT NULL, project TEXT NOT NULL,
+            repo TEXT NOT NULL, kind TEXT, actual_ms INTEGER NOT NULL CHECK (actual_ms > 0),
+            expected_ms INTEGER CHECK (expected_ms IS NULL OR expected_ms > 0), finished_ms INTEGER NOT NULL CHECK (finished_ms >= 0),
+            family TEXT, cores INTEGER CHECK (cores IS NULL OR cores > 0)) STRICT").unwrap();
+        conn.execute("INSERT INTO gen5_wall_samples (host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores) VALUES ('node-a','p','r','k',1000,NULL,5,'cargo test',64)", []).unwrap();
+        add_wall_columns(&conn).unwrap();
+        add_wall_columns(&conn).unwrap();
+        conn.execute("INSERT INTO gen5_wall_samples (host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores) VALUES ('node-b','p','r','k',2000,NULL,6,'cargo test',64,1.5)", []).unwrap();
+        let mut snap = StoreSnapshot::new("d", 1, "i".to_owned());
+        load_walls(&conn, &mut snap).unwrap();
+        let used: Vec<Option<f64>> = snap.wall_samples.iter().map(|w| w.used_cores).collect();
+        assert_eq!(used, vec![None, Some(1.5)]);
+        // The older gen5's statements, verbatim.
+        conn.execute("INSERT INTO gen5_wall_samples (host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores) VALUES ('node-c','p','r','k',3000,NULL,7,'cargo test',8)", []).unwrap();
+        let n: i64 = conn.prepare("SELECT host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores FROM gen5_wall_samples ORDER BY seq").unwrap()
+            .query_map([], |_| Ok(())).unwrap().count() as i64;
+        assert_eq!(n, 3);
+        assert!(conn.execute("INSERT INTO gen5_wall_samples (host, project, repo, actual_ms, finished_ms, used_cores) VALUES ('x','p','r',1,1,-1.0)", []).is_err(), "a negative use is refused");
+    }
+}

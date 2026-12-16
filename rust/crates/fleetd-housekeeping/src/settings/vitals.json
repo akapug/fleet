@@ -1,0 +1,92 @@
+{
+ "keys": {
+  "vitals.collect": {
+   "type": "bool",
+   "default": true,
+   "node": false,
+   "doc": "Whether fleet publishes machine vitals itself: one `fleet vitals collect` pass reads every box and writes the schema-1 document to vitals.path, and off probes and writes nothing. A fresh file another publisher wrote is left alone. Read by fleetd/vitals.py publish."
+  },
+  "vitals.path": {
+   "type": "text",
+   "default": "~/.cache/fleet/vitals.json",
+   "doc": "The schema-1 machine-vitals document `fleet vitals collect` publishes and the console's Health and Boxes views read; missing or stale measurements stay UNKNOWN. Read by fleetd/vitals.py."
+  },
+  "vitals.stale_after_s": {
+   "type": "int",
+   "default": 600,
+   "min": 1,
+   "max": 86400,
+   "doc": "Seconds after which the published vitals document is STALE, never current. Read by fleetd/vitals.py holder."
+  },
+  "vitals.interval_s": {
+   "type": "int",
+   "default": 120,
+   "min": 30,
+   "max": 3600,
+   "doc": "Seconds between two `fleet vitals collect` passes: the schema-1 contract's two-minute publisher cadence. Read by fleetd/vitals.py install_timer."
+  },
+  "vitals.timer_argv": {
+   "type": "words",
+   "default": [
+    "{release}/bin/fleetd",
+    "tick",
+    "vitals",
+    "collect"
+   ],
+   "doc": "The vitals pass (publish every box's schema-1 vitals), the ExecStart the door renders into fleet-vitals-collect.service from routes.json's timers row (the release door)."
+  },
+  "vitals.timer_every": {
+   "type": "text",
+   "default": "120s",
+   "doc": "How often the vitals pass starts (systemd OnUnitActiveSec in fleet-vitals-collect.timer): vitals.interval_s's 120 s as a time span."
+  },
+  "vitals.timer_timeout_s": {
+   "type": "int",
+   "default": 1800,
+   "min": 60,
+   "max": 86400,
+   "doc": "Seconds one vitals pass may run before systemd ends it (TimeoutStartSec in fleet-vitals-collect.service): the old unit's 1800."
+  },
+  "vitals.devices": {"type": "text", "default": "", "empty_ok": true, "doc": "Path of a TOML of [[device]] rows (host, label, kind, probe, ssh_host, useful_for, ...) read as data to name the boxes vitals show beside the fab nodes; empty reads the fab nodes and this box only. Read by fleetd/vitals.py load_devices.", "not_a_switch": "empty reads the fab nodes and this box"},
+  "vitals.claim_file": {
+   "type": "text",
+   "default": "~/.pack-claim",
+   "empty_ok": true,
+   "doc": "Per-box file whose text is the node's claim in the vitals document, read by the box's own probe; a box with no such file reads free, and empty reads no file. Read by fleetd/vitals.py."
+  },
+  "vitals.excluded_fs_types": {
+   "type": "words",
+   "default": ["fuse.rclone", "fuse.gvfsd-fuse", "fuse.portal"],
+   "doc": "Filesystem types the on-box vitals probe never stats (fleetd/vitals_probe.py, handed down as FLEET_VITALS_EXCLUDE_FS by fleetd/vitals.py). A mount of an excluded type is named in the document with no size, used, free or percentage, never dropped, so an unmeasured filesystem is said to be unmeasured. Every fuse.* type is excluded whatever this list says: a FUSE mount waits on a userspace daemon, and a bare df sat in D state on the rclone mount /mnt/cloud/GoogleDrive (Google answering rateLimitExceeded) and held the fleetd front's restart for about two minutes. Read by fleetd/vitals.py _probe_env and fleetd/vitals_probe.py excluded_types."
+  },
+  "vitals.probe_timeout_s": {
+   "type": "int",
+   "default": 30,
+   "min": 5,
+   "max": 300,
+   "doc": "Seconds one box's vitals probe may run, and the bound on each `fab nodes` and `fab capacity` read of that pass. A box that answers ssh but outruns it reads probe_slow, never dead. Read by fleetd/vitals.py collect."
+  },
+  "vitals.ssh_argv": {
+   "type": "words",
+   "default": ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"],
+   "doc": "The argv the vitals pass runs before `<host> sh -s` to read another box: one ssh per box per pass, the probe script on its stdin, bounded by vitals.probe_timeout_s. gen3 fleetd/vitals.py probe_box carried it as a literal. A box this cannot reach keeps the ram and load fab capacity measured and its node says why (probe_error). Read by fleetd-housekeeping vitals.rs probe_remote_box_with."
+  },
+  "vitals.self_aliases": {
+   "type": "words",
+   "default": ["local"],
+   "empty_ok": true,
+   "doc": "Fab node names that are this box: fab calls the node fabd runs beside `local`. The vitals pass reads such a node's fab row, capacity and hot path as this box's own (short hostname), probes it once in process and never over ssh, so the drives page shows one row for the hub. Read by fleetd-housekeeping vitals.rs FabSnapshot::alias_self."
+  },
+  "forge.fab_cli": {
+   "type": "text",
+   "default": "fab",
+   "doc": "The fab program `fleet vitals collect` runs for `fab nodes` and `fab capacity --json`; empty reads no fab and publishes this box and the declared devices alone. Read by fleetd/vitals.py collect.",
+   "authority": {
+    "write": "seats.manage",
+    "act": "seats.manage",
+    "read": "fleetd/vitals.py",
+    "steers": "the program fleetd runs as itself for every vitals collect pass (`fab nodes`, `fab capacity --json`)"
+   }
+  }
+ }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "fleetd-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Gen5 Duty 11: typed knowledge store, JIT prompt resolver, prose budgeter, layered settings, and events/replica."
+autotests = false
+
+[dependencies]
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+fleetd-infra = { path = "../fleetd-infra" }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+# Duty 11 ledger carries `env_var:FAB_BOXES_SSH_CONFIG`, whose gen5 reader lives in `fleetd-fab::compute_options`.
+fleetd-fab = { path = "../fleetd-fab" }
+# Gen3 hotfix 4f60adbbaa69 (blackbox/11-store-settings) exercises the identity store's retire door and hub store pages reading.
+fleetd-seats = { path = "../fleetd-seats" }
+fleetd-bones = { path = "../fleetd-bones" }
+
+# build.rs reads the shipped catalogs to write tests/settings_read.rs's one case per key.
+[build-dependencies]
+serde_json = "=1.0.154"

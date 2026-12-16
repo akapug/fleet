@@ -1,0 +1,34 @@
+[package]
+name = "fleetd-front"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Duty 1: daemon front, protocol, router."
+autotests = false
+
+[[bin]]
+name = "fleetd"
+path = "src/main.rs"
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+fleetd-seats = { path = "../fleetd-seats" }
+fleetd-fab = { path = "../fleetd-fab" }
+fleetd-gates = { path = "../fleetd-gates" }
+fleetd-bones = { path = "../fleetd-bones" }
+fleetd-hooks = { path = "../fleetd-hooks" }
+fleetd-release = { path = "../fleetd-release" }
+fleetd-tasks = { path = "../fleetd-tasks" }
+fleetd-chat = { path = "../fleetd-chat" }
+fleetd-planner = { path = "../fleetd-planner" }
+fleetd-store = { path = "../fleetd-store" }
+fleetd-console = { path = "../fleetd-console" }
+fleetd-housekeeping = { path = "../fleetd-housekeeping" }
+fleetd-actuators = { path = "../fleetd-actuators" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+# fab_share.rs reads fabd's database (fabd.sqlite3) in place, read only, its inventory.toml and a cgroup regex setting;
+# each crate is already in the lock (fleetd-seats' rusqlite, fleetd-infra's toml and regex-lite).
+rusqlite = { version = "0.32", features = ["bundled"] }
+toml = "=0.8.23"
+regex-lite = { version = "=0.1.9" }

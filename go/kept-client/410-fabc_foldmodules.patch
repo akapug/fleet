@@ -1,0 +1,171 @@
+Gen3 ecefd58c36 + e3929492c5: fold a `-m tests` module list past fabd's operation.max_argv_items
+(512, from internal/fabd/client-settings.json) into one `--modules WORD` argument on the Go
+submit path so fabd accepts it and its argv record still binds every module for push receipt_cover.
+
+diff --git a/cmd/fabc/foldmodules.go b/cmd/fabc/foldmodules.go
+new file mode 100644
+index 0000000..a870cfd
+--- /dev/null
++++ b/cmd/fabc/foldmodules.go
+@@ -0,0 +1,24 @@
++package main
++
++import (
++	"regexp"
++	"slices"
++	"strings"
++)
++
++// moduleWord is a dotted module or test id: the words a `-m tests` module list carries.
++var moduleWord = regexp.MustCompile(`^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$`)
++
++// foldModules is fabd/client.py fold_modules: a `-m tests` module list past bound (fabd's operation.max_argv_items) rides
++// one `--modules WORD` (tests/__main__.py MODULES), so fabd takes it and its argv record still names every module for the
++// push rung's receipt_cover. A list within the bound, a flag among the names or another runner is sent as written.
++func foldModules(command []string, bound int) []string {
++	if len(command) <= bound || len(command) < 3 || command[1] != "-m" || command[2] != "tests" {
++		return command
++	}
++	names := command[3:]
++	if !slices.ContainsFunc(names, func(name string) bool { return !moduleWord.MatchString(name) }) {
++		return append(slices.Clone(command[:3]), "--modules", strings.Join(names, " "))
++	}
++	return command
++}
+diff --git a/cmd/fabc/gen5_foldmodules_test.go b/cmd/fabc/gen5_foldmodules_test.go
+new file mode 100644
+index 0000000..e73ff71
+--- /dev/null
++++ b/cmd/fabc/gen5_foldmodules_test.go
+@@ -0,0 +1,69 @@
++package main
++
++import (
++	"fmt"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/akapug/fleet/client/internal/fabd"
++)
++
++// fabd/client.py fold_modules is the same rule (tests/fabd/test_rare_test_flags.py): a `-m tests` module list past fabd's
++// operation.max_argv_items rides one --modules word, so fabd's argv record still names every module.
++func TestFoldModulesPastTheArgvBound(t *testing.T) {
++	var names []string
++	for i := 0; i < 20; i++ {
++		names = append(names, fmt.Sprintf("tests.test_m%03d", i))
++	}
++	head := []string{"python3.14", "-m", "tests"}
++	cases := []struct {
++		name    string
++		command []string
++		want    []string
++	}{
++		{"past the bound", append(slices.Clone(head), names...), append(slices.Clone(head), "--modules", strings.Join(names, " "))},
++		{"within the bound", append(slices.Clone(head), names[:3]...), append(slices.Clone(head), names[:3]...)},
++		{"another runner", append([]string{"python3.14", "-m", "unittest"}, names...), append([]string{"python3.14", "-m", "unittest"}, names...)},
++		{"a flag among the names", append(append(slices.Clone(head), "-v"), names...), append(append(slices.Clone(head), "-v"), names...)},
++	}
++	for _, c := range cases {
++		if got := foldModules(c.command, 10); !slices.Equal(got, c.want) {
++			t.Errorf("%s: foldModules = %q, want %q", c.name, got, c.want)
++		}
++	}
++	if fabd.ShippedArgvItems() < 64 {
++		t.Fatalf("ShippedArgvItems = %d, want fabd/defaults.json's operation.max_argv_items", fabd.ShippedArgvItems())
++	}
++}
++
++func TestSubmitFoldsLargeTestsModuleListIntoOneModulesWord(t *testing.T) {
++	bound := fabd.ShippedArgvItems()
++	var names []string
++	for i := 0; i < bound+5; i++ {
++		names = append(names, fmt.Sprintf("tests.test_m%04d", i))
++	}
++	repo := makeGitRepo(t)
++	c := &canned{t: t, jobID: "job_fold", project: "proj_env"}
++	s := setupEnv(t, c.handle)
++	argv := append([]string{"test", "--repo", repo, "--quiet", "--detach", "--", "python3.14", "-m", "tests"}, names...)
++	if code := run(argv); code != 0 {
++		t.Fatalf("exit=%d", code)
++	}
++	var submitted []string
++	for _, req := range s.Seen() {
++		if req.Op == "job.submit" {
++			raw, ok := req.Fields["argv"].([]any)
++			if !ok {
++				t.Fatalf("argv field = %T %v", req.Fields["argv"], req.Fields["argv"])
++			}
++			for _, item := range raw {
++				submitted = append(submitted, item.(string))
++			}
++		}
++	}
++	want := []string{"python3.14", "-m", "tests", "--modules", strings.Join(names, " ")}
++	if !slices.Equal(submitted, want) {
++		t.Fatalf("submitted command len=%d got=%q want=%q", len(submitted), submitted[:min(5, len(submitted))], want[:4])
++	}
++}
+diff --git a/cmd/fabc/main.go b/cmd/fabc/main.go
+index e86fef1..0d6d660 100644
+--- a/cmd/fabc/main.go
++++ b/cmd/fabc/main.go
+@@ -449,7 +449,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 	// never flag-parsed.
+ 	var command []string
+ 	if i := slices.Index(argv, "--"); i >= 0 {
+-		command = argv[i+1:]
++		command = foldModules(argv[i+1:], fabd.ShippedArgvItems())
+ 		argv = argv[:i]
+ 	}
+ 	clientRoot, _, argv, err := take(argv, "--client-root")
+diff --git a/internal/fabd/client-settings.json b/internal/fabd/client-settings.json
+index e95af30..ba54edf 100644
+--- a/internal/fabd/client-settings.json
++++ b/internal/fabd/client-settings.json
+@@ -1,5 +1,5 @@
+ {
+- "_": "fabd/defaults.json's client.* service settings (and wait.max_ms, the job.wait window fab kill holds a withdrawal to) the compiled client reads when its door names none; go:embed reads only inside the client module, and tests/fabd/test_ssh_master.py fails when a value here differs from fabd/defaults.json",
++ "_": "fabd/defaults.json's client.* service settings (and wait.max_ms, the job.wait window fab kill holds a withdrawal to, and operation.max_argv_items, the argv bound past which fab test folds a -m tests list) the compiled client reads when its door names none; go:embed reads only inside the client module, and tests/fabd/test_ssh_master.py fails when a value here differs from fabd/defaults.json",
+  "client.ssh_server_alive_s": 5,
+  "client.ssh_server_alive_count": 3,
+  "client.ssh_mux_answer_s": 10,
+@@ -11,5 +11,6 @@
+  "client.submit_full_backoff_s": 2,
+  "client.artifact_cushion_bytes": 2147483648,
+  "client.artifact_max_bytes": 0,
+- "wait.max_ms": 30000
++ "wait.max_ms": 30000,
++ "operation.max_argv_items": 512
+ }
+diff --git a/internal/fabd/settings.go b/internal/fabd/settings.go
+index d9e44da..04b22b3 100644
+--- a/internal/fabd/settings.go
++++ b/internal/fabd/settings.go
+@@ -47,13 +47,23 @@ var shipped = func() map[string]int64 {
+ // ShippedWaitMaxMS is fabd/defaults.json's service wait.max_ms, the longest one job.wait holds (client.py's
+ // _withdrawal_stands waits at most one such window).
+ func ShippedWaitMaxMS() int64 {
++	return shippedService("wait.max_ms")
++}
++
++// ShippedArgvItems is fabd/defaults.json's service operation.max_argv_items, the longest argv fabd takes before it refuses
++// TOO_LARGE (client.py's fold_modules reads the same key).
++func ShippedArgvItems() int {
++	return int(shippedService("operation.max_argv_items"))
++}
++
++func shippedService(key string) int64 {
+ 	var table map[string]any
+ 	if err := json.Unmarshal(shippedRaw, &table); err != nil {
+ 		panic("fabd: client-settings.json does not parse: " + err.Error())
+ 	}
+-	value, ok := table["wait.max_ms"].(float64)
++	value, ok := table[key].(float64)
+ 	if !ok {
+-		panic("fabd: client-settings.json has no wait.max_ms")
++		panic("fabd: client-settings.json has no " + key)
+ 	}
+ 	return int64(value)
+ }

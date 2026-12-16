@@ -1,0 +1,431 @@
+//! What a seat's row on the seat-record pages carries beyond its state (owner 12-01 21:58Z and 22:00Z, and 11-25; duty 12
+//! seats-page lane, ACT d573f9f5 / 68d01820, merged forward from lane/gen5-duty2-seat-facts 0e3ef3ec1):
+//!
+//! - nine green/yellow/red trait badges per seat (hooks, rules, skills, MCPs, carry, project, face, name, cred home), each
+//!   read from the seat's own files, opened without following a symlink and bounded; the waiter badge; and the harness
+//!   badge (12-14), the seat-harness pass's last reading against the board's lag bound ([`eval_harness`]);
+//! - a TEST seat's end date: a stopped test seat past it is archived into the archive book
+//!   ([fleetd_seats::record::archive_mark]), where the gatherer reads Archived, never a field on the seat record.
+//!
+//! gen3 has neither (divergence console-seat-traits-and-test-seat-end-date). A credential file is only stat'd, never
+//! opened.
+
+pub use crate::backing::{read_face_book as faces, Faces};
+use crate::backing::{read_cached_bounded_bytes, ReadError};
+use fleetd_seats::lifecycle::parse_ts_epoch;
+use fleetd_seats::record::{archive_mark, archive_read, valid_name};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The nine traits, in the order a row draws them.
+pub const TRAITS: [&str; 11] = ["hooks", "rules", "skills", "mcps", "carry", "project", "face", "name", "cred_home", "waiter", "harness"];
+
+/// The writer the end-date archive names in the book (by and role).
+pub const AUTO_ARCHIVE_BY: (&str, &str) = ("fleet-console", "auto-archive");
+
+pub(crate) enum SettingsRead { NoHome, Missing(PathBuf), Ready(PathBuf, Map<String, Value>), Broken(String) }
+
+fn safe_seat_name(seat: &str) -> bool { valid_name(seat) && !seat.contains("..") }
+
+fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    match read_cached_bounded_bytes(path, max_bytes) {
+        Ok(arc) => Ok(Some(arc.to_vec())),
+        Err(ReadError::NotFound) => Ok(None),
+        Err(ReadError::TooLarge) => Err(format!("{} exceeds {max_bytes} byte bound", path.display())),
+        Err(ReadError::Io(e)) if e.contains("not a regular file") => {
+            Err(format!("{} is not a regular file", path.display()))
+        }
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+fn read_json_object(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
+    let Some(bytes) = read_regular_bounded(path, max_bytes)? else { return Ok(None) };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => Ok(Some(map)),
+        Ok(_) => Err(format!("{} is not a JSON object", path.display())),
+        Err(e) => Err(format!("{} invalid JSON: {e}", path.display())),
+    }
+}
+
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    read_regular_bounded(path, max_bytes)
+}
+
+pub(crate) fn read_json_doc(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
+    read_json_object(path, max_bytes)
+}
+
+/// A file that is present as a regular file (not a symlink), by its metadata alone: Ok(false) when absent.
+fn regular_file_present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symlink", path.display())),
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
+    }
+}
+
+pub(crate) fn str_opt<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn badge(color: &str, detail: impl Into<String>) -> Value {
+    json!({"color": color, "detail": detail.into()})
+}
+
+pub(crate) fn non_empty_len(val: Option<&Value>) -> Option<usize> {
+    match val {
+        Some(Value::Object(m)) if !m.is_empty() => Some(m.len()),
+        Some(Value::Array(a)) if !a.is_empty() => Some(a.len()),
+        _ => None,
+    }
+}
+
+fn eval_settings(config_home: Option<&str>, max_bytes: usize) -> SettingsRead {
+    let Some(home) = config_home else { return SettingsRead::NoHome };
+    let dir = PathBuf::from(home);
+    match read_json_object(&dir.join("settings.json"), max_bytes) {
+        Ok(Some(map)) => SettingsRead::Ready(dir, map),
+        Ok(None) => SettingsRead::Missing(dir),
+        Err(why) => SettingsRead::Broken(why),
+    }
+}
+
+/// The ten badges for one seat (`{"hooks": {"color", "detail"}, ...}`). `stem` is the record's file stem, the carry key
+/// when the seat name is not a safe file name.
+pub fn traits(seat: &str, stem: &str, rec: &Map<String, Value>, state_root: &Path, global_dir: &Path, faces: &Faces, live: &crate::seat_culture::Live) -> Value {
+    traits_cached((seat, stem, rec), (state_root, global_dir), faces, live, None)
+}
+
+pub(crate) fn traits_cached(
+    who: (&str, &str, &Map<String, Value>),
+    roots: (&Path, &Path),
+    faces: &Faces,
+    live: &crate::seat_culture::Live,
+    hub_snap: Option<&crate::seat_culture::HubSnapshot>,
+) -> Value {
+    let ((seat, stem, rec), (state_root, global_dir)) = (who, roots);
+    let (waiter, culture, max_bytes) = (&live.waiter, &live.culture, live.max_bytes);
+    let pi_cfg = if str_opt(rec, "config_home").is_none() { fleetd_seats::recipe::pi_config_dir(rec) } else { None };
+    let config_home = str_opt(rec, "config_home").or(pi_cfg.as_deref());
+    let opencode = crate::seat_culture::OpenCodeHome::of(rec, config_home, seat, global_dir);
+    // OpenCode's login is never in its config home.
+    let vendor_cred = if str_opt(rec, "cred_home").is_none() && (config_home.is_none() || opencode.is_some()) {
+        crate::seat_culture::vendor_cred_home(rec, culture, opencode.as_ref())
+    } else { None };
+    let cred_home = str_opt(rec, "cred_home").or(vendor_cred.as_deref().and_then(Path::to_str)).or(config_home);
+    let login_store = opencode.as_ref().map(|_| crate::seat_culture::OpenCodeHome::LOGIN_STORE);
+    let worktree = str_opt(rec, "worktree").or_else(|| str_opt(rec, "directory"));
+    let project = str_opt(rec, "project");
+    let settings = match culture.hooks_home(rec, config_home) {
+        Some(home) => eval_settings(Some(&home.to_string_lossy()), max_bytes),
+        None => eval_settings(None, max_bytes),
+    };
+    json!({
+        "hooks": crate::seat_culture::eval_hooks(rec, config_home, &settings, max_bytes, culture, opencode.as_ref()),
+        "rules": eval_rules((seat, rec), config_home, worktree, max_bytes, culture, opencode.as_ref()),
+        "skills": crate::seat_culture::eval_skills(rec, config_home, culture, hub_snap),
+        "mcps": crate::seat_culture::eval_mcps(rec, config_home, worktree, &settings, max_bytes, culture, opencode.as_ref()),
+        "carry": eval_carry(seat, stem, rec, state_root, global_dir, max_bytes),
+        "project": eval_project(project, worktree),
+        "face": eval_face(seat, rec, faces),
+        "name": eval_name(seat, project),
+        "cred_home": eval_cred_home(cred_home, login_store),
+        "waiter": crate::seat_culture::eval_waiter(waiter),
+    })
+}
+
+/// The harness badge (12-14, brief harness-version-lag-1214): the seat's last reading by the seat-harness pass, judged
+/// against the board's lag bound (fleetd_seats::versionlag::harness_badge), from the walk's `versions` reading
+/// (crate::seat_walk::versions). A bound that did not resolve reads yellow with its reason.
+pub fn eval_harness(seat: &str, versions: &Value, now: f64) -> Value {
+    let bound = versions.get("bound").and_then(|b| Some(fleetd_seats::versionlag::LagBound {
+        releases: b.get("releases")?.as_u64()?,
+        days: b.get("days")?.as_u64()?,
+    }));
+    let Some(bound) = bound else {
+        return badge("yellow", format!("UNKNOWN: {}", versions.get("why").and_then(Value::as_str).unwrap_or("no lag bound read")));
+    };
+    let (color, detail) = fleetd_seats::versionlag::harness_badge(seat, versions.get("harness").and_then(|h| h.get(seat)), now, bound);
+    badge(color, detail)
+}
+
+/// The rules badge: red when the seat's guide, in the file its own program reads, is missing or not the selected culture's
+/// (`Culture::guide`); else green on the first rules file its program finds, naming the file the guide is in.
+fn eval_rules(
+    (seat, rec): (&str, &Map<String, Value>),
+    config_home: Option<&str>,
+    worktree: Option<&str>,
+    max_bytes: usize,
+    culture: &crate::seat_culture::Culture,
+    opencode: Option<&crate::seat_culture::OpenCodeHome>,
+) -> Value {
+    if rec.get("rules") == Some(&Value::Bool(false)) {
+        return badge("red", "rules disabled on seat record");
+    }
+    let guide = match culture.guide(seat, rec) {
+        Ok(path) => path.map(|path| format!("fleet's guide in {}", path.display())),
+        Err(why) => return badge("red", why),
+    };
+    let mut roots: Vec<(PathBuf, &[&str])> = Vec::new();
+    if let Some(ch) = config_home {
+        // OpenCode discovers AGENTS.md before CLAUDE.md in every rules folder (opencode 2.4.4 instruction
+        // discovery: its `PiH` is ["AGENTS.md", "CLAUDE.md"]); a harness with no such evidence keeps CLAUDE.md first.
+        let names: &[&str] = match crate::seat_culture::vendor_cli_word(rec) {
+            Some("opencode") => &["AGENTS.md", "CLAUDE.md", "GEMINI.md"],
+            _ => &["CLAUDE.md", "AGENTS.md", "GEMINI.md"],
+        };
+        roots.push((PathBuf::from(ch), names));
+    }
+    if let Some(wt) = worktree {
+        roots.push((PathBuf::from(wt), &["AGENTS.md", "CLAUDE.md"]));
+    }
+    roots.extend(crate::seat_culture::vendor_rules_roots(rec, config_home, culture, opencode));
+    if roots.is_empty() {
+        return if rec.get("rules") == Some(&Value::Bool(true)) || str_opt(rec, "rules").is_some() || non_empty_len(rec.get("rules")).is_some() {
+            badge("green", "rules declared on seat record")
+        } else {
+            badge("yellow", "unproven: no config_home or worktree set")
+        };
+    }
+    let mut err_seen: Option<String> = None;
+    for (dir, names) in roots {
+        for fname in names {
+            match read_regular_bounded(&dir.join(fname), max_bytes) {
+                Ok(Some(bytes)) if bytes.iter().any(|b| !b.is_ascii_whitespace()) => return badge("green", match &guide {
+                    Some(guide) => format!("{fname} present; {guide}"),
+                    None => format!("{fname} present"),
+                }),
+                Ok(Some(_)) if guide.is_some() => {}
+                Ok(Some(_)) => {
+                    err_seen.get_or_insert_with(|| format!("{fname} is empty"));
+                }
+                Ok(None) => {}
+                Err(why) => err_seen = Some(why),
+            }
+        }
+    }
+    match (err_seen, guide) {
+        (Some(why), _) => badge("red", format!("rules file unreadable: {why}")),
+        (None, Some(guide)) => badge("green", guide),
+        (None, None) => badge("red", "no rules file found in config_home/worktree"),
+    }
+}
+
+fn eval_carry(seat: &str, stem: &str, rec: &Map<String, Value>, state_root: &Path, global_dir: &Path, max_bytes: usize) -> Value {
+    let key = if safe_seat_name(seat) { seat } else { stem };
+    let mut paths = Vec::new();
+    if safe_seat_name(key) {
+        paths.extend([global_dir.join(".state/carry").join(format!("{key}.json")), global_dir.join("carry").join(format!("{key}.json")), state_root.join("carry").join(format!("{key}.json"))]);
+    }
+    if let Some(sid) = str_opt(rec, "session").filter(|s| safe_seat_name(s) && *s != key) { paths.push(global_dir.join("carry").join(format!("{sid}.json"))); }
+    for path in paths {
+        match read_json_object(&path, max_bytes) {
+            Ok(Some(_)) => return badge("green", "carry snapshot valid"),
+            Ok(None) => {}
+            Err(why) => return badge("red", format!("carry unreadable: {why}")),
+        }
+    }
+    match rec.get("carry") {
+        Some(Value::Bool(true)) => badge("green", "carry enabled"),
+        Some(Value::Bool(false)) => badge("red", "carry disabled"),
+        Some(Value::Object(m)) if !m.is_empty() => badge("green", "carry metadata present"),
+        Some(Value::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            if low.is_empty() || matches!(low.as_str(), "missing" | "broken" | "error") {
+                badge("red", format!("carry {low}"))
+            } else {
+                badge("green", s.trim())
+            }
+        }
+        _ => badge("yellow", "no carry snapshot yet"),
+    }
+}
+
+fn eval_project(project: Option<&str>, worktree: Option<&str>) -> Value {
+    let Some(proj) = project else { return badge("red", "no project assigned") };
+    match worktree {
+        Some(wt) => match fs::symlink_metadata(wt) {
+            Ok(m) if m.is_dir() => badge("green", format!("{proj} (worktree present)")),
+            _ => badge("red", format!("{proj}: worktree missing ({wt})")),
+        },
+        None => badge("green", proj),
+    }
+}
+
+fn eval_face(seat: &str, rec: &Map<String, Value>, faces: &Faces) -> Value {
+    match faces {
+        Faces::Broken(why) => return badge("red", format!("faces.json unreadable: {why}")),
+        Faces::Ready(map) => {
+            if let Some(f) = map.get(seat).map(|f| f.trim()).filter(|f| !f.is_empty()) {
+                return badge("green", f);
+            }
+        }
+        Faces::Absent => {}
+    }
+    match rec.get("face") {
+        Some(Value::String(s)) if !s.trim().is_empty() => badge("green", s.trim()),
+        Some(Value::String(_)) | Some(Value::Bool(false)) => badge("red", "face missing"),
+        _ => badge("yellow", "no face claimed"),
+    }
+}
+
+fn eval_name(seat: &str, project: Option<&str>) -> Value {
+    if !valid_name(seat) {
+        return badge("red", format!("invalid seat name: {seat:?}"));
+    }
+    match project {
+        Some(p) if seat == p || seat.starts_with(&format!("{p}-")) => badge("green", format!("canonical {p}-* name")),
+        Some(p) => badge("yellow", format!("name lacks {p}- prefix")),
+        None => badge("yellow", "valid name, no project prefix"),
+    }
+}
+
+/// The cred home is a real directory (or a symlink resolving to one) holding a settings or
+/// credential file. Each file inside it is stat'd with `symlink_metadata`, never opened. `login_store` names the one
+/// file a harness keeps its logins in among other things (OpenCode): present, a stat cannot prove a login is in it, so
+/// it reads yellow; absent, the seat has no login and reads red.
+fn eval_cred_home(cred_home: Option<&str>, login_store: Option<&str>) -> Value {
+    let Some(home) = cred_home else { return badge("red", "no cred_home configured") };
+    let dir = Path::new(home);
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return badge("red", format!("cred_home missing: {home}")),
+        Err(e) => return badge("red", format!("cred_home unreadable: {e}")),
+    };
+    let is_dir = if meta.file_type().is_symlink() {
+        match fs::metadata(dir) {
+            Ok(target) => target.is_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return badge("red", format!("cred_home symlink target missing: {home}")),
+            Err(e) => return badge("red", format!("cred_home unreadable: {e}")),
+        }
+    } else { meta.is_dir() };
+    if !is_dir { return badge("red", "cred_home is not a directory"); }
+    let mut err_seen: Option<String> = None;
+    for fname in ["settings.json", ".credentials.json", "auth.json", "key.json", "oauth_creds.json"] {
+        match regular_file_present(&dir.join(fname)) {
+            Ok(true) => return badge("green", format!("cred_home verified ({fname})")),
+            Ok(false) => {}
+            Err(why) => err_seen = Some(why),
+        }
+    }
+    let store = login_store.map(|f| (f, regular_file_present(&dir.join(f))));
+    if let Some((_, Err(why))) = &store { err_seen = Some(why.clone()); }
+    match (err_seen, store) {
+        (Some(why), _) => badge("red", format!("cred_home file not a regular file: {why}")),
+        (None, Some((f, Ok(true)))) => badge("yellow", format!("login store present ({f}); a stat cannot show a login is in it")),
+        (None, Some((f, _))) => badge("red", format!("login missing: no {f} in {home}")),
+        (None, None) => badge("yellow", "cred_home exists, no credential/settings file yet"),
+    }
+}
+
+fn parse_end(val: &Value) -> Option<(f64, String)> {
+    match val {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|f| (f, n.to_string())),
+        Value::String(s) => {
+            let raw = s.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            if let Ok(num) = raw.parse::<f64>() {
+                return num.is_finite().then(|| (num, raw.to_owned()));
+            }
+            let stripped = raw.strip_suffix("+00:00").or_else(|| raw.strip_suffix("+0000")).unwrap_or(raw);
+            let had_z = stripped.ends_with(['Z', 'z']);
+            let body = stripped.trim_end_matches(['Z', 'z']);
+            let clean = match body.split_once('.') {
+                Some((head, frac)) if frac.bytes().all(|b| b.is_ascii_digit()) => head,
+                _ => body,
+            };
+            let norm = if had_z { format!("{clean}Z") } else { clean.to_owned() };
+            parse_ts_epoch(&norm).map(|ep| (ep, raw.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// A TEST seat's end date (owner ask (d): "a test seat is created with an end date and archives itself"): `(field,
+/// epoch, as written)`. Only a record marked `test` (true, or an object holding the date) has one: a top-level `until`
+/// on any other record is a driven seat's coordinator stop (gen3 fleetd/seats/driver.py `past_until`), never an archive
+/// date, so `until` is read only inside the `test` object.
+pub fn test_end(rec: &Map<String, Value>) -> Option<(&'static str, f64, String)> {
+    let test = rec.get("test");
+    let scoped = test.and_then(Value::as_object).map(|m| (m, &["end_date", "until", "expires_at"][..]));
+    let top = (test == Some(&Value::Bool(true)) || scoped.is_some()).then_some((rec, &["end_date", "expires_at"][..]));
+    for (map, keys) in [scoped, top].into_iter().flatten() {
+        for key in keys {
+            if let Some((ep, raw)) = map.get(*key).and_then(parse_end) {
+                return Some((key, ep, raw));
+            }
+        }
+    }
+    None
+}
+
+/// The archive book's one lock (`fleetd_seats::record::archive_lock`), shared with `fleet seat archive` and the gc sweep.
+pub(crate) fn lock_archive(global_dir: &Path) -> Result<fleetd_infra::fs::LockGuard, String> {
+    fleetd_seats::record::archive_lock(global_dir)
+}
+
+/// Archive a stopped test seat past its end date into the archive book: `Some(because)` when this call archived it. Any
+/// archive record already in the book, standing or ended, is the owner's decision and stands: an unarchived seat is never
+/// re-archived by its old end date, and an unreadable book archives nothing.
+pub fn archive_if_ended(global_dir: &Path, seat: &str, rec: &Map<String, Value>, state: &str, now: f64) -> Option<String> {
+    let (field, end, raw) = test_end(rec)?;
+    if end > now || !fleetd_seats::state::proven_stopped(state) || !safe_seat_name(seat) || !matches!(archive_read(global_dir, seat), Ok(None)) {
+        return None;
+    }
+    let _guard = lock_archive(global_dir).ok()?;
+    if !matches!(archive_read(global_dir, seat), Ok(None)) {
+        return None;
+    }
+    let because = format!("test seat {field} passed ({raw})");
+    archive_mark(global_dir, seat, &because, AUTO_ARCHIVE_BY.0, AUTO_ARCHIVE_BY.1, now).ok().map(|_| because)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seat_culture::Culture;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("g5-seat-card-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn put(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn rec(harness: &str, cli: &str) -> Map<String, Value> {
+        json!({"seat": "fleet-alpha", "harness": harness, "cli": cli}).as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn rules_read_the_harness_file_first() {
+        let dir = tmp("rules-order");
+        put(&dir.join("CLAUDE.md"), "# Claude rules\n");
+        put(&dir.join("AGENTS.md"), "# Agents rules\n");
+        let home = dir.to_str().unwrap();
+
+        // OpenCode 2.4.4 discovers ["AGENTS.md", "CLAUDE.md"] in each directory (its `PiH`), so a
+        // config folder holding both reports AGENTS.md.
+        let oc = eval_rules(("a", &rec("vendor-cli", "opencode")), Some(home), None, 1 << 20, &Culture::default(), None);
+        assert_eq!(oc["detail"], json!("AGENTS.md present"), "OpenCode reads AGENTS.md first: {oc}");
+
+        // A harness with no evidence of its own keeps the list's existing CLAUDE.md-first order.
+        let claude = eval_rules(("a", &rec("claude-proxy", "claude")), Some(home), None, 1 << 20, &Culture::default(), None);
+        assert_eq!(claude["detail"], json!("CLAUDE.md present"), "other harnesses keep their order: {claude}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

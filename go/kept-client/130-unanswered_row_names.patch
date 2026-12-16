@@ -1,0 +1,338 @@
+Gen3 218720bc1a07: an unanswered hook row names the front that held it and the check it was handed back for
+(answered_by native|python|none, handback_reason). Applied last: its main.go hunks sit on the regions front_generation
+and the base overlays edit, and its hookcount.go carries their FrontGeneration field.
+
+diff --git a/cmd/fleet/gen5_front_generation_test.go b/cmd/fleet/gen5_front_generation_test.go
+index f6387b2..17242b5 100644
+--- a/cmd/fleet/gen5_front_generation_test.go
++++ b/cmd/fleet/gen5_front_generation_test.go
+@@ -177,8 +177,14 @@ func TestGen5HookMissUsesTerminalFrontGeneration(t *testing.T) {
+ 					t.Fatalf("detail %q does not start with %q", detail, tc.detailPrefix)
+ 				}
+ 			}
+-			if _, ok := row["handback_reason"]; ok {
+-				t.Fatalf("zero-effect routing refusal is not a recorded handback: %v", row)
++			// 218720bc1a07: every row names the front that held the call (answered_by native|python|none) and, for a
++			// call the native front handed back (not_moved), the hand-back's reason. This test's only hand-back is the
++			// fixture's not_moved:fixture, so a recorded handback_reason must read exactly that.
++			if by, _ := row["answered_by"].(string); by != "native" && by != "python" && by != "none" {
++				t.Fatalf("a row must name the front that held the call, got answered_by=%v: %v", row["answered_by"], row)
++			}
++			if hb, ok := row["handback_reason"]; ok && hb != "fixture" {
++				t.Fatalf("recorded handback_reason %v is not the fixture's not_moved reason: %v", hb, row)
+ 			}
+ 			if tc.release != "" {
+ 				want := map[string]any{"release": tc.release, "instance_id": tc.id}
+@@ -194,7 +200,19 @@ func TestGen5HookMissUsesTerminalFrontGeneration(t *testing.T) {
+ 				} else if tc.why == "call_failed" {
+ 					detail = fmt.Sprintf(",\"detail\":%q", "dial "+primary+": dial unix "+primary+": connect: no such file or directory")
+ 				}
+-				want := fmt.Sprintf(`{"event":"PreToolUse","ts":%.0f,"why":%q%s,"seat":"fixture-seat","tool":"Bash","waited_ms":%.0f}`+"\n", row["ts"], tc.why, detail, row["waited_ms"])
++				// 218720bc1a07 appends answered_by (native|python|none) after waited_ms, and handback_reason after it
++				// when the native front handed the call back. A fixture with no native front answered by the primary is
++				// "python", a dial that reached no front is "none"; a native not_moved:fixture before the terminal peer
++				// vanished records the hand-back's "fixture".
++				by := "python"
++				if tc.why == "dial_failed" && len(tc.primary) == 0 {
++					by = "none"
++				}
++				handback := ""
++				if len(tc.native) != 0 {
++					handback = `,"handback_reason":"fixture"`
++				}
++				want := fmt.Sprintf(`{"event":"PreToolUse","ts":%.0f,"why":%q%s,"seat":"fixture-seat","tool":"Bash","waited_ms":%.0f,"answered_by":%q%s}`+"\n", row["ts"], tc.why, detail, row["waited_ms"], by, handback)
+ 				raw, err := os.ReadFile(ledger)
+ 				if err != nil || string(raw) != want {
+ 					t.Fatalf("unbound row changed bytes: got %q (%v), want %q", raw, err, want)
+diff --git a/cmd/fleet/gen5_unanswered_row_names_test.go b/cmd/fleet/gen5_unanswered_row_names_test.go
+new file mode 100644
+index 0000000..38de196
+--- /dev/null
++++ b/cmd/fleet/gen5_unanswered_row_names_test.go
+@@ -0,0 +1,93 @@
++package main
++
++// AN UNANSWERED ROW NAMES ITS CHECK (gen3 218720bc1a07; 12-06 5:08 and 5:12am PT: two PreToolUse:Bash of
++// fleet-front-expert read hook_deadline "PreToolUse past 7s" and nobody could say whether the Rust front or the Python
++// front ran past it, nor which check handed it back). A python deadline after a hand-back names the hand-back's
++// reason (door.store_cold); a native deadline says native and names none. THE TOOTH: rows carried neither answered_by
++// nor handback_reason.
++
++import (
++	"net"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// serveHookAnswer serves one canned answer to every hook call on path (nil: take the call and never answer inside the
++// caller's patience); the returned func stops it.
++func serveHookAnswer(t *testing.T, path string, answer *proto.Response) func() {
++	t.Helper()
++	ln, err := net.Listen("unix", path)
++	if err != nil {
++		t.Fatalf("listen %s: %v", path, err)
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(conn net.Conn) {
++				defer conn.Close()
++				var h map[string]any
++				if proto.ReadFrame(conn, &h) != nil {
++					return
++				}
++				_ = proto.WriteFrame(conn, proto.HelloAck{OK: true, MinProto: proto.Version, MaxProto: proto.Version,
++					Server: "mock", DomainID: "test", Challenge: "00112233"})
++				var r map[string]any
++				if proto.ReadFrame(conn, &r) != nil {
++					return
++				}
++				if answer == nil {
++					time.Sleep(10 * time.Second) // a front that never answers inside the caller's patience
++					return
++				}
++				_ = proto.WriteFrame(conn, *answer)
++			}(c)
++		}
++	}()
++	return func() { ln.Close(); <-done }
++}
++
++func TestAnUnansweredRowNamesTheFrontAndTheCheckItWaitedOn(t *testing.T) {
++	gate := `{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"ls"}}`
++	late := &proto.Response{OK: false, Error: "hook_deadline", Detail: "PreToolUse past 7s"}
++	for _, tc := range []struct {
++		name           string
++		native         *proto.Response
++		by, handedBack string
++	}{
++		{"handed back", &proto.Response{OK: false, Error: "hook_unavailable", Detail: "not_moved:door.store_cold"}, "python", "door.store_cold"},
++		{"native", late, "native", ""},
++	} {
++		state, err := os.MkdirTemp("", "nr-")
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { os.RemoveAll(state) })
++		primarySock := filepath.Join(state, "run", "fleetd.sock")
++		if err := os.MkdirAll(filepath.Dir(primarySock), 0o700); err != nil {
++			t.Fatal(err)
++		}
++		stopPrimary := serveHookAnswer(t, primarySock, late)
++		stopNative := serveHookAnswer(t, filepath.Join(state, "run", "fleetd-native.sock"), tc.native)
++		setRouteWords(t, primarySock, "ops", "hook")
++		setRouteWords(t, primarySock, "events", "PreToolUse")
++		_, errOut, rc := runCLI(t, gate, "hook", "--sock", primarySock, "--timeout", "2000", "--hello", "500")
++		stopNative()
++		stopPrimary()
++		rows := counterRows(t, state)
++		if rc != 0 || len(rows) != 1 || rows[0]["why"] != "hook_deadline" || rows[0]["answered_by"] != tc.by {
++			t.Fatalf("%s: rc=%d stderr=%q rows=%v; want one hook_deadline row answered_by %s", tc.name, rc, errOut, rows, tc.by)
++		}
++		if got, _ := rows[0]["handback_reason"].(string); got != tc.handedBack {
++			t.Fatalf("%s: handback_reason %q, want %q: %v", tc.name, got, tc.handedBack, rows[0])
++		}
++	}
++}
+diff --git a/cmd/fleet/hookfront.go b/cmd/fleet/hookfront.go
+new file mode 100644
+index 0000000..6f02072
+--- /dev/null
++++ b/cmd/fleet/hookfront.go
+@@ -0,0 +1,94 @@
++package main
++
++import (
++	"strings"
++	"sync"
++
++	"github.com/akapug/fleet/client/internal/hookcount"
++	"github.com/akapug/fleet/client/internal/proto"
++	"github.com/akapug/fleet/client/internal/sock"
++)
++
++// WHICH FRONT HELD THE CALL (gen3 218720bc1a07, client/cmd/fleet/hooksocket.go hookSource). A hook call can be answered
++// by the Rust native socket, by the Python primary, or by the primary after the native socket handed the call back (a
++// typed zero-side-effect refusal). Every hooks-unanswered.jsonl row says which front held the call when it was written
++// (answered_by: native | python | none) and, for a call the native front handed back, why it did (handback_reason: the
++// native refusal's not_moved reason, else its code). So a hook_deadline row past the Python front names the check it
++// waited on (12-06 5:08 and 5:12am PT, fleet-front-expert: two PreToolUse:Bash rows read hook_deadline with no word of
++// which front ran past it).
++//
++// Gen3 218720bc1a07 builds this on the socket-report tracker of its f3df302dd5 (via/fallback and the
++// FLEET_HOOK_REPORT_SOCKET stderr line). Gen5 keeps that commit exempt (ledger/gen3_exempt), so this carries only the
++// row half: who holds the call and the hand-back reason. The report flag and the fallback word are not carried.
++const (
++	sourceNative  = "native"
++	sourcePrimary = "primary"
++	sourceNone    = "none"
++)
++
++// answeredBy is the word a hooks-unanswered.jsonl row names a socket by: the primary is the Python front.
++var answeredBy = map[string]string{sourceNative: "native", sourcePrimary: "python", sourceNone: "none"}
++
++// hookSource is the front holding this process's one hook call and the native front's hand-back reason.
++type hookSource struct {
++	mu     sync.Mutex
++	socket string
++	// reason is the native front's word for handing the call back (handBack), empty until it does.
++	reason string
++}
++
++// hookSock is the hook call's source; a fleetc process makes at most one hook call.
++var hookSock = &hookSource{socket: sourceNone}
++
++// publish hands the counter who holds the call now and the hand-back reason (hookcount.Source); h.mu is held.
++func (h *hookSource) publish() { hookcount.Source(answeredBy[h.socket], h.reason) }
++
++// begin publishes the call's starting state, before any socket is reached.
++func (h *hookSource) begin() {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.publish()
++}
++
++// dialed records the socket the call is on now.
++func (h *hookSource) dialed(c *sock.Client) {
++	if c == nil {
++		return
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.socket = sourcePrimary
++	if c.IsNative() {
++		h.socket = sourceNative
++	}
++	h.publish()
++}
++
++// lostOn records a socket the call reached and lost before any answer.
++func (h *hookSource) lostOn(socket string) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.socket = socket
++	h.publish()
++}
++
++// handBack records that the native socket deferred, for reason, and the call goes to the primary; nothing is answered
++// yet.
++func (h *hookSource) handBack(reason string) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.socket, h.reason = sourceNone, reason
++	h.publish()
++}
++
++// handbackReason is the native refusal's own reason: the not_moved reason, else its code (and detail), bounded.
++func handbackReason(resp proto.Response) string {
++	reason, cut := strings.CutPrefix(resp.Detail, "not_moved:")
++	if !cut {
++		reason = strings.TrimSuffix(resp.Error+":"+resp.Detail, ":")
++	}
++	if len(reason) > 160 {
++		reason = reason[:160]
++	}
++	return reason
++}
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index 0caf660..4130dd9 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -207,6 +207,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 	// NO REFUSAL IS SILENT (meta 12-02: PreToolUse calls denied as "hook error" with no row): every row this call writes
+ 	// says how long it had waited (waited_ms), and every way it can end without an answer writes one.
+ 	hookcount.Begin(began)
++	hookSock.begin()
+ 	payload, err := io.ReadAll(os.Stdin)
+ 	if err != nil {
+ 		hookcount.AppendDetail(path, eventOverride, "stdin_failed", err.Error())
+@@ -362,6 +363,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		miss("dial_failed", "", err.Error(), true)
+ 	}
+ 	defer c.Close()
++	hookSock.dialed(c)
+ 	_ = os.Remove(filepath.Join(sock.StateRoot(path), dialDownFile))
+ 	left := timeout - waited
+ 	if left <= 0 {
+@@ -508,6 +510,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		// or hook_unavailable not_moved:*): retry the exact same hook request ONCE on
+ 		// primarySock so the caller's own FD and SO_PEERCRED reach Python's guard.
+ 		terminal.Store(nil) // the native refusal is not the peer of the primary attempt
++		hookSock.handBack(handbackReason(resp))
+ 		c.Close()
+ 		retryLeft := timeout - time.Since(began)
+ 		if retryLeft <= 0 {
+@@ -540,6 +543,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 			miss("dial_failed", "", derr.Error(), true)
+ 		}
+ 		defer c2.Close()
++		hookSock.dialed(c2)
+ 		callLeft := timeout - time.Since(began)
+ 		if callLeft <= 0 {
+ 			c2.Close()
+@@ -556,6 +560,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 	// moved. Preserve that attempt across the primary retry, so a lost retry
+ 	// answer cannot hand the same payload to yet another consumer.
+ 	replayBlocked := nativeCallAttempted || c.IsNative()
++	hookSock.dialed(c)
+ 	if err != nil {
+ 		c.Close()
+ 		// NO TRANSPORT FAILURE DENIES (owner 12-02, P0: 26 calls on 12 seats in an hour went out as hook errors). A lost
+diff --git a/internal/hookcount/hookcount.go b/internal/hookcount/hookcount.go
+index eb6fd07..2bcf28f 100644
+--- a/internal/hookcount/hookcount.go
++++ b/internal/hookcount/hookcount.go
+@@ -33,6 +33,7 @@ import (
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/akapug/fleet/client/internal/sock"
+@@ -82,6 +83,26 @@ type record struct {
+ 	WaitedMs *int64 `json:"waited_ms,omitempty"`
+ 	// FrontGeneration is the terminal call's peer; dial misses and older peers may have none.
+ 	FrontGeneration *sock.FrontGeneration `json:"front_generation,omitempty"`
++	// AnsweredBy is the front holding this process's hook call when the row is written (Source): native (the Rust
++	// front), python (the primary socket) or none (no front reached). HandbackReason is the native front's own word for
++	// handing the call to python (its not_moved reason), so a row past python's deadline names the check it waited on
++	// (gen3 218720bc1a07). Both are absent for a process that never named a front; neither ever carries a payload byte.
++	AnsweredBy     string `json:"answered_by,omitempty"`
++	HandbackReason string `json:"handback_reason,omitempty"`
++}
++
++// source is the front holding this process's hook call and the native front's hand-back reason (Source).
++var source struct {
++	sync.Mutex
++	by, handback string
++}
++
++// Source names the front holding this process's hook call now and why the native front handed it back, when it did:
++// every row written after carries both. The caller's kill handler writes from another goroutine, hence the lock.
++func Source(answeredBy, handbackReason string) {
++	source.Lock()
++	defer source.Unlock()
++	source.by, source.handback = answeredBy, handbackReason
+ }
+ 
+ // tool is the tool this process's hook call gates (Tool); empty, rows carry none.
+@@ -131,6 +152,9 @@ func AppendDetail(sockPath, event, why, detail string) {
+ func AppendFromFront(sockPath, event, why, detail string, front *sock.FrontGeneration) {
+ 	defer func() { _ = recover() }()
+ 	rec := record{Event: event, TS: time.Now().UnixMilli(), Why: why, Detail: detail, Seat: seatName(), Tool: tool, FrontGeneration: front}
++	source.Lock()
++	rec.AnsweredBy, rec.HandbackReason = source.by, source.handback
++	source.Unlock()
+ 	if !began.IsZero() {
+ 		ms := time.Since(began).Milliseconds()
+ 		rec.WaitedMs = &ms

@@ -1,0 +1,966 @@
+//! The two halves of one fold: PreCompact captures, SessionStart(compact) carries (gen3 compactend.py `run`'s power-compact
+//! arm, resumeturn.py `note_precompact`, powercompact.py `write_manifest`, `_since`, `prepare_attach`, compaction.py
+//! `_fold_carry` and `for_hook`'s carry arm).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{json, Map, Value};
+
+use super::owners::{self, py_str, OwnerReader, OwnerWord};
+use super::render::{self, Carry};
+use super::score;
+use super::*;
+use crate::effects::ValidatedEffect;
+use crate::facts::truthy;
+
+/// The effect PreCompact's answer carries its capture in, written once the answer has left ([`settle_precompact`]).
+pub const PRECOMPACT: &str = "powercompact_precompact";
+/// The effect a carried fold's answer marks its consumption with ([`settle_consume`]).
+pub const CONSUME: &str = "powercompact_consume";
+/// The effect a power-compact start's answer rewrites the fold fallback's rules file with (gen3 f3ad2b5c3eac's settle
+/// write), settled by [`crate::settle::rung_writes`] once the answer has left.
+pub const RULES_FILE: &str = "powercompact_rules";
+/// `resumeturn.PRECOMPACT_WAIT_S`: the bounded wait on the resume state's lock.
+const PRECOMPACT_WAIT: Duration = Duration::from_secs(2);
+/// `_SINCE_NEEDLES`: the bytes a Claude line must hold to be a compact boundary or an owner word.
+const SINCE_NEEDLES: [&str; 3] = ["\"compact_boundary\"", "\"queued_command\"", "\"user\""];
+
+fn now() -> f64 { UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64) }
+fn random_hex16() -> String { fleetd_infra::crypto::random_bytes::<16>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default() }
+fn witness_sha(session: &str, epoch: &str, attempt: &str, len: u64) -> String { sha256_hex(format!("{session}|{epoch}|{attempt}|{len}").as_bytes()) }
+fn map_u64(m: &Map<String, Value>, k: &str) -> Option<u64> { m.get(k).filter(|v| !v.is_boolean()).and_then(Value::as_u64) }
+fn map_f64(m: &Map<String, Value>, k: &str) -> Option<f64> { m.get(k).filter(|v| !v.is_boolean()).and_then(Value::as_f64) }
+fn parse_epoch_str(ts: &str) -> Option<f64> { UtcTimestamp::parse_rfc3339(ts).or_else(|| UtcTimestamp::parse_iso_utc(ts)).map(UtcTimestamp::as_unix_f64) }
+fn write_pyjson_line(path: &Path, val: &Value, indent: Option<usize>) { write_text(path, &(fleetd_infra::pyjson::dumps_value(val, indent, true) + "\n")); }
+fn join_blocks<'a>(parts: impl IntoIterator<Item = &'a str>) -> String { parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n") }
+
+type ResumeStoreStamp = (u64, u64, u64, i64, i64, i64, i64);
+type ResumeStoreEntry = (PathBuf, ResumeStoreStamp, Arc<Value>);
+
+fn cached_resumeturn(global_dir: &Path) -> Option<Arc<Value>> {
+    static CACHE: OnceLock<Mutex<Vec<ResumeStoreEntry>>> = OnceLock::new();
+    let path = global_dir.join(".state").join("resumeturn.json");
+    let meta = match fs::metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        _ => return None,
+    };
+    let stamp = (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec());
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let settled = fleetd_infra::time::unix_now_ns().is_some_and(|now_ns| now_ns - mtime_ns.max(ctime_ns) >= 2_000_000_000);
+    let cache = CACHE.get_or_init(Default::default);
+    if settled {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
+            let doc = Arc::clone(&held[pos].2);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            return Some(doc);
+        }
+    }
+    let bytes = read_regular(&path).ok()?;
+    let doc = Arc::new(fleetd_infra::json::decode::<Value>(&bytes).ok()?);
+    if settled {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(p, _, _)| p != &path);
+        while held.len() >= 16 {
+            held.remove(0);
+        }
+        held.push((path, stamp, Arc::clone(&doc)));
+    }
+    Some(doc)
+}
+
+/// A transcript record's own `timestamp` (ISO 8601 as Claude Code writes it) as UTC epoch seconds.
+fn record_epoch(rec: &Map<String, Value>) -> Option<f64> {
+    parse_epoch_str(rec.get("timestamp").and_then(Value::as_str)?.trim())
+}
+
+// --- PreCompact ------------------------------------------------------------------------------------------------------
+
+/// `compaction_key`: the resume-state key one session's compaction is accounted under.
+fn compaction_key(seat: Option<&str>, session: &str) -> String {
+    seat.filter(|s| !s.is_empty()).map_or_else(|| format!("session:{}", session.chars().take(8).collect::<String>()), str::to_string)
+}
+
+/// `_transcript_position`: (length, inode, device) of a regular transcript file.
+fn transcript_position(transcript: &str) -> Option<(u64, u64, u64)> {
+    let meta = fs::metadata(transcript).ok().filter(fs::Metadata::is_file)?;
+    Some((meta.len(), meta.ino(), meta.dev()))
+}
+
+/// Open a transcript file following final symlinks to regular files while refusing FIFOs, devices,
+/// directories, and symlink loops without blocking.
+fn open_transcript(transcript: &str) -> std::io::Result<File> {
+    let target = fleetd_infra::fs::shared_target(Path::new(transcript))?;
+    let file = fleetd_infra::fs::open_no_follow(&target, std::fs::OpenOptions::new().read(true), true)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "transcript is not a regular file"));
+    }
+    Ok(file)
+}
+
+/// `collect_open_obligations` with no resident kernel: `compaction.recovery_receipt` over the transcript's tail (the typed
+/// obligation snapshots, folded by id and revision; a partial or conflicting revision is UNKNOWN, never open; an
+/// unreadable line opens nothing).
+fn open_obligations(transcript: &str, scan: u64) -> Vec<Value> {
+    const STATES: [&str; 6] = ["open", "discharged", "completed", "cancelled", "handed_off", "breached"];
+    let Ok(mut fh) = open_transcript(transcript) else { return Vec::new() };
+    let Ok(size) = fh.seek(SeekFrom::End(0)) else { return Vec::new() };
+    let start = size.saturating_sub(scan);
+    let mut raw = Vec::new();
+    if fh.seek(SeekFrom::Start(start)).is_err() || fh.take(scan).read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if !raw.ends_with(b"\n") || lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let (mut latest, mut uncertain): (BTreeMap<String, Map<String, Value>>, std::collections::BTreeSet<String>) = Default::default();
+    for line in lines {
+        let row = match fleetd_infra::json::decode::<Value>(line.as_bytes()) {
+            Ok(Value::Object(m)) => m,
+            _ if line.trim().is_empty() => continue,
+            _ => return Vec::new(),
+        };
+        if row.get("isSidechain").is_some_and(truthy) || !matches!(row.get("type").and_then(Value::as_str), Some("promise" | "obligation")) { continue; }
+        let Some(key) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+        let Some(rev) = row.get("revision").filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|r| *r >= 1) else {
+            uncertain.insert(key);
+            continue;
+        };
+        if !row.get("state").and_then(Value::as_str).is_some_and(|s| STATES.contains(&s)) {
+            uncertain.insert(key);
+            continue;
+        }
+        match latest.get(&key).and_then(|o| o.get("revision")).and_then(Value::as_i64) {
+            Some(old) if rev == old && latest.get(&key) != Some(&row) => { uncertain.insert(key); }
+            Some(old) if rev <= old => {}
+            _ => { latest.insert(key, row); }
+        }
+    }
+    let snapshots: Vec<Value> = latest.iter().filter(|(k, _)| !uncertain.contains(*k)).map(|(_, r)| Value::Object(r.clone())).collect();
+    let receipt = sha256_hex(fleetd_infra::pyjson::dumps_value(&json!([snapshots, uncertain]), None, true).as_bytes());
+    snapshots.iter()
+        .filter(|r| r.get("state").and_then(Value::as_str) == Some("open") && r.get("text").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()))
+        .map(|r| {
+            let rev = r.get("revision").filter(|v| truthy(v)).map_or_else(|| receipt.clone(), |v| py_str(Some(v), ""));
+            json!({"id": py_str(r.get("id"), "?"), "revision": rev, "text": py_str(r.get("text"), "")})
+        }).collect()
+}
+
+/// `collect_live_workers`: the session's live background worker records (`<session dir>/live-workers.json`).
+fn live_workers(global_dir: &Path, session: &str) -> Vec<Value> {
+    if session.is_empty() { return Vec::new(); }
+    let Ok(bytes) = read_regular(&crate::settle::session_dir(global_dir, session).join("live-workers.json")) else { return Vec::new() };
+    match fleetd_infra::json::decode::<Value>(&bytes) {
+        Ok(Value::Array(items)) => items.into_iter().filter(|w| w.get("pid").is_some_and(|p| p.is_i64() || p.is_u64())).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// PreCompact (and a plugin-served PostCompact, which fires no PreCompact): the steering hint for a power-compact main
+/// thread, and the capture its settlement writes. The answer path reads no transcript for the owner's words or the
+/// tail: 12-01 that read ran past PreCompact's 5.75 s on every large transcript.
+pub fn precompact(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    seat: Option<&str>,
+    post_compact: bool,
+) -> (Option<String>, Option<ValidatedEffect>) {
+    let text = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
+    let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty());
+    let (session, transcript) = (text("session_id"), text("transcript_path"));
+    if session.is_empty() || (post_compact && (payload.get("compact_summary") != Some(&json!("")) || agent.is_some())) {
+        return (None, None);
+    }
+    let knobs = Knobs::new(global_dir, settings);
+    let (at, attempt, position) = (now(), random_hex16(), transcript_position(transcript));
+    let power = agent.is_none() && knobs.enabled(environ, seat);
+    let (obligations, workers) = if power {
+        (open_obligations(transcript, knobs.handoff_tail_bytes()), live_workers(global_dir, session))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let epoch = fleetd_infra::pyjson::float_repr(at);
+    let hint = (power && !post_compact).then(|| {
+        let words = owners::cached(global_dir, session);
+        let witness = witness_sha(session, &epoch, &attempt, position.map_or(0, |p| p.0));
+        let instructions = knobs.summary_instructions(session);
+        render::steering_hint(&Carry {
+            session_id: session, compact_epoch: &epoch, carry_attempt: &attempt, witness_sha: &witness,
+            owner_words: &words, relayed: &[], obligations: &obligations, workers: &workers,
+            recent_tail: &[], tail_window_s: 0, transcript_path: transcript,
+        }, &instructions, DEFAULT_STEERING_MAX_BYTES)
+    });
+    let effect = ValidatedEffect::from_value(&json!({"op": PRECOMPACT, "args": {"capture": {
+        "session": session, "seat": seat, "trigger": text("trigger"), "agent": agent, "transcript": transcript, "at": at,
+        "attempt": attempt, "position": position.map(|(len, ino, dev)| json!([len, ino, dev])), "power": power,
+        "obligations": obligations, "workers": workers,
+    }}})).ok();
+    (hint, effect)
+}
+
+/// Once PreCompact's answer has left: `note_precompact`'s resume record (every main or subagent thread), then for a
+/// power-compact main thread `write_manifest`. Fail-open: a write that does not happen leaves the fold to its banner.
+pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, effect: &ValidatedEffect) {
+    let Some(cap) = effect.args.get("capture").and_then(Value::as_object) else { return };
+    let text = |k: &str| cap.get(k).and_then(Value::as_str).unwrap_or("");
+    let session = text("session");
+    let seat = cap.get("seat").and_then(Value::as_str);
+    let position = cap.get("position").and_then(Value::as_array).and_then(|p| match p.as_slice() {
+        [a, b, c] => Some((a.as_u64()?, b.as_u64()?, c.as_u64()?)),
+        _ => None,
+    });
+    let at = cap.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+    let mut rec = json!({"session": session, "trigger": text("trigger"), "agent": cap.get("agent").cloned().unwrap_or(Value::Null),
+                         "at": at, "carry_attempt": text("attempt")});
+    if let Some((len, ino, dev)) = position {
+        rec["transcript_len"] = json!(len);
+        rec["transcript_ino"] = json!(ino);
+        rec["transcript_dev"] = json!(dev);
+    }
+    if !note_precompact(global_dir, &compaction_key(seat, session), rec) || cap.get("power") != Some(&Value::Bool(true)) {
+        return;
+    }
+    let knobs = Knobs::new(global_dir, settings);
+    let transcript = text("transcript");
+    let reader = OwnerReader::new(global_dir);
+    let snap = owners::capture(global_dir, transcript, position, session, &reader);
+    let epoch = fleetd_infra::pyjson::float_repr(at);
+    let witness = witness_sha(session, &epoch, text("attempt"), snap.cut);
+    let window = knobs.tail_window_s(seat);
+    let tail = if snap.cursor.is_some() { recent_tail(&knobs, transcript, window, now(), snap.cut, position.map(|p| (p.2, p.1))) } else { Vec::new() };
+    let captured_at = now();
+    let relayed: Vec<Value> = seat.filter(|s| !s.is_empty()).map_or_else(Vec::new, |recipient| {
+        let p = store_dir(global_dir).join(format!("relays.{}.json", super::safe_name(recipient)));
+        let Ok(bytes) = read_regular(&p) else { return Vec::new() };
+        let Ok(Value::Array(items)) = fleetd_infra::json::decode::<Value>(&bytes) else { return Vec::new() };
+        items.into_iter().filter(|it| it.get("kind").and_then(Value::as_str) == Some("relayed_reminder") && it.get("recipient").and_then(Value::as_str) == Some(recipient)).collect()
+    });
+    let manifest = json!({
+        "v": 1, "family": "claude", "session_id": session, "seat": seat.unwrap_or(""), "compact_epoch": epoch,
+        "carry_attempt": text("attempt"), "trigger": if text("trigger").is_empty() { "auto" } else { text("trigger") },
+        "transcript_path": transcript, "transcript_size": snap.cut, "transcript_cursor": snap.cursor, "witness_sha": witness,
+        "captured_at": captured_at, "owner_words": snap.words.iter().map(OwnerWord::to_json).collect::<Vec<_>>(),
+        "relayed_directives": relayed, "open_obligations": cap.get("obligations").cloned().unwrap_or(json!([])),
+        "live_workers": cap.get("workers").cloned().unwrap_or(json!([])), "tail_window_s": window, "recent_tail": tail,
+    });
+    write_pyjson_line(&manifest_path(global_dir, session), &manifest, Some(2));
+}
+
+/// `note_precompact`'s one state touch, under the resume state's lock (`<global>/.state/resumeturn.json.lock`), waited for
+/// at most [`PRECOMPACT_WAIT`]. A store that does not read strictly is never rebuilt over: nothing is written.
+fn note_precompact(global_dir: &Path, key: &str, rec: Value) -> bool {
+    let path = global_dir.join(".state").join("resumeturn.json");
+    if fs::create_dir_all(global_dir.join(".state")).is_err() {
+        return false;
+    }
+    let Ok(_held) = LockGuard::exclusive_until(&global_dir.join(".state").join("resumeturn.json.lock"), Instant::now() + PRECOMPACT_WAIT, Duration::from_millis(5)) else {
+        return false;
+    };
+    let mut store = match read_regular(&path) {
+        Ok(bytes) => match fleetd_infra::json::decode::<Value>(&bytes) {
+            Ok(Value::Object(m)) => m,
+            _ => return false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(_) => return false,
+    };
+    let entry = store.entry(key.to_string()).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    entry["precompact"] = rec;
+    let body = fleetd_infra::pyjson::dumps_value(&Value::Object(store), None, false);
+    replace_atomic(&path, body.as_bytes(), ReplaceOptions { mode: 0o600 }).is_ok()
+}
+
+/// `extract_recent_tail` for a Claude transcript: the seat's own assistant text and tool results inside `window_s` before
+/// now, read from the last `compaction.powercompact_tail_scan_bytes` before the witnessed cut, chronological.
+fn recent_tail(knobs: &Knobs<'_>, transcript: &str, window_s: i64, now: f64, cut: u64, want: Option<(u64, u64)>) -> Vec<Value> {
+    if transcript.is_empty() || window_s <= 0 || cut == 0 {
+        return Vec::new();
+    }
+    let Ok(mut fh) = open_transcript(transcript) else { return Vec::new() };
+    let Ok(meta) = fh.metadata() else { return Vec::new() };
+    if want.is_some_and(|w| (meta.dev(), meta.ino()) != w) || meta.len() < cut {
+        return Vec::new();
+    }
+    let scan = knobs.scan_bytes(TAIL_SCAN_SETTING, DEFAULT_TAIL_SCAN_BYTES);
+    let start = cut.saturating_sub(scan.max(1).saturating_add(1));
+    let mut raw = vec![0u8; (cut - start) as usize];
+    if fh.seek(SeekFrom::Start(start)).is_err() || fh.read_exact(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let mut body: &[u8] = &raw;
+    if start > 0 {
+        body = body.iter().position(|b| *b == b'\n').map_or(&[], |nl| &body[nl + 1..]);
+    }
+    if !body.ends_with(b"\n") {
+        match body.iter().rposition(|b| *b == b'\n') {
+            Some(nl) => body = &body[..nl + 1],
+            None => return Vec::new(),
+        }
+    }
+    let cutoff = now - window_s as f64;
+    let mut items = Vec::new();
+    for line in String::from_utf8_lossy(body).lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { continue };
+        let ts = ["timestamp", "ts", "created_at"].iter().find_map(|k| rec.get(*k).filter(|v| truthy(v))).map(|v| py_str(Some(v), "")).unwrap_or_default();
+        let Some(ep) = parse_epoch_str(&ts) else { continue };
+        if ep < cutoff || ep > now + 60.0 || ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic", "synthetic"].iter().any(|k| rec.get(*k).is_some_and(truthy)) {
+            continue;
+        }
+        let content = rec.get("message").and_then(|m| m.get("content"));
+        let mut found: Vec<(&str, String)> = Vec::new();
+        match rec.get("type").and_then(Value::as_str) {
+            Some("assistant") => found.push(("assistant", content_text(content))),
+            Some("user") => {
+                for b in content.and_then(Value::as_array).into_iter().flatten() {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        found.push(("tool_result", content_text(b.get("content"))));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (kind, text) in found {
+            if text.trim().is_empty() || text.contains(render::VERBATIM_TAG) {
+                continue;
+            }
+            items.push(json!({"kind": kind, "ts": ts, "text": clip(&text, 2048)}));
+        }
+    }
+    if items.len() > 200 {
+        items.drain(..items.len() - 200);
+    }
+    items
+}
+
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(m) if matches!(m.get("type").and_then(Value::as_str), Some("text" | "input_text" | "output_text")) => {
+                    m.get("text").and_then(Value::as_str).map(str::to_string)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// `_clip_tail_text`.
+fn clip(text: &str, max_bytes: usize) -> String {
+    let raw = text.trim();
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut cut = max_bytes;
+    while !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n... [clipped {} bytes]", raw[..cut].trim_end(), raw.len() - max_bytes)
+}
+
+// --- SessionStart(compact) -------------------------------------------------------------------------------------------
+
+/// What `_since` found past a manifest's capture.
+struct Since {
+    aged: bool,
+    boundaries: usize,
+    boundary_at: Vec<Option<f64>>,
+    /// Newest first.
+    newer: Vec<OwnerWord>,
+}
+
+/// `_since`: the transcript past `manifest`'s capture; None when the manifest is not bound to this transcript (no cursor,
+/// another file, a rewritten cut) or more was appended than one answer-path read takes.
+fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now: f64) -> Option<Since> {
+    let msize = map_u64(manifest, "transcript_size")?;
+    let cursor = manifest.get("transcript_cursor")?.as_object()?;
+    let (offset, dev, ino) = (map_u64(cursor, "offset")?, map_u64(cursor, "dev")?, map_u64(cursor, "ino")?);
+    if offset > msize { return None; }
+    let start = msize.saturating_sub(owners::MANIFEST_CUT_BYTES).min(offset.saturating_sub(1));
+    let mut fh = open_transcript(transcript).ok()?;
+    let meta = fh.metadata().ok().filter(fs::Metadata::is_file)?;
+    if (meta.dev(), meta.ino()) != (dev, ino) || meta.len() < msize { return None; }
+    let length = meta.len() - start;
+    if length > knobs.scan_bytes(STALE_SCAN_SETTING, DEFAULT_STALE_SCAN_BYTES) { return None; }
+    let aged = meta.len() > msize && map_f64(manifest, "captured_at").is_some_and(|at| now - at > knobs.stale_manifest_s());
+    let mut observed = vec![0u8; length as usize];
+    fh.seek(SeekFrom::Start(start)).ok()?;
+    fh.read_exact(&mut observed).ok()?;
+    let anchor = &observed[..(msize - start) as usize];
+    let line_start = start + anchor.iter().rposition(|b| *b == b'\n').map_or(0, |p| p as u64 + 1);
+    if offset != line_start || Some(sha256_hex(anchor).as_str()) != cursor.get("anchor").and_then(Value::as_str) { return None; }
+    let mut out = Since { aged, boundaries: 0, boundary_at: Vec::new(), newer: Vec::new() };
+    if meta.len() == msize {
+        out.aged = false;
+        return Some(out);
+    }
+    let session = manifest.get("session_id").and_then(Value::as_str).unwrap_or("");
+    let end = observed.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+    let from = (offset - start) as usize;
+    let mut reader: Option<OwnerReader> = None;
+    for raw in observed[from.min(end)..end].split(|b| *b == b'\n') {
+        let line = String::from_utf8_lossy(raw);
+        if !SINCE_NEEDLES.iter().any(|n| line.contains(n)) {
+            continue;
+        }
+        let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else { continue };
+        if rec.get("type").and_then(Value::as_str) == Some("system") && rec.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+            out.boundaries += 1;
+            out.boundary_at.push(record_epoch(&rec));
+            continue;
+        }
+        if session.is_empty() || rec.get("sessionId").and_then(Value::as_str) != Some(session) {
+            continue;
+        }
+        if let Some(word) = reader.get_or_insert_with(|| OwnerReader::new(knobs.global_dir)).word(&line) {
+            out.newer.push(word);
+        }
+    }
+    out.newer.reverse();
+    Some(out)
+}
+
+/// `_delivered_before_upgrade`: whether a pre-upgrade consumption record (`<epoch>:<attempt>`, no boundary count) already
+/// delivered this fold. Never attach twice: an unreadable time, or an old key that is not the newest, counts as delivered.
+fn delivered_before_upgrade(consumed: &Map<String, Value>, legacy: &str, boundary_at: &[Option<f64>]) -> bool {
+    let seen: Vec<&str> = consumed.get("seen").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    if !seen.contains(&legacy) || boundary_at.len() >= 2 {
+        return false;
+    }
+    let Some(first) = boundary_at.first() else { return true };
+    match (first, map_f64(consumed, "last_at")) {
+        (Some(at), Some(last)) if seen.last() == Some(&legacy) => *at <= last,
+        _ => true,
+    }
+}
+
+/// One fold's carry for SessionStart(compact): the text, and the consumption its answer settles.
+#[derive(Debug, Default)]
+pub struct FoldCarry {
+    pub text: String,
+    /// The `powercompact_consume` effect a carried manifest stages: gen3 _fold_carry's `mark_consumed` through
+    /// `caller.after`, so an answer that never reached the seat loses no carry.
+    pub consume: Option<ValidatedEffect>,
+    /// The `powercompact_score` effect every fold's answer stages (super::score): its one terminal row, once it has left.
+    pub score: Option<ValidatedEffect>,
+    /// The `powercompact_rules` effect every power-compact start's answer stages where a state root is bound: this
+    /// start's own rules restore and recovery pointer, written to the fold fallback once the answer has left.
+    pub rules_file: Option<ValidatedEffect>,
+}
+
+fn fab_home_from_env(environ: &BTreeMap<String, String>, global_dir: &Path) -> PathBuf {
+    fleetd_infra::fabhome::fab_home_in(&|k| environ.get(k).cloned()).unwrap_or_else(|| global_dir.to_path_buf())
+}
+
+/// `for_hook`'s carry arm for a power-compact seat (`_fold_carry` then the recovery pointer): the fold's own manifest when
+/// the PreCompact record vouches for it, an out-of-date one under its age banner, else the INCOMPLETE banner ahead of
+/// `plain` (the compaction block the seat gets anyway). `lane` is the host's pinned lane this start's own rules restore
+/// is rebuilt from (gen3 f3ad2b5c3eac `rules_restore`, never a file another call wrote; None: no restore) and
+/// `state_root` the bound root the fold fallback's rules file lives under (None: unbound, so no "[fleet rules]" stub
+/// names it and no rules file is staged). `Err` is gen3's `not_moved:` deferral: a lane this host cannot read hands the
+/// start back rather than restore from a guess. None when this is no power-compact compaction to carry.
+///
+/// `beside` is what the same answer's other notes take (the session-start line and its separator): the WHOLE answer
+/// stays inside the seat's inline cap, because Claude Code files any hook context over 10,000 characters away and
+/// shows a 2 KB preview (example-org-inc-claude 12-09: 13,295 to 15,553-character answers, its owner words in a file). The
+/// owner words take the room first, then the recovery pointer, then the pinned rules (or the "[fleet rules]" stub),
+/// then DELEGATED RESULTS trimmed to what is left, its own omitted line naming the rest and the recheck route.
+#[allow(clippy::too_many_arguments)]
+pub fn fold_carry(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    payload: &Map<String, Value>,
+    caller: &super::CallerSeat,
+    plain: &str,
+    chat_dir: Option<&Path>,
+    fab_home: Option<&Path>,
+    lane: Option<&crate::pinnedlane::PinnedSource>,
+    state_root: Option<&Path>,
+    beside: usize,
+) -> Result<Option<FoldCarry>, String> {
+    let text = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
+    let (session, transcript) = (text("session_id"), text("transcript_path"));
+    let knobs = Knobs::new(global_dir, settings);
+    let seat = match caller {
+        super::CallerSeat::Seat(seat) => seat.as_deref(),
+        super::CallerSeat::Mismatch { seat } => Some(seat.as_str()),
+    };
+    if text("source") != "compact" || session.is_empty() || !transcript.ends_with(".jsonl") || !knobs.enabled(environ, seat) {
+        return Ok(None);
+    }
+    // gen3 f3ad2b5c3eac `rules_restore`: this start's own rules restore, rebuilt from the project's pinned lane under
+    // `compaction.rules_chars` — never read from a file another call wrote. Its generation is taken as its rules are
+    // read, so the rules file the settle rewrites lands generation-ordered behind any earlier publish.
+    let rules_generation = fallback::rules_generation();
+    let rules = match lane {
+        Some(lane) => lane.rules_restore(payload)?,
+        None => String::new(),
+    };
+    // Once the answer has left, the fold fallback's rules file is rewritten with THIS start's restore and pointer
+    // (gen3 start_answer's settle write), so a later missed start prints these rules and not an older call's.
+    let rules_file = state_root.and_then(|_| {
+        ValidatedEffect::from_value(&json!({
+            "op": RULES_FILE,
+            "args": {"session": session, "rules": rules.as_str(), "generation": rules_generation},
+        }))
+        .ok()
+    });
+    let resolved_chat = chat_dir.map(Path::to_path_buf).unwrap_or_else(|| crate::facts::call_chat_dir(environ, None, settings, global_dir));
+    let resolved_fab = fab_home.map(Path::to_path_buf).unwrap_or_else(|| fab_home_from_env(environ, global_dir));
+    let delegated_budget = knobs.delegated_results_bytes();
+    let project_delegated_at = |resolved_seat: Option<&str>, budget: usize| -> Option<String> {
+        if matches!(caller, super::CallerSeat::Mismatch { .. }) || delegated_budget == 0 { return None; }
+        let s = resolved_seat.filter(|s| !s.trim().is_empty())?;
+        super::delegated::render_for_seat(global_dir, &resolved_chat, &resolved_fab, settings, environ, payload, s, budget.min(delegated_budget))
+    };
+    let project_delegated = |resolved_seat: Option<&str>| project_delegated_at(resolved_seat, delegated_budget);
+    let family = environ
+        .get("FLEET_AGENT_HARNESS")
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| matches!(f.as_str(), "claude" | "codex" | "pi" | "devin"))
+        .unwrap_or_else(|| "claude".to_string());
+    let fold = |epoch: &str, witness: &str, manifest: Option<&Map<String, Value>>, delivered: &str, overflow: Option<&Path>, status: &str, reason: &str| {
+        let fold = score::Fold { session, seat: seat.unwrap_or(""), family: &family, epoch, witness, transcript };
+        score::effect(&fold, manifest, delivered, overflow, status, reason)
+    };
+    let recovery = recovery_line(session);
+    // The answer's room is the seat's inline cap less what its other notes take (0: uncapped, everything inline).
+    let room = match knobs.inline_max_bytes(seat) {
+        0 => 0,
+        cap => cap.saturating_sub(beside).max(1),
+    };
+    // DELEGATED RESULTS under their own budget, rendered once: they yield first, so the owner words' room keeps back
+    // only the room the one line naming them needs.
+    let delegated = project_delegated(seat);
+    // gen3 start_answer: the rules restore (or the stub naming where it is verbatim) and the recovery pointer are
+    // reserved ahead of the fold's own block, inside the seat's inline cap.
+    let rules_at = match state_root.map(fallback::folder) {
+        Some(dir) if !rules.is_empty() => format!(
+            "[fleet rules] The pinned rules did not fit beside the owner's words in this answer; they are verbatim at {}.",
+            dir.join(format!("{session}.txt")).display()
+        ),
+        _ => String::new(),
+    };
+    let part = |p: &str| if p.is_empty() { 0usize } else { p.len() + 2 };
+    let reserve = part(&recovery) + part(&rules_at) + if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 };
+    let room_left = |used: usize| (room != 0).then(|| room as i64 - used as i64);
+    let delegated_in = |used: usize| delegated_within(delegated.clone(), room_left(used), |budget| project_delegated_at(seat, budget));
+    // gen3 _fold_carry says the two PreCompact-record faults as bare banners, every prepare_attach fault through
+    // format_incomplete_banner.
+    // A banner fold is scored "incomplete" on the banner it delivered (gen3 _fold_carry `scored(banner, ...)`).
+    let banner = |reason: &str, epoch: &str, witness: &str| {
+        let b = match reason {
+            "missing-precompact-witness" | "missing-transcript-position" => format!("[fleet power-compact INCOMPLETE: {reason}]"),
+            _ => render::incomplete_banner(reason, session),
+        };
+        let score = fold(epoch, witness, None, &b, None, "incomplete", reason);
+        // gen3 start_answer's banner arm: the banner, then the compaction block, then this start's rules restore and
+        // the recovery pointer.
+        let mut body = join_blocks([b.as_str(), plain, rules.as_str(), recovery.as_str()]);
+        if let Some(del) = delegated_in(body.len()) { body = format!("{body}\n\n{del}"); }
+        Some(FoldCarry { text: body, consume: None, score, rules_file: rules_file.clone() })
+    };
+    // A signed caller whose key is enrolled under another session carries nothing, and scores no fold of a seat it is
+    // not: its proved binding disagrees.
+    if matches!(caller, super::CallerSeat::Mismatch { .. }) {
+        return Ok(banner("caller-session-mismatch", "", "").map(|f| FoldCarry { score: None, ..f }));
+    }
+    let store = cached_resumeturn(global_dir);
+    let pre = store.as_deref().and_then(|s| s.get(compaction_key(seat, session))).and_then(|e| e.get("precompact")).and_then(Value::as_object);
+    // The resume key may be shared across a seat's sessions. Both Gen3 and Gen5 writers record the session in the row.
+    let Some(pre) = pre.filter(|p| {
+        p.get("session").and_then(Value::as_str) == Some(session) && p.get("carry_attempt").is_some_and(truthy)
+    }) else {
+        return Ok(banner("missing-precompact-witness", "", ""));
+    };
+    let (epoch, attempt) = (py_str(pre.get("at"), ""), py_str(pre.get("carry_attempt"), ""));
+    let Some(len) = map_u64(pre, "transcript_len").filter(|_| map_u64(pre, "transcript_ino").is_some() && map_u64(pre, "transcript_dev").is_some()) else {
+        return Ok(banner("missing-transcript-position", &epoch, ""));
+    };
+    let carry_cap = if reserve < room { room - reserve } else { room };
+    let witness = witness_sha(session, &epoch, &attempt, len);
+    // The response that holds the generation: this one answer, never its logical call (two answers to one attempt are
+    // two holders, and the one that fails to send releases only its own hold).
+    let holder = random_hex16();
+    Ok(match prepare_attach(&knobs, session, &epoch, &attempt, &witness, seat.unwrap_or(""), carry_cap, transcript, &holder) {
+        Attach::Carried { block, consume, manifest, reason, overflow } => {
+            // gen3 _mark_consumed's score: the manifest against the block it delivered, "ok" when verified, else "stale".
+            let status = if reason == "verified" { "ok" } else { "stale" };
+            let score = fold(&epoch, &witness, Some(&manifest), &block, Some(&overflow), status, reason);
+            // prepare_attach carries only the caller seat's own manifest (seat_ok), so DELEGATED RESULTS were rendered
+            // for that seat above.
+            let text = block;
+            // gen3 start_answer's carried arm: the recovery pointer first, then this start's rules restore — or the
+            // "[fleet rules]" stub naming where it is verbatim when the restore does not fit — inside what the seat's
+            // inline cap leaves of the carry; DELEGATED RESULTS take what is left after them.
+            let mut available = room as i64 - text.len() as i64;
+            let fit = |p: &str, available: &mut i64| -> String {
+                let size = part(p) as i64;
+                if room != 0 && size > *available { return String::new(); }
+                *available -= size;
+                p.to_string()
+            };
+            let pointer = fit(&recovery, &mut available);
+            let stub = fit(&rules_at, &mut available);
+            available += part(&stub) as i64;
+            let restored = match fit(&rules, &mut available) {
+                r if r.is_empty() => { available -= part(&stub) as i64; stub }
+                r => r,
+            };
+            let del = delegated_in((room as i64 - available).max(0) as usize).unwrap_or_default();
+            let text = join_blocks([text.as_str(), del.as_str(), restored.as_str(), pointer.as_str()]);
+            Some(FoldCarry { text, consume: ValidatedEffect::from_value(&json!({"op": CONSUME, "args": consume})).ok(), score, rules_file: rules_file.clone() })
+        }
+        // The same fold asked again: its first answer carried and scored it; this start still answers its own rules
+        // restore and recovery pointer (gen3 start_answer's `plain`).
+        Attach::Deduped => Some(FoldCarry { text: join_blocks([plain, rules.as_str(), recovery.as_str()]), consume: None, score: None, rules_file: rules_file.clone() }),
+        Attach::Incomplete(reason) => banner(&reason, &epoch, &witness),
+    })
+}
+
+/// Room kept back from the owner words for the one line that names DELEGATED RESULTS when none of them fit
+/// ("DELEGATED RESULTS: <n> omitted; recheck: fleet chat pending, fab task list, fab status", its separator counted).
+const DELEGATED_POINTER_RESERVE: usize = 128;
+
+/// DELEGATED RESULTS inside the `left` bytes an answer has (its "\n\n" counted; None: uncapped): `full` under its own
+/// budget when it fits, else `again` rendered to the room left, whose omitted line names the rest and its recheck route,
+/// else nothing.
+pub(crate) fn delegated_within(full: Option<String>, left: Option<i64>, again: impl Fn(usize) -> Option<String>) -> Option<String> {
+    let full = full?;
+    let Some(left) = left else { return Some(full) };
+    if full.len() as i64 + 2 <= left {
+        return Some(full);
+    }
+    let room = usize::try_from(left - 2).ok().filter(|r| *r > 0)?;
+    again(room).filter(|d| d.len() <= room)
+}
+
+enum Attach {
+    Carried { block: String, consume: Value, manifest: Map<String, Value>, reason: &'static str, overflow: std::path::PathBuf },
+    Deduped,
+    Incomplete(String),
+}
+
+/// `prepare_attach`: verify generation, witness, seat, dedupe and currency WITHOUT consuming. An out-of-date manifest (an
+/// earlier generation vouched by its own witness, or overtaken by its age or a later compaction) is carried under its
+/// age banner, never dropped; another session's, another seat's or one failing its own witness is not carried.
+#[allow(clippy::too_many_arguments)]
+fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, witness: &str, seat: &str, inline: usize, transcript: &str, holder: &str) -> Attach {
+    let global_dir = knobs.global_dir;
+    let incomplete = |r: &str| Attach::Incomplete(r.to_string());
+    let bytes = match read_regular(&manifest_path(global_dir, session)) {
+        Ok(b) => b,
+        Err(_) => return incomplete("missing-manifest"),
+    };
+    let Ok(Value::Object(manifest)) = fleetd_infra::json::decode::<Value>(&bytes) else { return incomplete("unreadable-manifest") };
+    if manifest.get("session_id").and_then(Value::as_str) != Some(session) {
+        return incomplete("wrong-generation");
+    }
+    let (m_epoch, m_attempt) = (py_str(manifest.get("compact_epoch"), "None"), py_str(manifest.get("carry_attempt"), "None"));
+    let same_generation = m_epoch == epoch && m_attempt == attempt;
+    let seat_ok = manifest.get("seat").and_then(Value::as_str).unwrap_or("") == seat;
+    if same_generation {
+        if !seat_ok { return incomplete("seat-mismatch"); }
+        if witness.is_empty() || manifest.get("witness_sha").and_then(Value::as_str) != Some(witness) {
+            return incomplete("witness-sha-mismatch");
+        }
+    } else {
+        let Some(msize) = map_u64(&manifest, "transcript_size").filter(|_| seat_ok) else {
+            return incomplete("wrong-generation");
+        };
+        if manifest.get("witness_sha").and_then(Value::as_str) != Some(witness_sha(session, &m_epoch, &m_attempt, msize).as_str()) {
+            return incomplete("wrong-generation");
+        }
+    }
+    let now = now();
+    let Some(found) = since(knobs, &manifest, transcript, now) else {
+        return incomplete(if same_generation { "stale-manifest" } else { "wrong-generation" });
+    };
+    let reason = if !same_generation {
+        "wrong-generation"
+    } else if found.aged || found.boundaries >= 2 {
+        "stale-manifest"
+    } else {
+        "verified"
+    };
+    let key = format!("{epoch}:{attempt}:b{}", found.boundaries);
+    if !reserve(global_dir, session, &key, &format!("{epoch}:{attempt}"), &found.boundary_at, holder, now) {
+        return Attach::Deduped;
+    }
+    // The owner words typed since, newest first, ahead of the manifest's own; each once.
+    let mut words: Vec<OwnerWord> = manifest.get("owner_words").and_then(Value::as_array).into_iter().flatten().filter_map(OwnerWord::of_row).collect();
+    if !found.newer.is_empty() {
+        let mut merged: Vec<OwnerWord> = found.newer.into_iter().chain(words).collect();
+        merged.reverse();
+        words = owners::distinct(merged);
+        words.reverse();
+    }
+    let resolved_seat = manifest.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(seat);
+    let banner = (reason != "verified").then(|| render::stale_banner(manifest.get("captured_at").and_then(Value::as_f64), reason, now));
+    let mut cap = inline;
+    if let Some(b) = banner.as_ref().filter(|_| cap > 0) {
+        cap = cap.saturating_sub(b.len() + 1).max(1);
+    }
+    let overflow = overflow_path(global_dir, session, epoch, attempt);
+    let budgets = (knobs.carry_max_bytes(Some(resolved_seat)), Some(knobs.tail_max_bytes(Some(resolved_seat))), Some(cap));
+    let frame = knobs.selfcheck_frame_text();
+    let (block, _missing) = render_manifest(&manifest, &words, budgets, Some(&overflow), frame.as_deref(), inline_carry(global_dir, session, now).as_ref());
+    let block = match banner {
+        Some(b) => format!("{b}\n{block}"),
+        None => block,
+    };
+    Attach::Carried { block, consume: json!({"session": session, "key": key, "holder": holder}), manifest, reason, overflow }
+}
+
+/// `inline_carry`/`PLUGIN_ROW_FRESH_S` (gen3 99fcb8552a18): the carry plugin's record of the compaction it carried
+/// (`<session>.carry.plugin.json` in the power-compact store): how many owner words its message holds inline
+/// (`owner_words_inline`), the stamps of the oldest and newest of them, and the file the rest are in. A plugin record
+/// this recent is this compaction's: the plugin writes it as the compaction ends and the SessionStart(compact) answer
+/// follows within seconds, while one seat's compactions are minutes apart. An older record, or none (the answer can
+/// come first), is not known to be this compaction's, and the answer then names the carry message's own words instead
+/// of a count.
+pub const PLUGIN_ROW_FRESH_S: f64 = 120.0;
+
+/// `inline_carry`: what the carry plugin's message in this compaction holds of the owner's words, from the plugin's own
+/// record; None when no record is known to be this compaction's (absent, another session's, older than
+/// [`PLUGIN_ROW_FRESH_S`], or without the counts).
+pub fn inline_carry(global_dir: &Path, session: &str, now: f64) -> Option<render::InlineCarry> {
+    let path = store_dir(global_dir).join(format!("{}.carry.plugin.json", safe_name(session)));
+    let row = read_regular(&path).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok())?.as_object()?.clone();
+    if row.get("session").and_then(Value::as_str) != Some(session) {
+        return None;
+    }
+    let at = row.get("at").and_then(Value::as_f64)?;
+    let inline = row.get("owner_words_inline").and_then(Value::as_i64)?;
+    if inline < 0 {
+        return None;
+    }
+    let age = now - at / 1000.0;
+    if !(-5.0..=PLUGIN_ROW_FRESH_S).contains(&age) {
+        return None;
+    }
+    let oldest = row.get("owner_inline_oldest").and_then(Value::as_str).unwrap_or("");
+    let newest = row.get("owner_inline_newest").and_then(Value::as_str).unwrap_or("");
+    if inline > 0 && (oldest.is_empty() || newest.is_empty()) {
+        return None;
+    }
+    Some(render::InlineCarry {
+        inline: inline as usize,
+        oldest: oldest.to_string(),
+        newest: newest.to_string(),
+        path: row.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+    })
+}
+
+/// How long one answer holds the fold generation it carries before another start may carry it: past the longest
+/// SessionStart answer (its deadline is seconds), so only an answer that never settled lets it lapse.
+pub const RESERVE_S: f64 = 120.0;
+const RESERVE_WAIT: Duration = Duration::from_secs(2);
+
+fn read_doc(path: &Path) -> Map<String, Value> {
+    read_regular(path).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+}
+
+/// The session's carry lock (`<session>.consumed.json.lock`): consumption, reservation and release are one critical section.
+fn carry_lock(global_dir: &Path, session: &str) -> Option<LockGuard> {
+    let mut lock = consumed_path(global_dir, session).into_os_string();
+    lock.push(".lock");
+    fs::create_dir_all(store_dir(global_dir)).ok()?;
+    LockGuard::exclusive_until(Path::new(&lock), Instant::now() + RESERVE_WAIT, Duration::from_millis(5)).ok()
+}
+
+/// Whether `holder` may carry generation `key`, reserving it when so. EXACTLY ONE DELIVERY PER GENERATION, AS FAR AS THE
+/// FRONT KNOWS: under the session's carry lock, a generation already consumed (or delivered under its pre-upgrade key) is
+/// refused, and one another answer holds is refused until that answer settles: delivered, it is consumed
+/// ([`settle_consume`]); not delivered, it is released ([`release`]) so a retry carries it. An answer that never settles
+/// (the client gone, its settlement evicted) holds it [`RESERVE_S`]. A lock that cannot be taken carries (fail-open: a
+/// fold may then reach two overlapping starts, never none).
+fn reserve(global_dir: &Path, session: &str, key: &str, legacy: &str, boundary_at: &[Option<f64>], holder: &str, now: f64) -> bool {
+    let guard = carry_lock(global_dir, session);
+    let consumed = read_doc(&consumed_path(global_dir, session));
+    let seen = consumed.get("seen").and_then(Value::as_array).is_some_and(|s| s.iter().any(|k| k.as_str() == Some(key)));
+    if seen || delivered_before_upgrade(&consumed, legacy, boundary_at) {
+        return false;
+    }
+    let Some(_held) = guard else { return true };
+    let path = reserved_path(global_dir, session);
+    let held = read_doc(&path);
+    let other = held.get("key").and_then(Value::as_str) == Some(key)
+        && held.get("holder").and_then(Value::as_str).is_some_and(|h| h != holder)
+        && held.get("at").and_then(Value::as_f64).is_some_and(|at| now - at < RESERVE_S);
+    if other {
+        return false;
+    }
+    write_pyjson_line(&path, &json!({"key": key, "holder": holder, "at": now}), None);
+    true
+}
+
+/// Drop `holder`'s reservation of `key`, under the carry lock already held.
+fn unreserve(global_dir: &Path, session: &str, key: &str, holder: &str) {
+    let path = reserved_path(global_dir, session);
+    let held = read_doc(&path);
+    if held.get("key").and_then(Value::as_str) == Some(key) && held.get("holder").and_then(Value::as_str) == Some(holder) {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// A carried fold's answer that did not reach the seat: its generation is released for the next start.
+pub fn release(global_dir: &Path, effect: &ValidatedEffect) {
+    let text = |k: &str| effect.args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let (Some(session), Some(key), Some(holder)) = (text("session"), text("key"), text("holder")) else { return };
+    let Some(_held) = carry_lock(global_dir, session) else { return };
+    unreserve(global_dir, session, key, holder);
+}
+
+/// `render_verbatim_carry(manifest, max_bytes, tail_max_bytes, inline_max_bytes, overflow_path, carried)` over a
+/// manifest as written (`words`: its owner words, newest first) -> (block, owner words not inline). `carried` is
+/// [`inline_carry`]'s record of what the carry plugin's message in this compaction holds (None: no record known to be
+/// this compaction's, as gen3's `carried=None`).
+pub fn render_manifest(
+    manifest: &Map<String, Value>,
+    words: &[OwnerWord],
+    (max_bytes, tail_max_bytes, inline): (usize, Option<usize>, Option<usize>),
+    overflow: Option<&Path>,
+    frame: Option<&str>,
+    carried: Option<&render::InlineCarry>,
+) -> (String, usize) {
+    let arr = |k: &str| manifest.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let (relayed, obligations, workers, tail) = (arr("relayed_directives"), arr("open_obligations"), arr("live_workers"), arr("recent_tail"));
+    let field = |k: &str| py_str(manifest.get(k), "None");
+    let (session, epoch, attempt, witness) = (field("session_id"), field("compact_epoch"), py_str(manifest.get("carry_attempt"), ""), py_str(manifest.get("witness_sha"), ""));
+    let carry = Carry {
+        session_id: &session, compact_epoch: &epoch, carry_attempt: &attempt, witness_sha: &witness,
+        owner_words: words, relayed: &relayed, obligations: &obligations, workers: &workers, recent_tail: &tail,
+        tail_window_s: manifest.get("tail_window_s").and_then(Value::as_i64).unwrap_or(0),
+        transcript_path: manifest.get("transcript_path").and_then(Value::as_str).unwrap_or(""),
+    };
+    render::verbatim_with_frame(&carry, max_bytes, tail_max_bytes, inline, overflow, frame, carried)
+}
+
+/// `_mark_consumed`, once the carried fold's answer has left: its generation key joins the session's consumed record
+/// (the newest 32 kept), so the same fold asked again is deduped.
+pub fn settle_consume(global_dir: &Path, effect: &ValidatedEffect) {
+    let text = |k: &str| effect.args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let (Some(session), Some(key)) = (text("session"), text("key")) else { return };
+    let held = carry_lock(global_dir, session);
+    let path = consumed_path(global_dir, session);
+    let mut seen: Vec<Value> = match read_doc(&path).remove("seen") { Some(Value::Array(a)) => a, _ => Vec::new() };
+    if !seen.iter().any(|k| k.as_str() == Some(key)) { seen.push(json!(key)); }
+    let keep = seen.len().saturating_sub(32);
+    write_pyjson_line(&path, &json!({"seen": &seen[keep..], "last_at": now()}), None);
+    if let (Some(_), Some(holder)) = (held, text("holder")) { unreserve(global_dir, session, key, holder); }
+}
+
+#[cfg(test)]
+mod hardening_w3_tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("g5-pc-attach-w3-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_no_block_on_fifo<T, F>(fifo: &Path, label: &str, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(String) -> T + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let path_str = fifo.to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f(path_str));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                let _ = OpenOptions::new().write(true).open(fifo);
+                let _ = handle.join();
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_readers_do_not_block_on_fifo_and_follow_regular_symlink() {
+        let dir = fresh_dir("fifo");
+        let fifo = dir.join("transcript.jsonl");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        let obs = run_no_block_on_fifo(&fifo, "open_obligations", |p| open_obligations(&p, 4096));
+        assert!(obs.is_empty());
+
+        let dir_tail = dir.clone();
+        let tail = run_no_block_on_fifo(&fifo, "recent_tail", move |p| {
+            let settings = BTreeMap::new();
+            let knobs = Knobs::new(&dir_tail, &settings);
+            recent_tail(&knobs, &p, 600, 1_700_000_000.0, 16, None)
+        });
+        assert!(tail.is_empty());
+
+        let dir_since = dir.clone();
+        let since_none = run_no_block_on_fifo(&fifo, "since", move |p| {
+            let settings = BTreeMap::new();
+            let knobs = Knobs::new(&dir_since, &settings);
+            let mut manifest = Map::new();
+            manifest.insert("transcript_size".into(), json!(100));
+            manifest.insert(
+                "transcript_cursor".into(),
+                json!({"offset": 0, "dev": 1, "ino": 1, "anchor": ""}),
+            );
+            since(&knobs, &manifest, &p, 1_700_000_000.0).is_none()
+        });
+        assert!(since_none);
+
+        // Symlink to a regular transcript file must still read obligations.
+        let regular = dir.join("real.jsonl");
+        let line = json!({"type": "obligation", "id": "ob-1", "revision": 1, "state": "open", "text": "finish audit"}).to_string();
+        fs::write(&regular, format!("{line}\n")).unwrap();
+        let link = dir.join("link.jsonl");
+        symlink(&regular, &link).unwrap();
+        let got = open_obligations(&link.to_string_lossy(), 4096);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].get("id").and_then(Value::as_str), Some("ob-1"));
+    }
+}

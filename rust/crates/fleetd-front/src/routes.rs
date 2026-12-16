@@ -1,0 +1,170 @@
+//! The routing table: every op gen3 routes, the duty that owns it, and how gen5 serves it today. The table IS the ledger
+//! file ledger/routes-duty1.jsonl (one row per op, generated from gen3's own composed server; docs/duty1-front.md), compiled
+//! in, so the router and the ledger can never disagree. An op the table does not hold is `unsupported_operation`, as in
+//! gen3; an op it holds whose duty is not built answers `not_implemented` naming the duty, never a silent pass.
+
+use serde::Deserialize;
+use std::collections::HashMap;
+
+/// The ledger rows, as committed.
+pub const LEDGER: &str = include_str!("../../../../ledger/routes-duty1.jsonl");
+
+/// How the front serves an op today: `Native` (front itself), `NotImplemented` (duty not built yet),
+/// `Duty` (plugged through `fleetd_infra::duty`), `Unavailable` (hook frame with no hook engine).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Serve { Native, NotImplemented, Duty, Unavailable }
+
+/// What kind of word the op is: `Handshake` (hello), `Transport` (ping/hook/page.next), or `Handler`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind { Handshake, Transport, Handler }
+
+/// One row of the table. The ledger's other members (gen3 module, basis, check) are for readers, not the router.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Route {
+    pub op: String, pub duty: u8, pub duty_name: String, pub kind: Kind, pub serve: Serve,
+    pub authenticated: bool, pub fields: Vec<String>,
+    /// Every call writes: a retried try carrying the same attempt joins its first run (gen3 `Handler.mutating`).
+    #[serde(default)] pub mutating: bool,
+    /// The route carries several verbs and its duty says per request whether this one writes (gen3 `Handler.writes`).
+    #[serde(default)] pub writes_by_request: bool,
+    /// A long poll: it parks in the wait pool, out of the call pool (gen3 `Handler.waits`).
+    #[serde(default)] pub waits: bool,
+    /// The data member a list answer streams in ("stdout" or "lines"): a `pages: true` call is answered in pages.
+    #[serde(default)] pub pages: Option<String>,
+    /// The route's own deadline in seconds, past `fleetd.handler_timeout_s` (gen3 `Handler.deadline`).
+    #[serde(default)] pub deadline_s: Option<f64>,
+}
+
+/// The table, by op.
+pub struct Table { routes: HashMap<String, Route> }
+
+impl Table {
+    /// The compiled-in ledger. A row that does not read is a build defect, caught by this crate's tests.
+    pub fn ledger() -> Table { Table::parse(LEDGER).expect("ledger/routes-duty1.jsonl reads (routes::tests)") }
+
+    pub fn parse(text: &str) -> Result<Table, String> {
+        let mut routes = HashMap::new();
+        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+            let ln = n + 1;
+            let route: Route = fleetd_infra::json::decode(line.as_bytes()).map_err(|e| format!("ledger line {ln}: {e}"))?;
+            if crate::duty_name(route.duty) != Some(route.duty_name.as_str()) {
+                return Err(format!("ledger line {ln}: {} names duty {} as {:?}, PLAN.md does not", route.op, route.duty, route.duty_name));
+            }
+            if route.deadline_s.is_some_and(|s| !s.is_finite() || s <= 0.0 || std::time::Duration::try_from_secs_f64(s).is_err()) {
+                return Err(format!("ledger line {ln}: {} has invalid deadline_s", route.op));
+            }
+            let op = route.op.clone();
+            if routes.insert(op.clone(), route).is_some() { return Err(format!("ledger line {ln}: {op} has two rows")); }
+        }
+        Ok(Table { routes })
+    }
+
+    pub fn get(&self, op: &str) -> Option<&Route> { self.routes.get(op) }
+    pub fn len(&self) -> usize { self.routes.len() }
+    pub fn is_empty(&self) -> bool { self.routes.is_empty() }
+    pub fn iter(&self) -> impl Iterator<Item = &Route> { self.routes.values() }
+}
+
+/// Whether `op` is a long-poll wait route (`waits: true` in `ledger/routes-duty1.jsonl`:
+/// `chat.wait`, `chat.rapid_wait`, `replica.since`). Cached once from the compiled-in ledger.
+pub(crate) fn is_wait(op: &str) -> bool {
+    static WAITS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let ops = WAITS.get_or_init(|| {
+        let mut list: Vec<String> = Table::ledger().iter().filter(|r| r.waits).map(|r| r.op.clone()).collect();
+        list.sort();
+        list
+    });
+    ops.binary_search_by(|s| s.as_str().cmp(op)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ledger_reads_and_names_each_duty_as_plan_does() {
+        let table = Table::ledger();
+        assert!(
+            table.len() >= 97,
+            "every op gen3 routes, and the transport's own words: {}",
+            table.len()
+        );
+        for op in [
+            "hello",
+            "ping",
+            "hook",
+            "page.next",
+            "session.whoami",
+            "chat.wait",
+            "settings.get",
+            "cli.run",
+        ] {
+            assert!(table.get(op).is_some(), "{op}");
+        }
+    }
+
+    #[test]
+    fn what_the_front_serves_natively_is_what_the_ledger_says() {
+        let table = Table::ledger();
+        let mut native: Vec<&str> = table
+            .iter()
+            .filter(|r| r.serve == Serve::Native)
+            .map(|r| r.op.as_str())
+            .collect();
+        native.sort();
+        let mut served: Vec<&str> = crate::server::TRANSPORT_OPS
+            .iter()
+            .chain(crate::duty::FRONT_OPS.iter())
+            .chain([fleetd_infra::duty::WORDS_OP].iter())
+            .copied()
+            .collect();
+        served.sort();
+        assert_eq!(native, served);
+        let unavailable: Vec<String> = table
+            .iter()
+            .filter(|r| r.serve == Serve::Unavailable)
+            .map(|r| r.op.clone())
+            .collect();
+        assert_eq!(
+            unavailable,
+            vec!["hook".to_string()],
+            "only a hook frame answers unavailable"
+        );
+    }
+
+    #[test]
+    fn a_row_naming_a_duty_wrongly_or_twice_is_refused() {
+        let row = r#"{"op":"x.y","duty":9,"duty_name":"chat + melds","kind":"handler","serve":"not_implemented","authenticated":true,"fields":[]}"#;
+        assert!(Table::parse(row).is_ok());
+        assert!(Table::parse(&format!("{row}\n{row}")).is_err());
+        assert!(Table::parse(&row.replace("chat + melds", "chat")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn hardening_parse_rejects_nonpositive_and_overflow_deadline_s() {
+        for bad in [1e300_f64, -1.0, 0.0] {
+            let row = serde_json::json!({
+                "op": "x.y",
+                "duty": 9,
+                "duty_name": "chat + melds",
+                "kind": "handler",
+                "serve": "not_implemented",
+                "authenticated": true,
+                "fields": [],
+                "deadline_s": bad,
+            })
+            .to_string();
+            assert!(
+                Table::parse(&row).is_err(),
+                "deadline_s={bad} must be rejected at parse time"
+            );
+        }
+    }
+}

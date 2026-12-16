@@ -1,0 +1,119 @@
+a long home (task/13918): fabd binds its socket however long the path is (fleetd_infra::accept::bind), so the fabd client
+dials it the same way, through internal/sock's one dial. After 470 and 500, which wrote the dial this replaces.
+
+diff --git a/internal/fabd/fabd.go b/internal/fabd/fabd.go
+index 8414e87..818614f 100644
+--- a/internal/fabd/fabd.go
++++ b/internal/fabd/fabd.go
+@@ -24,6 +24,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/akapug/fleet/client/internal/proto"
++	"github.com/akapug/fleet/client/internal/sock"
+ )
+ 
+ // ClientName is the hello.client string; PROTO matches fabd/__init__.py.
+@@ -490,7 +491,7 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
+ 		raw = g.conn
+ 	} else {
+ 		d := net.Dialer{Timeout: timeout}
+-		c, err := d.DialContext(ctx, "unix", b.Socket)
++		c, err := sock.DialUnix(ctx, d, b.Socket)
+ 		if err != nil {
+ 			// No connection, no request. Nothing listening at the path, or no socket there, is a closed door: fabd between
+ 			// processes.
+diff --git a/internal/fabd/gen5_long_home_test.go b/internal/fabd/gen5_long_home_test.go
+new file mode 100644
+index 0000000..8d59432
+--- /dev/null
++++ b/internal/fabd/gen5_long_home_test.go
+@@ -0,0 +1,54 @@
++package fabd
++
++import (
++	"fmt"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// A home with a long path puts fabd's socket past the 107 bytes a Unix socket address holds (task/13918).
++func TestGen5LongHomeSocketIsDialed(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), strings.Repeat("long-home-", 14))
++	if err := os.Mkdir(dir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	held, err := os.Open(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer held.Close()
++	ln, err := net.Listen("unix", fmt.Sprintf("/proc/self/fd/%d/fabd.sock", held.Fd()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer c.Close()
++		for range 2 { // the hello, then the one call
++			doc, err := readDoc(c)
++			if err != nil {
++				return
++			}
++			_ = proto.WriteFrame(c, map[string]any{"ok": true, "proto": 1, "server": "fabd", "echo": doc["op"]})
++		}
++	}()
++	tok := "t"
++	sock := filepath.Join(dir, "fabd.sock")
++	if len(sock) <= 107 {
++		t.Fatalf("%q fits a socket address", sock)
++	}
++	got, err := Call(&Binding{Socket: sock, Token: &tok, Project: "p", Repo: "r"}, proto.Request{Op: "project.list"}, "", 5*time.Second)
++	if err != nil || got["echo"] != "project.list" {
++		t.Fatalf("Call over a %d-byte socket path: %v, %v", len(sock), got, err)
++	}
++}
+diff --git a/internal/sock/sock.go b/internal/sock/sock.go
+index 48c60d2..671c8e7 100644
+--- a/internal/sock/sock.go
++++ b/internal/sock/sock.go
+@@ -8,6 +8,7 @@
+ package sock
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -127,15 +128,20 @@ const sunPathBytes = 108
+ // the same spelling fleetd/server.py binds with; the endpoint itself does not
+ // move, so an absent socket is still a dial error.
+ func dialUnix(d net.Dialer, sockPath string) (net.Conn, error) {
++	return DialUnix(context.Background(), d, sockPath)
++}
++
++// DialUnix is dialUnix under a context, for the fabd client (internal/fabd), whose fabd binds the same way.
++func DialUnix(ctx context.Context, d net.Dialer, sockPath string) (net.Conn, error) {
+ 	if len(sockPath) < sunPathBytes {
+-		return d.Dial("unix", sockPath)
++		return d.DialContext(ctx, "unix", sockPath)
+ 	}
+ 	dir, err := os.Open(filepath.Dir(sockPath))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	defer dir.Close()
+-	return d.Dial("unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(sockPath)))
++	return d.DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(sockPath)))
+ }
+ 
+ func (c *Client) handshake(timeout time.Duration) error {

@@ -1,0 +1,639 @@
+//! Desktop-stall hub readings for `fleet q stack`: `timer-wake p99` and `keystroke echo`.
+//!
+//! Reads the desktop-stall receipt at `bones.goal.stall_receipt_file` (gen3 `staging/desktop_wake.py --record`,
+//! `staging/watch.json` `desktop_stall`, `fleetd/bones/goal.py` `stall()`) and re-judges raw metrics against
+//! catalog bars — never trusting a stored `verdict` string. Missing, unreadable, malformed, misplaced, or stale
+//! receipts read `unmeasured` with why, never `ok` or `broken`.
+
+use super::{fmt_g, LayerState, StackItem, P99_MIN_SAMPLES};
+use crate::settings::value;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Max bytes read from one desktop-stall receipt (gen3's receipt is ~205 KiB).
+const STALL_RECEIPT_MAX_BYTES: u64 = 4 << 20;
+
+/// Catalog settings governing `timer-wake p99` and `keystroke echo` on `fleet q stack`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StallSettings {
+    pub receipt_file: String,
+    pub run_max_age_s: f64,
+    pub runs_judged: usize,
+    pub timer_wake_p99_ms: f64,
+    pub timer_wake_max_ms: f64,
+    pub echo_p99_ms: f64,
+    pub echo_tail_ms: f64,
+    pub echo_tail_trips_max: u64,
+    pub echo_hard_max_ms: f64,
+}
+
+impl StallSettings {
+    pub(crate) fn read(values: &Map<String, Value>) -> Result<Self, String> {
+        let num = |k: &str| value(values, k).map(|v| v.as_f64().unwrap_or_default());
+        let cnt = |k: &str| value(values, k).map(|v| v.as_u64().unwrap_or_default());
+        Ok(Self {
+            receipt_file: value(values, "bones.goal.stall_receipt_file")?
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            run_max_age_s: num("stack.hub.stall_run_max_age_s")?,
+            runs_judged: cnt("stack.hub.stall_runs_judged")? as usize,
+            timer_wake_p99_ms: num("stack.hub.timer_wake_p99_ms")?,
+            timer_wake_max_ms: num("stack.hub.timer_wake_max_ms")?,
+            echo_p99_ms: num("stack.hub.echo_p99_ms")?,
+            echo_tail_ms: num("stack.hub.echo_tail_ms")?,
+            echo_tail_trips_max: cnt("stack.hub.echo_tail_trips_max")?,
+            echo_hard_max_ms: num("stack.hub.echo_hard_max_ms")?,
+        })
+    }
+}
+
+/// One look's read of the desktop-stall receipt.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct StallReading {
+    pub path: Option<PathBuf>,
+    pub runs: Option<BTreeMap<String, Value>>,
+    pub error: Option<String>,
+}
+
+fn resolve_path(
+    raw: &str,
+    release_root: Option<&Path>,
+    global_dir: Option<&Path>,
+    state_root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("bones.goal.stall_receipt_file is empty".into());
+    }
+    let mut expanded = trimmed.to_owned();
+    if expanded.contains("{global}") {
+        let Some(g) = global_dir.or(state_root) else {
+            return Err(format!("cannot expand {{global}} in {trimmed}: no global dir bound"));
+        };
+        expanded = expanded.replace("{global}", &g.to_string_lossy());
+    }
+    if expanded.contains("{fleet}") {
+        let Some(f) = global_dir.and_then(Path::parent).or_else(|| state_root.and_then(Path::parent)) else {
+            return Err(format!("cannot expand {{fleet}} in {trimmed}: no fleet home bound"));
+        };
+        expanded = expanded.replace("{fleet}", &f.to_string_lossy());
+    }
+    let path = if expanded == "~" || expanded.starts_with("~/") {
+        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+            return Err(format!("cannot expand ~ in {trimmed}: HOME is not set"));
+        };
+        let rest = expanded.strip_prefix("~/").unwrap_or("");
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(&expanded)
+    };
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    for base in [release_root, state_root, global_dir].into_iter().flatten() {
+        let candidate = base.join(&path);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Ok(release_root
+        .or(state_root)
+        .or(global_dir)
+        .map_or(path.clone(), |b| b.join(&path)))
+}
+
+/// Read the desktop-stall receipt once per stack look (bounded, O_NOFOLLOW; never fails open).
+pub(crate) fn sample(
+    settings: &StallSettings,
+    release_root: Option<&Path>,
+    global_dir: Option<&Path>,
+    state_root: Option<&Path>,
+) -> StallReading {
+    let path = match resolve_path(&settings.receipt_file, release_root, global_dir, state_root) {
+        Ok(p) => p,
+        Err(e) => return StallReading { path: None, runs: None, error: Some(e) },
+    };
+    let (bytes, truncated) = match fleetd_infra::fs::read_no_follow(&path, STALL_RECEIPT_MAX_BYTES, false) {
+        Ok(got) => got,
+        Err(e) => {
+            return StallReading {
+                error: Some(format!("no desktop-stall receipt at {}: {}", path.display(), e.kind())),
+                path: Some(path),
+                runs: None,
+            };
+        }
+    };
+    if truncated {
+        return StallReading {
+            error: Some(format!(
+                "desktop-stall receipt {} exceeds {} bytes",
+                path.display(),
+                STALL_RECEIPT_MAX_BYTES
+            )),
+            path: Some(path),
+            runs: None,
+        };
+    }
+    let doc: Value = match fleetd_infra::json::decode(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return StallReading {
+                error: Some(format!("desktop-stall receipt {} did not parse as JSON: {e}", path.display())),
+                path: Some(path),
+                runs: None,
+            };
+        }
+    };
+    let Some(runs_obj) = doc.get("runs").and_then(Value::as_object) else {
+        return StallReading {
+            error: Some(format!("desktop-stall receipt {} has no runs object", path.display())),
+            path: Some(path),
+            runs: None,
+        };
+    };
+    let runs = runs_obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    StallReading { path: Some(path), runs: Some(runs), error: None }
+}
+
+// -- Civil date/time helpers (delegated to fleetd_infra::time; one copy of Gregorian calendar math) -------------------
+
+fn epoch_utc(y: i64, m: i64, d: i64, hh: u32, mi: u32, ss: u32) -> Option<f64> {
+    if !(1..=12).contains(&m) || d < 1 || hh >= 24 || mi >= 60 || ss >= 60 {
+        return None;
+    }
+    let days = fleetd_infra::time::days_from_civil(y, m, d);
+    if fleetd_infra::time::civil_from_days(days) != (y, m, d) {
+        return None;
+    }
+    let secs = days * 86_400 + i64::from(hh) * 3600 + i64::from(mi) * 60 + i64::from(ss);
+    Some(secs as f64)
+}
+
+/// Gen3 `_run_stamp`: UTC instant carried by `<kind>_<MM><DD>_<HH><MI>Z`, this year or last if in the future.
+fn run_stamp(name: &str, now: f64) -> Option<f64> {
+    let core = name.strip_suffix('Z')?;
+    if core.len() < 11 {
+        return None;
+    }
+    let split = core.len() - 10;
+    let (prefix, tail) = core.split_at(split);
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        return None;
+    }
+    let b = tail.as_bytes();
+    if b[0] != b'_' || b[5] != b'_' {
+        return None;
+    }
+    let mm: i64 = tail[1..3].parse().ok()?;
+    let dd: i64 = tail[3..5].parse().ok()?;
+    let hh: u32 = tail[6..8].parse().ok()?;
+    let mi: u32 = tail[8..10].parse().ok()?;
+    let (cur_year, _, _) = fleetd_infra::time::civil_from_days((now / 86_400.0).floor() as i64);
+    for year in [cur_year, cur_year - 1] {
+        if let Some(ts) = epoch_utc(year, mm, dd, hh, mi, 0) {
+            if ts <= now + 86_400.0 {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `"YYYY-MM-DD HH:MM [PST|PDT|UTC|Z]"` or `"YYYY-MM-DDTHH:MM:SS[Z]"` into epoch seconds.
+fn parse_at(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.len() < 16 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if (b[10] != b' ' && b[10] != b'T') || b[13] != b':' {
+        return None;
+    }
+    let (y, m, d) = fleetd_infra::time::parse_date(&s[0..10])?;
+    let hh: u32 = s[11..13].parse().ok()?;
+    let mi: u32 = s[14..16].parse().ok()?;
+    let (ss, rest) = if s.len() >= 19 && b[16] == b':' {
+        (s[17..19].parse::<u32>().ok()?, s[19..].trim())
+    } else {
+        (0, s[16..].trim())
+    };
+    let base = epoch_utc(y, m, d, hh, mi, ss)?;
+    let offset_s = match rest {
+        "" | "Z" | "UTC" | "GMT" => 0.0,
+        "PST" => -8.0 * 3600.0,
+        "PDT" => -7.0 * 3600.0,
+        _ => return None,
+    };
+    Some(base - offset_s)
+}
+
+/// Gen3 `_run_when`: run name's UTC stamp first, else `at` / `load_end.at` / `load_start.at`.
+fn run_when(run: &Value, name: &str, now: f64) -> Option<f64> {
+    if let Some(ts) = run_stamp(name, now) {
+        return Some(ts);
+    }
+    let at = run
+        .get("at")
+        .and_then(Value::as_str)
+        .or_else(|| run.get("load_end").and_then(|v| v.get("at")).and_then(Value::as_str))
+        .or_else(|| run.get("load_start").and_then(|v| v.get("at")).and_then(Value::as_str))?;
+    parse_at(at)
+}
+
+fn finite_nonneg(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+/// Select the newest `runs_judged` fresh runs starting with `kind`, returning `(window, stale_names)`.
+fn fresh_window<'a>(
+    runs: &'a BTreeMap<String, Value>,
+    kind: &str,
+    settings: &StallSettings,
+    now: f64,
+) -> (Vec<(&'a str, &'a Value)>, Vec<&'a str>) {
+    let (mut fresh, mut stale) = (Vec::new(), Vec::new());
+    for (name, run) in runs {
+        if !name.starts_with(kind) {
+            continue;
+        }
+        match run_when(run, name, now) {
+            Some(when) if when <= now + 86_400.0 && now - when <= settings.run_max_age_s => {
+                fresh.push((name.as_str(), run));
+            }
+            _ => stale.push(name.as_str()),
+        }
+    }
+    let keep = settings.runs_judged.max(1);
+    let start = fresh.len().saturating_sub(keep);
+    (fresh.split_off(start), stale)
+}
+
+// -- Re-judging raw metrics (never reading stored `verdict`) ----------------------------------------------------------
+
+struct WakeRunEval {
+    state: LayerState,
+    worst_p99: Option<f64>,
+    worst_max: Option<f64>,
+    reasons: Vec<String>,
+}
+
+fn judge_wake_run(run: &Value, s: &StallSettings) -> WakeRunEval {
+    let mut reasons = Vec::new();
+    let mut fail = false;
+    let mut unknown = false;
+    let Some(place) = run.get("placement").and_then(Value::as_object) else {
+        return WakeRunEval {
+            state: LayerState::Unmeasured,
+            worst_p99: None,
+            worst_max: None,
+            reasons: vec!["missing placement metadata".into()],
+        };
+    };
+    let in_app = place.get("in_app_slice").and_then(Value::as_bool).unwrap_or(false);
+    let nice = place.get("nice").and_then(Value::as_i64);
+    if !in_app || nice != Some(0) {
+        unknown = true;
+        reasons.push(format!(
+            "probe ran in {} at nice {:?}, not app.slice at 0",
+            place.get("cgroup").and_then(Value::as_str).unwrap_or("?"),
+            nice
+        ));
+    }
+    match finite_nonneg(run.get("self_cost_pct")) {
+        None => {
+            unknown = true;
+            reasons.push("probe self_cost_pct unread".into());
+        }
+        Some(cost) if cost > crate::desktop_wake::SELF_COST_MAX_PCT => {
+            unknown = true;
+            reasons.push(format!(
+                "probe spent {cost:.2}% of a core, over {}%",
+                fmt_g(crate::desktop_wake::SELF_COST_MAX_PCT)
+            ));
+        }
+        Some(_) => {}
+    }
+    let Some(phases) = run.get("phases").and_then(Value::as_array).filter(|p| !p.is_empty()) else {
+        return WakeRunEval {
+            state: LayerState::Unmeasured,
+            worst_p99: None,
+            worst_max: None,
+            reasons: vec!["no wake phases recorded".into()],
+        };
+    };
+    let (mut worst_p99, mut worst_max) = (None::<f64>, None::<f64>);
+    for phase in phases {
+        let pname = phase.get("phase").and_then(Value::as_str).unwrap_or("phase");
+        let Some(wake) = phase.get("wake").and_then(Value::as_object) else {
+            unknown = true;
+            reasons.push(format!("{pname}: missing wake metrics"));
+            continue;
+        };
+        let wakes = wake.get("wakes").and_then(Value::as_u64).unwrap_or(0);
+        if wakes == 0 {
+            unknown = true;
+            reasons.push(format!("{pname}: no wakes"));
+            continue;
+        }
+        let (Some(p99), Some(max)) = (finite_nonneg(wake.get("p99_ms")), finite_nonneg(wake.get("max_ms"))) else {
+            unknown = true;
+            reasons.push(format!("{pname}: p99_ms/max_ms unread"));
+            continue;
+        };
+        worst_p99 = Some(worst_p99.map_or(p99, |w| w.max(p99)));
+        worst_max = Some(worst_max.map_or(max, |w| w.max(max)));
+        if p99 >= s.timer_wake_p99_ms {
+            fail = true;
+            reasons.push(format!("{pname}: wake p99 {p99:.2}ms >= {}ms", fmt_g(s.timer_wake_p99_ms)));
+        }
+        if max >= s.timer_wake_max_ms {
+            fail = true;
+            reasons.push(format!("{pname}: wake max {max:.2}ms >= {}ms", fmt_g(s.timer_wake_max_ms)));
+        }
+    }
+    let state = if fail {
+        LayerState::Broken
+    } else if unknown {
+        LayerState::Unmeasured
+    } else {
+        LayerState::Ok
+    };
+    WakeRunEval { state, worst_p99, worst_max, reasons }
+}
+
+fn echo_trips_over(shape: &Map<String, Value>, tail_ms: f64, max_ms: f64) -> u64 {
+    if let Some(over_map) = shape.get("over_ms").and_then(Value::as_object) {
+        for (k, v) in over_map {
+            if let (Ok(bucket), Some(n)) = (k.parse::<f64>(), v.as_u64()) {
+                if (bucket - tail_ms).abs() < 1e-6 {
+                    return n;
+                }
+            }
+        }
+    }
+    u64::from(max_ms > tail_ms)
+}
+
+struct EchoRunEval {
+    state: LayerState,
+    worst_p99: Option<f64>,
+    worst_max: Option<f64>,
+    worst_tail: u64,
+    total_unanswered: u64,
+    reasons: Vec<String>,
+}
+
+fn judge_echo_run(run: &Value, s: &StallSettings) -> EchoRunEval {
+    let mut reasons = Vec::new();
+    let mut fail = false;
+    let mut unknown = false;
+    if let Some(driver) = run.get("driver").filter(|v| !v.is_null()) {
+        let ok = driver.get("in_app_slice").and_then(Value::as_bool).unwrap_or(false)
+            && driver.get("nice").and_then(Value::as_i64) == Some(0);
+        if !ok {
+            return EchoRunEval {
+                state: LayerState::Unmeasured,
+                worst_p99: None,
+                worst_max: None,
+                worst_tail: 0,
+                total_unanswered: 0,
+                reasons: vec!["probe driver did not run in app.slice at nice 0".into()],
+            };
+        }
+    }
+    let Some(phases) = run.get("phases").and_then(Value::as_array).filter(|p| !p.is_empty()) else {
+        return EchoRunEval {
+            state: LayerState::Unmeasured,
+            worst_p99: None,
+            worst_max: None,
+            worst_tail: 0,
+            total_unanswered: 0,
+            reasons: vec!["no echo phases recorded".into()],
+        };
+    };
+    let (mut worst_p99, mut worst_max, mut worst_tail, mut total_unanswered) = (None::<f64>, None::<f64>, 0u64, 0u64);
+    for phase in phases {
+        let pname = phase.get("phase").and_then(Value::as_str).unwrap_or("phase");
+        let Some(echo) = phase.get("echo").and_then(Value::as_object) else {
+            unknown = true;
+            reasons.push(format!("{pname}: missing echo metrics"));
+            continue;
+        };
+        if phase.get("placed_as_asked").and_then(Value::as_bool) == Some(false) {
+            unknown = true;
+            reasons.push(format!("{pname}: probe placement mismatch (not judged)"));
+            continue;
+        }
+        let wakes = echo.get("wakes").and_then(Value::as_u64).unwrap_or(0);
+        if wakes < P99_MIN_SAMPLES as u64 {
+            unknown = true;
+            reasons.push(format!("{pname}: only {wakes} echoed trips (needs {P99_MIN_SAMPLES})"));
+            continue;
+        }
+        let silent_tail = echo.get("silent_tail").and_then(Value::as_u64).unwrap_or(0);
+        if silent_tail > 0 {
+            unknown = true;
+            reasons.push(format!("{pname}: pane host went silent for last {silent_tail} asks"));
+        }
+        let Some(unanswered) = echo.get("unanswered").and_then(Value::as_u64) else {
+            unknown = true;
+            reasons.push(format!("{pname}: unanswered count unread"));
+            continue;
+        };
+        let (Some(p99), Some(max)) = (finite_nonneg(echo.get("p99_ms")), finite_nonneg(echo.get("max_ms"))) else {
+            unknown = true;
+            reasons.push(format!("{pname}: echo p99_ms/max_ms unread"));
+            continue;
+        };
+        let over_tail = echo_trips_over(echo, s.echo_tail_ms, max);
+        worst_p99 = Some(worst_p99.map_or(p99, |w| w.max(p99)));
+        worst_max = Some(worst_max.map_or(max, |w| w.max(max)));
+        worst_tail = worst_tail.max(over_tail);
+        total_unanswered = total_unanswered.saturating_add(unanswered);
+        if unanswered > 0 {
+            fail = true;
+            reasons.push(format!("{pname}: {unanswered} unanswered keys"));
+        }
+        if p99 >= s.echo_p99_ms {
+            fail = true;
+            reasons.push(format!("{pname}: echo p99 {p99:.2}ms >= {}ms", fmt_g(s.echo_p99_ms)));
+        }
+        if let Some(hub_out_p99) = phase.get("hub_out").and_then(|h| finite_nonneg(h.get("p99_ms"))) {
+            if hub_out_p99 >= s.echo_p99_ms {
+                fail = true;
+                reasons.push(format!("{pname}: hub_out p99 {hub_out_p99:.2}ms >= {}ms", fmt_g(s.echo_p99_ms)));
+            }
+        }
+        if over_tail > s.echo_tail_trips_max {
+            fail = true;
+            reasons.push(format!(
+                "{pname}: {over_tail} trips over {}ms > {}",
+                fmt_g(s.echo_tail_ms),
+                s.echo_tail_trips_max
+            ));
+        }
+        if max > s.echo_hard_max_ms {
+            fail = true;
+            reasons.push(format!("{pname}: echo max {max:.2}ms > {}ms", fmt_g(s.echo_hard_max_ms)));
+        }
+    }
+    let state = if fail {
+        LayerState::Broken
+    } else if unknown {
+        LayerState::Unmeasured
+    } else {
+        LayerState::Ok
+    };
+    EchoRunEval { state, worst_p99, worst_max, worst_tail, total_unanswered, reasons }
+}
+
+/// Hub items `timer-wake p99` and `keystroke echo` from the desktop-stall receipt.
+pub(crate) fn items(s: &StallSettings, reading: &StallReading, now: f64) -> Vec<StackItem> {
+    let wake_bar = format!(
+        "p99 < {}ms, max < {}ms, self_cost <= {}%",
+        fmt_g(s.timer_wake_p99_ms),
+        fmt_g(s.timer_wake_max_ms),
+        fmt_g(crate::desktop_wake::SELF_COST_MAX_PCT)
+    );
+    let echo_bar = format!(
+        "p99 < {}ms, tail(>{}ms) <= {}, max <= {}ms, 0 unanswered",
+        fmt_g(s.echo_p99_ms),
+        fmt_g(s.echo_tail_ms),
+        s.echo_tail_trips_max,
+        fmt_g(s.echo_hard_max_ms)
+    );
+    let Some(runs) = &reading.runs else {
+        let why = reading
+            .error
+            .clone()
+            .unwrap_or_else(|| "desktop-stall receipt not read".into());
+        return vec![
+            StackItem::new("timer-wake p99", LayerState::Unmeasured, why.clone(), wake_bar),
+            StackItem::new("keystroke echo", LayerState::Unmeasured, why, echo_bar),
+        ];
+    };
+    vec![wake_item(s, runs, now, wake_bar), echo_item(s, runs, now, echo_bar)]
+}
+
+fn wake_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: String) -> StackItem {
+    let (window, stale) = fresh_window(runs, "steady", s, now);
+    if window.is_empty() {
+        let newest = stale.last().copied().unwrap_or("none");
+        return StackItem::new(
+            "timer-wake p99",
+            LayerState::Unmeasured,
+            format!(
+                "no fresh steady run within {}s (stack.hub.stall_run_max_age_s; newest stale: {newest})",
+                fmt_g(s.run_max_age_s)
+            ),
+            bar,
+        );
+    }
+    let (mut any_broken, mut any_unmeasured, mut pass_n) = (false, false, 0usize);
+    let (mut worst_p99, mut worst_max) = (None::<f64>, None::<f64>);
+    let mut notes = Vec::new();
+    let mut names = Vec::new();
+    for (name, run) in &window {
+        names.push(*name);
+        let ev = judge_wake_run(run, s);
+        if let Some(v) = ev.worst_p99 {
+            worst_p99 = Some(worst_p99.map_or(v, |w| w.max(v)));
+        }
+        if let Some(v) = ev.worst_max {
+            worst_max = Some(worst_max.map_or(v, |w| w.max(v)));
+        }
+        match ev.state {
+            LayerState::Broken => {
+                any_broken = true;
+                notes.push(format!("{name}: {}", ev.reasons.join("; ")));
+            }
+            LayerState::Unmeasured => {
+                any_unmeasured = true;
+                notes.push(format!("{name}: {}", ev.reasons.join("; ")));
+            }
+            LayerState::Ok => pass_n += 1,
+        }
+    }
+    let state = if any_broken {
+        LayerState::Broken
+    } else if any_unmeasured {
+        LayerState::Unmeasured
+    } else {
+        LayerState::Ok
+    };
+    let head = match (worst_p99, worst_max) {
+        (Some(p99), Some(max)) => format!("p99 {p99:.2}ms, max {max:.2}ms"),
+        _ => "metrics unread".into(),
+    };
+    let tail = if notes.is_empty() {
+        format!("({}; {pass_n}/{} fresh pass)", names.join(", "), window.len())
+    } else {
+        format!("({}; {})", names.join(", "), notes.join("; "))
+    };
+    StackItem::new("timer-wake p99", state, format!("{head} {tail}"), bar)
+}
+
+fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: String) -> StackItem {
+    let (window, stale) = fresh_window(runs, "echo", s, now);
+    if window.is_empty() {
+        let newest = stale.last().copied().unwrap_or("none");
+        return StackItem::new(
+            "keystroke echo",
+            LayerState::Unmeasured,
+            format!(
+                "no fresh echo run within {}s (stack.hub.stall_run_max_age_s; newest stale: {newest})",
+                fmt_g(s.run_max_age_s)
+            ),
+            bar,
+        );
+    }
+    let (mut any_broken, mut any_unmeasured, mut pass_n) = (false, false, 0usize);
+    let (mut worst_p99, mut worst_max, mut worst_tail, mut total_unanswered) = (None::<f64>, None::<f64>, 0u64, 0u64);
+    let mut notes = Vec::new();
+    let mut names = Vec::new();
+    for (name, run) in &window {
+        names.push(*name);
+        let ev = judge_echo_run(run, s);
+        if let Some(v) = ev.worst_p99 {
+            worst_p99 = Some(worst_p99.map_or(v, |w| w.max(v)));
+        }
+        if let Some(v) = ev.worst_max {
+            worst_max = Some(worst_max.map_or(v, |w| w.max(v)));
+        }
+        worst_tail = worst_tail.max(ev.worst_tail);
+        total_unanswered = total_unanswered.saturating_add(ev.total_unanswered);
+        match ev.state {
+            LayerState::Broken => {
+                any_broken = true;
+                notes.push(format!("{name}: {}", ev.reasons.join("; ")));
+            }
+            LayerState::Unmeasured => {
+                any_unmeasured = true;
+                notes.push(format!("{name}: {}", ev.reasons.join("; ")));
+            }
+            LayerState::Ok => pass_n += 1,
+        }
+    }
+    let state = if any_broken {
+        LayerState::Broken
+    } else if any_unmeasured {
+        LayerState::Unmeasured
+    } else {
+        LayerState::Ok
+    };
+    let head = match (worst_p99, worst_max) {
+        (Some(p99), Some(max)) => format!(
+            "p99 {p99:.2}ms, max {max:.2}ms, tail(>{}ms) {worst_tail}, {total_unanswered} unanswered",
+            fmt_g(s.echo_tail_ms)
+        ),
+        _ => "metrics unread".into(),
+    };
+    let tail = if notes.is_empty() {
+        format!("({}; {pass_n}/{} fresh pass)", names.join(", "), window.len())
+    } else {
+        format!("({}; {})", names.join(", "), notes.join("; "))
+    };
+    StackItem::new("keystroke echo", state, format!("{head} {tail}"), bar)
+}

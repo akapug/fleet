@@ -1,0 +1,349 @@
+//! The words of a row: gen3's one-field normalisation (fleetd/follow.py `_text`) and the readings a close is judged by
+//! (fleetd/taskverbs.py: a bare verdict, a checkable token, a cited land, a named fold, a cited commit). Gen3 reads these
+//! with regular expressions; no regex crate is vendored, so each is a small scanner, its pattern quoted above it.
+
+/// One field's characters on the record (gen3 TEXT_MAX): a row stays well inside the ledger's line cap.
+pub const TEXT_MAX: usize = 600;
+
+/// Whitespace collapsed to single spaces, cut at TEXT_MAX characters (gen3 `_text`).
+pub fn field(value: &str) -> String {
+    cut(&collapse(value), TEXT_MAX)
+}
+
+/// Python's `" ".join(value.split())`: the words between runs of Python's whitespace, which is Rust's
+/// `char::is_whitespace` and the separators U+001C to U+001F, joined by single spaces. Not cut.
+pub fn collapse(value: &str) -> String {
+    value
+        .split(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The first `n` characters.
+pub fn cut(s: &str, n: usize) -> String { s.chars().take(n).collect() }
+
+/// An OS error's reason alone (Python's strerror).
+pub fn strerror(e: &std::io::Error) -> String {
+    let mut s = e.to_string();
+    if let Some(i) = s.rfind(" (os error ") { s.truncate(i); }
+    s
+}
+
+/// Python's `repr(s)` and `ascii(s)` of a str (fleetd-infra text.rs, the one copy every gen3 `%r` port shares).
+pub use fleetd_infra::text::{ascii, repr};
+
+/// gen3 pk.launder: controls, format characters and line/paragraph separators gone; a tab kept.
+pub fn scrub(s: &str) -> String { s.chars().filter(|c| *c == '\t' || !crate::notes::refused(*c)).collect() }
+
+/// gen3 workread._clip: at most `cap` UTF-8 bytes on a character boundary, an ellipsis marking a cut.
+pub fn clip(s: &str, cap: usize) -> String {
+    if s.len() <= cap { return s.to_owned(); }
+    let mut end = cap;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    format!("{}…", &s[..end])
+}
+
+fn is_word(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+fn is_lower_hex(b: u8) -> bool { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) }
+
+/// Maximal runs of word characters, with their byte offsets.
+fn runs(text: &str) -> Vec<(usize, &str)> {
+    let (mut out, mut start) = (Vec::new(), None);
+    for (i, c) in text.char_indices() {
+        match (is_word(c), start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => { out.push((s, &text[s..i])); start = None; }
+            _ => {}
+        }
+    }
+    if let Some(s) = start { out.push((s, &text[s..])); }
+    out
+}
+
+const FILE_EXTS: [&str; 17] = [
+    "py", "json", "jsonl", "md", "toml", "sh", "yaml", "yml", "txt", "ts", "js", "rs", "log",
+    "lock", "cfg", "ini", "go",
+];
+
+/// gen3 SPECIFIC: a path, a file, a command or flag, a count, an id, a quoted string or a sha.
+pub fn specific(reason: &str) -> bool {
+    // a path: (?:^|[\s(])(?:/|~/|\./)[\w./-]+  and  a flag: \s--[\w-]
+    for (i, c) in reason.char_indices() {
+        if c.is_whitespace()
+            && reason[i + c.len_utf8()..]
+                .strip_prefix("--")
+                .is_some_and(|t| t.starts_with(|x| is_word(x) || x == '-'))
+        {
+            return true;
+        }
+        if i == 0 || reason[..i].ends_with(|x: char| x.is_whitespace() || x == '(') {
+            let rest = &reason[i..];
+            if ["~/", "./", "/"].iter().any(|lead| {
+                rest.strip_prefix(lead).is_some_and(|t| t.starts_with(|x| is_word(x) || "./-".contains(x)))
+            }) {
+                return true;
+            }
+        }
+    }
+    // a command: `[^`]+`, or a quoted string: "[^"]{3,}" or '[^']{3,}'
+    if reason.find('`').is_some_and(|open| reason[open + 1..].find('`').is_some_and(|close| close > 0))
+        || ['"', '\''].iter().any(|&q| {
+            let parts: Vec<&str> = reason.split(q).collect();
+            parts.len() >= 3 && parts[1..parts.len() - 1].iter().step_by(2).any(|s| s.chars().count() >= 3)
+        })
+    {
+        return true;
+    }
+    runs(reason).into_iter().any(|(at, run)| {
+        // a count: \b\d+\b; a sha: \b[0-9a-f]{7,40}\b; a job: job_[0-9a-f]{6,}
+        run.bytes().all(|b| b.is_ascii_digit())
+            || ((7..=40).contains(&run.len()) && run.bytes().all(is_lower_hex))
+            || run.split("job_").skip(1).any(|t| t.bytes().take_while(|b| is_lower_hex(*b)).count() >= 6)
+            // a file: \b[\w.-]+\.(?:ext)\b
+            || (FILE_EXTS.contains(&run)
+                && at >= 2
+                && reason[..at].ends_with('.')
+                && reason[..at - 1].chars().last().is_some_and(|c| is_word(c) || c == '.' || c == '-'))
+            // an id: (?:task|fleet|hl|goal|row)/\d+ and LAND\s*\d+
+            || (["task", "fleet", "hl", "goal", "row"].contains(&run)
+                && reason[at + run.len()..].strip_prefix('/').is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())))
+            || (run == "LAND" && reason[at + 4..].trim_start().starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// gen3 VERDICT_WORDS: the words a close that only says "finished" is made of.
+const VERDICT_WORDS: &str = "done fixed ok okay complete completed finished resolved closed handled addressed sorted verified tested \
+checked works working good great perfect fine yes n/a na none nothing no not needed required necessary further action todo to \
+do anymore any more left remaining remains everything all set this that it is was has been now already just simply basically \
+really very quite totally fully completely 100 percent thanks thank you the and or but with for in on at by as per above below \
+so we i have had did does see comment comments note notes";
+
+/// gen3 bare_verdict without the row: a short run of verdict and filler words, with no checkable token.
+pub fn bare_verdict(reason: &str) -> bool {
+    if specific(reason) { return false; }
+    let lower = reason.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '/' || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    !words.is_empty() && words.len() <= 6 && words.iter().all(|w| VERDICT_WORDS.split_whitespace().any(|v| v == *w))
+}
+
+/// gen3 LAND_CITED: `(?<!not )(?<!never )\blanded\b|\bLAND\s+\d+\b`, case-insensitive.
+pub fn land_cited(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    runs(&lower).into_iter().any(|(at, run)| {
+        (run == "landed" && !lower[..at].ends_with("not ") && !lower[..at].ends_with("never "))
+            || (run == "land" && {
+                let tail = &lower[at + 4..];
+                let trimmed = tail.trim_start();
+                trimmed.len() < tail.len() && trimmed.starts_with(|c: char| c.is_ascii_digit())
+            })
+    })
+}
+
+/// gen3 fold_named: the id a close folds the row into ("superseded by", "duplicate of", "dup of", "folded into",
+/// "merged into" an id), unless a negation stands within the 24 characters before the phrase.
+pub fn fold_named(reason: &str) -> Option<String> {
+    let lower = reason.to_lowercase();
+    for phrase in ["superseded by", "duplicate of", "dup of", "folded into", "merged into"] {
+        let mut from = 0;
+        while let Some(found) = lower[from..].find(phrase) {
+            let at = from + found;
+            from = at + phrase.len();
+            if at > 0 && lower[..at].ends_with(is_word) { continue; }
+            let rest = lower[from..].trim_start();
+            if rest.len() == lower[from..].len() { continue; }
+            let id: String = rest.chars().take_while(|c| is_word(*c) || "./-".contains(*c)).collect();
+            let Some((prefix, n)) = id.split_once('/') else { continue; };
+            if !prefix.starts_with(|c: char| c.is_ascii_lowercase())
+                || n.is_empty()
+                || n.starts_with('0')
+                || !n.bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            let win_start = lower[..at].char_indices().rev().nth(24 + 12 - 1).map_or(0, |(i, _)| i);
+            if !runs(&lower[win_start..at]).iter().any(|(_, w)| ["not", "never", "isn", "wasn", "longer"].contains(w)) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// gen3 commitproof COMMIT_WORDS: the words that turn a hex run they name into a commit citation (`sha-`, `commit:`,
+/// `landed `...), the singular and an `s` both read.
+const COMMIT_WORDS: [&str; 11] = [
+    "sha", "commit", "tip", "landed", "land", "merged", "pushed", "built", "gated", "fixed in", "fix",
+];
+
+/// The COMMIT_WORDS word `head` ends with (singular or `s`), and the byte length it spans: the word's own length, or one
+/// more when the `s` plural is the tail.
+fn commit_word_tail(head: &str) -> Option<usize> {
+    COMMIT_WORDS
+        .iter()
+        .filter_map(|&w| {
+            if head.strip_suffix('s').is_some_and(|h| h.ends_with(w)) { Some(w.len() + 1) }
+            else if head.ends_with(w) { Some(w.len()) }
+            else { None }
+        })
+        .max()
+}
+
+/// gen3 commitproof.CHAT_CITED, the part that matters for the commit door: a typed chat receipt — `chat:hex`, `msg:hex`,
+/// `chat_id:hex`, `chat-id:hex`, `chat:room/hex`, or `#room hex` (8 to 64 hex digits) — is a CHAT receipt, never a commit
+/// sha. gen3 strips every such span before it reads commit tokens, so a close citing a chat receipt is not misparsed as a
+/// commit proof (and never misrefused by name). Each match is replaced by one space; every byte outside a match is kept
+/// as `note` had it, so the result is a plain ASCII-space substitution. All patterns here are ASCII, so the walk is over
+/// `note`'s own bytes (a non-ASCII byte never matches an ASCII pattern).
+fn strip_chat_citations(note: &str) -> String {
+    let bytes = note.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(note.len()), 0);
+    while i < bytes.len() {
+        if let Some(end) = end_chat_hash(bytes, i).or_else(|| end_chat_word(bytes, i)) {
+            out.push(' ');
+            i = end;
+            continue;
+        }
+        let ch_len = note[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&note[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// ASCII-lowercase byte compare of `bytes[at..at+word.len()]` against `word` (word is ASCII).
+fn ascii_starts(bytes: &[u8], at: usize, word: &str) -> bool {
+    let w = word.as_bytes();
+    bytes.len() >= at + w.len() && bytes[at..at + w.len()].eq_ignore_ascii_case(w)
+}
+
+fn skip_ident(bytes: &[u8], mut j: usize) -> usize {
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.' | b'-')) {
+        j += 1;
+    }
+    j
+}
+
+/// End byte past an 8-to-64 ASCII hex run in `bytes` starting at `at`, or None.
+fn end_hex_receipt(bytes: &[u8], at: usize) -> Option<usize> {
+    let run = bytes[at.min(bytes.len())..].iter().take_while(|b| b.is_ascii_hexdigit()).count().min(64);
+    (8..=64).contains(&run).then_some(at + run)
+}
+
+/// gen3 CHAT_CITED first arm at `at`: `(chat|msg|chat_id|chat-id)(:|/|_id:)(?:[\w.-]+/)?[0-9a-fA-F]{8,64}`; the end byte
+/// past the hex, or None. Alternation is tried longest-word-first so `chat_id` wins over `chat`.
+fn end_chat_word(bytes: &[u8], at: usize) -> Option<usize> {
+    for word in ["chat_id", "chat-id", "chat", "msg"] {
+        if !ascii_starts(bytes, at, word) { continue; }
+        let p = at + word.len();
+        let p = if ascii_starts(bytes, p, "_id:") { p + 4 }
+            else if matches!(bytes.get(p), Some(b':' | b'/')) { p + 1 }
+            else { continue; };
+        let j = skip_ident(bytes, p);
+        let hex_at = if bytes.get(j) == Some(&b'/') { j + 1 } else { p };
+        if let Some(end) = end_hex_receipt(bytes, hex_at) { return Some(end); }
+    }
+    None
+}
+
+/// gen3 CHAT_CITED second arm at `at`: `#[A-Za-z][\w.-]*[ \t]+[0-9a-fA-F]{8,64}`; the end byte past the hex, or None.
+fn end_chat_hash(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b'#') || !bytes.get(at + 1).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let j = skip_ident(bytes, at + 2);
+    let mut k = j;
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') { k += 1; }
+    (k > j).then(|| end_hex_receipt(bytes, k)).flatten()
+}
+
+/// gen3 commitproof.cited: every commit-shaped token in `note`, in the order written, each once. Two shapes, exactly as
+/// gen3 reads them: COMMIT_NAMED (a commit word, a separator, then 7 to 64 hex digits, even all-digit) and COMMIT_CITED
+/// (7 to 64 hex digits standing alone `(?<![\w:-])`, not all-digit). The character before a bare token excludes a word
+/// character, `:` and `-`, so `decide:deadbeef`, `sha-abc1234` and `x3fbd936e` are not read as bare shas.
+pub fn cited(note: &str) -> Vec<String> {
+    let lower = strip_chat_citations(note).to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for (at, run) in runs(&lower) {
+        if !(7..=64).contains(&run.len()) || !run.bytes().all(|b| b.is_ascii_hexdigit()) || lower[at + run.len()..].starts_with('-') {
+            continue;
+        }
+        // COMMIT_NAMED: the separator run `[-:=/_\s]+` then the digits, the whole preceded by a non-word `(?<![\w])`.
+        let head = lower[..at].trim_end_matches(|c: char| c.is_whitespace() || "-:=/_".contains(c));
+        let named = head.len() < at
+            && commit_word_tail(head).is_some_and(|n| head[..head.len() - n].chars().next_back().is_none_or(|c| !is_word(c)));
+        // COMMIT_CITED: standing alone, not all-digit. `(?<![\w:-])` is the character before, a word char, `:` or `-`.
+        let bare = !run.bytes().all(|b| b.is_ascii_digit())
+            && !lower[..at].ends_with([':', '-'])
+            && lower[..at].chars().next_back().is_none_or(|c| !is_word(c));
+        if (named || bare) && !out.iter().any(|t| t == run) {
+            out.push(run.to_owned());
+        }
+    }
+    out
+}
+
+/// gen3 commitproof.commit_cited: the question "does `note` cite a commit at all" — whether `cited` finds one.
+pub fn commit_cited(note: &str) -> bool { !cited(note).is_empty() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_close_is_specific_when_a_reader_can_check_it() {
+        for yes in [
+            "see /tmp/x",
+            "edited follow.py",
+            "ran `fab test`",
+            "3 tests",
+            "task/12 holds it",
+            "job_abcdef12",
+            "at abc1234",
+            "said \"no rows\"",
+            "pass --all",
+        ] {
+            assert!(specific(yes), "{yes}");
+        }
+        for no in ["the doc now says it", "works now", "node-x"] {
+            assert!(!specific(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn verdicts_lands_folds_and_commits_read_as_gen3_reads_them() {
+        assert!(bare_verdict("done"));
+        assert!(bare_verdict("Fixed, works now."));
+        assert!(!bare_verdict("the alarm no longer fires"));
+        assert!(land_cited("landed on main"));
+        assert!(!land_cited("not landed yet"));
+        assert!(land_cited("LAND 42 went out"));
+        assert_eq!(fold_named("duplicate of task/12"), Some("task/12".into()));
+        assert_eq!(fold_named("this is not a duplicate of task/12"), None);
+        assert!(commit_cited("cure in 3fbd936e2f"));
+        assert!(commit_cited("sha-abc1234"));
+        assert!(!commit_cited("decide:deadbeef"));
+        assert!(!commit_cited("pid 12345678"));
+        assert!(commit_cited("commit 12345678"));
+    }
+
+    #[test]
+    fn a_chat_receipt_is_never_read_as_a_commit_citation() {
+        // gen3 CHAT_CITED strips these before reading commits: a close citing a chat receipt is not misrefused by name.
+        assert_eq!(cited("chat:room/abcdef12"), Vec::<String>::new());
+        assert_eq!(cited("msg:deadbeef"), Vec::<String>::new());
+        assert_eq!(cited("chat_id:cafebabe"), Vec::<String>::new());
+        assert_eq!(cited("chat-id:0badf00d"), Vec::<String>::new());
+        assert_eq!(cited("#fleet abcdef12"), Vec::<String>::new());
+        // A chat receipt beside a real commit still reads the commit and only the commit.
+        assert_eq!(cited("chat:room/abcdef12 landed 3fbd936e2f"), vec!["3fbd936e2f".to_owned()]);
+        // A bare sha is still a commit; the strip only removes a typed chat receipt.
+        assert!(commit_cited("landed 3fbd936e2f"));
+        // A word that merely ends in `chat` is not a receipt: `batch:abcdef12` names no `chat` prefix at a boundary gen3
+        // strips, and the run is not a bare sha either (preceded by `:`) — so nothing reads.
+        assert_eq!(cited("batch:abcdef12"), Vec::<String>::new());
+    }
+}

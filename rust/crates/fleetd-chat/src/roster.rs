@@ -1,0 +1,971 @@
+//! Seat roster, `join`, `disown`, `rename` (`native-identity-rename/1` + `.dm-redirect`),
+//! and permanent actor alias lookup for signature verification and ack ownership.
+
+use crate::error::{ChatError, Result};
+use crate::nativejoin::{roster_write, RosterAuthority, RosterWrite};
+use crate::store::{atomic_write, dm_room, now_ts, slug, ChatStore, ROSTER_FAMILY};
+use crate::types::{RosterEntry, SeatRenameRecord};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const RENAME_SCHEMA: &str = "native-identity-rename/1";
+
+/// A seat name as gen3 admits one (parts/join.py:61-65, names.py:91 `_SEAT_TOKEN`): `fleetd_seats::record::valid_name`,
+/// the one seat-name rule (1-64 chars of `[A-Za-z0-9._-]`, never `.` or `..`), and not one of the
+/// owner/broadcast names the setting `chat.join_reserved_names` holds (gen3's catalog default: owner, all, here,
+/// everyone, anyone). Every path built from a seat name (key files, DM lanes) is built only from a name this passed.
+pub fn seat_name<'a>(store: &ChatStore, name: &'a str) -> Result<&'a str> {
+    if !fleetd_seats::record::valid_name(name) {
+        return Err(ChatError::InvalidInput(
+            "seat name must be 1-64 chars of [A-Za-z0-9._-], never . or ..".into(),
+        ));
+    }
+    if store
+        .settings()
+        .words("chat.join_reserved_names")
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(name))
+    {
+        return Err(ChatError::InvalidInput(
+            "seat name is reserved (owner/broadcast name)".into(),
+        ));
+    }
+    Ok(name)
+}
+
+type Rows = serde_json::Map<String, serde_json::Value>;
+
+const ROSTER_CACHE_MAX: usize = 32;
+const ALIAS_CACHE_MAX: usize = 32;
+const ROSTER_RACY_NS: i64 = 2_000_000_000;
+const ACTORS_MAX_BYTES: u64 = 16 << 20;
+const RENAMES_MAX_BYTES: u64 = 16 << 20;
+
+struct RosterSnapshot {
+    rows: Arc<Rows>,
+    sessions: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct RosterCache {
+    tick: u64,
+    entries: HashMap<PathBuf, (u64, crate::statkey::Stamp, Arc<RosterSnapshot>)>,
+}
+
+static ROSTER_CACHE: OnceLock<Mutex<RosterCache>> = OnceLock::new();
+
+fn roster_cache() -> &'static Mutex<RosterCache> {
+    ROSTER_CACHE.get_or_init(Default::default)
+}
+
+type AliasMap = BTreeMap<String, BTreeSet<String>>;
+type DualStamp = (crate::statkey::Stamp, crate::statkey::Stamp);
+type AliasStamp = (crate::statkey::Stamp, crate::statkey::Stamp, DualStamp);
+
+#[derive(Default)]
+struct AliasCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, PathBuf), (u64, AliasStamp, Arc<AliasMap>)>,
+}
+
+static ALIAS_CACHE: OnceLock<Mutex<AliasCache>> = OnceLock::new();
+
+fn alias_cache() -> &'static Mutex<AliasCache> {
+    ALIAS_CACHE.get_or_init(Default::default)
+}
+
+/// Bounded roster + alias caches for the front's heap census.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::{bytes_of, shallow_hash, Reading};
+    let mut out = Vec::new();
+    if let Some(cache) = ROSTER_CACHE.get() {
+        out.push(
+            Reading::new("chat.roster.cache", "roster.rs:ROSTER_CACHE", "ROSTER_CACHE_MAX")
+                .bound(ROSTER_CACHE_MAX)
+                .read(cache, |r, held| {
+                    let bytes: usize = shallow_hash(&held.entries)
+                        + held
+                            .entries
+                            .iter()
+                            .map(|(k, (_, _, snap))| {
+                                bytes_of(k) as usize
+                                    + bytes_of(&*snap.rows) as usize
+                                    + bytes_of(&snap.sessions) as usize
+                            })
+                            .sum::<usize>();
+                    r.entries(held.entries.len()).bytes(bytes as u64)
+                }),
+        );
+    }
+    if let Some(cache) = ALIAS_CACHE.get() {
+        out.push(
+            Reading::new("chat.roster.aliases", "roster.rs:ALIAS_CACHE", "ALIAS_CACHE_MAX")
+                .bound(ALIAS_CACHE_MAX)
+                .read(cache, |r, held| {
+                    let bytes: usize = shallow_hash(&held.entries)
+                        + held
+                            .entries
+                            .iter()
+                            .map(|((c, g), (_, _, map))| {
+                                bytes_of(c) as usize + bytes_of(g) as usize + bytes_of(&**map) as usize
+                            })
+                            .sum::<usize>();
+                    r.entries(held.entries.len()).bytes(bytes as u64)
+                }),
+        );
+    }
+    out
+}
+
+fn settled_meta_stamp(meta: &fs::Metadata) -> Option<crate::statkey::Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let mtime_ns = meta.mtime().checked_mul(1_000_000_000)?.checked_add(meta.mtime_nsec())?;
+    let ctime_ns = meta.ctime().checked_mul(1_000_000_000)?.checked_add(meta.ctime_nsec())?;
+    let now = fleetd_infra::time::unix_now_ns()?;
+    (now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(ROSTER_RACY_NS))
+        .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
+}
+
+fn settled_regular_stamp(meta: &fs::Metadata) -> Option<crate::statkey::Stamp> {
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    settled_meta_stamp(meta)
+}
+
+/// Settled dual `(lstat, stat)` stamp for `<global>/.state/actors.json` (which may be a regular file,
+/// absent, or a `FRONT_SHARED` symlink): any target write or symlink retarget invalidates immediately.
+fn actors_dual_stamp(path: &Path) -> Option<DualStamp> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some((crate::statkey::ABSENT, crate::statkey::ABSENT));
+        }
+        Err(_) => return None,
+    };
+    if lstat.file_type().is_file() {
+        let s = settled_meta_stamp(&lstat)?;
+        return Some((s, s));
+    }
+    if lstat.file_type().is_symlink() {
+        let ls = settled_meta_stamp(&lstat)?;
+        let ts = match fs::metadata(path) {
+            Ok(m) if m.file_type().is_file() => settled_meta_stamp(&m)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::statkey::ABSENT,
+            _ => return None,
+        };
+        return Some((ls, ts));
+    }
+    None
+}
+
+fn alias_stamp(store: &ChatStore) -> Option<AliasStamp> {
+    let roster = crate::statkey::settled_or_absent(&store.chat_dir.join(".roster.json"))?;
+    let renames = crate::statkey::settled_or_absent(&renames_file(store))?;
+    let actors = actors_dual_stamp(&store.global_dir.join(".state").join("actors.json"))?;
+    Some((roster, renames, actors))
+}
+
+fn build_session_index(rows: &Rows) -> HashMap<String, String> {
+    let mut keys: Vec<&String> = rows.keys().collect();
+    keys.sort();
+    let mut current: HashMap<String, String> = HashMap::new();
+    let mut historical: HashMap<String, String> = HashMap::new();
+    for name in keys {
+        let Some(row) = rows.get(name).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let cur_sid = row.get("session").and_then(serde_json::Value::as_str);
+        if let Some(sid) = cur_sid {
+            current.entry(sid.to_string()).or_insert_with(|| name.clone());
+        }
+        if let Some(arr) = row.get("sessions").and_then(serde_json::Value::as_array) {
+            for sid in arr.iter().filter_map(serde_json::Value::as_str) {
+                if cur_sid != Some(sid) {
+                    historical.entry(sid.to_string()).or_insert_with(|| name.clone());
+                }
+            }
+        }
+    }
+    historical.extend(current);
+    historical
+}
+
+/// Load and validate `<chat_dir>/.roster.json` through a strictly bounded `statkey`-validated cache.
+/// Returns `Ok(Some(snap))` when valid, `Ok(None)` when absent, and `Err(())` when unreadable/malformed.
+/// Never holds the cache mutex across disk I/O or JSON parsing; opens the leaf `O_NOFOLLOW`.
+fn load_snapshot(chat_dir: &Path) -> std::result::Result<Option<Arc<RosterSnapshot>>, ()> {
+    let path = chat_dir.join(".roster.json");
+    let pre_stamp = match fs::symlink_metadata(&path) {
+        Ok(m) => settled_regular_stamp(&m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if let Some(stamp) = pre_stamp {
+        if let Ok(mut guard) = roster_cache().lock() {
+            if let Some(entry) = guard.entries.get_mut(&path) {
+                if entry.1 == stamp {
+                    let snap = Arc::clone(&entry.2);
+                    let next = guard.tick.wrapping_add(1);
+                    guard.tick = next;
+                    if let Some(e) = guard.entries.get_mut(&path) {
+                        e.0 = next;
+                    }
+                    return Ok(Some(snap));
+                }
+            }
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut fh = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let meta = fh.metadata().map_err(|_| ())?;
+    if !meta.file_type().is_file() {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    fh.read_to_end(&mut bytes).map_err(|_| ())?;
+    let Ok(serde_json::Value::Object(rows)) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Err(());
+    };
+    let valid = rows.values().all(|row| {
+        let Some(row) = row.as_object() else { return false };
+        let primary = row.get("session").is_none_or(|v| v.is_null() || v.is_string());
+        let history = row.get("sessions").is_none_or(|v| {
+            v.is_null() || v.as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_string))
+        });
+        primary && history
+    });
+    if !valid {
+        return Err(());
+    }
+    let sessions = build_session_index(&rows);
+    let snap = Arc::new(RosterSnapshot { rows: Arc::new(rows), sessions });
+    if let Some(stamp) = settled_regular_stamp(&meta) {
+        if let Ok(mut guard) = roster_cache().lock() {
+            if !guard.entries.contains_key(&path) && guard.entries.len() >= ROSTER_CACHE_MAX {
+                if let Some(oldest) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (t, _, _))| *t)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&oldest);
+                }
+            }
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            guard.entries.insert(path, (tick, stamp, Arc::clone(&snap)));
+        }
+    }
+    Ok(Some(snap))
+}
+
+/// Shared read-only view of `<chat dir>/.roster.json` without cloning the parsed map.
+pub fn roster_checked_shared(store: &ChatStore) -> (Arc<Rows>, bool) {
+    static EMPTY: OnceLock<Arc<Rows>> = OnceLock::new();
+    let empty = || Arc::clone(EMPTY.get_or_init(|| Arc::new(Rows::new())));
+    match load_snapshot(&store.chat_dir) {
+        Ok(Some(snap)) => (Arc::clone(&snap.rows), false),
+        Ok(None) => (empty(), false),
+        Err(()) => (empty(), true),
+    }
+}
+
+/// Shared fail-open roster view without cloning the parsed map.
+pub fn load_roster_shared(store: &ChatStore) -> Arc<Rows> {
+    roster_checked_shared(store).0
+}
+
+/// `seatwho.seat_for_session`: the roster's seat whose current session is `session`, else one that held it,
+/// ties broken by sorted seat name. Served in O(1) from the `statkey`-validated roster cache when valid;
+/// falls back to a lenient uncached scan if an unrelated row in `.roster.json` fails strict validation.
+pub fn seat_for_session(chat_dir: &Path, session: &str) -> Option<String> {
+    match load_snapshot(chat_dir) {
+        Ok(Some(snap)) => snap.sessions.get(session).cloned(),
+        Ok(None) => None,
+        Err(()) => {
+            let bytes = fleetd_infra::fs::read_regular(&chat_dir.join(".roster.json")).ok()?;
+            let serde_json::Value::Object(rows) = serde_json::from_slice(&bytes).ok()? else {
+                return None;
+            };
+            build_session_index(&rows).remove(session)
+        }
+    }
+}
+
+/// gen3's roster document, `<chat dir>/.roster.json` ({seat: row}), read as it stands; {} when absent or unreadable
+/// (fleetd/chatread/roster.py roster(): the fail-open read).
+pub fn load_roster_doc(store: &ChatStore) -> Rows {
+    roster_checked(store).0
+}
+
+/// gen3 roster.py roster_checked/_parse: (rows, failed). An absent file is a proven empty roster; an unreadable, malformed or
+/// wrong-shaped one is a failed probe (every row an object whose `session` is a string or null and `sessions` a string list).
+pub fn roster_checked(store: &ChatStore) -> (Rows, bool) {
+    let (rows, failed) = roster_checked_shared(store);
+    ((*rows).clone(), failed)
+}
+
+/// roster.py canonical_keys: every roster key naming this identity, casefold-exact.
+pub fn canonical_keys(seat: &str, rows: &Rows) -> Vec<String> {
+    let want = seat.to_lowercase();
+    if want.is_empty() {
+        return Vec::new();
+    }
+    rows.keys().filter(|k| k.to_lowercase() == want).cloned().collect()
+}
+
+/// roster.py seat_row: the one row this identity owns under any spelling, else None.
+pub fn seat_row<'a>(seat: &str, rows: &'a Rows) -> Option<&'a Rows> {
+    match canonical_keys(seat, rows).as_slice() {
+        [one] => rows.get(one).and_then(serde_json::Value::as_object),
+        _ => None,
+    }
+}
+
+/// roster.py last_seen: the newest presence beat file mtime, else the roster row's `last_seen`.
+pub fn last_seen(store: &ChatStore, seat: &str, row: Option<&Rows>) -> Option<f64> {
+    let key = crate::store::seat_key(seat);
+    let best = [
+        store.state_path("seen", &format!(".seen.{key}")),
+        store.chat_dir.join(format!(".seen.{key}")),
+    ]
+    .iter()
+    .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
+    .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()))
+    .reduce(f64::max);
+    best.or_else(|| row.and_then(|r| r.get("last_seen")).and_then(serde_json::Value::as_f64))
+}
+
+/// roster.py rename_aliases: (old name, until) for each rename hop on `row` still inside its window.
+pub fn rename_aliases(row: Option<&Rows>, now: i64) -> Vec<(String, i64)> {
+    let Some(event) = row.and_then(|r| r.get("renamed")).and_then(serde_json::Value::as_object) else { return Vec::new() };
+    let prior = event.get("prior").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    std::iter::once(event.clone())
+        .chain(prior.iter().filter_map(|p| p.as_object().cloned()))
+        .filter_map(|hop| {
+            let old = hop.get("old").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty())?.to_string();
+            let until = crate::readop::parse_ts_epoch(hop.get("until").and_then(serde_json::Value::as_str)?)?;
+            (now < until).then_some((old, until))
+        })
+        .collect()
+}
+
+/// roster.py alias_names: the old names still addressing `seat` through a live rename hop, less any name that is a row again.
+pub fn alias_names(seat: &str, rows: &Rows, now: i64) -> Vec<String> {
+    let taken: BTreeSet<String> = rows.keys().map(|k| k.to_lowercase()).collect();
+    rename_aliases(seat_row(seat, rows), now)
+        .into_iter()
+        .map(|(old, _)| old)
+        .filter(|old| !taken.contains(&old.to_lowercase()))
+        .collect()
+}
+
+/// post.py _registered_names: the roster's keys and each seat's live rename aliases, sorted.
+pub fn registered_names(rows: &Rows, now: i64) -> Vec<String> {
+    let mut known: BTreeSet<String> = rows.keys().cloned().collect();
+    for key in rows.keys() {
+        known.extend(alias_names(key, rows, now));
+    }
+    known.into_iter().collect()
+}
+
+/// roster.py register_record: the seat register's record (duty 2's file, read through
+/// [`fleetd_seats::record::record_read`] so this crate never builds the seat path itself), or None when
+/// absent or unreadable.
+pub fn register_record(store: &ChatStore, seat: &str) -> Option<Rows> {
+    fleetd_seats::record::record_read(&store.global_dir, seat)
+        .ok()
+        .flatten()
+}
+
+fn renames_file(store: &ChatStore) -> PathBuf {
+    store.state_path(ROSTER_FAMILY, "renames.jsonl")
+}
+
+/// Optional gen3 `chat.join` metadata written onto the roster row (gen3 `parts/join.py:222-252`).
+#[derive(Default)]
+pub(crate) struct JoinOpts<'a> {
+    pub room: Option<&'a str>,
+    pub room_source: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub runtime: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Join `seat` to `room` in gen3's roster document (`<chat>/.roster.json`).
+///
+/// gen3 `parts/join.py Join.join` publishes the join row; this is its roster half at a verb's coarser grain: the row
+/// gains `home_room` (when it names none) and `rooms`, and loses `disowned`. The document is the one every reader of
+/// the roster sees, so a join and a rename never write two different rosters.
+pub fn join(store: &ChatStore, seat: &str, room: &str) -> Result<RosterEntry> {
+    let seat = seat_name(store, seat.trim())?;
+    join_held(store, seat, room, roster_write(store, seat, RosterAuthority::Local, None)?)
+}
+
+pub(crate) fn join_held(store: &ChatStore, seat: &str, room: &str, write: RosterWrite) -> Result<RosterEntry> {
+    join_held_with(
+        store,
+        seat,
+        JoinOpts { room: Some(room), ..Default::default() },
+        write,
+    )
+}
+
+pub(crate) fn join_held_with(
+    store: &ChatStore,
+    seat: &str,
+    opts: JoinOpts<'_>,
+    mut write: RosterWrite,
+) -> Result<RosterEntry> {
+    let seat = seat_name(store, seat.trim())?;
+    let room_slug = opts.room.map(slug).filter(|r| !r.is_empty());
+    let key = canonical_keys(seat, &write.rows).into_iter().next().unwrap_or_else(|| seat.to_lowercase());
+    let mut row = write.rows.get(&key).and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
+    let now = now_ts();
+    row.remove("disowned");
+    let old_source = row
+        .get("home_room_source")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let derived_or_none = matches!(old_source.as_deref(), None | Some("derived"));
+    match opts.room_source {
+        Some("explicit") => {
+            row.insert("home_room_source".into(), serde_json::json!("explicit"));
+            match &room_slug {
+                Some(r) => {
+                    row.insert("home_room".into(), serde_json::json!(r));
+                }
+                None => {
+                    row.remove("home_room");
+                }
+            }
+        }
+        Some("cleared") if derived_or_none => {
+            row.remove("home_room");
+            row.remove("home_room_source");
+        }
+        _ => {
+            if let (Some(r), true) = (&room_slug, derived_or_none) {
+                if !row
+                    .get("home_room")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    || opts.room_source == Some("derived")
+                {
+                    row.insert("home_room".into(), serde_json::json!(r));
+                    if opts.room_source == Some("derived") {
+                        row.insert("home_room_source".into(), serde_json::json!("derived"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(r) = &room_slug {
+        let mut rooms: Vec<String> = row
+            .get("rooms")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !rooms.iter().any(|existing| existing == r) {
+            rooms.push(r.clone());
+            rooms.sort();
+        }
+        row.insert("rooms".into(), serde_json::json!(rooms));
+    }
+    if let Some(cwd) = opts.cwd {
+        let roots = store.settings().words("chat.join_temporary_roots");
+        let temporary = |p: &str| roots.iter().any(|t| Path::new(p).starts_with(t));
+        let keep_old = temporary(cwd)
+            && row
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|old| !temporary(old));
+        if !keep_old {
+            let base = Path::new(cwd.trim_end_matches('/'))
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            row.insert("cwd".into(), serde_json::json!(cwd));
+            row.insert(
+                "project".into(),
+                serde_json::json!(base.filter(|b| !b.is_empty()).unwrap_or_else(|| cwd.to_string())),
+            );
+        }
+    }
+    if let Some(rt) = opts.runtime {
+        row.insert("runtime".into(), serde_json::Value::Object(rt));
+        row.insert("runtime_verified".into(), serde_json::json!(false));
+    }
+    if !row.contains_key("joined") {
+        row.insert("joined".into(), serde_json::json!(now));
+    }
+    let seen = row.get("last_seen").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    row.insert("last_seen".into(), serde_json::json!(seen.max(crate::readop::now_epoch() as f64)));
+    write.rows.insert(key, serde_json::Value::Object(row.clone()));
+    publish(store, &write.rows)?;
+    Ok(typed_entry(seat, row))
+}
+
+/// Mark `seat` as disowned in gen3's roster document: `disowned` is set on its row.
+pub fn disown(store: &ChatStore, seat: &str) -> Result<RosterEntry> {
+    disown_held(store, seat, roster_write(store, seat, RosterAuthority::Local, None)?)
+}
+
+pub(crate) fn disown_held(store: &ChatStore, seat: &str, mut write: RosterWrite) -> Result<RosterEntry> {
+    let key = canonical_keys(seat, &write.rows)
+        .into_iter()
+        .next()
+        .ok_or_else(|| ChatError::NotFound(format!("seat {seat} not found in roster")))?;
+    let mut row = write.rows
+        .get(&key)
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .ok_or_else(|| ChatError::NotFound(format!("seat {seat} not found in roster")))?;
+    row.insert("disowned".into(), serde_json::json!(true));
+    write.rows.insert(key, serde_json::Value::Object(row.clone()));
+    publish(store, &write.rows)?;
+    Ok(typed_entry(seat, row))
+}
+
+/// One gen3 roster row as a typed [`RosterEntry`]: the row's own `rooms`/`aliases`/timestamps where it has them, and
+/// every other member (session binding, runtime) kept in `extra`.
+fn typed_entry(seat: &str, row: serde_json::Map<String, serde_json::Value>) -> RosterEntry {
+    let strings = |key: &str| -> Vec<String> {
+        row.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let stamp = |key: &str| row.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let mut extra = row.clone();
+    for key in ["seat", "rooms", "aliases", "joined_at", "updated_at", "disowned"] {
+        extra.remove(key);
+    }
+    RosterEntry {
+        seat: seat.to_string(),
+        rooms: strings("rooms"),
+        aliases: strings("aliases"),
+        joined_at: stamp("joined"),
+        updated_at: stamp("last_seen"),
+        disowned: row.get("disowned").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        extra: extra.into_iter().collect(),
+    }
+}
+
+/// Rename `old_seat` -> `new_seat`:
+/// - Writes `.dm-redirect.<dm_old>` -> `<dm_new>`
+/// - Appends `native-identity-rename/1` record to `state/roster/renames.jsonl`
+/// - Moves roster membership and records `old_seat` as a permanent alias
+/// - Moves `keys/<old_seat>.json` -> `keys/<new_seat>.json` if present
+pub fn rename(store: &ChatStore, old_seat: &str, new_seat: &str) -> Result<SeatRenameRecord> {
+    rename_held(store, old_seat, new_seat, roster_write(store, old_seat.trim(), RosterAuthority::Local, None)?)
+}
+
+/// gen3 joinrename: refuse a taken target before either identity or chat is written.
+pub(crate) fn rename_key(store: &ChatStore, write: &RosterWrite, old: &str, new: &str) -> Result<String> {
+    let old = seat_name(store, old.trim())?;
+    let new = seat_name(store, new.trim())?;
+    if old.eq_ignore_ascii_case(new) {
+        return Err(ChatError::InvalidInput("old_seat and new_seat must differ".into()));
+    }
+    let key = canonical_keys(old, &write.rows).into_iter().next().unwrap_or_else(|| old.to_lowercase());
+    if write.rows.keys().any(|k| *k != key && k.eq_ignore_ascii_case(new)) {
+        return Err(ChatError::Conflict("seat name is taken (case-insensitive)".into()));
+    }
+    Ok(key)
+}
+
+pub(crate) fn rename_held(store: &ChatStore, old_seat: &str, new_seat: &str, mut write: RosterWrite) -> Result<SeatRenameRecord> {
+    let old_key = rename_key(store, &write, old_seat, new_seat)?;
+    let (old_seat, new_seat) = (old_seat.trim(), new_seat.trim());
+    let old_dm = dm_room(old_seat);
+    let new_dm = dm_room(new_seat);
+    store.write_dm_redirect(&old_dm, &new_dm)?;
+
+    let ts = now_ts();
+    let record = SeatRenameRecord {
+        schema: RENAME_SCHEMA.to_string(),
+        old_seat: old_seat.to_string(),
+        new_seat: new_seat.to_string(),
+        ts: ts.clone(),
+        dm_redirect_from: old_dm,
+        dm_redirect_to: new_dm,
+        extra: BTreeMap::new(),
+    };
+
+    // Append rename record to permanent ledger.
+    let rpath = renames_file(store);
+    if let Some(parent) = rpath.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_vec(&record)?;
+    line.push(b'\n');
+    let mut fh = fleetd_infra::fs::open_no_follow(
+        &rpath,
+        OpenOptions::new().create(true).append(true),
+        true,
+    )?;
+    if !fh.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "renames ledger is not a regular file",
+        )
+        .into());
+    }
+    fh.write_all(&line)?;
+    fh.sync_all()?;
+
+    // The key-file move gen3's native rename leaves out. gen3 `joinrename.rename` moves roster rows, `seat_keys`, the
+    // alias window, `.dm-redirect` and the by-name chat files; a seat's key file lives in `seats.key_dir`
+    // (`<global>/keys`) and is hard-LINKED under the new name by the composing verb's `_key` step
+    // (`fleetd/seats/rename.py:301-311`), never moved by chat. A hard link here too (never `fs::rename`): a file that
+    // is ALREADY a second name for `old`'s key (a live front's `keys/` is a symlink to `<global>/keys`, and the key step
+    // has run) leaves both names, the live seat's old key file included, and one that is a genuinely different key is
+    // left alone rather than clobbering it.
+
+    // gen3 parts/joinrename.py: the roster every reader sees is `<chat>/.roster.json`, not a second typed copy.
+    // Publish the moved row there with the rename event the alias window reads (roster.py RENAME_ALIAS_FIELD).
+    publish_rename(store, &mut write.rows, old_key, old_seat, new_seat)?;
+
+    // The key file: link the old name's key under the new one, as gen3's `_key` does. This is the same idempotent
+    // link the composing verb's own key step makes, so whichever runs first the other is a no-op, and `verify_row_value`
+    // (which reads the keyring, then the alias map) can never see only the by-name half of the two. A key file the
+    // verb's step did not make (a chat-only rename, `seats.key_dir` unreachable) still gets its name so a row signed
+    // under the new name verifies.
+    let old_key_file = store.keys_dir().join(format!("{old_seat}.json"));
+    let new_key_file = store.keys_dir().join(format!("{new_seat}.json"));
+    if old_key_file.is_file() && !new_key_file.exists() {
+        if let Some(parent) = new_key_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let _ = fs::hard_link(&old_key_file, &new_key_file);
+    }
+
+    Ok(record)
+}
+
+/// Move `old_seat`'s row to `new_seat` in gen3's roster document (`<chat>/.roster.json`) and publish it: the row
+/// keeps everything it held, gains the `renamed` event the alias window reads, and the old key is gone.
+///
+/// Use the same locked roster snapshot checked before the journal write.
+fn publish_rename(store: &ChatStore, rows: &mut Rows, old_key: String, old_seat: &str, new_seat: &str) -> Result<()> {
+    let mut row = match rows.remove(&old_key).and_then(|v| v.as_object().cloned()) {
+        Some(row) => row,
+        None => serde_json::Map::new(),
+    };
+    // roster.py RENAME_ALIAS_FIELD: {old, at, until, prior}; `prior` carries open hops under their own expiry so a
+    // second rename inside a window never cancels the first.
+    let seconds = store.settings().number("chat.join_rename_alias_s");
+    let now = crate::readop::now_epoch();
+    if seconds > 0.0 {
+        let prior = rename_aliases(Some(&row), now)
+            .into_iter()
+            .map(|(old, until)| serde_json::json!({"old": old, "until": crate::store::format_unix_ts(until.max(0) as u64)}))
+            .collect::<Vec<_>>();
+        row.insert(
+            "renamed".into(),
+            serde_json::json!({
+                "old": old_seat,
+                "at": crate::store::now_ts(),
+                "until": crate::store::format_unix_ts((now + seconds as i64).max(0) as u64),
+                "prior": prior,
+            }),
+        );
+    } else {
+        row.remove("renamed");
+    }
+    // gen3 keys rows by the name as written; a re-cased name replaces the old key.
+    rows.insert(new_seat.to_lowercase(), serde_json::Value::Object(row));
+    publish(store, rows)
+}
+
+/// gen3 roster.py `publish` then `keep`: the roster written whole to `<chat>/.roster.json`, then the durable copy
+/// under the state root (`chat.durable_dir`). The sole writer of the roster document; callers hold the roster lock
+/// where gen3 does.
+pub fn publish(store: &ChatStore, rows: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let body = serde_json::to_vec_pretty(rows)?;
+    atomic_write(&store.chat_dir.join(".roster.json"), &body)?;
+    let durable = store.settings().text("chat.durable_dir");
+    if !durable.is_empty() {
+        let dir = store.global_dir.join(durable);
+        fs::create_dir_all(&dir)?;
+        atomic_write(&dir.join(".roster.json"), &body)?;
+    }
+    Ok(())
+}
+
+/// List gen3's roster rows as typed entries, sorted by seat name. The document's richer members (session binding,
+/// runtime) ride in `extra`; `rooms` reads the row's own `rooms` list when it has one.
+pub fn list_roster(store: &ChatStore) -> Result<Vec<RosterEntry>> {
+    let (rows, failed) = roster_checked(store);
+    if failed {
+        return Err(ChatError::Conflict("roster is UNKNOWN".into()));
+    }
+    let mut out = Vec::new();
+    for (key, value) in rows {
+        if let serde_json::Value::Object(row) = value {
+            out.push(typed_entry(&key, row));
+        }
+    }
+    out.sort_by(|a, b| a.seat.cmp(&b.seat));
+    Ok(out)
+}
+
+/// Load all rename records from `state/roster/renames.jsonl`.
+pub fn load_renames(store: &ChatStore) -> Vec<SeatRenameRecord> {
+    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&renames_file(store), RENAMES_MAX_BYTES, false) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_slice::<SeatRenameRecord>(line) {
+            out.push(rec);
+        }
+    }
+    out
+}
+
+fn merge_alias_group(map: &mut BTreeMap<String, BTreeSet<String>>, names: impl IntoIterator<Item = String>) {
+    let mut group = BTreeSet::new();
+    for name in names.into_iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        if let Some(prev) = map.get(&name) { group.extend(prev.iter().cloned()); }
+        group.insert(name);
+    }
+    for member in &group { map.insert(member.clone(), group.clone()); }
+}
+
+/// Gen3 `sig.py::_actor_names` / `sig.rs::actor_names`: read `<root>/.state/actors.json`
+/// (`{"by_name": {name: aid}, "actors": {aid: {"canonical_name", "aliases"}}}`) and merge each
+/// actor's names symmetrically. Unreadable, malformed, or dangling entries never widen the map.
+fn load_actor_lineage(root: &std::path::Path, map: &mut BTreeMap<String, BTreeSet<String>>) {
+    // fail-open-allow: gen3 sig._actor_names follows the FRONT_SHARED symlink (via shared_target, regular files only) and fails closed (no aliases) when absent or unreadable
+    let path = root.join(".state").join("actors.json");
+    let Ok(target) = fleetd_infra::fs::shared_target(&path) else { return };
+    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&target, ACTORS_MAX_BYTES, false) else { return };
+    let Ok(serde_json::Value::Object(doc)) = serde_json::from_slice(&bytes) else { return };
+    let (Some(by_name), Some(actors)) = (doc.get("by_name").and_then(|v| v.as_object()), doc.get("actors").and_then(|v| v.as_object())) else { return };
+    let mut by_actor: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (name, aid) in by_name {
+        if let Some(aid) = aid.as_str().filter(|_| !name.trim().is_empty()) { by_actor.entry(aid).or_default().push(name.clone()); }
+    }
+    for (aid, mut names) in by_actor {
+        let Some(actor) = actors.get(aid).and_then(|v| v.as_object()) else { continue };
+        if let Some(c) = actor.get("canonical_name").and_then(|v| v.as_str()) { names.push(c.to_string()); }
+        if let Some(a) = actor.get("aliases").and_then(|v| v.as_array()) { names.extend(a.iter().filter_map(|v| v.as_str().map(str::to_string))); }
+        merge_alias_group(map, names);
+    }
+}
+
+/// Build symmetric `{seat_lower -> {all names for this actor}}` for signature verification and wait ownership,
+/// combining `.roster.json` aliases, `state/roster/renames.jsonl`, and Gen3 rename lineage `<global_dir>/.state/actors.json`,
+/// through a strictly bounded stat-validated cache. Never holds the cache mutex across disk I/O or JSON parsing.
+pub fn load_alias_map(store: &ChatStore) -> Arc<BTreeMap<String, BTreeSet<String>>> {
+    let key = (store.chat_dir.clone(), store.global_dir.clone());
+    let pre = alias_stamp(store);
+    if let Some(stamp) = pre {
+        if let Ok(mut guard) = alias_cache().lock() {
+            if let Some(entry) = guard.entries.get_mut(&key) {
+                if entry.1 == stamp {
+                    let hit = Arc::clone(&entry.2);
+                    let next = guard.tick.wrapping_add(1);
+                    guard.tick = next;
+                    if let Some(e) = guard.entries.get_mut(&key) {
+                        e.0 = next;
+                    }
+                    return hit;
+                }
+            }
+        }
+    }
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let (roster, failed) = roster_checked_shared(store);
+    if !failed {
+        for (k, row) in roster.iter() {
+            let mut names = vec![k.clone()];
+            if let Some(a) = row.get("aliases").and_then(|v| v.as_array()) {
+                names.extend(a.iter().filter_map(|v| v.as_str().map(str::to_string)));
+            }
+            merge_alias_group(&mut map, names);
+        }
+    }
+    for rec in load_renames(store) {
+        merge_alias_group(&mut map, [rec.old_seat, rec.new_seat]);
+    }
+    load_actor_lineage(&store.global_dir, &mut map);
+    let built = Arc::new(map);
+    if let Some(stamp) = pre.filter(|s| alias_stamp(store) == Some(*s)) {
+        if let Ok(mut guard) = alias_cache().lock() {
+            if !guard.entries.contains_key(&key) && guard.entries.len() >= ALIAS_CACHE_MAX {
+                if let Some(oldest) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (t, _, _))| *t)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&oldest);
+                }
+            }
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            guard.entries.insert(key, (tick, stamp, Arc::clone(&built)));
+        }
+    }
+    built
+}
+
+/// Return every name `seat` may act as (itself + all historical aliases).
+pub fn aliases_for(store: &ChatStore, seat: &str) -> BTreeSet<String> {
+    let norm = seat.trim().to_lowercase();
+    let map = load_alias_map(store);
+    let mut out = map.get(&norm).cloned().unwrap_or_default();
+    out.insert(norm);
+    out
+}
+
+#[cfg(test)]
+#[path = "chat_delivery_speed_tests.rs"]
+mod chat_delivery_speed_tests;
+
+#[cfg(test)]
+mod persistence_audit11_teeth {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rename_refuses_symlinked_renames_ledger() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("audit11-chat-roster-{}-{nanos}", std::process::id()));
+        let chat = dir.join("chat");
+        let global = dir.join("global");
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        let store = ChatStore::new(&chat, &global);
+        let rpath = renames_file(&store);
+        fs::create_dir_all(rpath.parent().unwrap()).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"SENTINEL").unwrap();
+        symlink(&victim, &rpath).unwrap();
+
+        assert!(rename(&store, "alpha", "beta").is_err(), "roster::rename must refuse symlinked renames.jsonl");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "SENTINEL");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alias_cache_cuts_rchar_on_symlinked_actors_and_invalidates_on_change() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("alias-cache-bench-{}-{nanos}", std::process::id()));
+        let chat = dir.join("chat");
+        let global = dir.join("front");
+        let shared_dir = dir.join("shared");
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(global.join(".state")).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        let store = ChatStore::new(&chat, &global);
+
+        // Build ~44 KiB actors.json (live hub size) behind a FRONT_SHARED symlink.
+        let mut by_name = serde_json::Map::new();
+        let mut actors = serde_json::Map::new();
+        let pad = "a".repeat(500);
+        for i in 0..70 {
+            let aid = format!("aid-{i:03}");
+            let cur = format!("seat-{i:03}");
+            let old = format!("old-seat-{i:03}");
+            by_name.insert(cur.clone(), serde_json::json!(aid));
+            by_name.insert(old.clone(), serde_json::json!(aid));
+            actors.insert(
+                aid,
+                serde_json::json!({
+                    "canonical_name": cur,
+                    "aliases": [old],
+                    "pad": pad,
+                }),
+            );
+        }
+        let target_a = shared_dir.join("actors-a.json");
+        fs::write(&target_a, serde_json::json!({"v": 1, "by_name": by_name, "actors": actors}).to_string()).unwrap();
+        let link_path = global.join(".state/actors.json");
+        symlink(&target_a, &link_path).unwrap();
+
+        // Build ~120 KiB .roster.json.
+        let mut roster = serde_json::Map::new();
+        let rpad = "r".repeat(1_800);
+        for i in 0..60 {
+            roster.insert(format!("seat-{i:03}"), serde_json::json!({"session": format!("s-{i}"), "pad": rpad}));
+        }
+        fs::write(chat.join(".roster.json"), serde_json::Value::Object(roster).to_string()).unwrap();
+
+        // Wait past the 2s racy window so settled stamps populate the cache.
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+
+        // Warm once.
+        let warm = aliases_for(&store, "seat-005");
+        assert!(warm.contains("old-seat-005"));
+        assert!(warm.contains("seat-005"));
+
+        let thread_io = || -> (u64, u64) {
+            let text = fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io");
+            let get = |k: &str| -> u64 {
+                text.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse().ok()).expect(k)
+            };
+            (get("rchar:"), get("syscr:"))
+        };
+
+        let (r0, s0) = thread_io();
+        for _ in 0..50 {
+            let got = aliases_for(&store, "seat-005");
+            assert!(got.contains("old-seat-005"));
+        }
+        let (r1, s1) = thread_io();
+        let dr = r1 - r0;
+        let ds = s1 - s0;
+        eprintln!("MEASURE aliases_for_50x_cached: rchar={dr} B syscr={ds}");
+        assert!(
+            dr < 8_192,
+            "50x aliases_for on settled 44 KiB symlinked actors.json read {dr} bytes / {ds} syscr (expected < 8 KiB; uncached > 2.2 MiB)"
+        );
+
+        // Retarget symlink -> must invalidate immediately even inside racy window.
+        let target_b = shared_dir.join("actors-b.json");
+        fs::write(
+            &target_b,
+            serde_json::json!({
+                "v": 1,
+                "by_name": {"seat-005": "a5", "retargeted-005": "a5"},
+                "actors": {"a5": {"canonical_name": "seat-005", "aliases": ["retargeted-005"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tmp_link = global.join(".state/actors.json.tmp");
+        symlink(&target_b, &tmp_link).unwrap();
+        fs::rename(&tmp_link, &link_path).unwrap();
+
+        let after_retarget = aliases_for(&store, "seat-005");
+        assert!(after_retarget.contains("retargeted-005"), "symlink retarget must invalidate alias cache");
+        assert!(!after_retarget.contains("old-seat-005"), "old aliases must not linger after retarget");
+
+        // Census must report both bounded caches.
+        let readings = census();
+        assert!(readings.iter().any(|r| r.owner == "chat.roster.cache" && r.bound == Some(ROSTER_CACHE_MAX)));
+        assert!(readings.iter().any(|r| r.owner == "chat.roster.aliases" && r.bound == Some(ALIAS_CACHE_MAX)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

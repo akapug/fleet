@@ -1,0 +1,64 @@
+The patch's context uses spaces where Go source indents with tabs; only
+context whitespace is ignored, not the handler line being replaced.
+
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -168,7 +168,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+  "fleet land":             serveLand,
+  "fleet corpus backup":    serveScript,
+  "fleet memory check":     serveScript,
+-	"fleet fire":             serveScript,
++	"fleet fire":             serveFire,
+  "fleet toy witness":      serveScript,
+  "fleet chat join":        servedBy(runChatJoin),
+  "fleet chat seat rename": servedBy(chatSeatAs("rename")),
+diff --git a/cmd/fleet/gen5_fire_list.go b/cmd/fleet/gen5_fire_list.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_fire_list.go
+@@ -0,0 +1,44 @@
++package main
++
++import (
++	"fmt"
++	"os"
++)
++
++// Only the explicit data-reading list child has a Gen5 owner. Help and every
++// other tail keep the installed script. A miss on list must not fall back to
++// that script: the new state read requires the socket's seat proof.
++func serveFire(args []string, call routeCall) routeOutcome {
++	if len(args) == 0 || args[0] != "list" || fireListHelp(args[1:]) {
++		return serveScript(args, call)
++	}
++	words := append([]string{"fire"}, args...)
++	socket := call.socket
++	if explicit := os.Getenv("FLEETD_SOCK"); explicit != "" {
++		socket = explicit
++	}
++	answer, err := cliCall(socket, words, false)
++	if err != nil {
++		fmt.Fprintln(os.Stderr, "fleet fire list:", err)
++		return routeOutcome{served: true, exit: 2}
++	}
++	if answer.NotMoved || answer.Exec != nil {
++		fmt.Fprintln(os.Stderr, "fleet fire list: invalid listing response")
++		return routeOutcome{served: true, exit: 2}
++	}
++	return routeOutcome{served: true, exit: cliFinish(answer)}
++}
++
++// argparse recognizes unambiguous long-help prefixes. Only exact tokens
++// before the terminator can choose the local script; an option value cannot.
++func fireListHelp(args []string) bool {
++	for _, arg := range args {
++		switch arg {
++		case "--":
++			return false
++		case "-h", "--h", "--he", "--hel", "--help":
++			return true
++		}
++	}
++	return false
++}

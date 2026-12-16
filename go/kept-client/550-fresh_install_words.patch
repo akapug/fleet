@@ -1,0 +1,154 @@
+plain words (fresh-install hole 6): replace non-shipping scripts/fabd_enroll.py and
+scripts/unit_identity.py references in kept-client diagnostics with the real shipping
+commands (`fabd client-init`, `fleet unit enrol`, `fleetc identity-revoke`).
+
+diff --git a/cmd/fleet/computeroute.go b/cmd/fleet/computeroute.go
+index b949f1e..95edaed 100644
+--- a/cmd/fleet/computeroute.go
++++ b/cmd/fleet/computeroute.go
+@@ -590,9 +590,8 @@ func (s *routeState) resolveBinding(project string, canonicalName, onboardProjec
+ 		return "", nil, "", err
+ 	}
+ 	if !holdsClient(box) {
+-		return "", nil, fmt.Sprintf("%s has no fabd client root of its own (%s), and the box root %s holds no %s: enroll this box "+
+-			"once (`python3 -I scripts/fabd_enroll.py enroll --fleet-home FLEET_HOME` from the release, with "+
+-			"fabd_node.onboard_fleets naming its fleet), or enroll %s by hand", project, own, box, routeClientFile, project), nil
++		return "", nil, fmt.Sprintf("%s has no fabd client root of its own (%s), and the box root %s holds no %s: initialize a client root "+
++			"(`fabd client-init DIR --socket PATH --project P --repo R`), or enroll %s by hand", project, own, box, routeClientFile, project), nil
+ 	}
+ 	if !canonicalName {
+ 		return box, nil, "", nil
+diff --git a/cmd/fleet/gen5_fresh_install_words_test.go b/cmd/fleet/gen5_fresh_install_words_test.go
+new file mode 100644
+index 0000000..edb5ad8
+--- /dev/null
++++ b/cmd/fleet/gen5_fresh_install_words_test.go
+@@ -0,0 +1,87 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/akapug/fleet/client/internal/fabsettings"
++)
++
++func TestFreshInstallClientErrorsNameRealCommands(t *testing.T) {
++	dead := []string{"scripts/fabd_enroll.py", "scripts/unit_identity.py", "scripts/move_seat.py", "scripts/deploy.py"}
++	check := func(label, msg string) {
++		t.Helper()
++		if msg == "" {
++			t.Fatalf("%s: expected non-empty diagnostic", label)
++		}
++		for _, s := range dead {
++			if strings.Contains(msg, s) {
++				t.Errorf("%s must not name non-shipping %q: %s", label, s, msg)
++			}
++		}
++	}
++
++	// 1. unitKey mismatch names fleetc identity-revoke + fleet unit enrol.
++	dir := t.TempDir()
++	key := filepath.Join(dir, "u.json")
++	if err := os.WriteFile(key, []byte("{}"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	rec := filepath.Join(dir, "unit-identities.json")
++	if err := os.WriteFile(rec, []byte(`{"units":{"fleet-gc.service":{"name":"fleet-gc.service","key":"`+key+`"}}}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	cg := "0::/user.slice/user@1000.service/app.slice/fleet-gc.service\n"
++	_, _, why := unitKey(cg, rec, func(k string) string {
++		if k == "FLEET_CHAT_NAME" {
++			return "other-seat"
++		}
++		return ""
++	})
++	check("unitKey mismatch", why)
++	if !strings.Contains(why, "fleet unit enrol fleet-gc.service --name other-seat --apply") {
++		t.Errorf("unitKey mismatch must name fleet unit enrol: %s", why)
++	}
++
++	// 2. placeKey unit with FLEET_CHAT_NAME names fleet unit enrol.
++	_, _, whyPlace := placeKey(cg, dir, func(k string) string {
++		if k == "FLEET_CHAT_NAME" {
++			return "other-seat"
++		}
++		return ""
++	})
++	check("placeKey unit", whyPlace)
++	if !strings.Contains(whyPlace, "fleet unit enrol fleet-gc.service --name fleet-gc.service --apply") {
++		t.Errorf("placeKey unit must name fleet unit enrol: %s", whyPlace)
++	}
++
++	// 3. routeState.resolve missing box client root names fabd client-init, never scripts/fabd_enroll.py.
++	tree := filepath.Join(dir, "rel")
++	fab := filepath.Join(dir, "fab")
++	if err := os.MkdirAll(filepath.Join(tree, "fleetd"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.MkdirAll(fab, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	defs := `{"keys":{"fabd.route":{"type":"choice","default":"test","choices":["test","land"]},"fabd.client_root":{"type":"text","default":""},"fabd.box_client_root":{"type":"text","default":""}}}`
++	if err := os.WriteFile(filepath.Join(tree, "fleetd", "fab-defaults.json"), []byte(defs), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	s := &routeState{
++		tree:     tree,
++		fabHome:  fab,
++		registry: filepath.Join(dir, "registry.json"),
++		settings: fabsettings.New(tree, fab),
++	}
++	_, _, refused, err := s.resolve("proj-a", false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	check("routeState.resolve", refused)
++	if !strings.Contains(refused, "fabd client-init") {
++		t.Errorf("routeState.resolve must name fabd client-init: %s", refused)
++	}
++}
+diff --git a/cmd/fleet/seatplace.go b/cmd/fleet/seatplace.go
+index 102ce20..4203c0b 100644
+--- a/cmd/fleet/seatplace.go
++++ b/cmd/fleet/seatplace.go
+@@ -164,7 +164,7 @@ func placeKey(cgroup, global string, getenv func(string) string) (key, name, why
+ 	if unit := unitOf(cgroup); unit != "" {
+ 		if declared := getenv("FLEET_CHAT_NAME"); declared != "" {
+ 			return "", "", fmt.Sprintf("%s declares FLEET_CHAT_NAME=%s, but a unit never proves with a seat's key: it proves as "+
+-				"its own identity (scripts/unit_identity.py enrol --unit %s --name %s --apply) or as no one", unit, declared, unit, unit)
++				"its own identity (`fleet unit enrol %s --name %s --apply`) or as no one", unit, declared, unit, unit)
+ 		}
+ 		return "", "", ""
+ 	}
+diff --git a/cmd/fleet/unitkey.go b/cmd/fleet/unitkey.go
+index 9d214a0..853e132 100644
+--- a/cmd/fleet/unitkey.go
++++ b/cmd/fleet/unitkey.go
+@@ -87,8 +87,8 @@ func unitKey(cgroup, record string, getenv func(string) string) (key, name, why
+ 	}
+ 	if name := getenv("FLEET_CHAT_NAME"); name != "" && !strings.EqualFold(name, row.Name) {
+ 		return "", "", fmt.Sprintf("%s is enrolled as %s, but this process declares FLEET_CHAT_NAME=%s, so it proves no key here and "+
+-			"the front refuses a post as that seat. If the unit posts as %s, enrol it under that name: scripts/unit_identity.py "+
+-			"revoke --unit %s --apply, then enrol --unit %s --name %s --apply", unit, row.Name, name, name, unit, unit, name)
++			"the front refuses a post as that seat. If the unit posts as %s, enrol it under that name: `fleetc identity-revoke "+
++			"--name %s --confirm`, then `fleet unit enrol %s --name %s --apply`", unit, row.Name, name, name, row.Name, unit, name)
+ 	}
+ 	if info, err := os.Stat(row.Key); err != nil || !info.Mode().IsRegular() {
+ 		return "", "", ""
+diff --git a/cmd/fleet/unitkey_test.go b/cmd/fleet/unitkey_test.go
+index 6ccc33b..11abbb0 100644
+--- a/cmd/fleet/unitkey_test.go
++++ b/cmd/fleet/unitkey_test.go
+@@ -71,7 +71,7 @@ func TestADeclaredNameTheUnitWasNotEnrolledUnderSaysSo(t *testing.T) {
+ 		t.Fatalf("got key %q, want none", got)
+ 	}
+ 	for _, want := range []string{"fleet-gc.service is enrolled as fleet-gc.service", "FLEET_CHAT_NAME=box-booking",
+-		"enrol --unit fleet-gc.service --name box-booking --apply"} {
++		"fleet unit enrol fleet-gc.service --name box-booking --apply"} {
+ 		if !strings.Contains(why, want) {
+ 			t.Errorf("why %q lacks %q", why, want)
+ 		}

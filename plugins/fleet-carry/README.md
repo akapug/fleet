@@ -1,0 +1,31 @@
+# fleet-carry
+
+A Claude Code plugin that keeps a person's own words when a long conversation is compacted.
+
+Claude Code compacts a conversation by replacing most of it with a summary. This plugin lets that happen, then adds two things back:
+
+1. **What the person said, word for word**, newest first. Fleet writes these words to a file for each session.
+2. **The most recent turns**, whole, with their tool calls and results.
+
+Both are limited to a share of the window, and half of the window always stays free. If the person's words do not all fit, the newest ones go in, and one line names the file that holds the rest.
+
+After the words, the plugin adds two short cards when Fleet has written them: the standing permissions the person has given, and a table of the other agents on the team. A fact Fleet does not have reads `UNKNOWN`.
+
+If anything goes wrong, the conversation stays exactly as Claude Code compacted it. Each run is recorded in `<session>.carry.plugin.json` beside the session's file.
+
+## Turn it on
+
+It needs Claude Code 2.1.312 or later and is off by default. Tell Fleet where the installed copy is, then restart the agent:
+
+```sh
+fleet settings set carry.plugin_dir '~/.fleet/_global/artifacts/fleet/runtime/live/plugins/fleet-carry' --because "keep my words"
+```
+
+## Settings
+
+| Setting | What it limits |
+|---|---|
+| `compaction.carry_tail_pct` | the share of the window for recent turns |
+| `compaction.carry_max_pct` | the share of the window for the person's words |
+
+The code is in [hooks/register.ts](hooks/register.ts), with its test beside it.

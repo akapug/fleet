@@ -1,0 +1,6992 @@
+//! Complete 82-op (+ worktree/scratch) RPC dispatcher with idempotency receipts,
+//! tamper-evident `audit_outbox` recording, `_credential_stands` checks, read-only
+//! `status.read`/`capacity.read` guarantees, and Duty 4 `LandBridge` delegation.
+
+use crate::engine::{node_stalled_text, JobEngine, SubmitRequest};
+use crate::policy::{canonical_payload_hash, extract_idempotency_key, PolicyEngine};
+use crate::relay;
+use crate::sources::SourceStore;
+use crate::storage::StorageManager;
+use crate::store::{
+    classify_failure, FabStore, FailureClass, ForgeKeyRecord, Grant, JobRecord, JobState, NodeHold,
+    NodeRecord, NodeStatus, Principal, PrincipalKey, PrincipalToken, Project, ReceiptMatch, Repo,
+    FAILURE_CLASS_KEY,
+};
+use crate::worktree::WorktreeBroker;
+use crate::{base64_encode, now_ms, FabConfig, FabError, LandBridge};
+use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const LAND_BRIDGE_OPS: &[&str] = &[
+    "agreement.publish",
+    "admin.agreement.catalog.approve",
+    "admin.agreement.signer.add",
+    "admin.agreement.signer.revoke",
+    "land.log",
+    "land.propose",
+    "land.status",
+    "land.resume",
+    "trunk.declare",
+    "pr.open",
+    "pr.reviews",
+    "pr.merge",
+    "modules.list",
+    "select.inspect",
+    "patch.preview",
+];
+
+#[derive(Debug, Default, Clone)]
+struct AuthorizedLandBinding {
+    project: Option<String>,
+    repo: Option<String>,
+    declaration_version: Option<u64>,
+}
+
+impl AuthorizedLandBinding {
+    fn scope(&self) -> Option<(String, String)> {
+        match (&self.project, &self.repo) {
+            (Some(p), Some(r)) => Some((p.clone(), r.clone())),
+            _ => None,
+        }
+    }
+}
+
+pub struct RpcContext<'a> {
+    pub config: &'a FabConfig,
+    pub store: &'a Arc<Mutex<Box<dyn FabStore>>>,
+    pub policy: &'a Arc<PolicyEngine>,
+    pub engine: &'a Arc<JobEngine>,
+    pub sources: &'a Arc<SourceStore>,
+    pub storage: &'a Arc<StorageManager>,
+    pub worktree: &'a Arc<WorktreeBroker>,
+    pub land_bridge: Option<&'a Arc<dyn LandBridge>>,
+    pub(crate) conn_accounting: &'a Arc<Mutex<crate::ConnAccounting>>,
+    /// Held from a keyed write's receipt check to its receipt record, so one idempotency key admits one execution
+    /// however many callers race it. Coarse (every keyed write), and unkeyed calls never take it.
+    pub idempotency_gate: &'a Mutex<()>,
+    pub admission_closed: &'a Arc<AtomicBool>,
+    pub admission_reason: &'a Arc<Mutex<Option<String>>>,
+    pub gateway: Option<&'a Arc<crate::door_bridge::GatewayDaemon>>,
+    /// The node power owner (`fab sleep`, `fab down`, `fab up`, `fab wake`); None when no executor names a power binding.
+    pub node_power: Option<&'a Arc<crate::node_power::NodePower>>,
+    /// Durable `<state_root>/node-gc.json` book and periodic GC duty.
+    pub node_gc: &'a Arc<crate::node_gc::NodeGcBook>,
+    /// Remote node runner (used by live `node.gc` when remote SSH is configured).
+    pub node_runner: &'a Arc<crate::node_runner::NodeRunner>,
+}
+
+impl RpcContext<'_> {
+    fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, Box<dyn FabStore>>, FabError> {
+        self.store.lock().map_err(|_| FabError::internal("store lock poisoned"))
+    }
+
+    fn sync_gateway_keys(&self, snap: &crate::store::StoreSnapshot) -> Result<(), FabError> {
+        let Some(gw) = self.gateway else { return Ok(()); };
+        let rows: Vec<(String, String)> = snap
+            .principals
+            .values()
+            .filter(|p| p.active)
+            .flat_map(|p| {
+                p.keys
+                    .iter()
+                    .filter(|k| !k.revoked)
+                    .map(|k| (k.key_id.clone(), k.public_key_hex.clone()))
+            })
+            .collect();
+        gw.write_keys(&rows)
+    }
+}
+
+pub struct RpcDispatcher;
+
+impl RpcDispatcher {
+    pub(crate) fn is_gc_preview(op: &str, params: &Value) -> bool {
+        op == "node.gc"
+            && params
+                .get("dry")
+                .or_else(|| params.get("dry_run"))
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+
+    pub fn is_mutating_op(op: &str) -> bool {
+        !matches!(
+            op,
+            "ping"
+                | "whoami"
+                | "config.get"
+                | "records.list"
+                | "source.check"
+                | "input.have"
+                | "input.check"
+                | "job.get"
+                | "job.wait"
+                | "job.list"
+                | "job.log"
+                | "job.top"
+                | "job.artifacts"
+                | "job.preview"
+                | "hub.port.preview"
+                | "step.reuse"
+                | "status.read"
+                | "capacity.read"
+                | "node.list"
+                | "node.holds"
+                | "disk.status"
+                | "admin.stats"
+                | "room.pull"
+                | "witness.heads"
+                | "worktree.peek"
+                | "land.log"
+                | "land.status"
+                | "modules.list"
+                | "select.inspect"
+                | "patch.preview"
+                | "scoreboard.roster_check"
+                | "scoreboard.standing_diag"
+                | "scoreboard.follow_reattach"
+                | "node.scope_check"
+        )
+    }
+
+    pub fn dispatch(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        op: &str,
+        params: Value,
+    ) -> Result<Value, FabError> {
+        Self::dispatch_with_raw(ctx, actor, op, params, None).map(|(v, _)| v)
+    }
+
+    pub fn dispatch_with_raw(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        op: &str,
+        params: Value,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<(Value, Option<Vec<u8>>), FabError> {
+        let keyed = Self::is_mutating_op(op)
+            && !Self::is_gc_preview(op, &params)
+            && extract_idempotency_key(op, &params).is_some();
+        let _gate = if keyed {
+            Some(
+                ctx.idempotency_gate
+                    .lock()
+                    .map_err(|_| FabError::internal("idempotency gate poisoned"))?,
+            )
+        } else {
+            None
+        };
+        let result = Self::dispatch_once(ctx, actor, op, params, raw_bytes)?;
+        if op == "job.artifacts" {
+            return Self::attach_job_artifacts_tar(ctx, result);
+        }
+        Ok((result, None))
+    }
+
+    /// gen3 `_project` / `_repo` (fabd/server.py): a request names its project and repo by id or by display name, and
+    /// every check after this one reads the id. Over gen3's rows a project is keyed by its prj_ id and a grant names
+    /// that id, so a client's `--project fleet-gen5` matched no grant and every name-addressed call (onboard, source.put,
+    /// job.submit) was refused at the 12-09 20:04Z cutover. A name that is already a key, or that no display name
+    /// matches exactly once, passes through unchanged.
+    pub(crate) fn canonical_project<'a>(snap: &'a crate::store::StoreSnapshot, name: &'a str) -> &'a str {
+        if snap.projects.contains_key(name) { return name; }
+        let mut hits = snap.projects.iter()
+            .filter(|(_, p)| p.extra.get("display_name").and_then(Value::as_str) == Some(name));
+        match (hits.next(), hits.next()) {
+            (Some((id, _)), None) => id.as_str(),
+            _ => name,
+        }
+    }
+
+    fn canonical_scope(ctx: &RpcContext<'_>, mut params: Value) -> Result<Value, FabError> {
+        let Some(name) = params.get("project").and_then(Value::as_str) else { return Ok(params) };
+        let guard = ctx.lock_store()?;
+        let snap = guard.snapshot();
+        let display = |extra: &BTreeMap<String, Value>| extra.get("display_name").and_then(Value::as_str).map(str::to_owned);
+        let project = Self::canonical_project(snap, name).to_owned();
+        if let Some(repo) = params.get("repo").and_then(Value::as_str).map(str::to_owned) {
+            if !snap.repos.contains_key(&format!("{project}/{repo}")) {
+                let hits: Vec<&String> = snap.repos.values()
+                    .filter(|r| r.project == project && display(&r.extra).as_deref() == Some(repo.as_str()))
+                    .map(|r| &r.name).collect();
+                if let [one] = hits.as_slice() { params["repo"] = json!(one); }
+            }
+        }
+        params["project"] = json!(project);
+        Ok(params)
+    }
+
+    fn dispatch_once(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        op: &str,
+        params: Value,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<Value, FabError> {
+        let params = Self::canonical_scope(ctx, params)?;
+        let preview = Self::is_gc_preview(op, &params);
+        let mutating = Self::is_mutating_op(op) && !preview;
+        if op == "job.submit" {
+            Self::validate_submit_custody(&params)?;
+        }
+        // Gen3 attributes a cancel to the first requester. A retry can come from a new
+        // session; only the target (including its generation), not the explanation, is keyed.
+        let payload_hash = if op == "job.cancel" {
+            let mut target = params.clone();
+            if let Some(obj) = target.as_object_mut() {
+                obj.remove("by");
+                obj.remove("reason");
+            }
+            canonical_payload_hash(op, &target)?
+        } else {
+            canonical_payload_hash(op, &params)?
+        };
+
+        // 1. Validate credential stands and check idempotency receipt before executing.
+        // A live dry preview is a fresh read, never an ordinary GC receipt lookup or write.
+        let idempotency_key = if preview {
+            None
+        } else {
+            extract_idempotency_key(op, &params).map(str::to_owned)
+        };
+
+        if let Some(key) = &idempotency_key {
+            ctx.policy.validate_idempotency_key(key)?;
+        }
+
+        if op != "ping" {
+            let guard = ctx.lock_store()?;
+            ctx.policy.ensure_credential_stands(guard.as_ref(), actor)?;
+            if op == "job.cancel" {
+                Self::validate_cancel(ctx, &params)?;
+            }
+            if let Some(key) = &idempotency_key {
+                match Self::authorized_receipt(
+                    guard.as_ref(),
+                    ctx.policy,
+                    ctx.land_bridge,
+                    actor,
+                    op,
+                    &params,
+                    key,
+                    &payload_hash,
+                )? {
+                    ReceiptMatch::New => {}
+                    ReceiptMatch::Replay(cached) => return Self::replayed_answer(guard.as_ref(), op, &params, cached),
+                    ReceiptMatch::Conflict {
+                        expected_hash,
+                        actual_hash,
+                    } => {
+                        return Err(FabError::with_details(
+                            crate::ErrorCode::PayloadConflict,
+                            format!(
+                                "idempotency_key '{key}' reused with different canonical payload"
+                            ),
+                            json!({
+                                "expected_payload_hash": expected_hash,
+                                "actual_payload_hash": actual_hash,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Duty 4 LandBridge delegation (missing bridge refuses by name; scoped auth enforced first).
+        if LAND_BRIDGE_OPS.contains(&op) {
+            if op == "land.propose" && ctx.admission_closed.load(Ordering::SeqCst) {
+                return Err(Self::admission_closed_error(ctx, op));
+            }
+            let bridge = ctx.land_bridge.ok_or_else(|| {
+                FabError::with_details(
+                    crate::ErrorCode::Unavailable,
+                    format!("missing_land_bridge: no Duty 4 LandBridge attached for op '{op}'"),
+                    json!({ "missing_component": "missing_land_bridge", "op": op }),
+                )
+            })?;
+            let binding = Self::authorize_land_op(ctx, actor, op, &params, bridge.as_ref())?;
+            let result = bridge.handle_bound(
+                op,
+                actor,
+                &params,
+                binding.declaration_version,
+                binding.scope(),
+            )?;
+            if mutating {
+                Self::finalize_mutation(
+                    ctx,
+                    actor,
+                    op,
+                    idempotency_key.as_deref(),
+                    &payload_hash,
+                    &result,
+                )?;
+            }
+            return Ok(result);
+        }
+
+        // 3. Dispatch op.
+        let result = match op {
+            // --- Core / Identity / Config ---
+            "ping" => Ok(json!({
+                "pong": true,
+                "domain_id": ctx.config.domain_id,
+                "proto": ctx.config.proto_version,
+                "ts_ms": now_ms(),
+            })),
+            "whoami" => Self::op_whoami(ctx, actor),
+            "config.get" => Self::op_config_get(ctx, actor, &params),
+            "config.set" => Self::op_config_set(ctx, actor, &params),
+            "project.onboard" => Self::op_project_onboard(ctx, actor, &params),
+            "records.list" => Self::op_records_list(ctx, actor, &params),
+
+            // --- Sources & Inputs ---
+            "source.check" => Self::op_source_check(ctx, actor, &params),
+            "source.put" => Self::op_source_put(ctx, actor, &params, raw_bytes),
+            "input.have" => Self::op_input_have(ctx, actor, &params),
+            "input.check" => Self::op_input_check(ctx, actor, &params),
+            "input.put" => Self::op_input_put(ctx, actor, &params, raw_bytes),
+            "input.blobs" => Self::op_input_blobs(ctx, actor, &params, raw_bytes),
+            "input.manifest" => Self::op_input_manifest(ctx, actor, &params, raw_bytes),
+
+            // --- Jobs & Execution ---
+            "job.submit" => Self::op_job_submit(ctx, actor, &params, idempotency_key.clone().map(|key| (key, payload_hash.clone()))),
+            "job.get" => Self::op_job_get(ctx, actor, &params),
+            "job.wait" => Self::op_job_wait(ctx, actor, &params),
+            "job.list" => Self::op_job_list(ctx, actor, &params),
+            "job.log" => Self::op_job_log(ctx, actor, &params),
+            "job.cancel" => Self::op_job_cancel(ctx, actor, &params),
+            "job.resize" => Self::op_job_resize(ctx, actor, &params),
+            "job.top" => Self::op_job_top(ctx, actor, &params),
+            "job.reconcile" => Self::op_job_reconcile(ctx, actor, &params),
+            "job.artifacts" => Self::op_job_artifacts(ctx, actor, &params),
+            "job.preview" | "hub.port.preview" => Self::op_job_preview(ctx, actor, &params),
+            "job.resources" => Self::op_job_resources(ctx, actor, &params),
+            "job.cpu_sample" => Self::op_job_cpu_sample(ctx, actor, &params),
+            "job.grant_release" => Self::op_job_grant_release(ctx, actor, &params),
+            "step.reuse" => Self::op_step_reuse(ctx, actor, &params),
+
+            // --- Status & Capacity (strictly read-only, never mutates down-cache) ---
+            "status.read" => Self::op_status_read(ctx, actor, &params),
+            "capacity.read" => Self::op_capacity_read(ctx, actor, &params),
+            "placement.health" => Self::op_placement_health(ctx, actor, &params),
+
+            // --- Nodes / Power / Book / Maint / Disk ---
+            "node.list" => Self::op_node_list(ctx),
+            "node.holds" => Self::op_node_holds(ctx, &params),
+            "node.register" => Self::op_node_register(ctx, actor, &params),
+            "node.book" => Self::op_node_book(ctx, actor, &params),
+            "node.pin" => Self::op_node_pin(ctx, actor, &params),
+            "node.gc" => Self::op_node_gc(ctx, actor, &params),
+            "node.lookup" => Self::op_node_lookup(ctx, actor, &params),
+            "node.wake" => Self::op_node_wake(ctx, actor, &params),
+            "node.sleep" => Self::op_node_power(ctx, actor, &params, "sleep"),
+            "node.down" => Self::op_node_power(ctx, actor, &params, "down"),
+            "node.up" => Self::op_node_power(ctx, actor, &params, "up"),
+            "node.want" => Self::op_node_want(ctx, actor, &params),
+            "node.maintenance" => Self::op_node_maintenance(ctx, actor, &params),
+            "node.reboot" => Self::op_node_reboot(ctx, actor, &params),
+            "node.drain" => Self::op_node_drain(ctx, actor, &params),
+            "disk.status" => Self::op_disk_status(ctx, actor),
+            "disk.run" => Self::op_disk_run(ctx, actor, &params),
+            "scratch.allocate" => Self::op_scratch_allocate(ctx, actor, &params),
+
+            // --- Grants & Domain Admin ---
+            "grant.share" => Self::op_grant_share(ctx, actor, &params),
+            "grant.unshare" => Self::op_grant_unshare(ctx, actor, &params),
+            "admin.domain.admin.add" => Self::op_domain_admin_set(ctx, actor, &params, true),
+            "admin.domain.admin.remove" => Self::op_domain_admin_set(ctx, actor, &params, false),
+            "admin.principal.add" => Self::op_principal_add(ctx, actor, &params),
+            "admin.principal.delete" => Self::op_principal_delete(ctx, actor, &params),
+            "admin.key.add" => Self::op_key_add(ctx, actor, &params),
+            "admin.token.add" => Self::op_token_add(ctx, actor, &params),
+            "admin.credential.revoke" => Self::op_credential_revoke(ctx, actor, &params),
+            "admin.project.add" => Self::op_project_add(ctx, actor, &params),
+            "admin.project.delete" => Self::op_project_delete(ctx, actor, &params),
+            "admin.repo.add" => Self::op_repo_add(ctx, actor, &params),
+            "admin.grant.add" => Self::op_grant_add(ctx, actor, &params),
+            "admin.grant.revoke" => Self::op_grant_revoke(ctx, actor, &params),
+            "admin.node.hold" => Self::op_node_hold(ctx, actor, &params),
+            "admin.admission" => Self::op_admin_admission(ctx, actor, &params),
+            "admin.dispatch" => Self::op_admin_dispatch(ctx, actor, &params),
+            "admin.gateway" => Self::op_admin_gateway(ctx, actor, &params),
+            "scoreboard.roster_check" => {
+                Self::domain_admin(ctx, actor)?;
+                Ok(crate::scoreboard::seat_state_answer(params.get("stdout").and_then(Value::as_str).unwrap_or(""), params.get("max_share").and_then(Value::as_f64).unwrap_or(ctx.config.seat_unknown_max_share)))
+            }
+            "scoreboard.standing_diag" => { Self::domain_admin(ctx, actor)?; Ok(crate::scoreboard::standing_diag(&params)) }
+            "scoreboard.follow_reattach" => { Self::domain_admin(ctx, actor)?; Ok(crate::scoreboard::follow_reattach(&params, ctx.config.autorun_reattach_attempts)) }
+            "node.scope_check" => { Self::domain_admin(ctx, actor)?; Ok(crate::fabd_node::node_scope_check(&params)) }
+            "admin.node.key" => Self::op_admin_node_key(ctx, actor, &params),
+            "admin.stats" => Self::op_admin_stats(ctx, actor),
+
+            // --- Forge Credentials ---
+            "admin.forge.key.create" => Self::op_forge_key_create(ctx, actor, &params),
+            "admin.forge.key.revoke" => Self::op_forge_key_revoke(ctx, actor, &params),
+
+            // --- Multi-fleet Relay, State Leases, Notary Witness ---
+            "room.share" => Self::op_room_share(ctx, actor, &params),
+            "room.unshare" => Self::op_room_unshare(ctx, actor, &params),
+            "room.post" => Self::op_room_post(ctx, actor, &params),
+            "room.pull" => Self::op_room_pull(ctx, actor, &params),
+            "room.ack" => Self::op_room_ack(ctx, actor, &params),
+            "state.lease" => Self::op_state_lease(ctx, actor, &params),
+            "state.renew" => Self::op_state_renew(ctx, actor, &params),
+            "state.release" => Self::op_state_release(ctx, actor, &params),
+            "witness.put" => Self::op_witness_put(ctx, actor, &params),
+            "witness.heads" => Self::op_witness_heads(ctx, actor, &params),
+
+            // --- Worktree Broker ---
+            "worktree.peek" => ctx.worktree.peek(),
+            "worktree.clone" => Self::op_worktree_clone(ctx, actor, &params),
+            "worktree.gc" => Self::domain_admin(ctx, actor).and_then(|()| ctx.worktree.gc()),
+            "worktree.reap" => Self::domain_admin(ctx, actor).and_then(|()| ctx.worktree.reap()),
+            "worktree.install_guard" => {
+                let slot = req_str(&params, "slot")?;
+                Self::domain_admin(ctx, actor).and_then(|()| ctx.worktree.install_guard(slot))
+            }
+
+            _ => Err(FabError::bad_request(format!("unknown rpc op '{op}'"))),
+        }?;
+
+        // A node that came up, freed, unbooked or unheld, a cancelled job or a new setting may let a queued job place:
+        // ring the dispatch round rather than leave it to the poll (gen3 sets dispatch_wake on the same events).
+        if !preview
+            && (op.starts_with("node.") || matches!(op, "admin.node.hold" | "job.cancel" | "config.set"))
+        {
+            ctx.engine.ring_dispatch();
+        }
+
+        if mutating {
+            Self::finalize_mutation(
+                ctx,
+                actor,
+                op,
+                idempotency_key.as_deref(),
+                &payload_hash,
+                &result,
+            )?;
+        }
+
+        Ok(result)
+    }
+
+    /// The answer a replayed key gets: the one its write got, marked replayed. A submit's names its job for good, however that
+    /// job ended, with the job's state and record as they are now (gen3 server.py _submit_reply), from the snapshot or, past
+    /// its load window, the store's own rows: a caller that wants another run mints another key. A LAND's answer is its own.
+    fn replayed_answer(store: &dyn FabStore, op: &str, params: &Value, mut cached: Value) -> Result<Value, FabError> {
+        let Some(answer) = cached.as_object_mut() else { return Ok(cached) };
+        answer.insert("replayed".to_owned(), Value::Bool(true));
+        if op == "job.submit" && params.get("kind").and_then(Value::as_str) != Some("LAND") {
+            let id = answer.get("job").and_then(Value::as_str).unwrap_or_default();
+            let beyond = if store.snapshot().jobs.contains_key(id) { None } else { store.job_beyond_snapshot(id)? };
+            if let Some(job) = beyond.as_ref().unwrap_or(store.snapshot()).jobs.get(id) {
+                let (state, record) = (json!(job.state), json!(job));
+                answer.insert("state".to_owned(), state);
+                answer.insert("job_record".to_owned(), record);
+            }
+        }
+        Ok(cached)
+    }
+
+    /// A receipt suppresses duplicate effects, not current authorization. Keep
+    /// the replay and conflict decisions inside the same store snapshot as the
+    /// authority check, and never call the operation handler from here.
+    #[allow(clippy::too_many_arguments)] // receipt check binds store, policy, bridge, actor, op, params, key, hash
+    fn authorized_receipt(
+        store: &dyn FabStore,
+        policy: &PolicyEngine,
+        land_bridge: Option<&Arc<dyn LandBridge>>,
+        actor: &str,
+        op: &str,
+        params: &Value,
+        key: &str,
+        payload_hash: &str,
+    ) -> Result<ReceiptMatch, FabError> {
+        let held = store.check_receipt(actor, op, key, payload_hash)?;
+        if op == "job.cancel" && !matches!(held, ReceiptMatch::Conflict { .. }) {
+            let id = req_str_any(params, &["job", "job_id"])?;
+            let beyond = policy.authorize_job(store, actor, op, id, request_project(params))?;
+            let job = beyond.as_ref().unwrap_or(store.snapshot()).jobs.get(id)
+                .ok_or_else(|| FabError::not_found(format!("job '{id}' not found")))?;
+            // A restart drops the process-local receipt cache. The job carries the original
+            // cancel receipt, even outside the load window. Replay reports its current state.
+            if let Some(cancel) = job.extra.get("cancel_request").filter(|c| c["actor"] == actor && c["key"] == key) {
+                if cancel["generation"] != params["generation"] {
+                    return Err(FabError::payload_conflict("cancel key reused for a different generation"));
+                }
+                return Ok(ReceiptMatch::Replay(json!({"job": job_doc(job), "state": job.state, "receipt": cancel["receipt"]})));
+            }
+        }
+        if !matches!(held, ReceiptMatch::New) {
+            if LAND_BRIDGE_OPS.contains(&op) {
+                let bridge = land_bridge.ok_or_else(|| {
+                    FabError::with_details(
+                        crate::ErrorCode::Unavailable,
+                        format!("missing_land_bridge: no Duty 4 LandBridge attached for op '{op}'"),
+                        json!({ "missing_component": "missing_land_bridge", "op": op }),
+                    )
+                })?;
+                Self::authorize_land_op_with_store(
+                    store,
+                    policy,
+                    actor,
+                    op,
+                    params,
+                    bridge.as_ref(),
+                )?;
+                return Ok(held);
+            }
+            match op {
+                "job.submit" => {
+                    let project = req_str(params, "project")?;
+                    let repo = req_str(params, "repo")?;
+                    policy.authorize(store, actor, op, Some(project), Some(repo))?;
+                    if params.get("kind").and_then(Value::as_str) == Some("LAND") {
+                        if let Some(bridge) = land_bridge {
+                            let _ = Self::resolve_land_scope(params, bridge.as_ref())?;
+                        }
+                        Self::authorize_any_cap(
+                            store,
+                            policy,
+                            actor,
+                            &["job.land", "land.write"],
+                            Some(project),
+                            Some(repo),
+                        )?;
+                    }
+                }
+                // A replayed project config.set answers only a caller who may still write that project's config.
+                "config.set" if params.get("doc").is_some() => {
+                    policy.authorize(store, actor, "config.write", Some(req_str(params, "project")?), None)?;
+                }
+                // gen3 op_job_resize scopes a resize with job.cancel: whoever may cancel a job may narrow or widen it.
+                "job.cancel" | "job.resize" => {
+                    policy.authorize_job(
+                        store,
+                        actor,
+                        "job.cancel",
+                        req_str_any(params, &["job", "job_id"])?,
+                        request_project(params),
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        Ok(held)
+    }
+
+    fn finalize_mutation(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        op: &str,
+        idempotency_key: Option<&str>,
+        payload_hash: &str,
+        result: &Value,
+    ) -> Result<(), FabError> {
+        let mut guard = ctx.lock_store()?;
+        guard.append_audit(actor, op, payload_hash)?;
+        // A submit's receipt was kept in its job's own commit (engine.rs commit_admitted).
+        if let Some(key) = idempotency_key.filter(|_| op != "job.submit") {
+            guard.record_receipt(actor, op, key, payload_hash, result.clone())?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Core / Identity / Config
+    // -----------------------------------------------------------------------
+
+    fn op_whoami(ctx: &RpcContext<'_>, actor: &str) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        let principal = guard
+            .get_principal(actor)
+            .ok_or_else(|| FabError::unauthorized("principal missing"))?;
+        let grants: Vec<&Grant> = guard
+            .snapshot()
+            .grants
+            .iter()
+            .filter(|g| !g.revoked && g.principal == actor)
+            .collect();
+        let fleet = principal
+            .extra
+            .get("fleet")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ctx.config.domain_id);
+        Ok(json!({
+            "principal": principal.name,
+            "name": principal.name,
+            "fleet": fleet,
+            "domain_admin": principal.domain_admin,
+            "active": principal.active,
+            "grants": grants,
+            "domain_id": ctx.config.domain_id,
+        }))
+    }
+
+    fn op_config_get(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        if let Some(project) = params.get("project").and_then(Value::as_str) {
+            return Self::op_project_config_get(ctx, actor, project);
+        }
+        let guard = ctx.lock_store()?;
+        if let Some(key) = params.get("key").and_then(Value::as_str) {
+            return Ok(json!({
+                "key": key,
+                "value": guard.snapshot().settings.get(key),
+            }));
+        }
+        Ok(json!({ "settings": guard.snapshot().settings }))
+    }
+
+    /// gen3 server.py op_config_get: a project's config document, `{project}` read on config.read. `override` is the
+    /// doc as config.set wrote it (gen3's latest project_configs row), `revision` its number (0: none yet) and
+    /// `doc_hash` its sha256. gen3's `effective` (the doc merged over defaults.json) and `catalog` are not ported.
+    fn op_project_config_get(ctx: &RpcContext<'_>, actor: &str, project: &str) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        ctx.policy.authorize(guard.as_ref(), actor, "config.read", Some(project), None)?;
+        let p = guard.snapshot().projects.get(project).ok_or_else(|| FabError::not_found(format!("project {project}")))?;
+        Ok(json!({
+            "ok": true, "project": project,
+            "override": p.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY).cloned().unwrap_or_else(|| json!({})),
+            "revision": p.extra.get(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY).and_then(Value::as_u64).unwrap_or(0),
+            "doc_hash": p.extra.get(crate::kind_identity::PROJECT_CONFIG_HASH_KEY),
+        }))
+    }
+
+    /// gen3 server.py op_config_set: `{project, doc, key[, base_revision]}` replaces the project's config document whole
+    /// as its next revision, on config.write; a section that steers an act config.write does not carry (land, staging,
+    /// forge, secrets: gen3 defaults.json config_grants) takes a domain admin too when it changes. `key` is the
+    /// idempotency key (policy::op_uses_key_as_idempotency), a stale `base_revision` refuses, and the doc held already
+    /// byte for byte answers `unchanged`.
+    fn op_project_config_set(ctx: &RpcContext<'_>, actor: &str, project: &str, params: &Value) -> Result<Value, FabError> {
+        const SECTIONS: &[&str] = &["ci", "services", "land", "staging", "forge", "secrets"];
+        const ADMIN_SECTIONS: &[&str] = &["land", "staging", "forge", "secrets"];
+        req_str(params, "key")?;
+        let doc = params.get("doc").filter(|d| d.is_object()).cloned().ok_or_else(|| FabError::bad_request("doc must be an object"))?;
+        if let Some(bad) = doc.as_object().and_then(|o| o.keys().find(|k| !SECTIONS.contains(&k.as_str()))) {
+            return Err(FabError::bad_request(format!("{bad} is no project config section (one of {})", SECTIONS.join(", "))));
+        }
+        if let Some(ci) = doc.get("ci") {
+            if !ci.is_object() { return Err(FabError::bad_request("ci must be an object")); }
+            if let Some(v) = ci.get("target_slot_max_gb") { crate::compiler_use::parse_target_slot_max_gb(v).map_err(FabError::bad_request)?; }
+        }
+        let base = match params.get("base_revision") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| FabError::bad_request("base_revision must be a whole number"))?),
+        };
+        let (_, hash) = crate::kind_identity::project_config_row(&doc)?;
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.authorize(guard.as_ref(), actor, "config.write", Some(project), None)?;
+        let held = guard.snapshot().projects.get(project).ok_or_else(|| FabError::not_found(format!("project {project}")))?;
+        let empty = json!({});
+        let old = held.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY).unwrap_or(&empty);
+        let current = held.extra.get(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY).and_then(Value::as_u64).unwrap_or(0);
+        let moved: Vec<&str> = ADMIN_SECTIONS.iter().copied().filter(|s| doc.get(s) != old.get(s)).collect();
+        if !moved.is_empty() && !guard.get_principal(actor).is_some_and(|p| p.domain_admin) {
+            return Err(FabError::forbidden(format!("{} of a project config takes a domain admin beside config.write", moved.join(", "))));
+        }
+        let held_hash = held.extra.get(crate::kind_identity::PROJECT_CONFIG_HASH_KEY).and_then(Value::as_str);
+        if current > 0 && held_hash == Some(hash.as_str()) && base.is_none_or(|b| b == current) {
+            return Ok(json!({ "ok": true, "project": project, "revision": current, "replayed": false,
+                "unchanged": format!("config of {project}: revision {current}, byte for byte") }));
+        }
+        if let Some(b) = base.filter(|b| *b != current) {
+            return Err(FabError::conflict(format!("REVISION_CONFLICT: base_revision {b}, current revision is {current}")));
+        }
+        let revision = current + 1;
+        let p = guard.snapshot_mut().projects.get_mut(project).ok_or_else(|| FabError::not_found(format!("project {project}")))?;
+        p.extra.insert(crate::kind_identity::PROJECT_CONFIG_KEY.to_owned(), doc);
+        p.extra.insert(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY.to_owned(), json!(revision));
+        p.extra.insert(crate::kind_identity::PROJECT_CONFIG_HASH_KEY.to_owned(), json!(hash));
+        guard.commit()?;
+        Ok(json!({ "ok": true, "project": project, "revision": revision, "doc_hash": hash, "replayed": false }))
+    }
+
+    fn op_config_set(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        if params.get("doc").is_some() {
+            let project = req_str(params, "project")?;
+            return Self::op_project_config_set(ctx, actor, project, params);
+        }
+        let key = req_str(params, "key")?;
+        let value = params
+            .get("value")
+            .cloned()
+            .ok_or_else(|| FabError::bad_request("missing 'value'"))?;
+        let mut toggle_update: Option<(&str, bool)> = None;
+        let mut disk_flag_update: Option<(&str, bool)> = None;
+        let (mut job_tmp_min_mb_update, mut disk_full_requeue_update, mut bash_cold_kinds) = (None, None, None);
+        match key {
+            "placement.memory_claims_used" => {
+                toggle_update = Some((key, crate::node_runner::validate_memory_claims_used(&value)?));
+            }
+            "placement.memory_claims"
+            | "placement.scratch_family_prior"
+            | crate::compiler_use::BASH_COLD_SCOPE
+            | "placement.memory_family_prior"
+            | "placement.learned_memory" => {
+                let b = value
+                    .as_bool()
+                    .ok_or_else(|| FabError::bad_request(format!("policy.{key} must be true or false")))?;
+                toggle_update = Some((key, b));
+            }
+            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::WRAPPED_FAMILY => {
+                crate::engine::validate_claim_setting(key, &value).map_err(FabError::bad_request)?;
+            }
+            crate::engine::LEARNED_CLAIMS | crate::engine::LEARNED_CLAIM_MARGIN_CORES | crate::engine::LEARNED_CLAIM_PRIOR_RUNS
+            | crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S => {
+                crate::engine::validate_learned_claim_setting(key, &value).map_err(FabError::bad_request)?;
+            }
+            crate::engine::SCRATCH_UNSEEN_FLOOR | crate::engine::SCRATCH_ASK_STANDS if !value.is_boolean() => {
+                return Err(FabError::bad_request(format!("policy.{key} must be true or false")));
+            }
+            crate::engine::SCRATCH_SEED_FILE if !value.is_string() => {
+                return Err(FabError::bad_request(format!("policy.{key} must be a path (\"\" seeds nothing)")));
+            }
+            "placement.disk_claims" | "placement.learned_scratch" | "placement.disk_claims_written" => {
+                let b = value.as_bool().ok_or_else(|| FabError::bad_request(format!("policy.{key} must be true or false")))?;
+                disk_flag_update = Some((key, b));
+            }
+            crate::compiler_use::BASH_COLD_KINDS => {
+                bash_cold_kinds = Some(crate::compiler_use::parse_bash_cold_kinds(&value).map_err(FabError::bad_request)?);
+            }
+            "placement.job_tmp_min_mb" => {
+                job_tmp_min_mb_update = Some(crate::node_runner::validate_job_tmp_min_mb(&value)?);
+            }
+            "job.disk_full_requeue" => {
+                disk_full_requeue_update = Some(value.as_bool().ok_or_else(|| FabError::bad_request("policy.job.disk_full_requeue must be true or false"))?);
+            }
+            "ci.shell_compiler_use" => {
+                let raw = value.as_str().ok_or_else(|| FabError::bad_request("ci.shell_compiler_use must be one of none, read"))?;
+                crate::compiler_use::ShellCompilerUse::parse(raw).map_err(FabError::bad_request)?;
+            }
+            "ci.compiler_use_default" => {
+                let raw = value.as_str().ok_or_else(|| FabError::bad_request("ci.compiler_use_default must be one of auto, none"))?;
+                crate::compiler_use::CompilerUseDefault::parse(raw).map_err(FabError::bad_request)?;
+            }
+            // A project's own setting, in its config doc (fab config set --project P --file DOC): no service-wide value
+            // of it is read, so one set here would be silently ignored (12-10 cutover: fleet-gen5's 60 never reached a job).
+            "ci.target_slot_max_gb" => return Err(FabError::bad_request(
+                "ci.target_slot_max_gb is a project config setting: config.set {project, doc: {ci: {target_slot_max_gb: N}}, key}; the service-wide bound is job.target_slot_max_gb")),
+            crate::engine::REFUSE_UNPLACEABLE if !value.is_boolean() => return Err(FabError::bad_request(format!("{key} must be true or false"))),
+            "placement.pack_first" | "placement.pack_sleepable_last" if !value.is_boolean() => return Err(FabError::bad_request(format!("policy.{key} must be true or false"))),
+            "node.pin_patience_s" | "node.pinned_drain_max_hold_s" if !value.is_u64() => return Err(FabError::bad_request(format!("{key} must be a nonnegative whole number"))),
+            "placement.preempt_max_age_s" | "placement.gate_preempt_max" if !value.is_u64() => return Err(FabError::bad_request(format!("{key} must be a nonnegative whole number (gate_preempt_max 0: unlimited)"))),
+            k if crate::reserves::retired(k) => return Err(FabError::bad_request(format!("{k} is retired: reserves lend and land work takes the land reserve first (placement.reserves, placement.land.min_core_speed)"))),
+            k if crate::grant_release::retired(k) => return Err(FabError::bad_request(format!("{k} is retired: one resize round (job.busy_window_fab_s, job.grant_release_margin) and one pin patience (node.pin_patience_s) replaced it"))),
+            k if crate::reserves::validate(k, &value).is_some() => crate::reserves::validate(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
+            k if crate::engine::validate_link_setting(k, &value).is_some() => crate::engine::validate_link_setting(k, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
+            k if k.starts_with("placement.write_") => crate::write_rate::validate(k, &value).map_err(FabError::bad_request)?,
+            "placement.io_settle_s" if !value.is_u64() => return Err(FabError::bad_request("placement.io_settle_s must be a nonnegative whole number of seconds (0: off)")),
+            "job.sandbox" if !matches!(value.as_str(), Some("none" | "bwrap")) => return Err(FabError::bad_request("job.sandbox must be none or bwrap")),
+            "job.sandbox_network" if !matches!(value.as_str(), Some("shared" | "none")) => return Err(FabError::bad_request("job.sandbox_network must be shared or none")),
+            "placement.admit_io_pressure_max_pct" if !value.as_f64().is_some_and(|f| f.is_finite() && (0.0..=100.0).contains(&f)) => return Err(FabError::bad_request("placement.admit_io_pressure_max_pct must be 0..=100")),
+            "disk.work_path" if !value.is_string() => return Err(FabError::bad_request("disk.work_path must be a string")),
+            "disk.work_warn_pct" | "disk.work_refuse_pct" if !value.as_u64().is_some_and(|n| n <= 100) => return Err(FabError::bad_request(format!("{key} must be an integer in 0..=100"))),
+            "placement.rank_tie_margin" if !value.as_f64().is_some_and(|f| f.is_finite() && (0.0..1.0).contains(&f)) => return Err(FabError::bad_request("policy.placement.rank_tie_margin must be a fraction from 0 to under 1 (0: measured work alone decides)")),
+            "job.silence_s" | "job.silence_busy_cpu_s" | "job.silence_declared_max_s" if !value.is_u64() => return Err(FabError::bad_request(format!("policy.{key} must be a non-negative integer"))),
+            "job.silent_snapshot_bytes" if !value.as_u64().is_some_and(|n| n >= 1024) => return Err(FabError::bad_request("policy.job.silent_snapshot_bytes must be an integer >= 1024")),
+            // Judged as the config file's are (crate::gate_calm::apply_policy_entry), so a bad live value refuses here
+            // instead of persisting and being dropped at every read (read-after 85c32c8b P2-7).
+            k if crate::gate_calm::live_key(k) => {
+                let mut probe = ctx.config.gate_calm.clone();
+                if !crate::gate_calm::apply_policy_entry(&mut probe, k, &value).map_err(FabError::bad_request)? {
+                    return Err(FabError::bad_request(format!("{k} is no calm-gate setting")));
+                }
+            }
+            "read.waits_window_s" | "read.waits_window_max_s" if !value.as_u64().is_some_and(|n| n >= 1) => {
+                return Err(FabError::bad_request(format!("policy.{key} must be a whole number of seconds >= 1")));
+            }
+            "artifact.error_exit" if crate::parse_artifact_error_exit(&value).is_none() => {
+                return Err(FabError::bad_request("policy.artifact.error_exit must be an exit code in 1..=254"));
+            }
+            _ => {}
+        }
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.authorize(guard.as_ref(), actor, "config.write", None, None)?;
+        guard.snapshot_mut().settings.insert(key.to_owned(), value.clone());
+        guard.commit()?;
+        drop(guard);
+        if let Some((k, enabled)) = toggle_update { ctx.engine.set_placement_toggle(k, enabled)?; }
+        if let Some(count) = bash_cold_kinds { ctx.engine.set_bash_cold_prior_kinds(count)?; }
+        if let Some((k, enabled)) = disk_flag_update { ctx.engine.set_disk_policy_flag(k, enabled)?; }
+        if let Some(mb) = job_tmp_min_mb_update { ctx.engine.set_job_tmp_min_mb(mb); }
+        if let Some(enabled) = disk_full_requeue_update { ctx.engine.set_disk_full_requeue(enabled); }
+        Ok(json!({ "key": key, "value": value }))
+    }
+
+    fn op_project_onboard(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = params
+            .get("repo")
+            .and_then(Value::as_str)
+            .unwrap_or(project);
+        let desc = params
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut guard = ctx.lock_store()?;
+        // gen3 op_project_onboard: a project that exists is the caller's when it already holds every onboard capability
+        // on that repo; then nothing changes and no project.onboard grant is asked for (the 12-09 cutover refused every
+        // seat's fab test here, since no gen3 principal holds project.onboard).
+        let repo_key = format!("{project}/{repo}");
+        if guard.snapshot().projects.contains_key(project) && guard.snapshot().repos.contains_key(&repo_key)
+            && ONBOARD_HELD_CAPS.iter().all(|cap| ctx.policy.holds_grant(guard.as_ref(), actor, cap, Some(project), Some(repo)))
+        {
+            return Ok(json!({ "project": project, "repo": repo_key, "onboarded": false, "existing": true }));
+        }
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "project.onboard", None, None)?;
+        let ts = now_ms();
+        guard
+            .snapshot_mut()
+            .projects
+            .entry(project.to_owned())
+            .or_insert_with(|| Project {
+                name: project.to_owned(),
+                description: desc.to_owned(),
+                created_ms: ts,
+                extra: BTreeMap::new(),
+            });
+        guard
+            .snapshot_mut()
+            .repos
+            .entry(repo_key.clone())
+            .or_insert_with(|| Repo {
+                project: project.to_owned(),
+                name: repo.to_owned(),
+                default_branch: "main".to_owned(),
+                created_ms: ts,
+                extra: BTreeMap::new(),
+            });
+        guard.commit()?;
+        Ok(json!({ "project": project, "repo": repo_key, "onboarded": true }))
+    }
+
+    fn op_records_list(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "records.read", None, None)?;
+        let kind = params
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("projects");
+        let items = match kind {
+            "projects" => json!(guard.snapshot().projects.values().collect::<Vec<_>>()),
+            "repos" => json!(guard.snapshot().repos.values().collect::<Vec<_>>()),
+            "principals" => json!(guard.snapshot().principals.values().collect::<Vec<_>>()),
+            "grants" => json!(guard.snapshot().grants),
+            _ => {
+                return Err(FabError::bad_request(format!(
+                    "unknown records kind '{kind}'"
+                )))
+            }
+        };
+        Ok(json!({ "kind": kind, "items": items }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Sources & Inputs
+    // -----------------------------------------------------------------------
+
+    fn op_source_check(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = req_str(params, "repo")?;
+        let rev = req_str_any(params, &["tip", "rev"])?;
+        {
+            let guard = ctx.lock_store()?;
+            Self::authorize_any_cap(
+                guard.as_ref(),
+                ctx.policy,
+                actor,
+                &["source.read", "source.put"],
+                Some(project),
+                Some(repo),
+            )?;
+        }
+        ctx.sources.source_check(
+            project,
+            repo,
+            rev,
+            ctx.config.pack_threads,
+            ctx.config.object_haves_max,
+        )
+    }
+
+    fn op_source_put(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = req_str(params, "repo")?;
+        let rev = req_str_any(params, &["tip", "rev"])?;
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy
+                .authorize(guard.as_ref(), actor, "source.put", Some(project), Some(repo))?;
+        }
+        let data = match raw_bytes {
+            Some(bytes) => bytes,
+            None => decode_payload_bytes(params)?,
+        };
+        ctx.sources.source_put(project, repo, rev, &data)
+    }
+
+    fn op_input_have(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = params.get("repo").and_then(Value::as_str);
+        {
+            let guard = ctx.lock_store()?;
+            Self::authorize_input_op(
+                guard.as_ref(),
+                ctx.policy,
+                actor,
+                &["input.read", "input.write"],
+                project,
+                repo,
+            )?;
+        }
+        if params.get("sha256").is_some() {
+            let sha = req_str(params, "sha256")?;
+            return ctx.sources.input_have_manifest(project, sha);
+        }
+        let digests: Vec<String> = params
+            .get("digests")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        ctx.sources.input_have(project, &digests)
+    }
+
+    fn op_input_check(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = params.get("repo").and_then(Value::as_str);
+        {
+            let guard = ctx.lock_store()?;
+            Self::authorize_input_op(
+                guard.as_ref(),
+                ctx.policy,
+                actor,
+                &["input.read", "input.write"],
+                project,
+                repo,
+            )?;
+        }
+        if params.get("sha256").is_some() {
+            let sha = req_str(params, "sha256")?;
+            let size = params.get("size").and_then(Value::as_u64);
+            return ctx.sources.input_check_tar(project, sha, size, ctx.config.input_max_bytes);
+        }
+        Self::op_input_have(ctx, actor, params)
+    }
+
+    fn op_input_put(ctx: &RpcContext<'_>, actor: &str, params: &Value, raw_bytes: Option<Vec<u8>>) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = params.get("repo").and_then(Value::as_str);
+        {
+            let guard = ctx.lock_store()?;
+            Self::authorize_input_op(
+                guard.as_ref(),
+                ctx.policy,
+                actor,
+                &["input.write"],
+                project,
+                repo,
+            )?;
+        }
+        let data = match raw_bytes { Some(bytes) => bytes, None => decode_payload_bytes(params)? };
+        let digest = params
+            .get("digest")
+            .or_else(|| params.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| sha256_hex(&data));
+        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let total_size = params
+            .get("total_size")
+            .or_else(|| params.get("size"))
+            .and_then(Value::as_u64)
+            .unwrap_or(offset.saturating_add(data.len() as u64));
+        if let Some(host) = params.get("data_host_error_host").and_then(Value::as_str) {
+            let timed_out = params.get("data_host_timed_out").and_then(Value::as_bool).unwrap_or(false);
+            let rpc = params.get("data_host_rpc").and_then(Value::as_str).unwrap_or("input_range");
+            let caller_s = params.get("caller_timeout_s").and_then(Value::as_u64);
+            let ssh_s = params.get("ssh_timeout_s").and_then(Value::as_u64).unwrap_or(30);
+            let detail = params.get("data_host_detail").and_then(Value::as_str).unwrap_or("connection refused");
+            return Err(crate::sources::data_host_rpc_error(host, rpc, timed_out, caller_s, ssh_s, detail));
+        }
+        // input.max_bytes alone bounds an input (SourceStore::check_input_size, gen3); pack_max_bytes bounds artifacts.
+        let mut res = ctx.sources.put_blob_range(project, &digest, offset, total_size, &data)?;
+        if let Some(obj) = res.as_object_mut() {
+            let held = obj.get("complete").and_then(Value::as_bool).unwrap_or(false);
+            let have = obj.get("received_bytes").and_then(Value::as_u64).unwrap_or(0);
+            obj.insert("sha256".to_owned(), json!(digest));
+            obj.insert("held".to_owned(), json!(held));
+            obj.insert("have".to_owned(), json!(have));
+        }
+        Ok(res)
+    }
+
+    fn op_input_blobs(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = params.get("repo").and_then(Value::as_str);
+        {
+            let guard = ctx.lock_store()?;
+            Self::authorize_input_op(
+                guard.as_ref(),
+                ctx.policy,
+                actor,
+                &["input.write"],
+                project,
+                repo,
+            )?;
+        }
+        let Some(raw_specs) = params.get("blobs").and_then(Value::as_array) else {
+            return Err(FabError::bad_request("blobs is [[sha256, size], ...]"));
+        };
+        if raw_specs.is_empty() {
+            return Err(FabError::bad_request("blobs is [[sha256, size], ...]"));
+        }
+        let mut specs: Vec<(&str, u64)> = Vec::with_capacity(raw_specs.len());
+        for item in raw_specs {
+            let Some(pair) = item.as_array() else {
+                return Err(FabError::bad_request("blobs is [[sha256, size], ...]"));
+            };
+            if pair.len() != 2 {
+                return Err(FabError::bad_request("blobs is [[sha256, size], ...]"));
+            }
+            let Some(sha) = pair[0].as_str() else {
+                return Err(FabError::bad_request("blobs is [[sha256, size], ...]"));
+            };
+            let Some(size) = pair[1].as_u64() else {
+                return Err(FabError::bad_request("blobs is [[sha256, size], ...]"));
+            };
+            specs.push((sha, size));
+        }
+        let data = match raw_bytes {
+            Some(bytes) => bytes,
+            None => decode_payload_bytes(params)?,
+        };
+        let ranged = params.get("offset").is_some() || params.get("length").is_some();
+        if ranged {
+            let offset = params
+                .get("offset")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| FabError::bad_request("offset must be a non-negative integer"))?;
+            let length = params
+                .get("length")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| FabError::bad_request("length must be a non-negative integer"))?;
+            let (blob_sha, blob_size) = specs[0];
+            if specs.len() != 1
+                || offset.checked_add(length).is_none_or(|end| end > blob_size)
+                || data.len() as u64 != length
+            {
+                return Err(FabError::bad_request(
+                    "one blob's offset and length are whole bytes inside its size",
+                ));
+            }
+            let res = ctx.sources.put_blob_range(project, blob_sha, offset, blob_size, &data)?;
+            let held = res.get("complete").and_then(Value::as_bool).unwrap_or(false);
+            let have = res.get("received_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let stored = u64::from(
+                held && !res.get("deduplicated").and_then(Value::as_bool).unwrap_or(false),
+            );
+            return Ok(json!({ "stored": stored, "bytes": length, "have": have, "held": held }));
+        }
+        let mut expected_total: u64 = 0;
+        for &(_, sz) in &specs {
+            expected_total = expected_total
+                .checked_add(sz)
+                .ok_or_else(|| FabError::bad_request("blobs total size overflow"))?;
+        }
+        if data.len() as u64 != expected_total {
+            return Err(FabError::bad_request(format!(
+                "input.blobs received {} bytes, expected {expected_total}",
+                data.len()
+            )));
+        }
+        let mut cursor = 0usize;
+        let mut stored = 0u64;
+        for (blob_sha, blob_size) in specs {
+            let sz = usize::try_from(blob_size).map_err(|_| {
+                FabError::new(crate::ErrorCode::TooLarge, "blob size overflows address space")
+            })?;
+            let res = ctx
+                .sources
+                .put_blob_range(project, blob_sha, 0, blob_size, &data[cursor..cursor + sz])?;
+            if res.get("complete").and_then(Value::as_bool).unwrap_or(false)
+                && !res.get("deduplicated").and_then(Value::as_bool).unwrap_or(false)
+            {
+                stored += 1;
+            }
+            cursor += sz;
+        }
+        Ok(json!({ "stored": stored, "bytes": data.len() }))
+    }
+
+    fn op_input_manifest(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = params.get("repo").and_then(Value::as_str);
+        {
+            let guard = ctx.lock_store()?;
+            Self::authorize_input_op(
+                guard.as_ref(),
+                ctx.policy,
+                actor,
+                &["input.write"],
+                project,
+                repo,
+            )?;
+        }
+        if let Some(bytes) = raw_bytes {
+            if let Some(sha) = params.get("sha256").and_then(Value::as_str) {
+                return ctx
+                    .sources
+                    .put_manifest_raw(project, sha, &bytes, ctx.config.input_max_bytes);
+            }
+            let manifest: Value = serde_json::from_slice(&bytes)?;
+            return ctx.sources.put_manifest(project, &manifest);
+        }
+        let manifest = params
+            .get("manifest")
+            .ok_or_else(|| FabError::bad_request("missing 'manifest'"))?;
+        ctx.sources.put_manifest(project, manifest)
+    }
+
+    // -----------------------------------------------------------------------
+    // Jobs & Execution
+    // -----------------------------------------------------------------------
+
+    /// Authorize an `input.*` op.
+    /// Legacy Gen5 `input.read`/`input.write` grants match `(Some(project), repo)`.
+    /// Gen3 `source.put` is strictly repo-scoped (`fabd/server.py::_scope`), so it is only
+    /// accepted when the request names a non-empty `repo` (never matching a project-wide grant).
+    fn authorize_input_op(
+        store: &dyn FabStore,
+        policy: &PolicyEngine,
+        actor: &str,
+        input_caps: &[&str],
+        project: &str,
+        repo: Option<&str>,
+    ) -> Result<(), FabError> {
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            if policy
+                .authorize(store, actor, "source.put", Some(project), Some(r))
+                .is_ok()
+            {
+                return Ok(());
+            }
+            return Self::authorize_any_cap(
+                store,
+                policy,
+                actor,
+                input_caps,
+                Some(project),
+                Some(r),
+            );
+        }
+        Self::authorize_any_cap(store, policy, actor, input_caps, Some(project), repo)
+    }
+
+    fn authorize_any_cap(
+        store: &dyn FabStore,
+        policy: &PolicyEngine,
+        actor: &str,
+        caps: &[&str],
+        project: Option<&str>,
+        repo: Option<&str>,
+    ) -> Result<(), FabError> {
+        let mut last_err = None;
+        for cap in caps {
+            match policy.authorize(store, actor, cap, project, repo) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            FabError::forbidden(format!("principal '{actor}' lacks required capability"))
+        }))
+    }
+
+    fn resolve_land_scope(
+        params: &Value,
+        bridge: &dyn LandBridge,
+    ) -> Result<AuthorizedLandBinding, FabError> {
+        let param_project = params
+            .get("project")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let param_repo = params
+            .get("repo")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        if let Some(trunk) = params
+            .get("trunk")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some((t_proj, t_repo, version)) = bridge.trunk_scope_version(trunk) {
+                if let Some(ref p) = param_project {
+                    if p != &t_proj {
+                        return Err(FabError::forbidden(format!(
+                            "project claim '{p}' does not match trunk '{trunk}' scope '{t_proj}'"
+                        )));
+                    }
+                }
+                if let Some(ref r) = param_repo {
+                    if r != &t_repo {
+                        return Err(FabError::forbidden(format!(
+                            "repo claim '{r}' does not match trunk '{trunk}' scope '{t_repo}'"
+                        )));
+                    }
+                }
+                return Ok(AuthorizedLandBinding {
+                    project: Some(t_proj),
+                    repo: Some(t_repo),
+                    declaration_version: (version > 0).then_some(version),
+                });
+            }
+        }
+        Ok(AuthorizedLandBinding {
+            project: param_project,
+            repo: param_repo,
+            declaration_version: None,
+        })
+    }
+
+    fn authorize_land_op(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        op: &str,
+        params: &Value,
+        bridge: &dyn LandBridge,
+    ) -> Result<AuthorizedLandBinding, FabError> {
+        let guard = ctx.lock_store()?;
+        Self::authorize_land_op_with_store(guard.as_ref(), ctx.policy, actor, op, params, bridge)
+    }
+
+    fn authorize_land_op_with_store(
+        store: &dyn FabStore,
+        policy: &PolicyEngine,
+        actor: &str,
+        op: &str,
+        params: &Value,
+        bridge: &dyn LandBridge,
+    ) -> Result<AuthorizedLandBinding, FabError> {
+        match op {
+            "admin.agreement.catalog.approve"
+            | "admin.agreement.signer.add"
+            | "admin.agreement.signer.revoke"
+            | "trunk.declare" => {
+                policy.ensure_domain_admin(store, actor)?;
+                Ok(AuthorizedLandBinding::default())
+            }
+            "agreement.publish" => {
+                let binding = Self::resolve_land_scope(params, bridge)?;
+                Self::authorize_any_cap(
+                    store,
+                    policy,
+                    actor,
+                    &["agreement.publish", "land.write"],
+                    binding.project.as_deref(),
+                    binding.repo.as_deref(),
+                )?;
+                Ok(binding)
+            }
+            "land.propose" | "land.resume" | "pr.open" | "pr.merge" => {
+                let binding = Self::resolve_land_scope(params, bridge)?;
+                Self::authorize_any_cap(
+                    store,
+                    policy,
+                    actor,
+                    &["job.land", "land.write"],
+                    binding.project.as_deref(),
+                    binding.repo.as_deref(),
+                )?;
+                Ok(binding)
+            }
+            "pr.reviews" => {
+                let binding = Self::resolve_land_scope(params, bridge)?;
+                if params.get("verdict").is_some() {
+                    Self::authorize_any_cap(
+                        store,
+                        policy,
+                        actor,
+                        &["job.land", "land.write"],
+                        binding.project.as_deref(),
+                        binding.repo.as_deref(),
+                    )?;
+                } else {
+                    Self::authorize_any_cap(
+                        store,
+                        policy,
+                        actor,
+                        &["land.read", "job.land", "land.write"],
+                        binding.project.as_deref(),
+                        binding.repo.as_deref(),
+                    )?;
+                }
+                Ok(binding)
+            }
+            "land.status" | "select.inspect" | "patch.preview" => {
+                let binding = Self::resolve_land_scope(params, bridge)?;
+                Self::authorize_any_cap(
+                    store,
+                    policy,
+                    actor,
+                    &["land.read", "job.land", "land.write"],
+                    binding.project.as_deref(),
+                    binding.repo.as_deref(),
+                )?;
+                Ok(binding)
+            }
+            "land.log" => {
+                let binding = Self::resolve_land_scope(params, bridge)?;
+                if binding.project.is_some() {
+                    Self::authorize_any_cap(
+                        store,
+                        policy,
+                        actor,
+                        &["land.read", "job.land", "land.write"],
+                        binding.project.as_deref(),
+                        binding.repo.as_deref(),
+                    )?;
+                } else {
+                    Self::authorize_any_cap(
+                        store,
+                        policy,
+                        actor,
+                        &["records.read", "status.read"],
+                        None,
+                        None,
+                    )?;
+                }
+                Ok(binding)
+            }
+            "modules.list" => {
+                Self::authorize_any_cap(
+                    store,
+                    policy,
+                    actor,
+                    &["status.read", "land.read"],
+                    None,
+                    None,
+                )?;
+                Ok(AuthorizedLandBinding::default())
+            }
+            _ => {
+                policy.ensure_domain_admin(store, actor)?;
+                Ok(AuthorizedLandBinding::default())
+            }
+        }
+    }
+
+    fn validate_submit_custody(params: &Value) -> Result<(), FabError> {
+        if let Some(v) = params.get("keep_on_loss") {
+            if !v.is_boolean() {
+                return Err(FabError::bad_request("keep_on_loss must be boolean"));
+            }
+        }
+        if let Some(v) = params.get("attached") {
+            if !v.is_boolean() {
+                return Err(FabError::bad_request("attached must be boolean"));
+            }
+        }
+        Ok(())
+    }
+
+    /// gen3 server.py:1316 (submit) and :1080 (preview): a request with no kind takes its suite's
+    /// (kind_identity::suite_kind), before the land door reads it, and one with no argv its suite's argv (server.py:1325,
+    /// kind_identity::suite_argv: `fab test --suite NAME` with no command). Called only once the caller is authorized.
+    fn take_suite(store: &dyn FabStore, req: &mut SubmitRequest, max_argv_items: usize) -> Result<(), FabError> {
+        let config = store.snapshot().projects.get(&req.project).and_then(|p| p.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY));
+        let suite = req.extra.get("suite").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let inherit_kind = req.kind.as_deref().is_none_or(str::is_empty);
+        // An explicit suite must exist even if argv and kind are overridden. For older
+        // requests with an explicit kind and no suite, preserve the existing kind path.
+        let mut selected = suite.is_some() || inherit_kind;
+        if selected {
+            let suite_kind = crate::kind_identity::suite_kind(config, suite)
+                .map_err(|name| FabError::bad_request(format!("REFUSED UNKNOWN_SUITE: {name} (the project's ci.suites has none of that name)")))?;
+            if inherit_kind { req.kind = Some(suite_kind); }
+        }
+        // A land runs the land suite through its own door (server.py:1320-1324), never the request's suite argv.
+        if req.command.is_empty() && req.kind.as_deref() != Some("LAND") {
+            if let Some(argv) = crate::kind_identity::suite_argv(config, suite) {
+                req.command = argv;
+                selected = true;
+            }
+        }
+        if selected {
+            let name = crate::kind_identity::suite_name(config, suite).to_owned();
+            req.extra.insert("suite".to_owned(), Value::String(name));
+        }
+        if req.command.len() > max_argv_items {
+            return Err(FabError::new(
+                crate::ErrorCode::TooLarge,
+                format!("REFUSED TOO_LARGE: argv of {} items exceeds operation.max_argv_items ({max_argv_items})", req.command.len()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check the actual command, including a command inherited from the suite.
+    fn refuse_unserved_step_plan(command: &[String]) -> Result<(), FabError> {
+        // gen3 fabd/nativesteps.py requested(): a step plan is the job whose argv starts with fab-step-plan.
+        if command.first().map(String::as_str) == Some("fab-step-plan") {
+            return Err(FabError::new(
+                crate::ErrorCode::Invalid,
+                "fab-step-plan: this fabd does not run supervised step plans; nothing was submitted",
+            ));
+        }
+        Ok(())
+    }
+
+    /// job.submit's params as the request the engine admits (pub: tests submit through the same parse the wire takes).
+    pub fn parse_submit_request(params: &Value) -> Result<SubmitRequest, FabError> {
+        Self::validate_submit_custody(params)?;
+        refuse_unserved_state(params)?;
+        if let Some(raw_art) = params.get("artifacts").filter(|v| !v.is_null()) {
+            let arr = raw_art
+                .as_array()
+                .ok_or_else(|| FabError::new(crate::ErrorCode::Invalid, "artifacts is a list of paths"))?;
+            if arr.iter().any(|v| !v.is_string()) {
+                return Err(FabError::new(crate::ErrorCode::Invalid, "artifacts is a list of paths"));
+            }
+        }
+        let mut req: SubmitRequest = serde_json::from_value(params.clone())?;
+        crate::engine::validate_artifact_selectors(&req.artifacts)?;
+        if req.extra.get("supersede_key").is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512 && s.chars().all(|c| !c.is_control()))) {
+            return Err(FabError::bad_request("supersede_key must be one printable line of 1 to 512 characters"));
+        }
+        // gen3 testoptions.priority: `--research` names dispatch.research_priority, and a name outside
+        // dispatch.priority_order is refused rather than run as an unranked class.
+        req.priority = crate::priority_class(&req.priority).map_err(|why| FabError::new(crate::ErrorCode::Invalid, why))?;
+        // gen3 server.py:1335-1343: `--cores N --exact WHY` places all or nothing on N, the reason recorded like a strict pin's.
+        if let Some(exact) = req.extra.get("cores_exact").filter(|v| !v.is_null()) {
+            let reason = exact.as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= crate::STRICT_REASON_MAX && s.chars().all(fleetd_infra::text::printable));
+            let Some(reason) = reason else {
+                return Err(FabError::new(crate::ErrorCode::Invalid, format!(
+                    "cores_exact must be the exact ask's reason: one printable line of 1 to {} characters", crate::STRICT_REASON_MAX)));
+            };
+            let reason = reason.trim().to_owned();
+            req.extra.insert("cores_exact".to_owned(), json!(reason));
+            req.extra.remove("cpu_min_millicores");
+            if let Some(res) = req.extra.get_mut("resources").and_then(Value::as_object_mut) { res.remove("cpu_min_millicores"); }
+        }
+        // gen3 testoptions.validate: focus is a boolean, and a focused TEST runs the native module selector against the
+        // land target (testoptions.resolve). This fabd ports no selector, so a focus is refused before anything is
+        // admitted or previewed: never a whole unfocused run under a focused request.
+        match req.extra.get("focus") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => return Err(FabError::new(crate::ErrorCode::Invalid,
+                "REFUSED SELECT_DECLARATION: focus requires land.select.kind=python-modules, and this fabd serves no native module selector; run the modules by name instead")),
+            Some(_) => return Err(FabError::new(crate::ErrorCode::Invalid, "focus must be boolean")),
+        }
+        if let Some(serves) = req.extra.get("serves").filter(|v| !v.is_null()) {
+            let checked = serves_spec(serves)?;
+            req.extra.insert("serves".to_owned(), checked);
+        }
+        if req.extra.get("isolated_home").is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+            return Err(FabError::bad_request("isolated_home must be true or false"));
+        }
+        // An independent source (`fab test --fab-source*`, gen3 client computeoptions.source) is a closed descriptor the
+        // job must act on: gen3 fabd/server.py:1405-1409 checked it (source_spec, isolated_home, never a LAND) and
+        // fabd/nodejob.py source_room laid the exact commit out and exported its names. This fabd has no source room, so
+        // after gen3's own checks it refuses the descriptor by name; flattened into `extra` it was dropped unread.
+        if let Some(source) = req.extra.get("source") {
+            crate::compute_options::validate_source_spec(source).map_err(|e| FabError::bad_request(e.0))?;
+            if req.extra.get("isolated_home").and_then(Value::as_bool) != Some(true) {
+                return Err(FabError::bad_request("source needs isolated_home"));
+            }
+            if req.kind.as_deref() == Some("LAND") {
+                return Err(FabError::bad_request("independent source currently requires a direct job, not a land supervisor"));
+            }
+            return Err(FabError::bad_request(
+                "REFUSED SOURCE_UNSERVED: this fabd does not lay out an independent source room yet, so the job would run without it; nothing was submitted",
+            ));
+        }
+        if req.extra.get("input").is_some_and(|v| {
+            !v.is_null()
+                && !v.as_str().is_some_and(|s| {
+                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        }) {
+            return Err(FabError::bad_request("input names a sha256 from input.put"));
+        }
+        req.extra.remove("placement_quiet");
+        if let Some(placement) = params.get("placement").and_then(Value::as_object) {
+            if req.pin_host.is_none() {
+                req.pin_host = placement
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if !req.strict {
+                req.strict = match placement.get("strict") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => !s.trim().is_empty(),
+                    _ => false,
+                };
+            }
+            if let Some(s) = placement.get("strict").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                req.extra.insert("strict_reason".to_owned(), json!(s));
+            }
+            match placement.get("quiet") {
+                None | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => { req.extra.insert("placement_quiet".to_owned(), json!(true)); }
+                Some(_) => return Err(FabError::bad_request("placement.quiet must be true or false")),
+            }
+            if let Some(ex) = placement.get("executor").or_else(|| params.get("executor")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                req.extra.insert("executor".to_owned(), json!(ex));
+            }
+            if let Some(raw_fl) = placement.get("min_core_speed_milli").filter(|v| !v.is_null()) {
+                let fl = raw_fl
+                    .as_u64()
+                    .filter(|&v| v > 0 && v <= i64::MAX as u64)
+                    .ok_or_else(|| FabError::bad_request("placement.min_core_speed_milli must be positive integer thousandths"))?;
+                req.extra.insert("min_core_speed_milli".to_owned(), json!(fl));
+            } else if let Some(fl) = placement.get("min_core_speed").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0).map(|f| (f * 1000.0).round() as u64).filter(|&v| v > 0) {
+                req.extra.insert("min_core_speed_milli".to_owned(), json!(fl));
+            }
+            if let Some(hard) = placement.get("floor_hard").and_then(Value::as_bool) {
+                req.extra.insert("floor_hard".to_owned(), json!(hard));
+            } else if req.strict && req.extra.contains_key("min_core_speed_milli") {
+                req.extra.insert("floor_hard".to_owned(), json!(true));
+            }
+            if req.exclude_hosts.is_empty() {
+                if let Some(arr) = placement.get("exclude_hosts").and_then(Value::as_array) {
+                    req.exclude_hosts = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+        }
+        if let Some(resources) = params.get("resources").and_then(Value::as_object) {
+            let milli_to_cores = |v: &Value| -> Option<u32> {
+                v.as_u64()
+                    .map(|m| m.div_ceil(1000).max(1))
+                    .and_then(|c| u32::try_from(c).ok())
+            };
+            if req.max_cores.is_none() {
+                if let Some(c) = resources.get("cpu_millicores").and_then(milli_to_cores) {
+                    req.max_cores = Some(c);
+                }
+            }
+            // A least only where the ask states one (`--cores MIN:MAX`). A plain `--cores N` states none: the engine gives it
+            // the grant round's least (JobEngine::submit_core_bounds), never N, as it does a seat's N:N. An exact ask drops any least (gen3 server.py:1342).
+            if req.min_cores.is_none() && req.extra.get("cores_exact").is_none_or(Value::is_null) {
+                req.min_cores = resources.get("cpu_min_millicores").and_then(milli_to_cores);
+            }
+            if req.scratch_bytes == 0 {
+                if let Some(bytes) = resources.get("scratch_bytes").and_then(Value::as_u64) {
+                    req.scratch_bytes = bytes;
+                }
+            }
+            if let Some(w) = resources.get("wall_ms").filter(|v| !v.is_null()) {
+                let ms = w
+                    .as_u64()
+                    .ok_or_else(|| FabError::bad_request("resources.wall_ms must be a non-negative integer"))?;
+                if ms > 0 {
+                    req.extra.insert("wall_ms".to_owned(), json!(ms));
+                    if req.timeout_secs.is_none() {
+                        req.timeout_secs = Some(ms.div_ceil(1000).max(1));
+                    }
+                }
+            }
+        }
+        if req.extra.get("cores_exact").and_then(Value::as_str).is_some() {
+            // The flat min_cores and the nested floor are both elastic inputs.
+            req.min_cores = req.max_cores;
+        }
+        crate::requirements::validate(&req)?;
+        Ok(req)
+    }
+
+    /// Gen3 `fabd/server.py:1415-1428`: derive `unsandboxed` (`sandbox=bwrap`, `root=uid0`, `userns=1`)
+    /// and `user_manager` (`user_manager=bus`) from `requires` (and explicit booleans), enforce the
+    /// explicit non-wildcard grants `job.user_manager` / `job.unsandboxed`, and persist derived flags.
+    fn resolve_and_authorize_sandbox_caps(
+        ctx: &RpcContext<'_>,
+        store: &dyn FabStore,
+        actor: &str,
+        req: &mut SubmitRequest,
+        params: &Value,
+    ) -> Result<(bool, bool), FabError> {
+        let declared_reqs = crate::requirements::declared_list(req)?;
+        let unsandboxed_req = crate::requirements::unsandboxed_ask(&declared_reqs);
+        let user_manager = crate::requirements::has_user_manager_ask(&declared_reqs)
+            || params.get("user_manager").and_then(Value::as_bool).unwrap_or(false);
+        let unsandboxed = unsandboxed_req.is_some()
+            || params.get("unsandboxed").and_then(Value::as_bool).unwrap_or(false);
+        if user_manager
+            && !ctx.policy.holds_grant(
+                store,
+                actor,
+                "job.user_manager",
+                Some(&req.project),
+                Some(&req.repo),
+            )
+        {
+            return Err(FabError::forbidden(format!(
+                "--require {} hands the job the node login's user bus, outside the sandbox: it needs the explicit grant job.user_manager on this repo, which `*` does not carry",
+                crate::requirements::USER_MANAGER_ASK
+            )));
+        }
+        if unsandboxed
+            && !ctx.policy.holds_grant(
+                store,
+                actor,
+                "job.unsandboxed",
+                Some(&req.project),
+                Some(&req.repo),
+            )
+        {
+            let ask = unsandboxed_req.unwrap_or("unsandboxed");
+            return Err(FabError::forbidden(format!(
+                "--require {ask} runs the job with no sandbox around it, so it can start its own: it needs the explicit grant job.unsandboxed on this repo, which `*` does not carry"
+            )));
+        }
+        if unsandboxed {
+            req.extra.insert("unsandboxed".to_owned(), json!(true));
+        }
+        if user_manager {
+            req.extra.insert("user_manager".to_owned(), json!(true));
+        }
+        // Gen3 `fabd/server.py:1541-1545`: the explicit grant job.docker on the repo is the job's docker, on every
+        // job its principal sends, with no ask of its own; a job that narrows its network never gets it (docker's
+        // containers use the node's network). The node runner binds the socket only for a job that carries it.
+        if params.get("isolated_network").is_none()
+            && ctx.policy.holds_grant(store, actor, "job.docker", Some(&req.project), Some(&req.repo))
+        {
+            req.extra.insert("docker".to_owned(), json!(true));
+        }
+        Ok((unsandboxed, user_manager))
+    }
+
+    /// `keyed` is the request's idempotency key and payload hash: the job's own commit keeps that key's receipt.
+    fn op_job_submit(ctx: &RpcContext<'_>, actor: &str, params: &Value, keyed: Option<(String, String)>) -> Result<Value, FabError> {
+        if params.get("preview").and_then(Value::as_bool) == Some(true) {
+            return Self::op_job_preview(ctx, actor, params);
+        }
+        if ctx.admission_closed.load(Ordering::SeqCst) {
+            return Err(Self::admission_closed_error(ctx, "job.submit"));
+        }
+        let mut req = Self::parse_submit_request(params)?;
+        req.keyed = keyed;
+        let is_land;
+        let (sandbox, sandbox_net, exec_id, work_path, work_warn_pct, work_refuse_pct, unsandboxed, user_manager) = {
+            let guard = ctx.lock_store()?;
+            ctx.policy.authorize(
+                guard.as_ref(),
+                actor,
+                "job.submit",
+                Some(&req.project),
+                Some(&req.repo),
+            )?;
+            // After authorize: a refused caller learns nothing of the project's suites.
+            Self::take_suite(guard.as_ref(), &mut req, ctx.config.max_argv_items)?;
+            refuse_unserved_observations(params, req.kind.as_deref())?;
+            Self::refuse_unserved_step_plan(&req.command)?;
+            // A drain's return canary passes that drain's fence (crate::node_drain), so only a node operator may name one.
+            if req.extra.get(crate::node_drain::CANARY_KEY).is_some_and(|v| !v.is_null()) {
+                ctx.policy.ensure_node_operator(guard.as_ref(), actor)?;
+            }
+            is_land = req.kind.as_deref() == Some("LAND");
+            // A selected module's FAB_NEEDS are requirements, not grants. Read the verified
+            // tree outside the store lock, then check the combined request before isolation.
+            let guard = if !is_land && req.tip.is_some() && req.workdir.is_none()
+                && !crate::test_options::argv_modules(&req.command).is_empty() {
+                drop(guard);
+                Self::bind_job_source(ctx, &mut req)?;
+                let guard = ctx.lock_store()?;
+                ctx.policy.authorize(guard.as_ref(), actor, "job.submit", Some(&req.project), Some(&req.repo))?;
+                guard
+            } else { guard };
+            let (unsandboxed, user_manager) =
+                Self::resolve_and_authorize_sandbox_caps(ctx, guard.as_ref(), actor, &mut req, params)?;
+            if is_land {
+                if let Some(bridge) = ctx.land_bridge {
+                    let _ = Self::resolve_land_scope(params, bridge.as_ref())?;
+                }
+                Self::authorize_any_cap(
+                    guard.as_ref(),
+                    ctx.policy,
+                    actor,
+                    &["job.land", "land.write"],
+                    Some(&req.project),
+                    Some(&req.repo),
+                )?;
+            }
+            let snap = guard.snapshot();
+            let s = snap.settings.get("job.sandbox").and_then(Value::as_str).unwrap_or(&ctx.config.job_sandbox).to_owned();
+            let n = snap.settings.get("job.sandbox_network").and_then(Value::as_str).unwrap_or(&ctx.config.job_sandbox_network).to_owned();
+            let wp = snap.settings.get("disk.work_path").and_then(Value::as_str).unwrap_or(&ctx.config.disk_work_path).to_owned();
+            let ww = snap.settings.get("disk.work_warn_pct").and_then(Value::as_u64).unwrap_or(ctx.config.disk_work_warn_pct);
+            let wr = snap.settings.get("disk.work_refuse_pct").and_then(Value::as_u64).unwrap_or(ctx.config.disk_work_refuse_pct);
+            fn local_of(nd: &crate::store::NodeRecord) -> Option<&str> {
+                nd.executor.as_deref().filter(|e| matches!(*e, "local" | "local-process"))
+                    .or_else(|| (nd.executor.is_none() && nd.host == "local").then_some("local"))
+            }
+            let ex = req.extra.get("executor").and_then(Value::as_str).or_else(|| {
+                req.pin_host.as_deref().and_then(|h| snap.nodes.get(h).and_then(local_of).or_else(|| (h == "local").then_some("local")))
+                    .or_else(|| (!snap.nodes.is_empty() && snap.nodes.values().all(|nd| local_of(nd).is_some())).then(|| snap.nodes.values().find_map(local_of).unwrap_or("local")))
+            }).map(str::to_owned);
+            (s, n, ex, wp, ww, wr, unsandboxed, user_manager)
+        };
+        ctx.storage.check_work_disk_cushion(&work_path, work_warn_pct, work_refuse_pct)?;
+        let iso_net = match params.get("isolated_network") {
+            None => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(FabError::bad_request("isolated_network asks only for none: a job may narrow its node's network, never widen it")),
+        };
+        let hub_ports: Vec<u16> = params.get("hub_ports").and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok())).collect()).unwrap_or_default();
+        if let Some((code, msg)) = crate::node_runner::isolation_refusal(
+            &sandbox, &sandbox_net, iso_net, exec_id.as_deref(),
+            unsandboxed,
+            user_manager,
+            params.get("docker").and_then(Value::as_bool).unwrap_or(false),
+            &hub_ports, is_land,
+        ) {
+            return Err(FabError::new(code, msg));
+        }
+        if !hub_ports.is_empty() && (sandbox_net != "shared" || is_land) {
+            return Err(FabError::bad_request("hub ports require a direct node job with shared loopback networking"));
+        }
+        if is_land {
+            return Self::op_job_submit_land(ctx, actor, req, params);
+        }
+        if req.command.is_empty() {
+            return Err(FabError::bad_request("job command cannot be empty"));
+        }
+        if req.verified_tree.is_none() { Self::bind_job_source(ctx, &mut req)?; }
+        // Keep the hold through either engine call, which publishes the live job before returning.
+        let _input_hold = req.extra.get("input").and_then(Value::as_str).filter(|d| !d.is_empty())
+            .map(|input| ctx.sources.hold_input_for_submit(&req.project, input)).transpose()?;
+        if req.extra.get("gate").and_then(|g| g.get("class")).and_then(Value::as_str) == Some("land-authority") {
+            ctx.engine.submit_job_with_gate_auth(actor, req, &|store, project, repo| {
+                ctx.policy.authorize(store, actor, "job.cancel", Some(project), Some(repo))
+            })
+        } else {
+            ctx.engine.submit_job(actor, req)
+        }
+    }
+
+    fn bind_job_source(ctx: &RpcContext<'_>, req: &mut SubmitRequest) -> Result<(), FabError> {
+        if req.workdir.is_none() {
+            if let Some(ref tip) = req.tip {
+                let bare = ctx.sources.bare_repo_dir(&req.project, &req.repo)?;
+                if !bare.join("HEAD").exists() {
+                    return Err(FabError::not_found(format!(
+                        "source repository '{}/{}' is absent for requested tip '{tip}'",
+                        req.project, req.repo
+                    )));
+                }
+                let check = ctx.sources.source_check(
+                    &req.project,
+                    &req.repo,
+                    tip,
+                    ctx.config.pack_threads,
+                    ctx.config.object_haves_max,
+                )?;
+                let tree = check.get("tree").and_then(Value::as_str).ok_or_else(|| {
+                    FabError::not_found(format!(
+                        "requested tip '{tip}' is absent from source repository '{}/{}'",
+                        req.project, req.repo
+                    ))
+                })?;
+                // A tree the request names is the tip's, or the submit is refused: the record keeps only the tree the
+                // server read (gen3 fabd/client.py checks the same pair before it submits).
+                if let Some(claimed) = req.tree.as_deref().filter(|t| !t.is_empty()) {
+                    if claimed != tree {
+                        return Err(FabError::bad_request(format!(
+                            "tree '{claimed}' is not the tree of tip '{tip}' ({tree})"
+                        )));
+                    }
+                }
+                req.verified_tree = Some(tree.to_owned());
+                // A symbolic or abbreviated revision cannot be persisted as a checkout pin.
+                // Keep full tips; otherwise pin the exact tree the server just verified.
+                if fleetd_gates::GitOid::from_hex(tip).is_none() {
+                    req.tip = Some(tree.to_owned());
+                }
+                req.source_bare_dir = Some(bare);
+                crate::requirements::include_module_needs(req, std::time::Duration::from_millis(ctx.config.probe_timeout_ms.max(5_000)))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn op_job_submit_land(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        req: SubmitRequest,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let bridge = ctx.land_bridge.ok_or_else(|| {
+            FabError::with_details(
+                crate::ErrorCode::Unavailable,
+                "missing_land_bridge: no Duty 4 LandBridge attached for job.submit kind=LAND",
+                json!({ "missing_component": "missing_land_bridge", "op": "job.submit" }),
+            )
+        })?;
+        let tip = req
+            .tip
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| FabError::bad_request("LAND job.submit requires non-empty 'tip'"))?
+            .to_owned();
+        let job_bytes: [u8; 12] =
+            random_bytes().map_err(|e| FabError::internal(format!("rng: {e}")))?;
+        let job_id = format!("job_{}", hex_encode(&job_bytes));
+        let source_bare_path = ctx.sources.bare_repo_dir(&req.project, &req.repo).ok();
+        let now = now_ms();
+
+        let (state, exit_code, land_val, reason) = match bridge.submit_land_job(
+            actor,
+            &req.project,
+            &req.repo,
+            &tip,
+            &job_id,
+            source_bare_path,
+            params,
+        ) {
+            Ok(outcome) => (JobState::Succeeded, Some(0), Some(outcome), None),
+            Err(err)
+                if err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("gate_refusal"))
+                    .is_some() =>
+            {
+                (JobState::Failed, Some(1), None, Some(err.message))
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut extra = BTreeMap::new();
+        extra.insert("kind".to_owned(), json!("LAND"));
+        extra.insert("tip".to_owned(), json!(tip));
+        if let Some(ref land) = land_val {
+            extra.insert("land".to_owned(), land.clone());
+        }
+        if let Some(ref r) = reason {
+            extra.insert("reason".to_owned(), json!(r));
+        }
+        if state == JobState::Failed {
+            extra.insert(FAILURE_CLASS_KEY.to_owned(), json!(FailureClass::Test.as_str()));
+        }
+        if req.extra.get("keep_on_loss").and_then(Value::as_bool) == Some(true) {
+            extra.insert("keep_on_loss".to_owned(), json!(true));
+        }
+
+        let record = JobRecord {
+            job_id: job_id.clone(),
+            project: req.project.clone(),
+            repo: req.repo.clone(),
+            submitted_by: actor.to_owned(),
+            command: Vec::new(),
+            workdir: None,
+            env: BTreeMap::new(),
+            state,
+            min_cores: 1,
+            max_cores: 1,
+            allocated_cores: 0,
+            pin_host: None,
+            strict: false,
+            exclude_hosts: Vec::new(),
+            land_priority: true,
+            priority: if req.priority.trim().is_empty() {
+                crate::DEFAULT_JOB_PRIORITY.to_owned()
+            } else {
+                req.priority.trim().to_owned()
+            },
+            scratch_bytes: req.scratch_bytes,
+            assigned_host: None,
+            current_attempt_id: None,
+            attempt_count: 1,
+            exit_code,
+            log_path: None,
+            artifacts: Vec::new(),
+            created_ms: now,
+            queued_ms: now,
+            deadline_ms: Some(now),
+            timeout_secs: ctx.config.default_job_timeout_secs,
+            requeue_count: 0,
+            reserved_cpus: Vec::new(),
+            updated_ms: now,
+            finished_ms: Some(now),
+            displaced_by: None,
+            expected_wall_ms: None,
+            revision: 1,
+            extra,
+        };
+        let mut reply = json!({
+            "job": job_id,
+            "project_id": req.project,
+            "state": state,
+            "tip": tip,
+        });
+        if let Some(land) = land_val {
+            reply["land"] = land;
+        }
+        if let Some(r) = reason {
+            reply["reason"] = json!(r);
+        }
+        let mut guard = ctx.lock_store()?;
+        guard.snapshot_mut().jobs.insert(job_id, record);
+        crate::engine::commit_admitted(guard.as_mut(), actor, req.keyed.as_ref(), &reply)?;
+        Ok(reply)
+    }
+
+    /// The request names `job_id`'s own project (DENIED when it names none or another) and `actor` holds `capability`
+    /// in that project and the job's repo (NOT_FOUND when there is no such job). Some: the job lies past the store's
+    /// load window, read from the store (policy `authorize_job`).
+    fn authorize_job(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+        job_id: &str,
+        capability: &str,
+    ) -> Result<Option<crate::store::StoreSnapshot>, FabError> {
+        let guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize_job(guard.as_ref(), actor, capability, job_id, request_project(params))
+    }
+
+    fn domain_admin(ctx: &RpcContext<'_>, actor: &str) -> Result<(), FabError> {
+        let guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)
+    }
+
+    fn authorized_job_read(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<JobRecord, FabError> {
+        let job_id = req_str_any(params, &["job", "job_id"])?;
+        let not_found = || FabError::not_found(format!("job '{job_id}' not found"));
+        match Self::authorize_job(ctx, actor, params, job_id, "job.read")? {
+            Some(mut beyond) => beyond.jobs.remove(job_id).ok_or_else(not_found),
+            None => ctx.lock_store()?.snapshot().jobs.get(job_id).cloned().ok_or_else(not_found),
+        }
+    }
+
+    /// The job document of `job_id`, from the snapshot or from `beyond`, a read of a job past the load window (which
+    /// takes the snapshot's principals, nodes and settings, as the document names the submitter and executor from them).
+    fn job_doc_of(snap: &crate::store::StoreSnapshot, beyond: Option<crate::store::StoreSnapshot>, job_id: &str) -> Result<Value, FabError> {
+        let view = beyond.map(|mut b| {
+            b.principals = snap.principals.clone();
+            b.nodes = snap.nodes.clone();
+            b.settings = snap.settings.clone();
+            b
+        });
+        let view = view.as_ref().unwrap_or(snap);
+        let job = view.jobs.get(job_id).ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
+        Ok(json!({ "job": job_doc_with_snapshot(job, view) }))
+    }
+
+    fn op_job_get(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job_id = req_str_any(params, &["job", "job_id"])?;
+        let guard = ctx.lock_store()?;
+        let beyond = ctx
+            .policy
+            .authorize_job(guard.as_ref(), actor, "job.read", job_id, request_project(params))?;
+        Self::job_doc_of(guard.snapshot(), beyond, job_id)
+    }
+
+    fn op_job_wait(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job_id = req_str_any(params, &["job", "job_id"])?;
+        // Only finished jobs lie past the load window: a wait on one answers at once, as on a loaded finished job.
+        if let Some(beyond) = Self::authorize_job(ctx, actor, params, job_id, "job.read")? {
+            return Self::job_doc_of(ctx.lock_store()?.snapshot(), Some(beyond), job_id);
+        }
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(ctx.config.job_wait_default_timeout_ms)
+            .min(ctx.config.job_wait_max_ms);
+        // gen3 compares the row's revision with the request's seen_revision as given: absent or null (a first wait)
+        // never matches, and neither does a value that is not a revision, so each answers at once.
+        let seen = params.get("seen_revision").and_then(Value::as_u64);
+        let job = ctx.engine.wait_job(job_id, seen, timeout_ms)?;
+        // Post-job.wait `_credential_stands` check (blueprint section 2).
+        let doc = {
+            let guard = ctx.lock_store()?;
+            ctx.policy.ensure_credential_stands(guard.as_ref(), actor)?;
+            let snap = guard.snapshot();
+            let latest = snap.jobs.get(&job.job_id).unwrap_or(&job);
+            job_doc_with_snapshot(latest, snap)
+        };
+        Ok(json!({ "job": doc }))
+    }
+
+    fn op_job_list(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let live_only = match params.get("live") {
+            Some(Value::Null) | None => match params.get("live_only") {
+                Some(Value::Null) | None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| FabError::bad_request("live must be boolean"))?,
+            },
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| FabError::bad_request("live must be boolean"))?,
+        };
+        let own_fleet = match params.get("own_fleet") {
+            Some(Value::Null) | None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| FabError::bad_request("own_fleet must be boolean"))?,
+        };
+        let project = match params.get("project") {
+            Some(Value::Null) | None => None,
+            Some(v) => v
+                .as_str()
+                .map(|s| (!s.is_empty()).then_some(s))
+                .ok_or_else(|| FabError::bad_request("project must be a string"))?,
+        };
+        let repo = match params.get("repo") {
+            Some(Value::Null) | None => None,
+            Some(v) => v
+                .as_str()
+                .map(|s| (!s.is_empty()).then_some(s))
+                .ok_or_else(|| FabError::bad_request("repo must be a string"))?,
+        };
+        let kind = match params.get("kind") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let k = v
+                    .as_str()
+                    .filter(|s| matches!(*s, "TEST" | "BUILD" | "LAND"))
+                    .ok_or_else(|| FabError::bad_request("kind must be TEST, BUILD or LAND"))?;
+                Some(k)
+            }
+        };
+        let (state_filter, state_filter_str) = match params.get("state") {
+            Some(Value::Null) | None => (None, None),
+            Some(v) => {
+                let raw = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| FabError::bad_request("state must be a non-empty string"))?;
+                let upper = raw.to_ascii_uppercase();
+                let parsed: JobState = serde_json::from_value(Value::String(upper.clone()))
+                    .map_err(|_| FabError::bad_request(format!("invalid job state '{raw}'")))?;
+                (Some(parsed), Some(upper))
+            }
+        };
+        let failure_class_filter = match params.get("failure_class") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let raw = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| FabError::bad_request("failure_class must be 'infra' or 'test'"))?;
+                let parsed = FailureClass::parse(raw)
+                    .ok_or_else(|| FabError::bad_request(format!("invalid failure_class '{raw}': expected 'infra' or 'test'")))?;
+                Some(parsed)
+            }
+        };
+        let submitted_by = match params.get("submitted_by") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| FabError::bad_request("submitted_by must be a non-empty string"))?;
+                Some(s)
+            }
+        };
+        let before = match params.get("before") {
+            Some(Value::Null) | None => None,
+            Some(v) => match v.as_i64() {
+                Some(n) if n > 0 => Some(n),
+                _ => {
+                    return Err(FabError::bad_request(
+                        "before must be a positive signed 64-bit row cursor",
+                    ))
+                }
+            },
+        };
+        let wanted_limit = match params.get("limit") {
+            Some(Value::Null) | None => None,
+            Some(v) => match v.as_u64() {
+                Some(n) if n > 0 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+                _ => return Err(FabError::bad_request("limit must be a positive integer")),
+            },
+        };
+
+        let guard = ctx.lock_store()?;
+        if let Some(proj) = project {
+            if ctx
+                .policy
+                .granted_repos(guard.as_ref(), actor, "job.read", proj)
+                .is_empty()
+            {
+                return Err(FabError::forbidden(format!(
+                    "principal '{actor}' lacks 'job.read' on any repo in project '{proj}'"
+                )));
+            }
+            if let Some(r) = repo {
+                ctx.policy
+                    .authorize(guard.as_ref(), actor, "job.read", Some(proj), Some(r))?;
+            }
+        }
+        let snap = guard.snapshot();
+        let caller_fleet = if own_fleet {
+            let p = snap.principals.get(actor).ok_or_else(|| {
+                FabError::forbidden("a fleet filter needs an authenticated fleet identity")
+            })?;
+            let f = p
+                .extra
+                .get("fleet")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.config.domain_id);
+            if f.is_empty() {
+                return Err(FabError::forbidden(
+                    "a fleet filter needs an authenticated fleet identity",
+                ));
+            }
+            Some(f.to_owned())
+        } else {
+            None
+        };
+
+        // Assign stable, strictly monotonic 1-based row cursors in ascending (created_ms, job_id)
+        // order so newest-first sorting matches rid DESC and `before` / `next_before` pagination
+        // never drops or duplicates jobs sharing the same millisecond.
+        let mut ordered: Vec<&JobRecord> = snap.jobs.values().collect();
+        ordered.sort_by(|a, b| a.created_ms.cmp(&b.created_ms).then_with(|| a.job_id.cmp(&b.job_id)));
+        let page_cap = snap
+            .settings
+            .get("read.page_rows")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).max(1))
+            .unwrap_or(200);
+        let effective_limit = wanted_limit.unwrap_or(page_cap).min(page_cap);
+
+        let default_fleet = ctx.config.domain_id.as_str();
+        let mut matched: Vec<(i64, &JobRecord, String)> = Vec::new();
+        for (idx, j) in ordered.into_iter().enumerate().rev() {
+            let rid = i64::try_from(idx).unwrap_or(i64::MAX - 1).saturating_add(1);
+            if before.is_some_and(|cursor| rid >= cursor) {
+                continue;
+            }
+            if live_only && !j.state.is_live() {
+                continue;
+            }
+            if project.is_some_and(|p| j.project != p) {
+                continue;
+            }
+            if repo.is_some_and(|r| j.repo != r) {
+                continue;
+            }
+            if kind.is_some_and(|k| Self::job_kind_str(j) != k) {
+                continue;
+            }
+            if state_filter.is_some_and(|st| j.state != st) {
+                continue;
+            }
+            if failure_class_filter.is_some_and(|want_fc| j.effective_failure_class() != Some(want_fc)) {
+                continue;
+            }
+            let formatted_submitter = job_list_submitted_by(snap, default_fleet, &j.submitted_by);
+            if submitted_by.is_some_and(|want_sb| {
+                !job_matches_submitted_by(snap, default_fleet, j, &formatted_submitter, want_sb)
+            }) {
+                continue;
+            }
+            if caller_fleet.as_deref().is_some_and(|want_fleet| {
+                job_fleet_of(snap, default_fleet, &j.submitted_by).as_deref() != Some(want_fleet)
+            }) {
+                continue;
+            }
+            if !ctx.policy.holds_grant(
+                guard.as_ref(),
+                actor,
+                "job.read",
+                Some(&j.project),
+                Some(&j.repo),
+            ) {
+                continue;
+            }
+            matched.push((rid, j, formatted_submitter));
+            if matched.len() > effective_limit {
+                break;
+            }
+        }
+
+        let mut filters = serde_json::Map::new();
+        filters.insert("own_fleet".to_owned(), json!(own_fleet));
+        filters.insert("live".to_owned(), json!(live_only));
+        if let Some(sb) = submitted_by {
+            filters.insert("submitted_by".to_owned(), json!(sb));
+        }
+        if let Some(k) = kind {
+            filters.insert("kind".to_owned(), json!(k));
+        }
+        if let Some(r) = repo {
+            filters.insert("repo".to_owned(), json!(r));
+        }
+        if let Some(ref st) = state_filter_str {
+            filters.insert("state".to_owned(), json!(st));
+        }
+        if let Some(fc) = failure_class_filter {
+            filters.insert("failure_class".to_owned(), json!(fc.as_str()));
+        }
+        if let Some(p) = project {
+            filters.insert("project".to_owned(), json!(p));
+        }
+
+        // The page is bounded by the reply frame as well as by rows (gen3 fabd/recordread.py:69 `byte_limit =
+        // min(page_bytes, wire.MAX_FRAME)`): a row cap alone let 200 full job docs (12-14: scratch jobs carry ~60 KB of
+        // argv each) pass the 16 MiB frame, and the reply was never sent. Rows that fit are answered with next_before at
+        // the last one, so the caller pages on; one row that alone passes the frame is refused in words.
+        let envelope = serde_json::to_vec(&json!({
+            "ok": true, "jobs": [], "filters": Value::Object(filters.clone()), "next_before": i64::MAX,
+        }))
+        .map_or(0, |v| v.len());
+        let budget = ctx.config.max_frame_bytes.saturating_sub(envelope);
+        let mut more = matched.len() > effective_limit;
+        let mut jobs: Vec<Value> = Vec::new();
+        let mut used = 0usize;
+        let mut last_rid = None;
+        for (rid, j, formatted_submitter) in matched.into_iter().take(effective_limit) {
+            let mut doc = job_doc(j);
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("rid".to_owned(), json!(rid));
+                obj.insert("submitted_by".to_owned(), json!(formatted_submitter));
+            }
+            let size = serde_json::to_vec(&doc).map_or(usize::MAX, |v| v.len()).saturating_add(usize::from(!jobs.is_empty()));
+            if used.saturating_add(size) > budget {
+                if jobs.is_empty() {
+                    return Err(FabError::new(
+                        crate::ErrorCode::TooLarge,
+                        format!(
+                            "job {} alone is {size} bytes, past the {}-byte reply frame, so job.list cannot carry it; read it with job.get",
+                            j.job_id, ctx.config.max_frame_bytes
+                        ),
+                    ));
+                }
+                more = true;
+                break;
+            }
+            used += size;
+            jobs.push(doc);
+            last_rid = Some(rid);
+        }
+        let next_before = if more { last_rid } else { None };
+
+        Ok(json!({
+            "jobs": jobs,
+            "filters": Value::Object(filters),
+            "next_before": next_before,
+        }))
+    }
+
+    fn op_job_log(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job = Self::authorized_job_read(ctx, actor, params)?;
+        let job_id = &job.job_id;
+        let want_node = params.get("node").and_then(Value::as_bool) == Some(true);
+        let log_path = job.log_path.filter(|p| !p.is_empty()).or_else(|| {
+            job.current_attempt_id.as_deref().map(|att| {
+                ctx.config.data_dir.join("results").join(job_id).join(format!("{att}.log")).to_string_lossy().into_owned()
+            })
+        });
+        let (existing_path, bytes) = match log_path.filter(|p| !p.is_empty() && std::path::Path::new(p).exists()) {
+            Some(path) => { let data = fleetd_infra::fs::read_regular(std::path::Path::new(&path))?; (Some(path), data) }
+            None => (None, Vec::new()),
+        };
+        if existing_path.is_none() && want_node {
+            if let Some(host) = job
+                .assigned_host
+                .as_deref()
+                .filter(|h| !h.is_empty() && *h != crate::sqlite_store::UNPLACED_NODE)
+            {
+                let gen3_key = job
+                    .extra
+                    .get("gen3_effect_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let is_remote = ctx.engine.is_remote_host(host)
+                    || (!matches!(host, "local" | "local-process") && gen3_key.is_some());
+                if is_remote {
+                    let mut keys: Vec<&str> = Vec::new();
+                    if let Some(att) = job.current_attempt_id.as_deref().filter(|s| !s.is_empty()) {
+                        keys.push(att);
+                    }
+                    if let Some(ek) = gen3_key {
+                        if !keys.contains(&ek) {
+                            keys.push(ek);
+                        }
+                    }
+                    let page_cap = if ctx.config.log_page_bytes == 0 {
+                        crate::DEFAULT_LOG_PAGE_BYTES
+                    } else {
+                        ctx.config.log_page_bytes
+                    }
+                    .min(ctx.config.max_raw_stream_bytes);
+                    let req_offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                    let req_limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(page_cap, |n| usize::try_from(n).unwrap_or(usize::MAX))
+                        .min(page_cap);
+                    for key in keys {
+                        if let Some(slice) = ctx.engine.read_remote_log(host, key, req_offset, req_limit)? {
+                            let total = slice.total_size;
+                            let start = slice.offset;
+                            let end = start.saturating_add(slice.bytes.len() as u64);
+                            return Ok(json!({
+                                "job_id": job_id,
+                                "log": String::from_utf8_lossy(&slice.bytes),
+                                "text": base64_encode(&slice.bytes),
+                                "offset": start,
+                                "next": end,
+                                "eof": end >= total,
+                                "total": total,
+                                "stored": total,
+                                "size": total,
+                                "log_path": Value::Null,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        let total = bytes.len();
+        let (start, end) = if let Some(want) = params.get("lines").and_then(Value::as_u64).map(|n| n as usize) {
+            let mut seen = 0usize;
+            let s = if want == 0 || bytes.is_empty() { total } else {
+                bytes.iter().enumerate().rev().find_map(|(i, &b)| (b == b'\n' && i + 1 < total && { seen += 1; seen == want }).then_some(i + 1)).unwrap_or(0)
+            };
+            (s, total)
+        } else {
+            let s = (params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize).min(total);
+            let lim = params.get("limit").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(ctx.config.log_page_bytes).min(ctx.config.log_page_bytes);
+            (s, s.saturating_add(lim).min(total))
+        };
+        let mut resp = json!({
+            "job_id": job_id, "log": String::from_utf8_lossy(&bytes), "text": base64_encode(&bytes[start..end]),
+            "offset": start, "next": end, "eof": end >= total, "total": total, "stored": total, "log_path": existing_path,
+        });
+        if want_node && existing_path.is_some() { resp["size"] = json!(total); }
+        Ok(resp)
+    }
+
+    fn validate_cancel(ctx: &RpcContext<'_>, params: &Value) -> Result<(), FabError> {
+        let by = &params["by"];
+        if !by.is_null() {
+            if !by.as_object().is_some_and(|m| m.keys().all(|k| matches!(k.as_str(), "seat" | "session"))) {
+                return Err(FabError::new(crate::ErrorCode::Invalid, "by must be an object of {seat, session}"));
+            }
+            serves_spec(by).map_err(|e| FabError::new(crate::ErrorCode::Invalid, e.message.replace("serves", "by")))?;
+        }
+        let limit = ctx.config.extra.get("job.cancel_reason_max_chars").and_then(Value::as_u64).unwrap_or(300);
+        if let Some(r) = params.get("reason").filter(|r| !r.is_null()) {
+            r.as_str().filter(|s| !s.trim().is_empty() && s.chars().count() as u64 <= limit
+                && !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+                .ok_or_else(|| FabError::new(crate::ErrorCode::Invalid, format!("reason must be one printable line of 1 to {limit} characters")))?;
+        }
+        Ok(())
+    }
+
+    fn op_job_cancel(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job_id = req_str_any(params, &["job", "job_id"])?;
+        // The authenticated principal holds the grant. `by` reports which seat on that box
+        // asked; it never authorizes a cancellation (gen3 fabd/server.py op_job_cancel).
+        let by = &params["by"];
+        let reason = params["reason"].as_str();
+        let require_reason = ctx.config.extra.get("job.cancel_foreign_needs_reason").and_then(Value::as_bool).unwrap_or(true);
+        let key = extract_idempotency_key("job.cancel", params);
+        let guard = ctx.lock_store()?;
+        let beyond = ctx.policy.authorize_job(guard.as_ref(), actor, "job.cancel", job_id, request_project(params))?;
+        let target = beyond.as_ref().unwrap_or(guard.snapshot()).jobs.get(job_id)
+            .ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
+        let owner = target.extra.get("serves").and_then(|s| s["seat"].as_str());
+        if let (Some(owner), Some(seat)) = (owner, by["seat"].as_str()) {
+            if require_reason && owner != seat && reason.is_none() {
+                return Err(FabError::new(crate::ErrorCode::CancelReasonRequired, format!(
+                    "job {job_id} serves seat {owner}, not {seat}: a cancel of another seat's job says why (`fab job cancel {job_id} --reason TEXT`)")));
+            }
+        }
+        let retry = target.state == JobState::CancelRequested;
+        let who = job_list_submitted_by(guard.snapshot(), &ctx.config.domain_id, actor);
+        drop(guard);
+        let record = |target: &JobRecord| {
+            if target.state == JobState::CancelRequested { return (None, None); }
+            let action = if target.state == JobState::Accepted { "cancelled before dispatch" } else { "cancel requested" };
+            let caller = ["seat", "session"].into_iter().filter_map(|k| by[k].as_str().map(|s| format!("{k} {s}")))
+                .collect::<Vec<_>>().join(" ");
+            let caller = if caller.is_empty() { "no seat named" } else { &caller };
+            let said = format!("{action} by {who}, {caller} (cancel key {}): {}", key.unwrap_or("unknown"), reason.unwrap_or("no reason given"));
+            let request = key.map(|key| {
+                let mut detail = json!({"job_id": job_id, "was": target.state});
+                if !by.is_null() { detail["by"] = by.clone(); }
+                if let Some(why) = reason { detail["reason"] = json!(why); }
+                json!({"actor": actor, "key": key, "generation": params["generation"], "detail": detail})
+            });
+            (Some(said), request)
+        };
+        // A remote stop can need another try. Retry the stop, never replace its first sender.
+        let job = if retry { ctx.engine.cancel_job(job_id)? } else { ctx.engine.cancel_job_recording(job_id, record)? };
+        let mut reply = json!({"job": job_doc(&job), "state": job.state, "replayed": false});
+        if let Some(c) = job.extra.get("cancel_request").filter(|c| c["actor"] == actor && c["key"].as_str() == key) {
+            reply["receipt"] = c["receipt"].clone();
+        }
+        Ok(reply)
+    }
+
+    fn op_job_resize(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job_id = req_str_any(params, &["job", "job_id"])?;
+        // gen3 fabd/server.py op_job_resize: "Whoever may cancel the job may narrow or widen it" (no job.resize grant).
+        Self::authorize_job(ctx, actor, params, job_id, "job.cancel")?;
+        let positive = |key: &str| params.get(key).map(|v| {
+            v.as_u64().filter(|&n| n > 0).ok_or_else(|| FabError::bad_request(format!("{key} must be a positive integer")))
+        }).transpose();
+        let wall = positive("wall_ms")?;
+        let cores = positive("cores")?.map(|n| u32::try_from(n).map_err(|_| FabError::bad_request("cores out of range"))).transpose()?;
+        let (job, wall_said) = match (cores, wall) {
+            (Some(n), None) => (ctx.engine.resize_job(job_id, n, actor)?, None),
+            (_, Some(_)) => ctx.engine.resize_limits(job_id, cores, wall, actor)?,
+            (None, None) => return Err(FabError::bad_request("name cores, wall_ms or both")),
+        };
+        let mut reply = json!({"job": job_doc(&job)});
+        let mut lines = Vec::new();
+        if cores.is_some() {
+            reply["cores"] = json!(job.allocated_cores);
+            lines.push(format!("resized {job_id} to {} cores", job.allocated_cores));
+        }
+        if let Some(said) = wall_said {
+            reply["wall_ms"] = json!(wall);
+            lines.push(said);
+        }
+        reply["said"] = json!(lines.join("\n"));
+        Ok(reply)
+    }
+
+    fn op_job_top(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job = Self::authorized_job_read(ctx, actor, params)?;
+        let cores_used = ctx.engine.busy_of(&job.job_id).map_or(0.0, |b| (b * 100.0).round() / 100.0);
+        let host = job.assigned_host.as_deref().unwrap_or("-");
+        let state_str = serde_json::to_value(job.state).ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("{:?}", job.state));
+        let text = format!(
+            "job {} ({state_str}) node={host} cores_used={cores_used:.2} allocated={}\n",
+            job.job_id, job.allocated_cores
+        );
+        let top = json!({
+            "job_id": job.job_id, "state": job.state, "host": job.assigned_host, "node": job.assigned_host,
+            "allocated_cores": job.allocated_cores, "grant": job.allocated_cores, "cores_used": cores_used,
+        });
+        Ok(json!({
+            "ok": true, "job_id": job.job_id, "state": job.state, "host": job.assigned_host,
+            "allocated_cores": job.allocated_cores, "min_cores": job.min_cores, "max_cores": job.max_cores,
+            "top": top, "text": text,
+        }))
+    }
+
+    fn op_job_artifacts(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job = Self::authorized_job_read(ctx, actor, params)?;
+        Ok(json!({ "job_id": job.job_id, "artifacts": job.artifacts }))
+    }
+
+    fn op_job_preview(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let mut req = Self::parse_submit_request(params)?;
+        let stored_wait = {
+            let guard = ctx.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
+            ctx.policy.authorize(guard.as_ref(), actor, "job.submit", Some(&req.project), Some(&req.repo))?;
+            Self::take_suite(guard.as_ref(), &mut req, ctx.config.max_argv_items)?;
+            refuse_unserved_observations(params, req.kind.as_deref())?;
+            Self::refuse_unserved_step_plan(&req.command)?;
+            // A preview may precede upload; only inspect a verified, already present source.
+            let guard = if req.tip.is_some() {
+                drop(guard);
+                match Self::bind_job_source(ctx, &mut req) {
+                    Ok(()) => {},
+                    Err(e) if e.code == crate::ErrorCode::NotFound => {},
+                    Err(e) => return Err(e),
+                }
+                let guard = ctx.lock_store()?;
+                ctx.policy.authorize(guard.as_ref(), actor, "job.submit", Some(&req.project), Some(&req.repo))?;
+                guard
+            } else { guard };
+            Self::resolve_and_authorize_sandbox_caps(ctx, guard.as_ref(), actor, &mut req, params)?;
+            guard.snapshot().settings.get(crate::grant_release::POLICY_KEY_HUB_PORT_PLACE_WAIT_S).and_then(Value::as_u64)
+        };
+        let requires = ctx.engine.requested_requirements(&req)?;
+        let gateway = BTreeMap::from([(
+            crate::grant_release::DOOR_SETTING_HUB_PORT_PLACE_WAIT_S.to_owned(),
+            stored_wait.unwrap_or(ctx.config.grant_policy.hub_port_place_wait_s),
+        )]);
+        let wait_s = crate::grant_release::door_hub_port_place_wait_s(&gateway);
+        let wait_mode = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
+        let wall_ms = params.get("wall_ms").and_then(Value::as_u64).or_else(|| (!wait_mode).then_some(1));
+        let quiet = params.get("quiet").and_then(Value::as_bool).unwrap_or(false);
+        let (start, mut notes) = (std::time::Instant::now(), Vec::new());
+        match crate::grant_release::hub_port_preview(
+            &gateway, wall_ms, quiet,
+            || ctx.engine.preview_placement(actor, &req, &requires, start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)),
+            || start.elapsed().as_secs_f64(),
+            |secs| if wait_mode { std::thread::sleep(std::time::Duration::from_secs(secs)); },
+            |msg| notes.push(msg.to_owned()),
+        ) {
+            Ok(ans) => Ok(json!({ "ok": true, "host": ans.transport_host, "transport_host": ans.transport_host, "hub_port_place_wait_s": wait_s })),
+            Err(r) => {
+                let code = if r.error == crate::grant_release::PLACEMENT_UNSATISFIABLE { crate::ErrorCode::PlacementUnsatisfiable } else { crate::ErrorCode::PlacementUnknown };
+                Err(FabError::with_details(code, r.detail, json!({ "hub_port_place_wait_s": wait_s, "notes": notes })))
+            }
+        }
+    }
+
+    fn op_job_resources(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let job_id = req_str_any(params, &["job", "job_id"])?;
+        Self::authorize_job(ctx, actor, params, job_id, "job.submit")?;
+        if ["room_path", "target_record", "target_root", "cgroup_path", "memjob_path", "resources_path", "trim_limit_bytes"]
+            .iter()
+            .any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            Self::domain_admin(ctx, actor)?;
+        }
+        let mem = params.get("memory_bytes").and_then(Value::as_u64);
+        let mut scratch = params.get("scratch_bytes").and_then(Value::as_u64);
+        let mut target = params.get("scratch_target").and_then(Value::as_str).map(|raw| {
+            crate::compiler_use::ScratchTarget::parse(raw).ok_or_else(|| FabError::bad_request(format!("invalid scratch_target '{raw}'")))
+        }).transpose()?;
+        let mut leased_path = None;
+        if let Some(room) = params.get("room_path").and_then(Value::as_str) {
+            let max_slots = params.get("max_slots").and_then(Value::as_u64).unwrap_or(1);
+            let max_entries = params.get("max_entries").and_then(Value::as_u64).map(|n| n as usize);
+            if let (Some(rec), Some(troot), Some(rk)) = (
+                params.get("target_record").and_then(Value::as_str),
+                params.get("target_root").and_then(Value::as_str),
+                params.get("repo_key").and_then(Value::as_str),
+            ) {
+                leased_path = crate::node_runner::leased_slot(std::path::Path::new(rec), std::path::Path::new(troot), rk, max_slots).map(|(_, p)| p);
+            }
+            if target.is_none() {
+                use crate::compiler_use::ScratchTarget;
+                target = if leased_path.is_some() {
+                    Some(ScratchTarget::LeasedSlot)
+                } else {
+                    params.get("target_record").and_then(Value::as_str)
+                        .and_then(|p| fleetd_infra::fs::read_regular(std::path::Path::new(p)).ok())
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                        .filter(|value| std::path::Path::new(value.trim()) == std::path::Path::new(room).join("target"))
+                        .map(|_| ScratchTarget::ColdRoom)
+                };
+            }
+            scratch = match (
+                params.get("cgroup_path").and_then(Value::as_str),
+                params.get("memjob_path").and_then(Value::as_str),
+                params.get("resources_path").and_then(Value::as_str),
+            ) {
+                (Some(cg), Some(mj), Some(rp)) => crate::node_runner::write_resources_record(std::path::Path::new(cg), std::path::Path::new(mj), std::path::Path::new(rp), std::path::Path::new(room), leased_path.as_deref(), max_entries)?,
+                _ => crate::node_runner::measure_job_scratch_bytes(std::path::Path::new(room), leased_path.as_deref(), max_entries),
+            };
+        }
+        ctx.engine.report_job_resources(job_id, mem, scratch, target)?;
+        let (mut trimmed_bytes, mut trim_reason) = (None, None);
+        if let (Some(slot), Some(limit)) = (leased_path.as_deref(), params.get("trim_limit_bytes").and_then(Value::as_u64).filter(|&n| n > 0)) {
+            let bound = fleetd_infra::time::safe_duration_secs(params.get("trim_bound_s").and_then(Value::as_u64).unwrap_or(10) as f64);
+            let res = crate::node_runner::trim_own_slot(slot, limit, bound);
+            trimmed_bytes = res.removed_bytes;
+            trim_reason = res.reason;
+        }
+        Ok(json!({ "job_id": job_id, "recorded": true, "memory_bytes": mem, "scratch_bytes": scratch, "scratch_target": target.map(|t| t.as_str()), "trimmed_bytes": trimmed_bytes, "trim_reason": trim_reason }))
+    }
+
+    fn op_job_cpu_sample(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        Self::domain_admin(ctx, actor)?;
+        let job_id = req_str_any(params, &["job", "job_id"])?;
+        let when_s = params.get("when_s").and_then(Value::as_f64).ok_or_else(|| FabError::bad_request("missing 'when_s'"))?;
+        let cpu_usec = params.get("cpu_usec").and_then(Value::as_u64).ok_or_else(|| FabError::bad_request("missing 'cpu_usec'"))?;
+        ctx.engine.record_job_cpu_sample(job_id, when_s, cpu_usec, params.get("running_since_s").and_then(Value::as_f64))?;
+        Ok(json!({ "job_id": job_id, "recorded": true }))
+    }
+
+    fn op_job_grant_release(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        Self::domain_admin(ctx, actor)?;
+        let now_s = now_ms() as f64 / 1000.0;
+        let moment_s = params.get("moment_s").and_then(Value::as_f64).unwrap_or(now_s);
+        let mono_s = params.get("now_mono_s").and_then(Value::as_f64).unwrap_or(moment_s);
+        let moves: Vec<Value> = ctx.engine.run_grant_release_round(moment_s, mono_s)?.into_iter().map(|(job_id, mv, ok)| {
+            let dir = if mv.direction == crate::grant_release::GrantDirection::Grow { "grow" } else { "shrink" };
+            json!({ "job_id": job_id, "cores": mv.cores, "direction": dir, "why": mv.why, "ok": ok })
+        }).collect();
+        Ok(json!({ "moves": moves }))
+    }
+
+    fn op_node_lookup(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        Self::domain_admin(ctx, actor)?;
+        let (boot_id, obs) = ctx.engine.apply_lookup_output(req_str(params, "output")?)?;
+        Ok(json!({ "boot_id": boot_id, "observations": obs.len() }))
+    }
+
+    fn op_job_reconcile(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let project = params.get("project").and_then(Value::as_str);
+        let repo = params.get("repo").and_then(Value::as_str);
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy
+                .authorize(guard.as_ref(), actor, "job.reconcile", project, repo)?;
+        }
+        ctx.engine.reconcile_jobs()
+    }
+
+    fn op_step_reuse(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        // This public door reports evidence only. An admitted attempt must own
+        // any future reuse decision, as in the Gen3 executor.
+        use crate::steps::{ReuseSettings, StepReuseStore, DEFAULT_REUSE_MAX_ROWS};
+        let project = req_str(params, "project")?;
+        let (settings, readable_repos) = {
+            let guard = ctx.lock_store()?;
+            let snap = guard.snapshot();
+            let reuse_settings = ReuseSettings::from_map(&snap.settings)?;
+            let repo = match (params.get("repo"), params.get("repository")) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(FabError::bad_request("repo and repository disagree"));
+                }
+                (Some(value), _) | (_, Some(value)) => Some(
+                    value.as_str().filter(|s| !s.is_empty())
+                        .ok_or_else(|| FabError::bad_request("repo must be a nonempty string"))?,
+                ),
+                (None, None) => None,
+            };
+            if let Some(repo) = repo {
+                ctx.policy.ensure_credential_stands(guard.as_ref(), actor)?;
+                if !ctx.policy.holds_grant(guard.as_ref(), actor, "job.read", Some(project), Some(repo)) {
+                    return Err(FabError::forbidden(format!(
+                        "principal '{actor}' lacks capability 'job.read'"
+                    )));
+                }
+                (reuse_settings, vec![repo.to_owned()])
+            } else {
+                let repos = ctx.policy.granted_repos(guard.as_ref(), actor, "job.read", project);
+                if repos.is_empty() {
+                    return Err(FabError::forbidden(format!(
+                        "principal '{actor}' lacks 'job.read' on any repo in project '{project}'"
+                    )));
+                }
+                (reuse_settings, repos)
+            }
+        };
+
+        let store = StepReuseStore::from_state_dir(&ctx.config.data_dir);
+        let since = match params.get("since") {
+            None => 0u64,
+            Some(v) if !v.is_boolean() => v
+                .as_u64()
+                .ok_or_else(|| FabError::bad_request("since must be a nonnegative epoch second"))?,
+            Some(_) => {
+                return Err(FabError::bad_request(
+                    "since must be a nonnegative epoch second",
+                ));
+            }
+        };
+        let mut found = store
+            .evidence(
+                project,
+                &readable_repos,
+                since,
+                settings.qualify_lands,
+                DEFAULT_REUSE_MAX_ROWS,
+            )
+            .map_err(FabError::from)?;
+        if let Some(obj) = found.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(true));
+            obj.insert("project".into(), json!(project));
+            obj.insert("since".into(), json!(since));
+            obj.insert("settings".into(), settings.to_json());
+        }
+        Ok(found)
+    }
+
+    // -----------------------------------------------------------------------
+    // Status & Capacity (strictly read-only; NEVER mutates down-cache/store)
+    // -----------------------------------------------------------------------
+
+    fn op_placement_health(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy
+                .authorize(guard.as_ref(), actor, "status.read", None, None)?;
+        }
+        let ts_ms = params
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(now_ms);
+        let report = ctx.engine.run_placement_health_at(ts_ms)?;
+        serde_json::to_value(report).map_err(FabError::from)
+    }
+
+    fn op_status_read(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        ctx.policy.authorize(guard.as_ref(), actor, "status.read", None, None)?;
+        if params.get("waits").and_then(Value::as_bool) == Some(true) {
+            return Self::status_waits(ctx, guard.as_ref(), actor, params);
+        }
+        if params.get("pass_overs").and_then(Value::as_bool) == Some(true) {
+            return Self::status_pass_overs(ctx, guard.as_ref(), actor, params);
+        }
+        let snap = guard.snapshot();
+        let history = params.get("history").and_then(Value::as_bool).unwrap_or(false);
+        if history && params.get("limit").is_some_and(|v| !v.is_null()) {
+            return Err(FabError::bad_request("--history and --limit are alternatives"));
+        }
+        let status_limit = snap.settings.get("read.status_limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        let history_rows = snap.settings.get("read.history_rows").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let per_node = match params.get("limit") {
+            None | Some(Value::Null) => if history { history_rows } else { status_limit },
+            Some(Value::String(s)) if s == "default" => status_limit,
+            Some(v) => (v.as_u64().ok_or_else(|| FabError::bad_request("--limit needs a nonnegative whole number"))? as usize).min(history_rows),
+        };
+        let project_filter = params.get("project").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let admin = guard.get_principal(actor).is_some_and(|p| p.domain_admin);
+        let scope = if admin { "all" } else { "granted" };
+        if let Some(job_val) = params.get("job").filter(|v| !v.is_null()) {
+            let job_id = job_val.as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| FabError::bad_request("job must be a non-empty string"))?;
+            let job = snap.jobs.get(job_id)
+                .filter(|j| project_filter.is_none_or(|p| j.project == p))
+                .ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
+            if !admin {
+                ctx.policy.authorize(guard.as_ref(), actor, "job.read", Some(&job.project), Some(&job.repo))?;
+            }
+            return Ok(json!({ "ok": true, "scope": scope, "job": job_doc_with_snapshot(job, snap) }));
+        }
+        let host_filter = params.get("host").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let now = now_ms();
+        let job_visible = |j: &JobRecord| -> bool {
+            project_filter.is_none_or(|p| j.project == p)
+                && (admin || ctx.policy.holds_grant(guard.as_ref(), actor, "job.read", Some(&j.project), Some(&j.repo)))
+        };
+        let mut inflight_by_host: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        let mut done_by_host: BTreeMap<&str, Vec<&JobRecord>> = BTreeMap::new();
+        let mut accepted: Vec<&JobRecord> = Vec::new();
+        let (mut live_jobs, mut live_land_jobs) = (0usize, 0usize);
+        for j in snap.jobs.values() {
+            if j.state.is_live() {
+                live_jobs += 1;
+                if Self::is_land_or_forge_job(j) { live_land_jobs += 1; }
+            }
+            if !job_visible(j) { continue; }
+            if j.state == JobState::Accepted {
+                accepted.push(j);
+            } else if let Some(h) = j.assigned_host.as_deref() {
+                if j.state.is_live() {
+                    inflight_by_host.entry(h).or_default().push(json!({
+                        "job_id": j.job_id, "project_id": j.project, "repo_id": j.repo,
+                        "state": j.state, "kind": Self::job_kind_str(j),
+                        "phase": j.extra.get("phase"), "reason": j.extra.get("reason"),
+                        "waiting": j.extra.get("waiting"), "effect_key": j.extra.get("effect_key"),
+                        "cpu_millicores": Self::job_cpu_millicores(j),
+                        "grant": j.allocated_cores.max(j.min_cores).max(1),
+                        "submitted_by": j.submitted_by, "since": j.created_ms as f64 / 1000.0,
+                        "age_s": now.saturating_sub(j.created_ms) / 1000,
+                    }));
+                } else {
+                    done_by_host.entry(h).or_default().push(j);
+                }
+            }
+        }
+        let mut by_exec: BTreeMap<&str, Vec<&NodeRecord>> = BTreeMap::new();
+        let (mut online_nodes, mut pool_cores) = (0usize, 0u32);
+        for node in snap.nodes.values() {
+            if node.status == NodeStatus::Online {
+                online_nodes += 1;
+                pool_cores = pool_cores.saturating_add(node.total_cores);
+            }
+            by_exec.entry(Self::node_executor(node)).or_default().push(node);
+        }
+        let mut executors_doc = Vec::new();
+        for (exec_id, nodes) in by_exec {
+            let mut exec_nodes = Vec::new();
+            for node in nodes {
+                if host_filter.is_some_and(|h| node.host != h) { continue; }
+                let held = snap.node_holds.get(&node.host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now));
+                let excluded = node.extra.get("excluded").and_then(Value::as_bool).unwrap_or(false);
+                let down_at = if node.status == NodeStatus::Down { node.last_seen_ms / 1000 } else { 0 };
+                let inflight = inflight_by_host.remove(node.host.as_str()).unwrap_or_default();
+                let mut done = done_by_host.remove(node.host.as_str()).unwrap_or_default();
+                done.sort_by(|a, b| {
+                    b.finished_ms.unwrap_or(b.created_ms).cmp(&a.finished_ms.unwrap_or(a.created_ms))
+                        .then_with(|| a.job_id.cmp(&b.job_id))
+                });
+                let total_done = done.len();
+                let mut by_exit: BTreeMap<String, usize> = BTreeMap::new();
+                for j in &done {
+                    let word = j.exit_code.map_or_else(
+                        || match j.state {
+                            JobState::Succeeded => "succeeded".to_owned(),
+                            JobState::Failed => "failed".to_owned(),
+                            JobState::Cancelled => "cancelled".to_owned(),
+                            other => format!("{other:?}").to_ascii_lowercase(),
+                        },
+                        |c| c.to_string(),
+                    );
+                    *by_exit.entry(word).or_default() += 1;
+                }
+                let rows: Vec<Value> = done.into_iter().take(per_node).map(|j| {
+                    let mut row = json!({
+                        "job_id": j.job_id, "project_id": j.project, "repo_id": j.repo,
+                        "state": j.state, "exit_code": j.exit_code,
+                        "reason": j.extra.get("reason"), "effect_key": j.extra.get("effect_key"),
+                        "finished_at": j.finished_ms.map(|ms| ms as f64 / 1000.0),
+                        "submitted_by": j.submitted_by,
+                    });
+                    if let Some(fc) = j.effective_failure_class() {
+                        row[FAILURE_CLASS_KEY] = json!(fc.as_str());
+                    }
+                    row
+                }).collect();
+                exec_nodes.push(json!({
+                    "node": node.host, "held": held, "excluded": excluded, "down_at": down_at,
+                    "inflight": inflight, "rows": rows,
+                    "finished": { "total": total_done, "by_exit": by_exit, "truncated": total_done > rows.len(), "limit": rows.len() },
+                }));
+            }
+            if !exec_nodes.is_empty() {
+                executors_doc.push(json!({ "executor": exec_id, "nodes": exec_nodes }));
+            }
+        }
+        Self::sort_accepted_jobs(&mut accepted);
+        let queued: Vec<Value> = accepted.iter().enumerate().map(|(idx, job)| {
+            let held_or_booked = Self::held_or_booked_pin(snap, job, now);
+            let last_reason = job.extra.get("last_reason").and_then(Value::as_str);
+            let blocker = held_or_booked.as_ref().map(|(h, n, o)| crate::engine::pin_blocker(h, n, o, last_reason));
+            Self::build_queued_row(snap, job, now, idx + 1, blocker.as_ref())
+        }).collect();
+        let caller_waits = Self::caller_waits_doc(&queued);
+        let visible = (!admin).then(|| snap.jobs.values().filter(|j| job_visible(j)).map(|j| j.project.as_str()).collect::<BTreeSet<_>>());
+        let shares = Self::build_shares_doc(snap, now, pool_cores, visible.as_ref());
+        Ok(json!({
+            "ok": true, "now": now as f64 / 1000.0, "scope": scope,
+            "executors": executors_doc, "queued": queued, "caller_waits": caller_waits,
+            "shares": shares, "sizes": [], "sizes_unmetered": Self::sizes_unmetered_none(),
+            "domain_id": snap.domain_id, "writer_epoch": snap.writer_epoch,
+            "live_jobs": live_jobs, "live_land_jobs": live_land_jobs, "total_jobs": snap.jobs.len(),
+            "online_nodes": online_nodes, "total_nodes": snap.nodes.len(),
+            "active_bookings": snap.bookings.values().filter(|b| b.is_live_at(now)).count(),
+            "active_holds": snap.node_holds.len(),
+            "admission_closed": ctx.admission_closed.load(Ordering::SeqCst),
+            "dispatch_paused": ctx.engine.is_dispatch_paused(),
+        }))
+    }
+
+    /// `fab status --waits` (crate::queue_waits, gen3 fabd/server.py _waits): every job the caller may read submitted in
+    /// [until - window_s, until), with its submitted, admitted, started and finished epochs, priority, submitter and node,
+    /// and its queue wait p50/p95 by priority. window_s defaults to `read.waits_window_s` and is bounded by
+    /// `read.waits_window_max_s`; until (exclusive) defaults to the end of the current second, so a past hour reads the
+    /// same after it ends. A domain admin reads every job (scope all), anyone else the repos it holds job.read on.
+    fn status_waits(ctx: &RpcContext<'_>, store: &dyn FabStore, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let snap = store.snapshot();
+        let setting = |key: &str, configured: u64| snap.settings.get(key).and_then(Value::as_u64).filter(|n| *n >= 1).unwrap_or(configured);
+        let ceiling = setting("read.waits_window_max_s", ctx.config.read_waits_window_max_s);
+        let default_window = setting("read.waits_window_s", ctx.config.read_waits_window_s).min(ceiling);
+        let window = match params.get("window_s") {
+            None | Some(Value::Null) => default_window,
+            Some(v) => v.as_u64().filter(|w| (1..=ceiling).contains(w)).ok_or_else(|| FabError::bad_request(format!(
+                "window_s needs a whole number of seconds from 1 to read.waits_window_max_s ({ceiling})"
+            )))?,
+        };
+        let now_s = now_ms() as f64 / 1000.0;
+        let until = match params.get("until") {
+            None | Some(Value::Null) => now_s.floor() as u64 + 1, // through the current second: the window's end is exclusive
+            Some(v) => v.as_u64().filter(|u| *u > window).ok_or_else(|| FabError::bad_request("until needs a whole epoch second"))?,
+        };
+        let project = params.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
+        let admin = store.get_principal(actor).is_some_and(|p| p.domain_admin);
+        let readable = |j: &JobRecord| {
+            project.is_none_or(|p| j.project == p)
+                && (admin || ctx.policy.holds_grant(store, actor, "job.read", Some(&j.project), Some(&j.repo)))
+        };
+        let mut waits = crate::queue_waits::read(snap, readable, until.saturating_sub(window), until, now_s);
+        if let Some(obj) = waits.as_object_mut() {
+            obj.insert("window_default_s".to_owned(), json!(default_window));
+        }
+        Ok(json!({ "ok": true, "now": now_s, "scope": if admin { "all" } else { "granted" }, "waits": waits }))
+    }
+
+    /// `status.read` with `pass_overs: true` (read-only): the placement pass-over table (`crate::pass_overs`), every
+    /// refusal as (job, rule key, host, cores short) over a stretch of passes, and each rule's waiting minutes, for the
+    /// rows whose last pass falls in the last `window_s` seconds (default and ceiling `placement.pass_over_keep_s`). A
+    /// caller who is not a domain admin sees the rows of jobs it may read (`job.read` on the job's project and repo).
+    fn status_pass_overs(ctx: &RpcContext<'_>, store: &dyn FabStore, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let snap = store.snapshot();
+        let keep_s = snap.settings.get(crate::pass_overs::KEEP_S).or_else(|| ctx.config.extra.get(crate::pass_overs::KEEP_S))
+            .and_then(Value::as_u64).unwrap_or(crate::pass_overs::DEFAULT_KEEP_S).max(1);
+        let window = match params.get("window_s") {
+            None | Some(Value::Null) => keep_s,
+            Some(v) => v.as_u64().filter(|w| (1..=keep_s).contains(w)).ok_or_else(|| FabError::bad_request(format!(
+                "window_s needs a whole number of seconds from 1 to placement.pass_over_keep_s ({keep_s})"
+            )))?,
+        };
+        let now = now_ms();
+        let admin = store.get_principal(actor).is_some_and(|p| p.domain_admin);
+        let project = params.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
+        let rows = ctx.engine.read_pass_overs(now.saturating_sub(window.saturating_mul(1000)), |r| {
+            project.is_none_or(|p| r.project == p) && (admin || snap.jobs.get(&r.job).is_some_and(|j|
+                ctx.policy.holds_grant(store, actor, "job.read", Some(&j.project), Some(&j.repo))))
+        });
+        Ok(json!({ "ok": true, "now": now / 1000, "window_s": window, "scope": if admin { "all" } else { "granted" }, "pass_overs": rows }))
+    }
+
+    fn op_capacity_read(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        #[derive(Default)]
+        struct HostRun { jobs: usize, cores: f64, claimed: f64, busy: f64, unread: usize, ids: Vec<String>, idle: Vec<Value>, idle_cores: u32 }
+
+        let guard = ctx.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
+        ctx.policy.authorize(guard.as_ref(), actor, "capacity.read", None, None)?;
+        let snap = guard.snapshot();
+        let now = now_ms();
+        let now_s = now as f64 / 1000.0;
+        let admin = guard.get_principal(actor).is_some_and(|p| p.domain_admin);
+        let scope = if admin { "all" } else { "granted" };
+        let project_filter = params.get("project").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let want_hosts = Self::parse_host_filter(params);
+        let job_visible = |j: &JobRecord| -> bool {
+            project_filter.is_none_or(|p| j.project == p)
+                && (admin || ctx.policy.holds_grant(guard.as_ref(), actor, "job.read", Some(&j.project), Some(&j.repo)))
+        };
+        let mut running_by_host: BTreeMap<&str, HostRun> = BTreeMap::new();
+        for j in snap.jobs.values().filter(|j| j.state.is_live() && j.state != JobState::Accepted) {
+            let Some(h) = j.assigned_host.as_deref() else { continue; };
+            let slot = running_by_host.entry(h).or_default();
+            slot.jobs += 1;
+            let cores = f64::from(if j.allocated_cores > 0 { j.allocated_cores } else { j.min_cores });
+            slot.cores += cores;
+            slot.claimed += cores;
+            // The engine's busy window (gen3 busy_of); a job with no two readings yet counts in busy_unread, not as 0 busy.
+            match ctx.engine.busy_of(&j.job_id) { Some(b) => slot.busy += b, None => slot.unread += 1 }
+            // Who holds claimed but idle cores here (over job.busy_window_fab_s): what the resize round takes for a job waiting here.
+            if let Some(ic) = ctx.engine.idle_claim_of(snap, j, now_s) {
+                slot.idle_cores += ic.idle();
+                let (job, seat) = if job_visible(j) { (json!(j.job_id), json!(j.submitted_by)) } else { (Value::Null, Value::Null) };
+                slot.idle.push(json!({
+                    "job": job, "seat": seat, "priority": j.priority, "claimed": ic.held, "used": (ic.used * 100.0).round() / 100.0,
+                    "reclaimable": ic.idle(), "window_s": ic.window_s.round(),
+                }));
+            }
+            if job_visible(j) { slot.ids.push(j.job_id.clone()); }
+        }
+        let (mut total_cores, mut used_cores, mut free_cores, mut placed_jobs) = (0u32, 0u32, 0u32, 0usize);
+        let mut per_node = Vec::new();
+        let stall_bar = snap.settings.get("placement.admit_io_pressure_max_pct").and_then(Value::as_f64)
+            .or(ctx.config.capacity_stall_bar).unwrap_or(100.0);
+        for node in snap.nodes.values() {
+            if want_hosts.as_ref().is_some_and(|want| !want.contains(node.host.as_str())) { continue; }
+            let (used, _) = JobEngine::used_cores_on_host(guard.as_ref(), &node.host);
+            let wanted = ctx.engine.wanted_cores(&node.host, now);
+            let free = if node.status == NodeStatus::Online { node.total_cores.saturating_sub(used).saturating_sub(wanted) } else { 0 };
+            if node.status == NodeStatus::Online {
+                total_cores = total_cores.saturating_add(node.total_cores);
+                used_cores = used_cores.saturating_add(used);
+                free_cores = free_cores.saturating_add(free);
+            }
+            let run = running_by_host.remove(node.host.as_str()).unwrap_or_default();
+            placed_jobs += run.jobs;
+            let active_hold = snap.node_holds.get(&node.host).filter(|h| h.expires_ms.is_none_or(|e| e > now));
+            let held = active_hold.is_some();
+            let excluded = node.extra.get("excluded").and_then(Value::as_bool).unwrap_or(false);
+            let probe_state = node.extra.get("probe_state").and_then(Value::as_str);
+            let state = if excluded {
+                "EXCLUDED"
+            } else if held {
+                "MAINT"
+            } else {
+                match node.status {
+                    NodeStatus::Online => probe_state
+                        .filter(|s| matches!(*s, "LATE" | "NO_ANSWER" | "UNREACHABLE"))
+                        .unwrap_or("UP"),
+                    NodeStatus::Sleeping => "SLEEPING",
+                    NodeStatus::Maintenance => "MAINT",
+                    NodeStatus::Down => "DOWN",
+                }
+            };
+            let online_cpus = Self::node_extra_u32(node, "threads").unwrap_or(node.total_cores);
+            let reserve_cores = Self::node_extra_u32(node, "reserve_threads").unwrap_or(0);
+            let budget_cores = Self::node_extra_u32(node, "budget_cores")
+                .unwrap_or_else(|| node.total_cores.saturating_sub(reserve_cores));
+            let claim_cores = Self::node_extra_u32(node, "quiet_cores")
+                .filter(|&q| q > 0).map_or(budget_cores, |q| budget_cores.min(q));
+            let core_speed = node.extra.get("core_speed").and_then(Value::as_f64)
+                .or_else(|| node.extra.get("capabilities").and_then(|c| c.get("core_speed")).and_then(Value::as_f64))
+                .or_else(|| node.catalog_speed_milli.or(node.measured_speed_milli).map(|m| f64::from(m) / 1000.0));
+            let mut holds_list = Vec::new();
+            if let Some(h) = active_hold {
+                holds_list.push(json!({
+                    "source": "maint", "cores": node.total_cores,
+                    "expires_at": h.expires_ms.map(|e| e / 1000),
+                    "reason": crate::node_lifecycle::display_maint_reason(&h.reason),
+                    "holder": h.holder,
+                }));
+            }
+            if let Some(b) = snap.bookings.get(&node.host).filter(|b| b.is_live_at(now)) {
+                let booked = b.extra.get("cores").and_then(Value::as_u64).unwrap_or(u64::from(node.total_cores));
+                holds_list.push(json!({
+                    "source": "book", "cores": booked, "expires_at": b.expires_ms / 1000,
+                    "reason": b.reason, "holder": b.owner,
+                }));
+            }
+            let stalled = node_stalled_text(node, stall_bar);
+            let sampled_at = node.extra.get("sampled_at").and_then(Value::as_f64)
+                .or_else(|| node.measured_at_ms.map(|ms| ms as f64 / 1000.0))
+                .or_else(|| (node.last_seen_ms > 0).then_some(node.last_seen_ms as f64 / 1000.0));
+            let stale_s = node.extra.get("stale_s").and_then(Value::as_f64)
+                .or_else(|| sampled_at.map(|sa| (now_s - sa).max(0.0)));
+            let probe_failed = matches!(state, "DOWN" | "SLEEPING" | "NO_ANSWER" | "UNREACHABLE");
+            let load = node
+                .measured_load_1m
+                .or_else(|| node.extra.get("load").and_then(Value::as_f64))
+                .or_else(|| node.extra.get(crate::probe::REMOTE_PROBE_LOAD_KEY).and_then(Value::as_f64))
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let load_source = if held || excluded || probe_failed {
+                None
+            } else {
+                node.extra
+                    .get("load_source")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        if node.measured_idle_pct.is_some() {
+                            Some("proc_stat")
+                        } else if node.cpu_pressure_some_pct.is_some() && node.measured_at_ms.is_some() {
+                            // A remote answer's CPU PSI rides beside its loadavg; only a measured reading is PSI-sourced.
+                            Some("psi")
+                        } else if load.is_some() {
+                            Some("loadavg")
+                        } else {
+                            None
+                        }
+                    })
+            };
+            let sample_age_s = load_source
+                .and_then(|_| stale_s.filter(|s| s.is_finite()).map(|s| s.max(0.0).round() as u64));
+            let probe = if held || excluded || probe_failed {
+                Value::Null
+            } else {
+                json!({
+                    "load": load,
+                    "mem_mb": (node.memory_available_bytes > 0).then_some(node.memory_available_bytes / (1024 * 1024)),
+                    "disk_mb": (node.disk_total_bytes > 0).then_some(node.disk_total_bytes.saturating_sub(node.disk_used_bytes) / (1024 * 1024)),
+                    "cpu_pressure_pct": node.cpu_pressure_some_pct, "io_pressure_pct": node.io_pressure_full_pct,
+                    "memory_pressure_pct": node.memory_pressure_full_pct, "stall_source": node.stall_source,
+                    "disk_speed": node.extra.get("disk_speed"), "disk_trim": node.extra.get("disk_trim"),
+                    "stalled": stalled, "online_cpus": online_cpus, "sampled_at": sampled_at, "stale_s": stale_s,
+                })
+            };
+            let probe_error = if matches!(state, "DOWN" | "SLEEPING" | "NO_ANSWER" | "UNREACHABLE" | "LATE") {
+                node.down_reason.clone()
+                    .or_else(|| node.extra.get("reason").and_then(Value::as_str).map(str::to_owned))
+                    .or_else(|| Some(format!("node state {state}")))
+            } else {
+                None
+            };
+            // Only what admission reads: free cores. No slot figure: build_slots/node.default_build_slots bound nothing in
+            // placement (gen3 showed them too, as a gauge with no reader), so a "free slots" here was a number that lied.
+            let free_obj = if held || excluded || node.status != NodeStatus::Online {
+                json!({ "cores": 0.0 })
+            } else {
+                json!({ "cores": f64::from(free) })
+            };
+            let executor = Self::node_executor(node);
+            let gc = ctx.node_gc.project_for_node(executor, &node.host);
+            per_node.push(json!({
+                "host": node.host, "status": node.status, "state": state, "held": held, "excluded": excluded,
+                "executor": executor, "online_cpus": online_cpus, "reserve_cores": reserve_cores,
+                "budget_cores": budget_cores, "claim_cores": claim_cores, "core_speed": core_speed,
+                "holds": holds_list, "probe": probe, "probe_error": probe_error, "gc": gc, "free": free_obj,
+                "load_source": load_source, "sample_age_s": sample_age_s,
+                "running": {
+                    "jobs": run.jobs, "cores": run.cores, "claimed_cores": run.claimed,
+                    "busy_cores": (run.busy * 100.0).round() / 100.0, "busy_unread": run.unread, "ids": run.ids,
+                    "idle_claims": run.idle, "reclaimable_cores": run.idle_cores,
+                },
+                "total_cores": node.total_cores, "used_cores": used, "free_cores": free, "wanted_cores": wanted,
+                "io_pressure_pct": node.io_pressure_full_pct, "memory_pressure_pct": node.memory_pressure_full_pct,
+                "stall_source": node.stall_source, "stalled": stalled,
+            }));
+        }
+        let (mut queued_oldest_s, mut unplaced_jobs, mut pin_waiting_total, mut hard_pinned_total) = (None::<u64>, 0usize, 0usize, 0usize);
+        let mut holds_map: BTreeMap<(String, String, String), (usize, u64)> = BTreeMap::new();
+        let mut hards_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut queued_rows = Vec::new();
+        let mut pools: BTreeSet<Option<&str>> = BTreeSet::new();
+        let mut accepted: Vec<&JobRecord> = Vec::new();
+        let (mut land_queued, mut land_oldest_s) = (0usize, 0u64);
+        for job in snap.jobs.values().filter(|j| j.state == JobState::Accepted) {
+            accepted.push(job);
+        }
+        Self::sort_accepted_jobs(&mut accepted);
+        let mut visible_seq = 0usize;
+        for job in accepted {
+            let q_ms = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
+            let wait_s = now.saturating_sub(q_ms) / 1000;
+            if Self::is_land_or_forge_job(job) {
+                land_queued += 1;
+                land_oldest_s = land_oldest_s.max(wait_s);
+            }
+            let exec = job.extra.get("executor").and_then(Value::as_str)
+                .or_else(|| job.extra.get("placement").and_then(|p| p.get("executor")).and_then(Value::as_str))
+                .unwrap_or("nodes");
+            pools.insert(Some(exec));
+            let held_or_booked = Self::held_or_booked_pin(snap, job, now);
+            let last_reason = job.extra.get("last_reason").and_then(Value::as_str);
+            let blocker_json = held_or_booked.as_ref().map(|(h, n, o)| crate::engine::pin_blocker(h, n, o, last_reason));
+            let is_pin_blocker = blocker_json.as_ref().and_then(|b| b.get("kind")).and_then(Value::as_str) == Some("pin");
+            if job_visible(job) {
+                visible_seq += 1;
+                queued_rows.push(Self::build_queued_row(snap, job, now, visible_seq, blocker_json.as_ref()));
+            }
+            if is_pin_blocker {
+                if let Some(key) = held_or_booked {
+                    pin_waiting_total += 1;
+                    let e = holds_map.entry(key).or_insert((0, 0));
+                    e.0 += 1; e.1 = e.1.max(wait_s);
+                }
+            } else if held_or_booked.is_none() && job.strict && job.pin_host.is_some() {
+                hard_pinned_total += 1;
+                let e = hards_map.entry(job.pin_host.clone().unwrap_or_default()).or_insert((0, 0));
+                e.0 += 1; e.1 = e.1.max(wait_s);
+            } else {
+                unplaced_jobs += 1;
+                queued_oldest_s = Some(queued_oldest_s.map_or(wait_s, |cur| cur.max(wait_s)));
+            }
+        }
+        let idle_up = per_node.iter().filter(|n| {
+            n["state"] == "UP" && n["held"] == false && n["running"]["jobs"].as_u64() == Some(0)
+                && (pools.contains(&None) || n["executor"].as_str().is_some_and(|e| pools.contains(&Some(e))))
+        }).count();
+        let pin_waiting: Vec<Value> = holds_map.into_iter().map(|((h, n, o), (j, w))| json!({ "host": h, "node": n, "owner": o, "jobs": j, "oldest_wait_s": w })).collect();
+        let hard_pinned: Vec<Value> = hards_map.into_iter().map(|(h, (j, w))| json!({ "host": h, "jobs": j, "oldest_wait_s": w })).collect();
+        let oldest = queued_oldest_s.unwrap_or(0);
+        let idle_part = if unplaced_jobs > 0 && idle_up > 0 { format!(" while {idle_up} node(s) idle") } else { String::new() };
+        let mut tail = String::new();
+        for p in &pin_waiting { tail.push_str(&format!("; waiting on its pin: {} to {} ({} by {}), oldest {}", p["jobs"], p["host"].as_str().unwrap_or(""), p["node"].as_str().unwrap_or(""), p["owner"].as_str().unwrap_or(""), fmt_age_s(p["oldest_wait_s"].as_u64().unwrap_or(0)))); }
+        for h in &hard_pinned { tail.push_str(&format!("; hard-pinned by its caller: {} to {}, oldest {}", h["jobs"], h["host"].as_str().unwrap_or(""), fmt_age_s(h["oldest_wait_s"].as_u64().unwrap_or(0)))); }
+        let unplaced_reading = format!("{unplaced_jobs} queued, oldest {}{idle_part}{tail}", fmt_age_s(oldest));
+        let visible = (!admin).then(|| snap.jobs.values().filter(|j| job_visible(j)).map(|j| j.project.as_str()).collect::<BTreeSet<_>>());
+        let caller_waits = Self::caller_waits_doc(&queued_rows);
+        let land_placed = snap.jobs.values().filter(|j| j.state.is_live() && j.state != JobState::Accepted && Self::is_land_or_forge_job(j)).count();
+        const ENDED_FAILURES_WINDOW_S: u64 = 3600;
+        let ended_cutoff_ms = now.saturating_sub(ENDED_FAILURES_WINDOW_S * 1000);
+        let (mut n_ended, mut n_ok, mut n_fail, mut n_cancel, mut n_infra, mut n_test) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        // Every project's, whoever asks: counts that name no job, as unplaced_jobs and land_placement are.
+        for j in snap.jobs.values().filter(|j| j.state.is_terminal()) {
+            let ended_at_ms = j.finished_ms.unwrap_or(j.updated_ms);
+            if ended_at_ms < ended_cutoff_ms {
+                continue;
+            }
+            n_ended += 1;
+            match j.state {
+                JobState::Succeeded => n_ok += 1,
+                JobState::Cancelled => n_cancel += 1,
+                JobState::Failed => {
+                    n_fail += 1;
+                    match j.effective_failure_class() {
+                        Some(FailureClass::Infra) => n_infra += 1,
+                        Some(FailureClass::Test) => n_test += 1,
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(json!({
+            "ok": true, "now": now_s, "scope": scope, "caller_waits": caller_waits, "sizes": [],
+            // gen3 op_capacity_read's identity and readings: the release and policy this fabd started with; its LAND
+            // queue; no resource meter or monitor cycle health (gen3's own null for a fabd that keeps neither).
+            "fabd": Self::service_identity(ctx.config), "sizes_unmetered": Self::sizes_unmetered_none(),
+            "land_placement": { "scope": scope, "queued": land_queued, "placed": land_placed, "oldest_wait_s": land_oldest_s },
+            "ended_failures": {
+                "window_s": ENDED_FAILURES_WINDOW_S, "scope": "all", "ended": n_ended,
+                "succeeded": n_ok, "failed": n_fail, "cancelled": n_cancel,
+                "infra_failed": n_infra, "test_failed": n_test,
+            },
+            "meter": null, "monitor_cycle_health": null,
+            "total_cores": total_cores, "used_cores": used_cores, "free_cores": free_cores,
+            "land_reserve_cores": ctx.config.land_reserve_cores, "queued_oldest_s": queued_oldest_s,
+            "unplaced_jobs": unplaced_jobs, "idle_up": idle_up, "unplaced_reading": unplaced_reading,
+            "placement": { "queued": unplaced_jobs, "placed": placed_jobs, "oldest_wait_s": oldest, "pin_waiting": pin_waiting_total, "hard_pinned": hard_pinned_total },
+            "pin_waiting": pin_waiting, "hard_pinned": hard_pinned, "queued": queued_rows,
+            "shares": Self::build_shares_doc(snap, now, total_cores, visible.as_ref()), "nodes": per_node,
+        }))
+    }
+
+    fn node_executor(node: &NodeRecord) -> &str {
+        node.executor.as_deref().unwrap_or(if node.host == "local" { "local" } else { "nodes" })
+    }
+
+    fn node_extra_u32(node: &NodeRecord, key: &str) -> Option<u32> {
+        node.extra.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+    }
+
+    fn parse_host_filter(params: &Value) -> Option<BTreeSet<&str>> {
+        match params.get("host") {
+            Some(Value::String(s)) if !s.is_empty() => Some(BTreeSet::from([s.as_str()])),
+            Some(Value::Array(arr)) => {
+                let set: BTreeSet<&str> = arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
+                (!set.is_empty()).then_some(set)
+            }
+            _ => None,
+        }
+    }
+
+    fn sort_accepted_jobs(jobs: &mut [&JobRecord]) {
+        jobs.sort_by(|a, b| {
+            let aq = if a.queued_ms > 0 { a.queued_ms } else { a.created_ms };
+            let bq = if b.queued_ms > 0 { b.queued_ms } else { b.created_ms };
+            aq.cmp(&bq).then_with(|| a.job_id.cmp(&b.job_id))
+        });
+    }
+
+    fn job_cpu_millicores(job: &JobRecord) -> u64 {
+        job.extra.get("resources").and_then(|r| r.get("cpu_millicores")).and_then(Value::as_u64)
+            .filter(|&millicores| millicores > 0)
+            .unwrap_or_else(|| u64::from(job.max_cores.max(job.min_cores).max(1)) * 1000)
+    }
+
+    fn job_kind_str(job: &JobRecord) -> &str {
+        job.extra.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "default")
+            .unwrap_or(if job.land_priority { "LAND" } else { "TEST" })
+    }
+
+    fn job_priority_str(job: &JobRecord) -> &str {
+        if job.priority.is_empty() { crate::DEFAULT_JOB_PRIORITY } else { job.priority.as_str() }
+    }
+
+    fn held_or_booked_pin(snap: &crate::store::StoreSnapshot, job: &JobRecord, now: u64) -> Option<(String, String, String)> {
+        job.pin_host.as_deref().and_then(|h| {
+            if let Some(hold) = snap.node_holds.get(h).filter(|hold| hold.expires_ms.is_none_or(|e| e > now)) {
+                return Some((h.to_owned(), "held".to_owned(), hold.holder.clone()));
+            }
+            let booking = snap.bookings.get(h).filter(|b| b.is_live_at(now))?;
+            Some((h.to_owned(), "booked".to_owned(), booking.owner.clone()))
+        })
+    }
+
+    fn job_waiting_on(job: &JobRecord, wait_s: u64, snap: &crate::store::StoreSnapshot) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(pin) = job.pin_host.as_deref().filter(|s| !s.is_empty()) {
+            let mut s = format!("pinned to {pin}");
+            if job.strict {
+                let why = job.extra.get("strict_reason").and_then(Value::as_str).unwrap_or("strict");
+                s.push_str(&format!(", hard: {why}"));
+                // Use the actual dispatch verdict, including the node's ability to drain. A timer alone
+                // would announce a hold even on a node that is down, resting or booked away.
+                if let Some((_, note)) = job.extra.get("last_reason").and_then(Value::as_str)
+                    .and_then(|r| r.rsplit_once(crate::engine::PIN_NOTE)) {
+                    s.push_str("; ");
+                    s.push_str(note);
+                }
+            } else {
+                let patience = snap.settings.get("node.pin_patience_s").and_then(Value::as_u64).unwrap_or(60);
+                if wait_s < patience { s.push_str(&format!(", {wait_s} s of {patience} s patience")); }
+            }
+            parts.push(s);
+        }
+        if !job.exclude_hosts.is_empty() {
+            let mut s = format!("excluding {} (FAB_EXCLUDE_HOSTS)", job.exclude_hosts.join(", "));
+            // Alone and soft, it yields after node.pin_patience_s when no other node fits (engine plan_placement_with_needs_note).
+            if !job.strict && job.pin_host.as_deref().is_none_or(str::is_empty) {
+                let patience = snap.settings.get("node.pin_patience_s").and_then(Value::as_u64).unwrap_or(60);
+                if wait_s < patience { s.push_str(&format!(", {wait_s} s of {patience} s patience")); }
+            }
+            parts.push(s);
+        }
+        if let Some(floor) = job.extra.get("min_core_speed_milli").and_then(Value::as_u64) {
+            parts.push(format!("floor {}", floor as f64 / 1000.0));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    fn build_queued_row(
+        snap: &crate::store::StoreSnapshot,
+        job: &JobRecord,
+        now: u64,
+        seq: usize,
+        blocker: Option<&Value>,
+    ) -> Value {
+        let q_ms = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
+        let wait_s = now.saturating_sub(q_ms) / 1000;
+        let exec = job.extra.get("executor").and_then(Value::as_str)
+            .or_else(|| job.extra.get("placement").and_then(|p| p.get("executor")).and_then(Value::as_str))
+            .unwrap_or("nodes");
+        let strict_val = if job.strict { job.extra.get("strict_reason").cloned().unwrap_or(json!(true)) } else { Value::Null };
+        let cpu_millicores = Self::job_cpu_millicores(job);
+        let cpu_min_millicores = job.extra.get("resources").and_then(|r| r.get("cpu_min_millicores"))
+            .and_then(Value::as_u64).filter(|&millicores| millicores > 0)
+            .unwrap_or_else(|| u64::from(job.min_cores.max(1)) * 1000);
+        let res_slots = job.extra.get("resources").and_then(|r| r.get("slots")).and_then(Value::as_u64).unwrap_or(1);
+        json!({
+            "job_id": job.job_id, "project_id": job.project, "repo_id": job.repo,
+            "kind": Self::job_kind_str(job), "seq": seq, "tries": job.requeue_count,
+            "cpu_millicores": cpu_millicores, "cores": cpu_millicores as f64 / 1000.0,
+            "reason": job.extra.get("last_reason").and_then(Value::as_str),
+            "priority": Self::job_priority_str(job), "waited_s": wait_s,
+            "executor": exec, "submitted_by": job.submitted_by,
+            "resources": { "cpu_millicores": cpu_millicores, "cpu_min_millicores": cpu_min_millicores, "slots": res_slots },
+            "placement": { "host": job.pin_host, "strict": strict_val, "executor": exec },
+            "queue": { "blocker": blocker, "waited_s": wait_s, "waiting_on": Self::job_waiting_on(job, wait_s, snap) },
+        })
+    }
+
+    fn caller_waits_doc(queued_rows: &[Value]) -> Value {
+        let (mut jobs, mut oldest) = (0usize, None::<u64>);
+        for row in queued_rows {
+            if row.get("queue").and_then(|q| q.get("waiting_on")).and_then(Value::as_str).is_some() {
+                jobs += 1;
+                let w = row.get("queue").and_then(|q| q.get("waited_s")).and_then(Value::as_u64).unwrap_or(0);
+                oldest = Some(oldest.map_or(w, |cur| cur.max(w)));
+            }
+        }
+        json!({ "jobs": jobs, "oldest_s": oldest })
+    }
+
+    /// gen3 engine.share_readout, for status.read and capacity.read: per project with work queued or running, its weight
+    /// (`fab.shares`, 1 when unnamed), the cores its live jobs hold, the cores and jobs it has waiting, its oldest wait
+    /// (since each job last entered the queue) and its fair share of `pool_cores`; `alarm` is one line when a project
+    /// waited past `fab.share_alarm_min` while another holds over twice its share. The pool is shared, so every project
+    /// counts; `visible` keeps other projects' names from a scoped reader (None: all).
+    fn build_shares_doc(snap: &crate::store::StoreSnapshot, now: u64, pool_cores: u32, visible: Option<&BTreeSet<&str>>) -> Value {
+        let weights = snap.settings.get("fab.shares");
+        let weight = |p: &str| weights.and_then(|w| w.get(p)).and_then(Value::as_u64).unwrap_or(1);
+        let (mut used, mut waiting) = (BTreeMap::<&str, u64>::new(), BTreeMap::<&str, (u64, usize, u64)>::new());
+        for job in snap.jobs.values() {
+            if job.state == JobState::Accepted {
+                let since = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
+                let slot = waiting.entry(job.project.as_str()).or_insert((0, 0, since));
+                slot.0 = slot.0.saturating_add(Self::job_cpu_millicores(job));
+                slot.1 += 1;
+                slot.2 = slot.2.min(since);
+            } else if job.state.is_live() {
+                let entry = used.entry(job.project.as_str()).or_default();
+                *entry = entry.saturating_add(u64::from(job.allocated_cores.max(job.min_cores).max(1)).saturating_mul(1000));
+            }
+        }
+        let active: BTreeSet<&str> = used.keys().chain(waiting.keys()).copied().collect();
+        let total = active.iter().map(|p| weight(p)).fold(0u64, u64::saturating_add).max(1);
+        let rows: Vec<Value> = active.iter().map(|p| {
+            let (w, queued) = (weight(p), waiting.get(p));
+            json!({ "project": p, "name": p, "weight": w, "cores_in_use": used.get(p).copied().unwrap_or(0) as f64 / 1000.0,
+                    "cores_waiting": queued.map_or(0.0, |q| q.0 as f64 / 1000.0), "jobs_waiting": queued.map_or(0, |q| q.1),
+                    "oldest_wait_s": queued.map(|q| now.saturating_sub(q.2) / 1000),
+                    "share_cores": (f64::from(pool_cores) * w as f64 / total as f64 * 10.0).round() / 10.0 })
+        }).collect();
+        // gen3 fabd/defaults.json fab.share_alarm_min.
+        let alarm_min = snap.settings.get("fab.share_alarm_min").and_then(Value::as_u64).unwrap_or(10);
+        let num = |r: &Value, k: &str| r[k].as_f64().unwrap_or(0.0);
+        let waiter = rows.iter().filter(|r| r["oldest_wait_s"].as_u64().is_some_and(|w| w > alarm_min.saturating_mul(60)))
+            .max_by_key(|r| r["oldest_wait_s"].as_u64());
+        let hog = waiter.and_then(|waiter| rows.iter()
+            .filter(|r| !std::ptr::eq(*r, waiter) && num(r, "cores_in_use") > 2.0 * num(r, "share_cores"))
+            .max_by(|a, b| (num(a, "cores_in_use") / num(a, "share_cores").max(0.1))
+                .total_cmp(&(num(b, "cores_in_use") / num(b, "share_cores").max(0.1)))));
+        let seen = |r: &Value| visible.is_none_or(|v| r["project"].as_str().is_some_and(|p| v.contains(p)));
+        let alarm = waiter.zip(hog).map(|(w, h)| format!(
+            "SHARE-ALARM {} has waited {} min (fab.share_alarm_min {alarm_min}) while {} holds {} cores, more than twice its share of {}",
+            if seen(w) { w["name"].as_str().unwrap_or("") } else { "a project" }, w["oldest_wait_s"].as_u64().unwrap_or(0) / 60,
+            if seen(h) { h["name"].as_str().unwrap_or("") } else { "another project" }, h["cores_in_use"], h["share_cores"]));
+        let rows: Vec<Value> = rows.into_iter().filter(|r| seen(r)).collect();
+        json!({ "pool_cores": pool_cores, "projects": rows, "alarm": alarm, "alarm_min": alarm_min })
+    }
+
+    /// gen3's `sizes_unmetered` beside an empty `sizes`: gen5 keeps no kind book, so no kind is read out or left out.
+    fn sizes_unmetered_none() -> Value {
+        json!({ "kinds": 0, "runs": 0, "why": [] })
+    }
+
+    /// gen3 server.service_identity: the commit this fabd's release was built from (the release's artifact-manifest.json
+    /// beside bin/, read once; null when it names none) and a digest of the policy it started with: its settings, not
+    /// where it keeps its data, listens, or which domain it serves, so two fabds on one policy read one digest.
+    fn service_identity(config: &FabConfig) -> Value {
+        static COMMIT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let commit = COMMIT.get_or_init(|| {
+            let root = std::env::current_exe().ok()?.parent()?.parent()?.to_path_buf();
+            // fail-open-allow: gen3 cyclehealth.image_sha answers None (release UNKNOWN) for a missing or unreadable manifest.
+            let (bytes, _) = fleetd_infra::fs::read_no_follow(&root.join("artifact-manifest.json"), 1 << 20, false).ok()?;
+            let commit = serde_json::from_slice::<Value>(&bytes).ok()?.get("commit")?.as_str()?.to_owned();
+            (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(commit)
+        });
+        let mut policy = serde_json::to_value(config).unwrap_or(Value::Null);
+        if let Some(fields) = policy.as_object_mut() {
+            for place in ["data_dir", "socket_path", "domain_id"] {
+                fields.remove(place);
+            }
+        }
+        let body = serde_json::to_vec(&policy).unwrap_or_default();
+        json!({ "release_commit": commit, "policy_digest": format!("sha256:{}", sha256_hex(&body)) })
+    }
+
+    // -----------------------------------------------------------------------
+    // Nodes / Power / Book / Maint / Disk
+    // -----------------------------------------------------------------------
+
+    fn op_node_list(ctx: &RpcContext<'_>) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        let snap = guard.snapshot();
+        let mut active = BTreeMap::<&str, (usize, u64)>::new();
+        for job in snap.jobs.values() {
+            if job.state.is_live() && job.state != JobState::Accepted {
+                if let Some(host) = job.assigned_host.as_deref() {
+                    let (count, cores) = active.entry(host).or_default();
+                    *count += 1;
+                    *cores += u64::from(job.allocated_cores);
+                }
+            }
+        }
+        let now = now_ms();
+        // gen3 `fab capacity` shows the measured speed beside the declared one (NodeRunner.measured_speeds): read live
+        // from the store's walls, so a restarted fabd shows what the last one measured.
+        let speeds = crate::measured_speed::measured_speeds(snap, now, &crate::measured_speed::SpeedPolicy::of(ctx.config));
+        let nodes = snap
+            .nodes
+            .values()
+            .map(|node| {
+                let mut row = Self::node_observation_row(node)?;
+                let speed = speeds.get(&node.host);
+                if let Some(m) = speed {
+                    row["measured_wall_ratio"] = json!(m.wall_ratio());
+                }
+                row["measured_speed"] = json!(speed.map(|m| {
+                    let declared = node.catalog_speed_milli.filter(|&c| c > 0).map(|c| f64::from(c) / 1000.0);
+                    json!({ "declared": declared, "speed": declared.unwrap_or(1.0) * m.factor, "factor": m.factor,
+                        "comparisons": m.comparisons, "weight": m.weight })
+                }));
+                let (jobs, cores) = active.get(node.host.as_str()).copied().unwrap_or_default();
+                let hold = snap
+                    .node_holds
+                    .get(&node.host)
+                    .filter(|hold| hold.expires_ms.is_none_or(|expires| expires > now));
+                row["jobs"] = json!(jobs);
+                row["job_cores"] = json!(cores);
+                row["wanted_cores"] = json!(ctx.engine.wanted_cores(&node.host, now));
+                row["hold"] = serde_json::to_value(hold)?;
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>, FabError>>()?;
+        let queued = snap
+            .jobs
+            .values()
+            .filter(|j| j.state == JobState::Accepted)
+            .count();
+        Ok(json!({
+            "ok": true,
+            "nodes": nodes,
+            "queued": queued,
+            "read_at": now / 1000,
+            "bookings": snap
+                .bookings
+                .values()
+                .filter(|b| b.is_live_at(now))
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    fn node_observation_row(node: &NodeRecord) -> Result<Value, FabError> {
+        // Gen3 b0f0e5a84707: fabd/server.py::op_node_list puts the observed row
+        // beside inventory identity and live job/hold data. NodeRecord.extra
+        // retains those flat observed fields; registration and last_seen_ms
+        // do not prove a probe happened.
+        let up = node.extra.get("up").and_then(Value::as_bool);
+        let state = node.extra.get("probe_state").and_then(Value::as_str);
+        let no_answer = node.extra.get("no_answer").and_then(Value::as_bool);
+        let pending = node.extra.get("probe_pending").and_then(Value::as_bool) == Some(true);
+        let (up, state) = match (up, state, no_answer) {
+            (Some(true), None | Some("UP"), None | Some(false)) => (true, "UP"),
+            (Some(up), Some("LATE"), None | Some(false)) if pending => (up, "LATE"),
+            (Some(false), None | Some("NO_ANSWER"), Some(true)) => (false, "NO_ANSWER"),
+            (Some(false), Some("UNREACHABLE"), None | Some(false)) => (false, "UNREACHABLE"),
+            _ => (false, "UNKNOWN"),
+        };
+        let mut row = serde_json::to_value(node)?;
+        // Keep the Gen3 `node.list` display spelling without feeding this load to placement health.
+        let remote_load = row.as_object_mut().and_then(|fields| fields.remove(crate::probe::REMOTE_PROBE_LOAD_KEY));
+        if let Some(load) = remote_load.filter(|_| up) {
+            row["load"] = load;
+        }
+        row["node"] = json!(node.host);
+        if let Some(sp) = node.extra.get("spill_lpc").or_else(|| node.extra.get("capabilities").and_then(|c| c.get("spill_lpc"))) {
+            row["spill_lpc"] = sp.clone();
+        }
+        if let Some(obj) = row.as_object_mut() {
+            if obj.get("executor").is_none_or(Value::is_null) {
+                obj.insert(
+                    "executor".to_owned(),
+                    json!(if node.host == "local" { "local" } else { "nodes" }),
+                );
+            }
+            if obj.get("disk_free_mb").is_none_or(Value::is_null) && node.disk_total_bytes > 0 {
+                let free_mb = node.disk_total_bytes.saturating_sub(node.disk_used_bytes) / (1024 * 1024);
+                obj.insert("disk_free_mb".to_owned(), json!(free_mb));
+            }
+            if obj.get("mem_free_mb").is_none_or(Value::is_null) && node.memory_available_bytes > 0 {
+                obj.insert("mem_free_mb".to_owned(), json!(node.memory_available_bytes / (1024 * 1024)));
+            }
+            if !obj.get("roles").is_some_and(Value::is_array) {
+                let roles = node
+                    .extra
+                    .get("capabilities")
+                    .and_then(|c| c.get("roles"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .or_else(|| {
+                        node.labels.get("roles").map(|s| {
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|r| !r.is_empty())
+                                .map(|r| json!(r))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .or_else(|| {
+                        node.labels
+                            .get("role")
+                            .map(|s| s.trim())
+                            .filter(|r| !r.is_empty())
+                            .map(|r| vec![json!(r)])
+                    })
+                    .unwrap_or_default();
+                obj.insert("roles".to_owned(), Value::Array(roles));
+            }
+            let fallback_hot_path = node
+                .extra
+                .get("hot_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    node.extra
+                        .get("capabilities")
+                        .and_then(|c| c.get("hot_root"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    node.extra
+                        .get("node_root")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|r| format!("{}/hot", r.trim_end_matches('/')))
+                });
+            let hot_is_null_or_absent = obj.get("hot").is_none_or(Value::is_null);
+            if let Some(hot_obj) = obj.get_mut("hot").and_then(Value::as_object_mut) {
+                let needs_path = hot_obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty);
+                let path_val = needs_path
+                    .then(|| {
+                        fallback_hot_path.or_else(|| {
+                            hot_obj
+                                .get("mount")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                    })
+                    .flatten();
+                if let Some(p) = path_val {
+                    hot_obj.insert("path".to_owned(), json!(p));
+                }
+            } else if let Some(p) = fallback_hot_path.filter(|_| hot_is_null_or_absent) {
+                obj.insert(
+                    "hot".to_owned(),
+                    json!({ "state": "ok", "mount": p, "path": p }),
+                );
+            }
+            if let Some(ms) = node
+                .measured_at_ms
+                .filter(|_| obj.get("sampled_at").is_none_or(Value::is_null))
+            {
+                obj.insert("sampled_at".to_owned(), json!(ms / 1000));
+            }
+            if let Some(boot) = (obj.get("executor").and_then(Value::as_str) == Some("local")
+                && obj
+                    .get("boot_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty))
+            .then(crate::daemon::read_local_boot_id)
+            .flatten()
+            {
+                obj.insert("boot_id".to_owned(), json!(boot));
+            }
+            let boot_val = obj.get("boot_id").cloned().unwrap_or(Value::Null);
+            let sampled_val = obj.get("sampled_at").cloned().unwrap_or(Value::Null);
+            let cu_is_null_or_absent = obj.get("compute_usage").is_none_or(Value::is_null);
+            if let Some(cu) = obj.get_mut("compute_usage").and_then(Value::as_object_mut) {
+                let builders = cu.entry("builders".to_owned()).or_insert_with(|| json!({}));
+                if let Some(b) = builders.as_object_mut() {
+                    if b.get("boot_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                        && boot_val.as_str().is_some_and(|s| !s.is_empty())
+                    {
+                        b.insert("boot_id".to_owned(), boot_val);
+                    }
+                    if b.get("sampled_at").is_none_or(Value::is_null) && !sampled_val.is_null() {
+                        b.insert("sampled_at".to_owned(), sampled_val);
+                    }
+                }
+            } else if up && cu_is_null_or_absent {
+                obj.insert(
+                    "compute_usage".to_owned(),
+                    json!({
+                        "user": { "cpu_usec": Value::Null, "memory_bytes": Value::Null },
+                        "docker": { "cpu_usec": Value::Null, "memory_bytes": Value::Null },
+                        "total": { "cpu_usec": Value::Null, "memory_bytes": Value::Null },
+                        "builders": { "boot_id": boot_val, "sampled_at": sampled_val },
+                    }),
+                );
+            }
+        }
+        row["up"] = json!(up);
+        row["probe_state"] = json!(state);
+        row["no_answer"] = json!(state == "NO_ANSWER");
+        if state == "UNKNOWN" {
+            // Gen3 read_nodes uses this reason when no probe completed (even
+            // when its fallback enum says UNREACHABLE), and says LATE when a
+            // first probe is actually pending. Without the probe adapter,
+            // claim neither an in-flight probe nor an observed failure.
+            if row["reason"].as_str().is_none_or(str::is_empty) {
+                row["reason"] = json!("fabd: no completed node probe");
+            }
+        }
+        Ok(row)
+    }
+
+    fn op_node_holds(ctx: &RpcContext<'_>, params: &Value) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        let snap = guard.snapshot();
+        let now = now_ms();
+        let now_s = now / 1000;
+        let mut holds: Vec<Value> = snap.node_holds.values()
+            .filter(|h| h.expires_ms.is_none_or(|e| e > now))
+            .map(|h| {
+                let mut row = serde_json::to_value(h)?;
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("node".to_owned(), json!(h.host));
+                    obj.insert("until".to_owned(), h.expires_ms.map_or(Value::Null, |e| json!(e / 1000)));
+                    obj.insert(
+                        "reason".to_owned(),
+                        json!(crate::node_lifecycle::display_maint_reason(&h.reason)),
+                    );
+                    let exec = snap.nodes.get(&h.host)
+                        .map_or(if h.host == "local" { "local" } else { "nodes" }, Self::node_executor);
+                    obj.entry("executor".to_owned()).or_insert_with(|| json!(exec));
+                }
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>, FabError>>()?;
+        for b in snap.bookings.values().filter(|b| b.is_live_at(now)) {
+            holds.push(json!({
+                "host": b.host,
+                "node": b.host,
+                "until": b.expires_ms / 1000,
+                "reason": b.reason,
+                "holder": b.owner,
+                "book": crate::engine::JobEngine::booking_doc(b),
+            }));
+        }
+        let displaced: Vec<Value> = snap.displaced_bookings.values()
+            .filter(|b| b.is_live_at(now))
+            .map(|b| json!({
+                "host": b.host,
+                "node": b.host,
+                "until": b.expires_ms / 1000,
+                "book": crate::engine::JobEngine::booking_doc(b),
+            }))
+            .collect();
+        let mut reply = json!({ "ok": true, "holds": holds, "displaced": displaced, "read_at": now_s });
+        if params.get("ended").and_then(Value::as_bool).unwrap_or(false) {
+            let hours = match params.get("hours").filter(|v| !v.is_null()) {
+                Some(v) => v.as_u64().filter(|&n| n >= 1).ok_or_else(|| FabError::bad_request("--hours is a whole number of hours from 1"))?,
+                None => ctx.config.book_ended_list_hours,
+            };
+            let since = now_s.saturating_sub(hours.saturating_mul(3600));
+            let mut ended: Vec<&crate::store::BookingEndRecord> = snap.booking_ends.iter().filter(|e| e.ended_at >= since).collect();
+            ended.reverse();
+            reply["ended"] = serde_json::to_value(ended)?;
+        }
+        Ok(reply)
+    }
+
+    fn op_node_register(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let host = req_str(params, "host")?;
+        let total_cores = params
+            .get("total_cores")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                FabError::bad_request("node.register needs total_cores, a whole number 1 or more")
+            })?;
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let catalog_speed_milli = params
+            .get("catalog_speed_milli")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let sibling_max_cpu_weight = params
+            .get("sibling_max_cpu_weight")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let fab_slice_cpu_weight = params
+            .get("fab_slice_cpu_weight")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let executor = params
+            .get("executor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut extra = BTreeMap::new();
+        for key in ["reserve_ram_gb", "reserve_threads", "capabilities", "spill_lpc", "auto_place"] {
+            if let Some(value) = params.get(key) { extra.insert(key.to_owned(), value.clone()); }
+        }
+        for key in ["roles", "hot", "compute_usage", "boot_id", "sampled_at", "disk_free_mb", "scratch_free_mb"] {
+            if let Some(value) = params.get(key).filter(|v| !v.is_null()) {
+                extra.insert(key.to_owned(), value.clone());
+            }
+        }
+        for key in ["node_root", "hot_dir"] {
+            if let Some(path) = params.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                extra.insert(key.to_owned(), Value::String(path.to_owned()));
+            }
+        }
+        let mut node = NodeRecord {
+            host: host.to_owned(),
+            total_cores,
+            status: NodeStatus::Online,
+            pinned_project: None,
+            maintenance_reason: None,
+            down_reason: None,
+            labels: BTreeMap::new(),
+            last_seen_ms: now_ms(),
+            disk_total_bytes: 0,
+            disk_used_bytes: 0,
+            memory_total_bytes: params
+                .get("memory_total_bytes")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    params
+                        .get("ram_gb")
+                        .and_then(Value::as_u64)
+                        .map(|g| g.saturating_mul(crate::BYTES_PER_GIB))
+                })
+                .unwrap_or(0),
+            memory_available_bytes: 0,
+            memory_slice_max_bytes: None,
+            tmp_tmpfs_mb: params
+                .get("tmp_tmpfs_mb")
+                .or_else(|| params.get("capabilities").and_then(|c| c.get("tmp_tmpfs_mb")))
+                .and_then(Value::as_u64),
+            gc_runs: 0,
+            measured_load_1m: None,
+            measured_speed_milli: None,
+            catalog_speed_milli,
+            measured_idle_pct: None,
+            cpu_pressure_some_pct: None,
+            measured_wall_ratio: None,
+            measured_at_ms: None,
+            sibling_max_cpu_weight,
+            fab_slice_cpu_weight,
+            executor,
+            io_pressure_full_pct: None,
+            memory_pressure_full_pct: None,
+            stall_source: None,
+            extra,
+        };
+        // Its readings (load, speed, pressure, disk, memory) are read as any report's; a reading time with no reading
+        // still stands.
+        node.apply_report(NodeStatus::Online, params);
+        if node.measured_at_ms.is_none() {
+            node.measured_at_ms = params.get("measured_at_ms").and_then(Value::as_u64);
+        }
+        // gen3's row for the node keeps the fence its custody checks read and the boot it was bound under (engine.py
+        // _bind_node: the fence rises only with a new boot), under its executor: a register carries them over.
+        if let Some(prev) = guard.snapshot().nodes.get(host) {
+            if node.executor.is_none() {
+                node.executor.clone_from(&prev.executor);
+            }
+            for key in ["boot_id", "fence"] {
+                if let Some(v) = prev.extra.get(key) {
+                    node.extra.entry(key.to_owned()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        guard
+            .snapshot_mut()
+            .nodes
+            .insert(host.to_owned(), node.clone());
+        guard.commit()?;
+        Ok(json!({ "node": node }))
+    }
+
+    fn op_node_book(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let host = params.get("node").or_else(|| params.get("host"))
+            .and_then(Value::as_str).filter(|s| !s.is_empty())
+            .ok_or_else(|| FabError::bad_request("missing or empty 'host'"))?;
+        { let guard = ctx.lock_store()?; ctx.policy.authorize(guard.as_ref(), actor, "node.book", None, None)?; }
+        if params.get("release").and_then(Value::as_bool).unwrap_or(false) {
+            if ["id", "holder"].into_iter().any(|key| params.get(key).is_some_and(|v| !v.is_null())) {
+                // A named legacy release must select the same booking (including a displaced one) as `end`.
+                let mut end = params.clone();
+                end["action"] = json!("end");
+                return ctx.engine.book_node_action(host, actor, &end);
+            }
+            return ctx.engine.release_booking(host, actor, params.get("why").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()), None);
+        }
+        ctx.engine.book_node_action(host, actor, params)
+    }
+
+    fn op_node_pin(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let host = req_str(params, "host")?;
+        let project = params
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "node.pin", None, None)?;
+        let node = guard
+            .snapshot_mut()
+            .nodes
+            .get_mut(host)
+            .ok_or_else(|| FabError::not_found(format!("node '{host}' not found")))?;
+        node.pinned_project = project.clone();
+        guard.commit()?;
+        Ok(json!({ "host": host, "pinned_project": project }))
+    }
+
+    fn op_node_gc(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let host = req_str_any(params, &["host", "node"])?;
+        let dry = params
+            .get("dry")
+            .or_else(|| params.get("dry_run"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let days = match params.get("days").filter(|v| !v.is_null()) {
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| FabError::bad_request("days is a whole number"))?,
+            None => ctx.config.gc_keep_days,
+        };
+        let mut guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "node.gc", None, None)?;
+        let preview = ctx
+            .engine
+            .preview_node_gc(guard.as_ref(), host, dry, params)?;
+        if dry {
+            let node = guard
+                .snapshot()
+                .nodes
+                .get(host)
+                .ok_or_else(|| FabError::not_found(format!("node '{host}' not found")))?;
+            // A worker's node_root and login home name paths on that worker; the same paths in the hub's filesystem are
+            // the hub's. The node pass (fabd gc-classes --dry --root on the node) is the worker's inventory.
+            let mut report = format!("== fab gc (keep last {days}d) on {host} ==\n");
+            if let Some(note) = preview.get("preview_note").and_then(Value::as_str) {
+                report.push_str(note);
+                report.push('\n');
+            }
+            let inventory_note = "inventory: UNKNOWN, no worker-owned run inventory; run fabd gc-classes --dry --root NODE_ROOT on the node";
+            let class_note = "classes: UNKNOWN, no worker-owned class inventory; run fabd gc-classes --dry on the node";
+            for line in [inventory_note, class_note] {
+                report.push_str(line);
+                report.push('\n');
+            }
+            report.push_str("gc-sum: freed_bytes=0\n");
+            return Ok(json!({
+                "host": host,
+                "node": host,
+                "dry": true,
+                "days": days,
+                "gc_runs": node.gc_runs,
+                "report": report,
+                "exit_code": 0,
+                "old_logs": Value::Null,
+                "stale_out": Value::Null,
+                "held_live_logs": Value::Null,
+                "held_gate_logs": Value::Null,
+                "held_live_out": Value::Null,
+                "held_gate_out": Value::Null,
+                "orphan_hot": Value::Null,
+                "orphan_hot_bytes": Value::Null,
+                "held_unread_hot": Value::Null,
+                "inventory_lines": [inventory_note],
+                "class_lines": [class_note],
+                "class_would_delete": Value::Null,
+                "gc_preview": preview,
+            }));
+        }
+        let (executor, excluded, caps, node) = {
+            let node = guard
+                .snapshot()
+                .nodes
+                .get(host)
+                .ok_or_else(|| FabError::not_found(format!("node '{host}' not found")))?;
+            let exec = Self::node_executor(node).to_owned();
+            let caps = ctx.node_gc.policy().caps(node);
+            let excl = node
+                .extra
+                .get("excluded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || ctx.node_gc.policy().exclude_hosts.contains(host);
+            (exec, excl, caps, node.clone())
+        };
+        if executor != "local" && !excluded && ctx.node_runner.is_remote_enabled() {
+            drop(guard);
+            let asleep = ctx.node_power.map(|p| p.asleep_nodes()).unwrap_or_default();
+            if ctx.node_gc.is_asleep(&executor, &node, &asleep) {
+                return Err(FabError::new(crate::ErrorCode::Conflict, format!("{host} is asleep: no gc ran; fab wake {host} first")));
+            }
+            let started_ms = crate::now_ms();
+            let (report, exit_code) =
+                ctx.node_gc.run_manual_gc(ctx.node_runner, &executor, host, days, caps)?;
+            let ended_ms = crate::now_ms();
+            let mut guard = ctx.lock_store()?;
+            let node = guard
+                .snapshot_mut()
+                .nodes
+                .get_mut(host)
+                .ok_or_else(|| FabError::not_found(format!("node '{host}' not found")))?;
+            node.gc_runs = node.gc_runs.saturating_add(1);
+            node.extra.insert("gc_started_ms".to_owned(), json!(started_ms));
+            node.extra.insert("gc_ended_ms".to_owned(), json!(ended_ms));
+            let runs = node.gc_runs;
+            guard.commit()?;
+            return Ok(json!({
+                "host": host,
+                "node": host,
+                "dry": false,
+                "days": days,
+                "gc_runs": runs,
+                "report": report,
+                "exit_code": exit_code,
+                "gc_preview": preview,
+            }));
+        }
+        let node = guard
+            .snapshot_mut()
+            .nodes
+            .get_mut(host)
+            .ok_or_else(|| FabError::not_found(format!("node '{host}' not found")))?;
+        node.gc_runs = node.gc_runs.saturating_add(1);
+        // A gc pass may sweep any unleased warm slot: no slot reading on this node from before now nets a scratch need
+        // (JobEngine::scratch_by_host). This pass ends as it returns.
+        let at = crate::now_ms();
+        node.extra.insert("gc_started_ms".to_owned(), json!(at));
+        node.extra.insert("gc_ended_ms".to_owned(), json!(at));
+        let runs = node.gc_runs;
+        guard.commit()?;
+        if executor != "local" {
+            let _ = ctx.node_gc.record_gc_pass(
+                &executor,
+                host,
+                i64::try_from(at / 1000).unwrap_or(0),
+                "manual",
+                "",
+                0,
+                None,
+            );
+        }
+        Ok(json!({ "host": host, "dry": false, "gc_runs": runs, "gc_preview": preview }))
+    }
+
+    /// gen3 `Server._node_arg` after `_operator`: the caller holds `node.power` (gen3 `node.operate`), then the request
+    /// names its `node` (and may name its `executor`). -> (executor, node).
+    fn power_node_arg<'p>(ctx: &RpcContext<'_>, actor: &str, params: &'p Value) -> Result<(Option<&'p str>, &'p str), FabError> {
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy.authorize(guard.as_ref(), actor, "node.power", None, None)?;
+        }
+        let executor = match params.get("executor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(e)) if !e.is_empty() => Some(e.as_str()),
+            Some(_) => return Err(FabError::new(crate::ErrorCode::Invalid, "executor and node")),
+        };
+        let node = params
+            .get("node")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .ok_or_else(|| FabError::new(crate::ErrorCode::Invalid, "executor and node"))?;
+        Ok((executor, node))
+    }
+
+    /// `fab sleep`, `fab down`, `fab up` (gen3 fabd/node_lifecycle.py `NodePowerOps`): node_power's transition, which
+    /// refuses POWER_UNSAFE when no executor binds the node's power.
+    fn op_node_power(ctx: &RpcContext<'_>, actor: &str, params: &Value, mode: &str) -> Result<Value, FabError> {
+        let (executor, node) = Self::power_node_arg(ctx, actor, params)?;
+        let no_poweroff = match params.get("no_poweroff") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) if !*b || mode == "down" => *b,
+            Some(_) => return Err(crate::node_lifecycle::power_unsafe("no_poweroff is a boolean for planned down only")),
+        };
+        let verb = match mode {
+            "sleep" => crate::node_power::PowerVerb::Sleep,
+            "down" => crate::node_power::PowerVerb::Down { no_poweroff },
+            _ => crate::node_power::PowerVerb::Up,
+        };
+        let power = ctx.node_power.ok_or_else(|| {
+            crate::node_lifecycle::power_unsafe("power operator binding is absent or does not match the authenticated caller")
+        })?;
+        power.operate(actor, executor, node, verb)
+    }
+
+    /// `fab wake HOST` (gen3 fabd/server.py `op_node_wake`): holds the connection until ssh answers or
+    /// `node.wake_wait_s` passes.
+    fn op_node_wake(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let (executor, node) = Self::power_node_arg(ctx, actor, params)?;
+        let power = ctx
+            .node_power
+            .ok_or_else(|| FabError::not_found(format!("{node}: no executor names a power binding to wake it with")))?;
+        power.wake_now(executor, node)
+    }
+
+    fn op_node_want(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        use crate::node_lifecycle::{record_want, sanitize_want_label, withdraw_want, WantError};
+        let guard = ctx.lock_store()?;
+        ctx.policy.ensure_node_operator(guard.as_ref(), actor)?;
+        if let Some(host) = params.get("host").and_then(Value::as_str) {
+            if !guard.snapshot().nodes.contains_key(host) {
+                return Err(FabError::not_found(format!("node '{host}' not found")));
+            }
+        }
+        if let Some(label) = params.get("label") {
+            let label = label.as_str().ok_or_else(|| FabError::bad_request("fab want: label must be a string"))?;
+            let cores = params.get("cores").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| FabError::bad_request("fab want: cores must be a nonnegative whole number"))?;
+            let dir = ctx.config.data_dir.join("demand");
+            let now_s = (now_ms() / 1000) as i64;
+            let ttl_s = ctx.config.node_lifecycle.demand_ttl_s;
+            let error = |e: WantError| match e {
+                WantError::BadWant(msg) => FabError::bad_request(msg),
+                _ => FabError::internal(e.to_string()),
+            };
+            // Inventory, not probe success, decides whether a label holds cores. Other labels
+            // still feed the normal autowake census. Publish only after the file change succeeds.
+            let host = guard.snapshot().nodes.get(&sanitize_want_label(label)).map(|n| &n.host);
+            let (waiting, withdrew) = if cores == 0 {
+                (0, withdraw_want(&dir, label).map_err(error)?)
+            } else {
+                (record_want(&dir, label, cores, now_s, ttl_s).map_err(error)?.waiting_s, false)
+            };
+            ctx.engine.note_want(label, cores, now_s);
+            let reply = json!({ "label": label, "host": host, "cores": cores, "waiting": waiting, "ttl_s": ttl_s, "withdrew": withdrew });
+            drop(guard);
+            ctx.engine.ring_dispatch();
+            return Ok(reply);
+        }
+        // An unlabeled operator query lists wake candidates without making a demand.
+        let cores = params.get("cores").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let sleeping: Vec<String> = guard
+            .snapshot()
+            .nodes
+            .values()
+            .filter(|n| n.status == NodeStatus::Sleeping)
+            .map(|n| n.host.clone())
+            .collect();
+        Ok(json!({ "requested_cores": cores, "wake_candidates": sleeping }))
+    }
+
+    fn op_node_maintenance(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let host = req_str_any(params, &["host", "node"])?;
+        if let Some(action_val) = params.get("action").filter(|v| !v.is_null()) {
+            let action = action_val.as_str().ok_or_else(|| {
+                FabError::bad_request(
+                    "maintenance action is share, ask, record, deny, sync or started",
+                )
+            })?;
+            return Self::op_node_maintenance_action(ctx, actor, host, action, params);
+        }
+        let enabled = params
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy
+                .authorize(guard.as_ref(), actor, "node.maintenance", None, None)?;
+        }
+        let mut res = ctx.engine.set_maintenance(host, enabled, reason)?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("ok".to_owned(), Value::Bool(true));
+            obj.entry("node".to_owned()).or_insert_with(|| json!(host));
+        }
+        Ok(res)
+    }
+
+    fn op_node_maintenance_action(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        host: &str,
+        action: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        if !matches!(action, "share" | "ask" | "record" | "deny" | "sync" | "started") {
+            return Err(FabError::bad_request(
+                "maintenance action is share, ask, record, deny, sync or started",
+            ));
+        }
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_credential_stands(guard.as_ref(), actor)?;
+        if !guard.snapshot().nodes.contains_key(host) {
+            return Err(FabError::not_found(format!("node '{host}' not found")));
+        }
+        let is_operator = ctx.policy.ensure_node_operator(guard.as_ref(), actor).is_ok()
+            || ctx
+                .policy
+                .authorize(guard.as_ref(), actor, "node.maintenance", None, None)
+                .is_ok();
+        let now = now_ms();
+        let now_s = (now / 1000) as i64;
+        let active = guard
+            .snapshot()
+            .node_holds
+            .get(host)
+            .filter(|h| h.expires_ms.is_none_or(|e| e > now))
+            .cloned();
+        if action == "sync" {
+            if !is_operator {
+                return Err(FabError::forbidden("node.maintenance sync requires operator"));
+            }
+            let until = active.as_ref().and_then(|h| h.expires_ms).map(|e| e / 1000);
+            let held = active.is_some();
+            drop(guard);
+            ctx.engine.ring_dispatch();
+            return Ok(json!({
+                "ok": true,
+                "host": host,
+                "node": host,
+                "action": "sync",
+                "held": held,
+                "until": until,
+                "authority": "node_holds",
+            }));
+        }
+        let Some(mut hold) = active else {
+            if matches!(action, "ask" | "deny") {
+                return Ok(json!({
+                    "ok": true,
+                    "host": host,
+                    "node": host,
+                    "action": action,
+                    "held": false,
+                    "holders": [],
+                }));
+            }
+            return Err(FabError::not_found("node has no active maintenance window"));
+        };
+        let raw_reason = if hold.extra.get("book").is_none_or(Value::is_null) {
+            if hold.reason.starts_with(crate::node_lifecycle::MAINT_HOLD_PREFIX) {
+                Some(hold.reason.clone())
+            } else {
+                hold.extra
+                    .get("gen3_reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with(crate::node_lifecycle::MAINT_HOLD_PREFIX))
+                    .map(str::to_owned)
+            }
+        } else {
+            None
+        };
+        let Some((raw_reason, mut doc)) = raw_reason
+            .and_then(|raw| crate::node_lifecycle::parse_maint_metadata(&raw).map(|doc| (raw, doc)))
+        else {
+            return Err(FabError::with_details(
+                crate::ErrorCode::Conflict,
+                "this window has no authenticated maintenance holders; its operator resets it through fab maint",
+                json!({ "error_kind": "UNKNOWN_HOLDER", "host": host, "node": host }),
+            ));
+        };
+        const GEN3_HOLD_NO_END: i64 = 253_402_300_799;
+        let until_s = hold.expires_ms.map_or(GEN3_HOLD_NO_END, |e| (e / 1000) as i64);
+        let mut live_holders: BTreeMap<String, crate::node_lifecycle::MaintHolder> = doc
+            .holders
+            .iter()
+            .filter(|(_, h)| h.until > now_s)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let own = live_holders.contains_key(actor);
+        let format_holders = |holders: &BTreeMap<String, crate::node_lifecycle::MaintHolder>| -> Vec<Value> {
+            holders
+                .iter()
+                .map(|(pid, h)| {
+                    let mut row = serde_json::to_value(h).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("principal".to_owned(), json!(pid));
+                    }
+                    row
+                })
+                .collect()
+        };
+        match action {
+            "ask" => {
+                let tok = crate::node_lifecycle::hold_token(until_s, &raw_reason);
+                return Ok(json!({
+                    "ok": true,
+                    "held": true,
+                    "host": host,
+                    "node": host,
+                    "action": "ask",
+                    "token": tok,
+                    "already_holder": own,
+                    "requester": actor,
+                    "holders": format_holders(&live_holders),
+                }));
+            }
+            "record" => {
+                if own {
+                    return Err(FabError::bad_request("a holder does not ask itself"));
+                }
+                let tok = params.get("token").and_then(Value::as_str).unwrap_or("");
+                if tok != crate::node_lifecycle::hold_token(until_s, &raw_reason) {
+                    return Err(FabError::with_details(
+                        crate::ErrorCode::Conflict,
+                        "the maintenance window changed while holders were being asked; no ask recorded",
+                        json!({ "error_kind": "HOLD_CHANGED", "host": host, "node": host }),
+                    ));
+                }
+                let Some(reached_arr) = params.get("reached").and_then(Value::as_array) else {
+                    return Err(FabError::bad_request(
+                        "an ask needs at least one reached live holder",
+                    ));
+                };
+                let mut reached_set = BTreeSet::new();
+                for item in reached_arr {
+                    let Some(pid) = item.as_str() else {
+                        return Err(FabError::bad_request(
+                            "an ask needs at least one reached live holder",
+                        ));
+                    };
+                    if !live_holders.contains_key(pid) {
+                        return Err(FabError::bad_request(
+                            "an ask needs at least one reached live holder",
+                        ));
+                    }
+                    reached_set.insert(pid.to_owned());
+                }
+                if reached_set.is_empty() {
+                    return Err(FabError::bad_request(
+                        "an ask needs at least one reached live holder",
+                    ));
+                }
+                doc.asks.insert(
+                    actor.to_owned(),
+                    crate::node_lifecycle::MaintAsk {
+                        at: now_s,
+                        reached: reached_set.into_iter().collect(),
+                        state: "asked".to_owned(),
+                        denied_at: None,
+                        denied_by: None,
+                    },
+                );
+            }
+            "started" => {
+                if !own && !is_operator {
+                    return Err(FabError::forbidden(
+                        "only a live authenticated holder or a node operator marks this window started",
+                    ));
+                }
+                if doc.started.is_none() {
+                    doc.started = Some(now_s);
+                }
+            }
+            "share" => {
+                if !own {
+                    return Err(FabError::forbidden(
+                        "only a live authenticated holder may share or deny this window",
+                    ));
+                }
+                let target = req_str(params, "target")?;
+                let target_active = guard
+                    .snapshot()
+                    .principals
+                    .get(target)
+                    .is_some_and(|p| p.active);
+                if !target_active {
+                    return Err(FabError::not_found(
+                        "target must name one enrolled principal in this fleet",
+                    ));
+                }
+                let max_hours = ctx.config.book_max_hours.max(1) as f64;
+                let new_until_s = match params.get("hours").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let Some(h) = v
+                            .as_f64()
+                            .filter(|h| h.is_finite() && *h > 0.0 && *h <= max_hours)
+                        else {
+                            return Err(FabError::bad_request(
+                                "share hours must be positive and within node.book_max_hours",
+                            ));
+                        };
+                        now_s.saturating_add((h * 3600.0) as i64)
+                    }
+                    None => until_s,
+                };
+                live_holders.insert(
+                    target.to_owned(),
+                    crate::node_lifecycle::MaintHolder {
+                        name: target.to_owned(),
+                        until: new_until_s,
+                        execution: None,
+                        generation: None,
+                    },
+                );
+                doc.holders.clone_from(&live_holders);
+                if new_until_s > until_s && new_until_s > 0 {
+                    hold.expires_ms = Some((new_until_s as u64).saturating_mul(1000));
+                }
+            }
+            "deny" => {
+                if !own {
+                    return Err(FabError::forbidden(
+                        "only a live authenticated holder may share or deny this window",
+                    ));
+                }
+                let target = req_str(params, "target")?;
+                let ask = doc
+                    .asks
+                    .get_mut(target)
+                    .filter(|a| a.state == "asked")
+                    .ok_or_else(|| {
+                        FabError::not_found("target has no recorded ask for this window")
+                    })?;
+                ask.state = "denied".to_owned();
+                ask.denied_at = Some(now_s);
+                ask.denied_by = Some(actor.to_owned());
+            }
+            _ => unreachable!(),
+        }
+        let encoded = format!(
+            "{}{}",
+            crate::node_lifecycle::MAINT_HOLD_PREFIX,
+            serde_json::to_string(&doc)?
+        );
+        hold.reason = encoded.clone();
+        hold.extra.insert("gen3_reason".to_owned(), json!(encoded));
+        guard.snapshot_mut().node_holds.insert(host.to_owned(), hold);
+        guard.commit()?;
+        Ok(json!({
+            "ok": true,
+            "held": true,
+            "host": host,
+            "node": host,
+            "action": action,
+            "recorded": true,
+            "holders": format_holders(&live_holders),
+        }))
+    }
+
+    fn attach_job_artifacts_tar(
+        ctx: &RpcContext<'_>,
+        mut result: Value,
+    ) -> Result<(Value, Option<Vec<u8>>), FabError> {
+        let Some(job_id) = result.get("job_id").and_then(Value::as_str).map(str::to_owned) else {
+            return Ok((result, None));
+        };
+        if job_id.is_empty()
+            || job_id == "."
+            || job_id == ".."
+            || job_id.contains(['/', '\\', '\0'])
+        {
+            return Err(FabError::bad_request("invalid job_id for artifacts"));
+        }
+        let art_dir = ctx.config.data_dir.join("artifacts").join(&job_id);
+        let has_local_dir = match std::fs::symlink_metadata(&art_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(FabError::internal(format!(
+                    "artifact directory unreadable: {e}"
+                )))
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(FabError::internal(
+                    "artifact directory is not a plain directory",
+                ))
+            }
+            Ok(_) => true,
+        };
+        let max_bytes = artifact_stream_max_bytes(ctx.config);
+        if has_local_dir {
+            let mut entries: Vec<(String, u32, Vec<u8>)> = Vec::new();
+            let mut total_bytes: usize = 0;
+            let manifest_path = art_dir.join(".fabd-artifacts.json");
+            let mut local_ready = true;
+            match std::fs::symlink_metadata(&manifest_path) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    let raw_manifest = fleetd_infra::fs::read_regular(&manifest_path)
+                        .map_err(|e| FabError::internal(format!("artifact manifest unreadable: {e}")))?;
+                    total_bytes = total_bytes.saturating_add(raw_manifest.len());
+                    if total_bytes > max_bytes {
+                        return Err(FabError::bad_request(
+                            "artifact stream exceeds max_artifact_bytes",
+                        ));
+                    }
+                    entries.push(("./.fabd-artifacts.json".to_owned(), 0o644, raw_manifest));
+                    let tree_dir = art_dir.join("tree");
+                    match std::fs::symlink_metadata(&tree_dir) {
+                        Ok(tm) if tm.file_type().is_dir() => {
+                            collect_artifact_files(
+                                &tree_dir,
+                                "./tree",
+                                &mut entries,
+                                &mut total_bytes,
+                                max_bytes,
+                            )?;
+                        }
+                        Ok(_) => {
+                            return Err(FabError::internal(
+                                "artifact tree is not a plain directory",
+                            ))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(FabError::internal(format!(
+                                "artifact tree unreadable: {e}"
+                            )))
+                        }
+                    }
+                }
+                Ok(_) => {
+                    return Err(FabError::internal(
+                        "artifact manifest is not a regular file",
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mut raw_files: Vec<(String, u32, Vec<u8>)> = Vec::new();
+                    collect_artifact_files(&art_dir, "", &mut raw_files, &mut total_bytes, max_bytes)?;
+                    if raw_files.is_empty() {
+                        local_ready = false;
+                    } else {
+                        let mut files_map = BTreeMap::new();
+                        for (rel, _, bytes) in &raw_files {
+                            files_map.insert(rel.clone(), Value::String(sha256_hex(bytes)));
+                        }
+                        let manifest_bytes =
+                            serde_json::to_vec(&json!({ "files": files_map, "failed": {} }))?;
+                        entries.push(("./.fabd-artifacts.json".to_owned(), 0o644, manifest_bytes));
+                        for (rel, mode, bytes) in raw_files {
+                            entries.push((format!("./tree/{rel}"), mode, bytes));
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(FabError::internal(format!(
+                        "artifact manifest stat failed: {e}"
+                    )))
+                }
+            }
+            if local_ready {
+                let tar_bytes = build_ustar_archive(&entries, max_bytes)?;
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("stream".to_owned(), json!("tar"));
+                }
+                return Ok((result, Some(tar_bytes)));
+            }
+        }
+        let job = {
+            let guard = ctx.lock_store()?;
+            guard.snapshot().jobs.get(&job_id).cloned()
+        };
+        let host = job.as_ref().and_then(|j| j.assigned_host.as_deref());
+        let remote_key = job.as_ref().and_then(|j| {
+            j.current_attempt_id.as_deref().or_else(|| {
+                j.extra
+                    .get("gen3_effect_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+        });
+        let terminal = job.as_ref().is_some_and(|j| j.state.is_terminal());
+        let needs_delivery = job.as_ref().is_some_and(|j| !j.artifacts.is_empty())
+            || host.is_some_and(|h| ctx.engine.is_remote_host(h));
+        if terminal {
+            if let (Some(h), Some(k)) = (host, remote_key) {
+                if let Some(tar_bytes) = ctx.engine.fetch_artifacts_tar(h, k, max_bytes)? {
+                    if let Some(obj) = result.as_object_mut() {
+                        obj.insert("stream".to_owned(), json!("tar"));
+                    }
+                    return Ok((result, Some(tar_bytes)));
+                }
+            }
+        }
+        if needs_delivery {
+            if !terminal {
+                return Err(FabError::new(
+                    crate::ErrorCode::NotFinished,
+                    "artifacts are read after a job ends",
+                ));
+            }
+            return Err(FabError::new(
+                crate::ErrorCode::NoArtifacts,
+                format!("{} holds none for this job", host.unwrap_or("node")),
+            ));
+        }
+        Ok((result, None))
+    }
+
+    fn op_node_reboot(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let host_opt = params.get("host").or_else(|| params.get("node")).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let action = params.get("action").and_then(Value::as_str).unwrap_or(if host_opt.is_some() { "request" } else { "status" });
+        let mut guard = ctx.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
+        ctx.policy.authorize(guard.as_ref(), actor, if action == "status" { "status.read" } else { "node.power" }, None, None)?;
+        if action == "status" {
+            let nodes: Vec<Value> = guard.snapshot().extra.get("reboot_rows").and_then(Value::as_object)
+                .map(|m| m.iter().map(|(h, d)| json!({ "node": h, "row": d, "line": reboot_line(d) })).collect()).unwrap_or_default();
+            return Ok(json!({ "ok": true, "nodes": nodes }));
+        }
+        if !matches!(action, "request" | "ack" | "cancel" | "after_check") {
+            return Err(FabError::bad_request("reboot action is status, request, ack, cancel or after_check"));
+        }
+        let host = host_opt.ok_or_else(|| FabError::bad_request("missing required string field 'host'"))?.to_owned();
+        let acks = parse_ack_words(params)?;
+        if action == "ack" && acks.is_empty() { return Err(FabError::bad_request("ack needs one or more ack_drop units")); }
+        let now_s = params.get("now_s").and_then(Value::as_u64).unwrap_or_else(|| now_ms() / 1000);
+        let mut doc = guard.snapshot().extra.get("reboot_rows").and_then(|r| r.get(&host)).cloned().unwrap_or_else(|| json!({ "phase": "idle" }));
+        if !acks.is_empty() {
+            let mut merged: BTreeSet<String> = doc.get("ack_drop").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+            merged.extend(acks);
+            doc["ack_drop"] = json!(merged.into_iter().collect::<Vec<_>>());
+            if let Some(r) = doc.get_mut("refused").and_then(Value::as_object_mut) { r.insert("at".to_owned(), json!(0)); }
+        }
+        let lift_cordon = |s: &mut crate::store::StoreSnapshot| -> bool {
+            if s.node_holds.get(&host).is_some_and(|h| h.reason.starts_with("node-reboot:")) { s.node_holds.remove(&host).is_some() } else { false }
+        };
+        if action == "ack" {
+            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+            return Ok(json!({ "ok": true, "host": host, "node": host, "action": "ack", "row": doc, "line": reboot_line(&doc) }));
+        }
+        if action == "cancel" {
+            lift_cordon(guard.snapshot_mut());
+            if let Some(o) = doc.as_object_mut() { o.insert("phase".to_owned(), json!("idle")); o.remove("manual"); o.remove("ack_drop"); }
+            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+            return Ok(json!({ "ok": true, "host": host, "node": host, "action": "cancel", "row": doc, "line": reboot_line(&doc) }));
+        }
+        let inv_text = params.get("listener_inventory").and_then(Value::as_str)
+            .or_else(|| guard.snapshot().nodes.get(&host).and_then(|n| n.extra.get("listener_inventory")).and_then(Value::as_str)).map(str::to_owned);
+        let inv_rc = params.get("inventory_rc").and_then(Value::as_i64).unwrap_or(0);
+        if action == "after_check" {
+            if params.get("boot_changed").and_then(Value::as_bool) == Some(true) {
+                lift_cordon(guard.snapshot_mut());
+                if let Some(o) = doc.as_object_mut() {
+                    o.remove("ack_drop"); o.insert("phase".to_owned(), json!("idle"));
+                    if o.contains_key("inventory") { o.insert("after_due".to_owned(), json!(now_s.saturating_add(ctx.config.reboot_listeners_back_s))); }
+                }
+                save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+                return Ok(json!({ "ok": true, "host": host, "back": true, "after_due": doc.get("after_due").cloned().unwrap_or(Value::Null), "paged": false, "row": doc, "line": reboot_line(&doc) }));
+            }
+            let due = doc.get("after_due").and_then(Value::as_u64);
+            if doc["phase"] == "idle" && due.is_some_and(|d| now_s >= d) {
+                let Some(after_inv) = (inv_rc == 0).then(|| inv_text.as_deref().and_then(parse_listener_inventory)).flatten() else {
+                    return Ok(json!({ "ok": true, "host": host, "checked": false, "paged": false, "row": doc, "line": reboot_line(&doc) }));
+                };
+                let before = doc.get("inventory").cloned().unwrap_or_else(|| json!({ "listeners": [] }));
+                let before_len = before["listeners"].as_array().map_or(0, Vec::len);
+                let missing = missing_listeners_after(&before, &after_inv);
+                let words: Vec<String> = missing.iter().map(listener_word).collect();
+                if let Some(o) = doc.as_object_mut() { o.remove("after_due"); o.insert("after".to_owned(), json!({ "at": now_s, "missing": words })); }
+                save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+                let paged = !words.is_empty();
+                let page = paged.then(|| format!("{host}: {} of {before_len} listener(s) did not come back after its reboot: {}. Each listened before the ask; restart it, or install it persistently so the next reboot keeps it", words.len(), words.join(" | ")));
+                return Ok(json!({ "ok": true, "host": host, "checked": true, "paged": paged, "page": page, "missing": missing, "row": doc, "line": reboot_line(&doc) }));
+            }
+            return Ok(json!({ "ok": true, "host": host, "checked": false, "paged": false, "row": doc, "line": reboot_line(&doc) }));
+        }
+        if !guard.snapshot().node_holds.contains_key(&host) && guard.snapshot().bookings.contains_key(&host) {
+            crate::engine::JobEngine::drop_displaced(guard.snapshot_mut(), &host, actor, now_ms());
+        }
+        guard.snapshot_mut().node_holds.entry(host.clone()).or_insert_with(|| NodeHold {
+            host: host.clone(), holder: actor.to_owned(), reason: format!("node-reboot:{host}:{now_s}"), created_ms: now_ms(), expires_ms: None, extra: BTreeMap::new(),
+        });
+        let parsed = if inv_rc == 0 { inv_text.as_deref().and_then(parse_listener_inventory) } else { None };
+        let refuse_on = ctx.config.reboot_refuse_transient_listeners;
+        let Some(inv) = parsed else {
+            if !refuse_on {
+                if let Some(o) = doc.as_object_mut() { o.remove("inventory"); o.insert("phase".to_owned(), json!("rebooting")); o.insert("asked_at".to_owned(), json!(now_s)); }
+                save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+                return Ok(json!({ "ok": true, "host": host, "reboot_requested": true, "refused": false, "row": doc, "line": reboot_line(&doc) }));
+            }
+            let lifted = lift_cordon(guard.snapshot_mut());
+            let why = format!("its listener inventory was not read (rc {inv_rc})");
+            doc["phase"] = json!("idle"); doc["last"] = json!({ "result": "deferred", "at": now_s, "why": why });
+            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+            return Ok(json!({ "ok": false, "host": host, "reboot_requested": false, "refused": true, "cordon_lifted": lifted, "paged": false, "reason": why, "row": doc, "line": reboot_line(&doc) }));
+        };
+        let mut all_acks: Vec<String> = doc.get("ack_drop").and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+        all_acks.extend(ctx.config.reboot_drop_ok.iter().cloned());
+        let refused = if refuse_on { reboot_refusals(&inv, &all_acks) } else { Vec::new() };
+        if !refused.is_empty() {
+            let lifted = lift_cordon(guard.snapshot_mut());
+            let mut units: Vec<String> = refused.iter().map(|e| e["unit"].as_str().map(str::to_owned).unwrap_or_else(|| format!("pid {}", e["pid"]))).collect();
+            units.sort();
+            let paged = doc.get("refused").and_then(|r| r.get("paged")) != Some(&json!(units));
+            let text = reboot_refusal_text(&host, &refused);
+            doc["refused"] = json!({ "at": now_s, "units": units, "entries": refused, "paged": units });
+            doc["phase"] = json!("idle"); doc["last"] = json!({ "result": "deferred", "at": now_s, "why": text });
+            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+            return Ok(json!({ "ok": false, "host": host, "reboot_requested": false, "refused": true, "cordon_lifted": lifted, "paged": paged, "page": if paged { json!(text) } else { Value::Null }, "reason": text, "row": doc, "line": reboot_line(&doc) }));
+        }
+        let record = reboot_inventory_record(&inv, now_s, &all_acks);
+        if let Some(o) = doc.as_object_mut() { o.remove("refused"); o.insert("inventory".to_owned(), record.clone()); o.insert("phase".to_owned(), json!("rebooting")); o.insert("asked_at".to_owned(), json!(now_s)); }
+        save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
+        Ok(json!({ "ok": true, "host": host, "reboot_requested": true, "refused": false, "inventory": record, "row": doc, "line": reboot_line(&doc) }))
+    }
+
+    fn op_disk_status(ctx: &RpcContext<'_>, actor: &str) -> Result<Value, FabError> {
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy
+                .authorize(guard.as_ref(), actor, "disk.manage", None, None)?;
+        }
+        ctx.storage.disk_status()
+    }
+
+    fn op_disk_run(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy
+                .authorize(guard.as_ref(), actor, "disk.manage", None, None)?;
+        }
+        let target = params.get("target_bytes").and_then(Value::as_u64);
+        ctx.storage.run_cachecap(target)
+    }
+
+    fn op_scratch_allocate(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let name = req_str(params, "name")?;
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy.authorize(guard.as_ref(), actor, "disk.manage", None, None)?;
+        }
+        let tier = params.get("tier").and_then(Value::as_str).unwrap_or("fast");
+        let bytes = params.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        if tier == "warm_slot" { ctx.storage.lease_warm_slot(name, actor, bytes) }
+        else { ctx.storage.allocate_scratch(name, actor, tier, bytes) }
+    }
+
+    // -----------------------------------------------------------------------
+    // Grants & Domain Admin
+    // -----------------------------------------------------------------------
+
+    fn op_grant_share(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let target = req_str(params, "principal")?;
+        let cap = req_str(params, "capability")?;
+        if !PolicyEngine::is_shareable_capability(cap) {
+            return Err(FabError::forbidden(format!(
+                "capability '{cap}' is not shareable"
+            )));
+        }
+        let project = params
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let repo = params
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.authorize(
+            guard.as_ref(),
+            actor,
+            "grant.share",
+            project.as_deref(),
+            repo.as_deref(),
+        )?;
+        let id = format!("gr_{}", hex_encode(&random_bytes::<6>()?));
+        let grant = Grant {
+            id,
+            principal: target.to_owned(),
+            capability: cap.to_owned(),
+            project,
+            repo,
+            granted_by: actor.to_owned(),
+            shared: true,
+            revoked: false,
+            created_ms: now_ms(),
+            extra: BTreeMap::new(),
+        };
+        guard.snapshot_mut().grants.push(grant.clone());
+        guard.commit()?;
+        Ok(json!({ "grant": grant }))
+    }
+
+    fn op_grant_unshare(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let grant_id = req_str(params, "grant_id")?;
+        let mut guard = ctx.lock_store()?;
+        let is_admin = guard
+            .get_principal(actor)
+            .map(|p| p.domain_admin)
+            .unwrap_or(false);
+        let grant = guard
+            .snapshot_mut()
+            .grants
+            .iter_mut()
+            .find(|g| g.id == grant_id && g.shared)
+            .ok_or_else(|| FabError::not_found(format!("shared grant '{grant_id}' not found")))?;
+        if !is_admin && grant.granted_by != actor {
+            return Err(FabError::forbidden(
+                "only grantor or domain admin may unshare",
+            ));
+        }
+        grant.revoked = true;
+        guard.commit()?;
+        Ok(json!({ "grant_id": grant_id, "revoked": true }))
+    }
+
+    fn op_domain_admin_set(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+        enabled: bool,
+    ) -> Result<Value, FabError> {
+        let target = req_str(params, "principal")?;
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let p = guard
+            .snapshot_mut()
+            .principals
+            .get_mut(target)
+            .ok_or_else(|| FabError::not_found(format!("principal '{target}' not found")))?;
+        p.domain_admin = enabled;
+        guard.commit()?;
+        Ok(json!({ "principal": target, "domain_admin": enabled }))
+    }
+
+    fn op_principal_add(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let name = req_str_any(params, &["principal", "name"])?;
+        let domain_admin = params
+            .get("domain_admin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pub_key = params
+            .get("public_key_hex")
+            .or_else(|| params.get("public_key"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        if guard.get_principal(name).is_some() {
+            return Err(FabError::bad_request("principal already exists"));
+        }
+        let initial_key = pub_key
+            .map(|pk| -> Result<PrincipalKey, FabError> {
+                Ok(PrincipalKey {
+                    key_id: format!("key_{}", hex_encode(&random_bytes::<6>()?)),
+                    public_key_hex: pk.trim().to_owned(),
+                    revoked: false,
+                    added_ms: now_ms(),
+                    extra: BTreeMap::new(),
+                })
+            })
+            .transpose()?;
+        if let Some(pk) = pub_key {
+            if crate::door_bridge::clean_public_key_for_sshd(pk).is_none() {
+                return Err(FabError::bad_request(
+                    "invalid SSH public key: expected 'ssh-ed25519 <base64>' or 64-char hex ed25519 key",
+                ));
+            }
+        }
+        let fleet = params
+            .get("fleet")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ctx.config.domain_id);
+        let mut extra = BTreeMap::new();
+        extra.insert("fleet".to_owned(), json!(fleet));
+        // gen3's principal_fleets row names the principal in its fleet (server.py op_admin_principal_add: fleet, name).
+        extra.insert("fleet_name".to_owned(), json!(name));
+        let principal = Principal {
+            name: name.to_owned(),
+            domain_admin,
+            active: true,
+            keys: Vec::new(),
+            tokens: Vec::new(),
+            created_ms: now_ms(),
+            extra,
+        };
+        guard
+            .snapshot_mut()
+            .principals
+            .insert(name.to_owned(), principal);
+        if let Some(key) = initial_key {
+            if let Err(err) = guard.snapshot_mut().bind_signing_key(name, key) {
+                guard.snapshot_mut().principals.remove(name);
+                return Err(err);
+            }
+        }
+        let committed = guard
+            .snapshot()
+            .principals
+            .get(name)
+            .cloned()
+            .ok_or_else(|| FabError::internal("inserted principal missing"))?;
+        guard.commit()?;
+        if let Err(err) = ctx.sync_gateway_keys(guard.snapshot()) {
+            eprintln!("fabd: sync_gateway_keys failed: {err}");
+            return Err(err);
+        }
+        Ok(json!({
+            "principal": name,
+            "name": name,
+            "fleet": fleet,
+            "principal_record": committed,
+        }))
+    }
+
+    fn op_principal_delete(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let name = req_str(params, "principal")?;
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        // gen3 keeps a domain admin (server.py op_admin_principal_delete refuses it, INVALID).
+        if guard.get_principal(name).is_some_and(|p| p.domain_admin) {
+            return Err(FabError::bad_request(format!("INVALID: a domain admin stays ({name})")));
+        }
+        let removed = guard.snapshot_mut().principals.remove(name).is_some();
+        guard.commit()?;
+        if removed {
+            if let Err(err) = ctx.sync_gateway_keys(guard.snapshot()) {
+                eprintln!("fabd: sync_gateway_keys failed: {err}");
+                return Err(err);
+            }
+        }
+        Ok(json!({ "principal": name, "deleted": removed }))
+    }
+
+    fn op_key_add(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let target = req_str(params, "principal")?;
+        let public_key_hex = req_str_any(params, &["public_key_hex", "public_key"])?;
+        if crate::door_bridge::clean_public_key_for_sshd(public_key_hex).is_none() {
+            return Err(FabError::bad_request(
+                "invalid SSH public key: expected 'ssh-ed25519 <base64>' or 64-char hex ed25519 key",
+            ));
+        }
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let key = PrincipalKey {
+            key_id: format!("key_{}", hex_encode(&random_bytes::<6>()?)),
+            public_key_hex: public_key_hex.trim().to_owned(),
+            revoked: false,
+            added_ms: now_ms(),
+            extra: BTreeMap::new(),
+        };
+        guard.snapshot_mut().bind_signing_key(target, key.clone())?;
+        guard.commit()?;
+        if let Err(err) = ctx.sync_gateway_keys(guard.snapshot()) {
+            eprintln!("fabd: sync_gateway_keys failed: {err}");
+            return Err(err);
+        }
+        Ok(json!({ "principal": target, "key": key }))
+    }
+
+    fn op_token_add(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let target = req_str(params, "principal")?;
+        let token_sha256 = if let Some(hash) = params.get("token_sha256").and_then(Value::as_str) {
+            if hash.is_empty() {
+                return Err(FabError::bad_request("empty 'token_sha256'"));
+            }
+            hash.to_owned()
+        } else {
+            let raw = req_str(params, "token")?;
+            if raw.is_empty() {
+                return Err(FabError::bad_request("empty 'token'"));
+            }
+            sha256_hex(raw.as_bytes())
+        };
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let token = PrincipalToken {
+            token_id: format!("tok_{}", hex_encode(&random_bytes::<6>()?)),
+            token_sha256,
+            revoked: false,
+            added_ms: now_ms(),
+            extra: BTreeMap::new(),
+        };
+        guard.snapshot_mut().bind_bearer(target, token.clone())?;
+        guard.commit()?;
+        Ok(json!({ "principal": target, "token": token }))
+    }
+
+    fn op_credential_revoke(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        if let Some(cred_id) = params
+            .get("credential_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let mut revoked = false;
+            for p in guard.snapshot_mut().principals.values_mut() {
+                for k in &mut p.keys {
+                    if k.key_id == cred_id && !k.revoked {
+                        k.revoked = true;
+                        revoked = true;
+                    }
+                }
+                for t in &mut p.tokens {
+                    if t.token_id == cred_id && !t.revoked {
+                        t.revoked = true;
+                        revoked = true;
+                    }
+                }
+            }
+            if revoked {
+                guard.commit()?;
+                if let Err(err) = ctx.sync_gateway_keys(guard.snapshot()) {
+                    eprintln!("fabd: sync_gateway_keys failed: {err}");
+                    return Err(err);
+                }
+            }
+            return Ok(json!({ "credential_id": cred_id, "revoked": revoked }));
+        }
+        let target = req_str(params, "principal")?;
+        let p = guard
+            .snapshot_mut()
+            .principals
+            .get_mut(target)
+            .ok_or_else(|| FabError::not_found(format!("principal '{target}' not found")))?;
+        p.active = false;
+        for k in &mut p.keys {
+            k.revoked = true;
+        }
+        for t in &mut p.tokens {
+            t.revoked = true;
+        }
+        guard.commit()?;
+        if let Err(err) = ctx.sync_gateway_keys(guard.snapshot()) {
+            eprintln!("fabd: sync_gateway_keys failed: {err}");
+            return Err(err);
+        }
+        Ok(json!({ "principal": target, "revoked": true }))
+    }
+
+    fn op_project_add(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let name = req_str_any(params, &["project", "name"])?;
+        let desc = params
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let proj = Project {
+            name: name.to_owned(),
+            description: desc.to_owned(),
+            created_ms: now_ms(),
+            extra: BTreeMap::new(),
+        };
+        guard
+            .snapshot_mut()
+            .projects
+            .insert(name.to_owned(), proj.clone());
+        guard.commit()?;
+        Ok(json!({ "project": proj }))
+    }
+
+    fn op_project_delete(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let name = req_str_any(params, &["project", "name"])?;
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let removed = guard.snapshot_mut().projects.remove(name).is_some();
+        guard.commit()?;
+        Ok(json!({ "project": name, "deleted": removed }))
+    }
+
+    fn op_repo_add(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let name = req_str_any(params, &["repo", "name"])?;
+        let branch = params
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .unwrap_or("main");
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let repo = Repo {
+            project: project.to_owned(),
+            name: name.to_owned(),
+            default_branch: branch.to_owned(),
+            created_ms: now_ms(),
+            extra: BTreeMap::new(),
+        };
+        guard
+            .snapshot_mut()
+            .repos
+            .insert(format!("{project}/{name}"), repo.clone());
+        guard.commit()?;
+        Ok(json!({ "repo": repo }))
+    }
+
+    fn op_grant_add(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let principal = req_str(params, "principal")?;
+        let caps: Vec<&str> = if let Some(arr) = params.get("capabilities").and_then(Value::as_array)
+        {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let c = item
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| FabError::bad_request("invalid capability entry"))?;
+                if c == "*" {
+                    for rc in crate::policy::REPO_CAPS {
+                        if !out.contains(rc) {
+                            out.push(*rc);
+                        }
+                    }
+                    continue;
+                }
+                if !PolicyEngine::is_known_capability(c) {
+                    return Err(FabError::bad_request(format!("unknown capability '{c}'")));
+                }
+                out.push(c);
+            }
+            if out.is_empty() {
+                return Err(FabError::bad_request("empty 'capabilities'"));
+            }
+            out
+        } else {
+            let capability = req_str(params, "capability")?;
+            if capability == "*" {
+                crate::policy::REPO_CAPS.to_vec()
+            } else {
+                if !PolicyEngine::is_known_capability(capability) {
+                    return Err(FabError::bad_request(format!(
+                        "unknown capability '{capability}'"
+                    )));
+                }
+                vec![capability]
+            }
+        };
+        let project = params
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let repos: Vec<Option<String>> =
+            if let Some(arr) = params.get("repos").and_then(Value::as_array) {
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let r = item
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| FabError::bad_request("invalid repo entry"))?;
+                    list.push(Some(r.to_owned()));
+                }
+                if list.is_empty() {
+                    vec![None]
+                } else {
+                    list
+                }
+            } else {
+                vec![params
+                    .get("repo")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)]
+            };
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let mut added = Vec::with_capacity(caps.len().saturating_mul(repos.len()));
+        for cap in caps {
+            for repo in &repos {
+                let grant = Grant {
+                    id: format!("gr_{}", hex_encode(&random_bytes::<6>()?)),
+                    principal: principal.to_owned(),
+                    capability: cap.to_owned(),
+                    project: project.clone(),
+                    repo: repo.clone(),
+                    granted_by: actor.to_owned(),
+                    shared: false,
+                    revoked: false,
+                    created_ms: now_ms(),
+                    extra: BTreeMap::new(),
+                };
+                guard.snapshot_mut().grants.push(grant.clone());
+                added.push(grant);
+            }
+        }
+        guard.commit()?;
+        if added.len() == 1 {
+            Ok(json!({ "grant": added[0], "grants": added }))
+        } else {
+            Ok(json!({ "grants": added }))
+        }
+    }
+
+    fn op_grant_revoke(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        if let Some(grant_id) = params
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let grant = guard
+                .snapshot_mut()
+                .grants
+                .iter_mut()
+                .find(|g| g.id == grant_id)
+                .ok_or_else(|| FabError::not_found(format!("grant '{grant_id}' not found")))?;
+            grant.revoked = true;
+            guard.commit()?;
+            return Ok(json!({ "grant_id": grant_id, "revoked": true }));
+        }
+        let principal = req_str(params, "principal")?;
+        let capability = params.get("capability").and_then(Value::as_str);
+        let project = params.get("project").and_then(Value::as_str);
+        let mut count = 0usize;
+        for g in &mut guard.snapshot_mut().grants {
+            if g.principal == principal
+                && !g.revoked
+                && capability.is_none_or(|c| g.capability == c)
+                && project.is_none_or(|p| g.project.as_deref() == Some(p))
+            {
+                g.revoked = true;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            guard.commit()?;
+        }
+        Ok(json!({ "principal": principal, "revoked": count }))
+    }
+
+    fn op_node_hold(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let host = req_str_any(params, &["host", "node"])?;
+        let hours = params.get("hours").and_then(Value::as_f64);
+        let release = params
+            .get("release")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || hours.is_some_and(|h| h <= 0.0);
+        let prefix = params
+            .get("if_reason_prefix")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_node_operator(guard.as_ref(), actor)?;
+        let now = now_ms();
+        if let Some(pfx) = prefix {
+            let foreign = guard
+                .snapshot()
+                .node_holds
+                .get(host)
+                .filter(|h| h.expires_ms.is_none_or(|e| e > now))
+                .is_some_and(|existing| {
+                    !crate::node_lifecycle::display_maint_reason(&existing.reason).starts_with(pfx)
+                });
+            if foreign {
+                return Err(FabError::with_details(
+                    crate::ErrorCode::Conflict,
+                    format!("{host} hold is owned by another holder (reason does not match '{pfx}')"),
+                    json!({ "error_kind": "HOLD_NOT_YOURS", "host": host, "node": host }),
+                ));
+            }
+        }
+        if release {
+            let removed = guard.snapshot_mut().node_holds.remove(host).is_some();
+            if removed {
+                guard.commit()?;
+            }
+            return Ok(json!({
+                "ok": true,
+                "host": host,
+                "node": host,
+                "until": Value::Null,
+                "released": removed,
+            }));
+        }
+        if !guard.snapshot().nodes.contains_key(host) {
+            return Err(FabError::not_found(format!("node '{host}' not found")));
+        }
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("admin hold");
+        let expires_ms = params
+            .get("ttl_secs")
+            .and_then(Value::as_u64)
+            .map(|s| now.saturating_add(s.saturating_mul(1000)))
+            .or_else(|| {
+                hours
+                    .filter(|h| h.is_finite() && *h > 0.0)
+                    .map(|h| now.saturating_add((h * 3_600_000.0).round() as u64))
+            });
+        const GEN3_HOLD_NO_END: i64 = 253_402_300_799;
+        let until_s = expires_ms.map_or(GEN3_HOLD_NO_END, |e| (e / 1000) as i64);
+        let mut extra = BTreeMap::new();
+        let is_verbatim_hold = reason.starts_with(crate::node_lifecycle::POWER_HOLD_PREFIX)
+            || reason.starts_with("node-reboot:");
+        let display_reason = if reason.starts_with(crate::node_lifecycle::MAINT_HOLD_PREFIX) {
+            if crate::node_lifecycle::parse_maint_metadata(reason).is_some() {
+                extra.insert("gen3_reason".to_owned(), json!(reason));
+                crate::node_lifecycle::display_maint_reason(reason)
+            } else {
+                reason.to_owned()
+            }
+        } else if is_verbatim_hold {
+            reason.to_owned()
+        } else {
+            let encoded = crate::node_lifecycle::encode_maint_reason(reason, actor, actor, until_s);
+            extra.insert("gen3_reason".to_owned(), json!(encoded));
+            reason.to_owned()
+        };
+        let hold = NodeHold {
+            host: host.to_owned(),
+            holder: actor.to_owned(),
+            reason: display_reason,
+            created_ms: now,
+            expires_ms,
+            extra,
+        };
+        let snapshot = guard.snapshot_mut();
+        if snapshot.bookings.contains_key(host) {
+            // The hold takes the node from its booking, which waits under it: a second one kept displaced ends.
+            crate::engine::JobEngine::drop_displaced(snapshot, host, actor, hold.created_ms);
+        }
+        snapshot.node_holds.insert(host.to_owned(), hold.clone());
+        guard.commit()?;
+        let until = hold.expires_ms.map(|e| e / 1000);
+        Ok(json!({
+            "ok": true,
+            "host": host,
+            "node": host,
+            "until": until,
+            "hold": hold,
+        }))
+    }
+
+    /// `fab node drain|maintain|status|return NODE` (crate::node_drain): the node's maintenance hold, bound to a drain
+    /// generation. drain|maintain set it (a new generation each time) and answer the jobs still running there and the
+    /// drain settings; status reads it; return clears it only for the generation that set it, once that generation's
+    /// return canary has succeeded on the node.
+    fn op_node_drain(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let node = req_str_any(params, &["node", "host"])?;
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("status");
+        let now = now_ms();
+        let mut guard = ctx.lock_store()?;
+        if action != "status" {
+            ctx.policy.ensure_node_operator(guard.as_ref(), actor)?;
+        }
+        match action {
+            "drain" | "maintain" => {
+                let reason = params.get("reason").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(if action == "maintain" { "maintenance (fab node maintain)" } else { "drain (fab node drain)" });
+                let hold = crate::node_drain::drain_hold(guard.snapshot(), ctx.config, node, actor, reason, action == "maintain", now)?;
+                let snapshot = guard.snapshot_mut();
+                if snapshot.bookings.contains_key(node) {
+                    // As op_node_hold: the hold takes the node from its booking, which waits under it.
+                    crate::engine::JobEngine::drop_displaced(snapshot, node, actor, now);
+                }
+                let replaced = snapshot.node_holds.insert(node.to_owned(), hold.clone()).and_then(|h| crate::node_drain::gen_of(&h).map(str::to_owned));
+                guard.commit()?;
+                let snap = guard.snapshot();
+                Ok(json!({
+                    "ok": true, "node": node, "host": node, "action": action,
+                    "gen": crate::node_drain::gen_of(&hold), "hold": crate::node_drain::hold_doc(&hold), "replaced_gen": replaced,
+                    "running": crate::node_drain::running_on(snap, node),
+                    "settings": crate::node_drain::settings_doc(snap, ctx.config),
+                }))
+            }
+            "status" => {
+                let snap = guard.snapshot();
+                let hold = snap.node_holds.get(node).filter(|h| crate::node_drain::live(h, now));
+                Ok(json!({
+                    "ok": true, "node": node, "host": node, "held": hold.is_some(),
+                    "gen": hold.and_then(crate::node_drain::gen_of), "hold": hold.map(crate::node_drain::hold_doc),
+                    "running": crate::node_drain::running_on(snap, node),
+                    "settings": crate::node_drain::settings_doc(snap, ctx.config),
+                }))
+            }
+            "return" => {
+                let gen = req_str(params, "gen")?;
+                let canary = req_str(params, "canary_job")?;
+                if let Some(refused) = crate::node_drain::refuse_return(guard.snapshot(), node, gen, canary, now) {
+                    return Err(refused);
+                }
+                guard.snapshot_mut().node_holds.remove(node);
+                guard.commit()?;
+                Ok(json!({ "ok": true, "node": node, "host": node, "gen": gen, "released": true, "canary_job": canary, "probe": params.get("probe").cloned().unwrap_or(Value::Null) }))
+            }
+            other => Err(FabError::bad_request(format!("node.drain action '{other}': drain, maintain, status or return"))),
+        }
+    }
+
+    fn is_land_or_forge_job(job: &JobRecord) -> bool {
+        let kind = job.extra.get("kind").and_then(Value::as_str).unwrap_or("");
+        let exec = job.extra.get("executor").and_then(Value::as_str).unwrap_or("");
+        kind.eq_ignore_ascii_case("LAND")
+            || exec.eq_ignore_ascii_case("forge")
+            || exec.eq_ignore_ascii_case("forge-land")
+    }
+
+    fn admission_closed_error(ctx: &RpcContext<'_>, op: &str) -> FabError {
+        let reason = ctx
+            .admission_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "admission closed for maintenance".to_owned());
+        FabError::with_details(
+            crate::ErrorCode::Draining,
+            format!("admission is closed ({reason}); refusing op '{op}'"),
+            json!({ "op": op, "admission_closed": true, "reason": reason, "resend_safe": true }),
+        )
+    }
+
+    fn op_admin_admission(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        }
+        let action = params.get("action").and_then(Value::as_str);
+        let closed_param = params.get("closed").and_then(Value::as_bool);
+        match (action, closed_param) {
+            (Some("close"), _) | (None, Some(true)) => {
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("admin closed admission")
+                    .to_owned();
+                if let Ok(mut g) = ctx.admission_reason.lock() {
+                    *g = Some(reason);
+                }
+                ctx.admission_closed.store(true, Ordering::SeqCst);
+            }
+            (Some("open"), _) | (None, Some(false)) => {
+                ctx.admission_closed.store(false, Ordering::SeqCst);
+                if let Ok(mut g) = ctx.admission_reason.lock() {
+                    *g = None;
+                }
+            }
+            (Some("status"), _) | (None, None) => {}
+            (Some(other), _) => {
+                return Err(FabError::bad_request(format!(
+                    "admin.admission action must be 'close', 'open', or 'status' (got '{other}')"
+                )));
+            }
+        }
+        let closed = ctx.admission_closed.load(Ordering::SeqCst);
+        let reason = ctx.admission_reason.lock().ok().and_then(|g| g.clone());
+        Ok(json!({ "admission_closed": closed, "reason": reason }))
+    }
+
+    /// A dispatch barrier for a rollback (scripts/fabd-cutover) or a drain before a restart (fabd_node.rs): `pause` fences dispatch (`JobEngine::pause_dispatch_lease`, a lease),
+    /// `resume` lifts it, `status` reads it. The reply names the process that holds it, so the caller can tell the
+    /// fabd serving now acknowledged it.
+    fn op_admin_dispatch(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        }
+        // The lease's length is the server's (fabd.rollback_pause_ttl_s, default 120 s): one systemctl step's timeout
+        // (fabd-cutover's 60 s) and the stop's margin fit in it, and a rollback that dies holds fab's placement 2 min at most.
+        let ttl_ms = {
+            let guard = ctx.lock_store()?;
+            guard.snapshot().settings.get("fabd.rollback_pause_ttl_s").and_then(Value::as_u64).filter(|s| *s > 0).unwrap_or(120)
+        }.saturating_mul(1000);
+        let id = || params.get("pause_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .ok_or_else(|| FabError::bad_request("admin.dispatch pause, renew and resume name their pause_id"));
+        let conflict = |why: String| FabError::new(crate::ErrorCode::Conflict, format!("admin.dispatch: {why}"));
+        match params.get("action").and_then(Value::as_str).unwrap_or("status") {
+            "pause" => {
+                let not_after = params.get("not_after_ms").and_then(Value::as_u64)
+                    .ok_or_else(|| FabError::bad_request("admin.dispatch pause carries not_after_ms, its deadline set when it was issued"))?;
+                // Its `reason` (optional) rides in each queued job's reason beside the id.
+                let reason = params.get("reason").and_then(Value::as_str);
+                ctx.engine.pause_dispatch_lease(id()?, reason, not_after, ttl_ms).map_err(conflict)?;
+            }
+            "renew" => {
+                let not_after = params.get("not_after_ms").and_then(Value::as_u64)
+                    .ok_or_else(|| FabError::bad_request("admin.dispatch renew carries not_after_ms, its deadline set when it was issued"))?;
+                ctx.engine.renew_dispatch_lease(id()?, not_after, ttl_ms).map_err(conflict)?;
+            }
+            // A resume carries the latest deadline its client issued under the id (not_after_ms): its cancel lasts that long.
+            "resume" => ctx.engine.resume_dispatch_lease(id()?, ttl_ms, params.get("not_after_ms").and_then(Value::as_u64)).map_err(conflict)?,
+            "status" => {}
+            other => return Err(FabError::bad_request(format!("admin.dispatch action must be 'pause', 'renew', 'resume', or 'status' (got '{other}')"))),
+        }
+        let lease = ctx.engine.dispatch_lease();
+        Ok(json!({ "dispatch_paused": lease.is_some(), "pause_id": lease.as_ref().map(|l| &l.0), "until_ms": lease.as_ref().map(|l| l.1),
+            "now_ms": now_ms(), "ttl_s": ttl_ms / 1000, "pid": std::process::id(), "disk_policy": ctx.engine.effective_disk_policy() }))
+    }
+
+    fn op_admin_gateway(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("status");
+        if matches!(action, "key_lines" | "authorized_keys") {
+            let named = params.get("bridge").and_then(Value::as_str).or_else(|| ctx.config.extra.get("gateway").and_then(Value::as_object).and_then(|g| g.get("bridge")).and_then(Value::as_str));
+            let compiled = named.or_else(|| params.get("compiled").and_then(Value::as_str)).unwrap_or("bin/fabc-client");
+            let argv = crate::door_bridge::gateway_bridge_argv(params.get("python").and_then(Value::as_str).unwrap_or("python3"), std::path::Path::new(compiled), std::path::Path::new(params.get("bridge_script").and_then(Value::as_str).unwrap_or("fabd/bridge.py")), named.is_some())?;
+            let sock = params.get("bridge_socket").and_then(Value::as_str).unwrap_or(crate::daemon::GEN3_BRIDGE_REL);
+            let mut key_lines = Vec::new();
+            for p in guard.snapshot().principals.values().filter(|p| p.active) {
+                for k in p.keys.iter().filter(|k| !k.revoked) { key_lines.push(crate::door_bridge::gateway_key_line(&argv, sock, &k.key_id, &k.public_key_hex)?); }
+            }
+            let compiled_bridge = argv.get(1).map(String::as_str) == Some(crate::door_bridge::DOOR_BRIDGE_FLAG);
+            return Ok(json!({"gateway_action": action, "status": "ok", "bridge_argv": argv, "compiled_bridge": compiled_bridge, "key_lines": key_lines, "hub_port_place_wait_s": ctx.config.grant_policy.hub_port_place_wait_s, "keep_on_loss": u64::from(ctx.config.effective_client_keep_on_loss()), "kept_wall_ms": ctx.config.effective_client_kept_wall_ms(), "lost_grace_s": ctx.config.effective_client_lost_grace_s()}));
+        }
+        if action == "status" && !ctx.config.extra.contains_key("gateway") {
+            return Err(FabError::not_found("this fabd has no gateway"));
+        }
+        let mut resp = json!({"gateway_action": action, "status": "ok", "hub_port_place_wait_s": ctx.config.grant_policy.hub_port_place_wait_s, "keep_on_loss": u64::from(ctx.config.effective_client_keep_on_loss()), "kept_wall_ms": ctx.config.effective_client_kept_wall_ms(), "lost_grace_s": ctx.config.effective_client_lost_grace_s()});
+        if let Some(gw) = ctx.gateway {
+            let g = gw.config();
+            resp["gateway"] = json!({
+                "bind": g.bind,
+                "port": g.port,
+                "bridge_socket": g.bridge_socket.display().to_string(),
+                "host_public_key": gw.host_public_key(),
+                "sshd_pid": gw.sshd_pid(),
+            });
+        }
+        Ok(resp)
+    }
+
+    fn op_admin_node_key(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let host = req_str(params, "host")?;
+        let guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        Ok(json!({ "host": host, "key_configured": true }))
+    }
+
+    fn op_admin_stats(ctx: &RpcContext<'_>, actor: &str) -> Result<Value, FabError> {
+        let guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "admin.stats", None, None)?;
+        let snap = guard.snapshot();
+        let mut jobs_by_state: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut live_jobs, mut live_land_jobs) = (0usize, 0usize);
+        for j in snap.jobs.values() {
+            let st = serde_json::to_value(j.state)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "UNKNOWN".to_owned());
+            *jobs_by_state.entry(st).or_insert(0) += 1;
+            if j.state.is_live() {
+                live_jobs += 1;
+                if Self::is_land_or_forge_job(j) {
+                    live_land_jobs += 1;
+                }
+            }
+        }
+        let admission_closed = ctx.admission_closed.load(Ordering::SeqCst);
+        let (principal_connections, job_wait_charges) = ctx.conn_accounting.lock().map(|a| {
+            (a.principal_conns.clone(), a.job_waits.iter().map(|((p, j), &c)| (format!("{p}:{j}"), c)).collect::<BTreeMap<_, _>>())
+        }).unwrap_or_default();
+        Ok(json!({
+            "schema_version": snap.schema_version,
+            "writer_epoch": snap.writer_epoch,
+            "audit_seq": snap.audit_seq,
+            "audit_head_hash": snap.audit_head_hash,
+            "principals": snap.principals.len(),
+            "projects": snap.projects.len(),
+            "repos": snap.repos.len(),
+            "jobs": snap.jobs.len(),
+            "jobs_by_state": jobs_by_state,
+            "live_jobs": live_jobs,
+            "live_land_jobs": live_land_jobs,
+            "admission_closed": admission_closed,
+            "nodes": snap.nodes.len(),
+            "receipts": snap.receipts.len(),
+            "land_reserve_cores": ctx.config.land_reserve_cores,
+            "land_reserve": ctx.config.land_reserve,
+            "land_disk_reserve_gb": ctx.config.land_disk_reserve_gb,
+            "reserve_priorities": ctx.config.reserve_priorities,
+            "node_min_free_gb": ctx.config.node_min_free_gb,
+            "disk_claims": ctx.config.disk_claims,
+            "learned_scratch": ctx.config.learned_scratch,
+            "target_slots_reserve": ctx.config.target_slots_reserve,
+            "disk_full_requeue": ctx.config.disk_full_requeue,
+            "jobmeter": ctx.engine.jobmeter_stats(),
+            "principal_connections": principal_connections,
+            "job_wait_charges": job_wait_charges,
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Forge Credentials
+    // -----------------------------------------------------------------------
+
+    fn op_forge_key_create(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let project = req_str(params, "project")?;
+        let repo = req_str(params, "repo")?;
+        let forge = params
+            .get("forge")
+            .and_then(Value::as_str)
+            .unwrap_or("github");
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let repo_key = format!("{project}/{repo}");
+        if !guard.snapshot().repos.contains_key(&repo_key) {
+            return Err(FabError::not_found(format!("repo '{repo_key}' not found")));
+        }
+        let key_id = format!("fk_{}", hex_encode(&random_bytes::<6>()?));
+        let fingerprint = sha256_hex(&random_bytes::<32>()?);
+        let rec = ForgeKeyRecord {
+            key_id: key_id.clone(),
+            project: project.to_owned(),
+            forge: forge.to_owned(),
+            fingerprint,
+            revoked: false,
+            created_ms: now_ms(),
+            extra: BTreeMap::new(),
+        };
+        guard.snapshot_mut().forge_keys.insert(key_id, rec.clone());
+        guard.commit()?;
+        Ok(json!({ "forge_key": rec }))
+    }
+
+    fn op_forge_key_revoke(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let key_id = req_str(params, "key_id")?;
+        let mut guard = ctx.lock_store()?;
+        ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
+        let rec = guard
+            .snapshot_mut()
+            .forge_keys
+            .get_mut(key_id)
+            .ok_or_else(|| FabError::not_found(format!("forge key '{key_id}' not found")))?;
+        rec.revoked = true;
+        guard.commit()?;
+        Ok(json!({ "key_id": key_id, "revoked": true }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Relay / State Leases / Notary Witness
+    // -----------------------------------------------------------------------
+
+    fn op_room_share(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let mut guard = ctx.lock_store()?;
+        relay::room_share(guard.as_mut(), ctx.policy.as_ref(), actor, params)
+    }
+
+    fn op_room_unshare(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let mut guard = ctx.lock_store()?;
+        relay::room_unshare(guard.as_mut(), ctx.config, actor, params)
+    }
+
+    fn op_room_post(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let mut guard = ctx.lock_store()?;
+        relay::room_post(guard.as_mut(), ctx.policy.as_ref(), ctx.config, actor, params)
+    }
+
+    fn op_room_pull(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let mut guard = ctx.lock_store()?;
+        relay::room_pull(guard.as_mut(), ctx.config, actor, params)
+    }
+
+    fn op_room_ack(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let mut guard = ctx.lock_store()?;
+        relay::room_ack(guard.as_mut(), actor, params)
+    }
+
+    fn op_state_lease(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let key = req_str(params, "key")?;
+        let ttl_secs = params
+            .get("ttl_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(ctx.config.default_state_lease_ttl_secs);
+        let mut guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "state.lease", None, None)?;
+        relay::state_lease(guard.as_mut(), key, actor, ttl_secs)
+    }
+
+    fn op_state_renew(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let key = req_str(params, "key")?;
+        let fence_epoch = params
+            .get("fence_epoch")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| FabError::bad_request("missing 'fence_epoch'"))?;
+        let ttl_secs = params
+            .get("ttl_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(ctx.config.default_state_lease_ttl_secs);
+        let mut guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "state.lease", None, None)?;
+        relay::state_renew(guard.as_mut(), key, actor, fence_epoch, ttl_secs)
+    }
+
+    fn op_state_release(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let key = req_str(params, "key")?;
+        let fence_epoch = params
+            .get("fence_epoch")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| FabError::bad_request("missing 'fence_epoch'"))?;
+        let mut guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "state.lease", None, None)?;
+        relay::state_release(guard.as_mut(), key, actor, fence_epoch)
+    }
+
+    fn op_witness_put(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let stream = req_str(params, "stream")?;
+        let seq = params
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| FabError::bad_request("missing 'seq'"))?;
+        let prev_hash = req_str(params, "prev_hash")?;
+        let commit_hash = req_str(params, "commit_hash")?;
+        let project = params.get("project").and_then(Value::as_str);
+        let repo = params.get("repo").and_then(Value::as_str);
+        let mut guard = ctx.lock_store()?;
+        Self::authorize_any_cap(
+            guard.as_ref(),
+            ctx.policy,
+            actor,
+            &["witness.write", "witness.put"],
+            project,
+            repo,
+        )?;
+        relay::witness_put(guard.as_mut(), stream, seq, prev_hash, commit_hash, actor)
+    }
+
+    fn op_witness_heads(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
+        let stream = params.get("stream").and_then(Value::as_str);
+        let project = params.get("project").and_then(Value::as_str);
+        let repo = params.get("repo").and_then(Value::as_str);
+        let guard = ctx.lock_store()?;
+        ctx.policy
+            .authorize(guard.as_ref(), actor, "witness.read", project, repo)?;
+        Ok(relay::witness_heads(guard.as_ref(), stream))
+    }
+
+    // -----------------------------------------------------------------------
+    // Worktree
+    // -----------------------------------------------------------------------
+
+    fn op_worktree_clone(
+        ctx: &RpcContext<'_>,
+        actor: &str,
+        params: &Value,
+    ) -> Result<Value, FabError> {
+        let slot = req_str(params, "slot")?;
+        let project = req_str(params, "project")?;
+        let repo = req_str(params, "repo")?;
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy.authorize(
+                guard.as_ref(),
+                actor,
+                "worktree.use",
+                Some(project),
+                Some(repo),
+            )?;
+        }
+        let ttl_ms = params
+            .get("ttl_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(ctx.config.default_booking_ttl_secs.saturating_mul(1000));
+        ctx.worktree.clone_slot(slot, project, repo, actor, ttl_ms)
+    }
+}
+
+fn req_str<'a>(params: &'a Value, field: &str) -> Result<&'a str, FabError> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FabError::bad_request(format!("missing or empty '{field}'")))
+}
+
+/// The project a job-id request names (already canonical: `canonical_scope` ran), or None when it names none.
+fn request_project(params: &Value) -> Option<&str> {
+    params.get("project").and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn req_str_any<'a>(params: &'a Value, fields: &[&str]) -> Result<&'a str, FabError> {
+    for field in fields {
+        if let Some(val) = params
+            .get(*field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(val);
+        }
+    }
+    Err(FabError::bad_request(format!(
+        "missing or empty '{}'",
+        fields.join("' or '")
+    )))
+}
+
+/// gen3 fabd/server.py SERVES_TEXT: each text field `serves` may name, with its most characters.
+/// gen3's `onboard.capabilities` default (fabd/server.py op_project_onboard): what a caller must already hold on a repo
+/// for an onboard of that existing project to be a no-op.
+const ONBOARD_HELD_CAPS: [&str; 4] = ["job.submit", "source.put", "job.read", "job.cancel"];
+const SERVES_TEXT: [(&str, usize); 6] = [("seat", 120), ("session", 200), ("lane", 512), ("pass", 200), ("sha", 64), ("blocks", 40)];
+
+fn valid_serves_blocks(s: &str) -> bool {
+    let Some((n, t)) = s.split_once('@') else { return false };
+    if !(1..=6).contains(&n.len()) || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') { return false; }
+    let (whole, frac) = match t.split_once('.') { Some((w, f)) => (w, Some(f)), None => (t, None) };
+    (1..=11).contains(&whole.len()) && whole.bytes().all(|b| b.is_ascii_digit())
+        && frac.is_none_or(|f| (1..=6).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// gen3 fabd/server.py `_serves` (F8d + c10bbac74607): the `serves` field, checked, as the record keeps it.
+fn serves_spec(value: &Value) -> Result<Value, FabError> {
+    let invalid = FabError::bad_request;
+    let map = value.as_object().filter(|m| !m.is_empty())
+        .ok_or_else(|| invalid("serves must be an object of {seat, session, lane, pass, sha, blocks, land}".to_owned()))?;
+    let mut unknown: Vec<&str> = map.keys().map(String::as_str).filter(|k| *k != "land" && !SERVES_TEXT.iter().any(|(name, _)| name == k)).collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(invalid(format!("serves names no field {}", unknown.join(","))));
+    }
+    let mut out = serde_json::Map::new();
+    for (name, limit) in SERVES_TEXT {
+        let Some(text) = map.get(name) else { continue };
+        let ok = text.as_str().filter(|t| { let n = t.chars().count(); n > 0 && n <= limit && t.chars().all(|c| !c.is_control()) });
+        let text = ok.ok_or_else(|| invalid(format!("serves.{name} must be one printable line of 1 to {limit} characters")))?;
+        if name == "blocks" && !valid_serves_blocks(text) {
+            return Err(invalid("serves.blocks must be N@T: N whole records waiting since T, epoch seconds".to_owned()));
+        }
+        out.insert(name.to_owned(), json!(text));
+    }
+    if let Some(land) = map.get("land") {
+        let pair = land.as_object().filter(|l| l.len() == 2 && l.contains_key("base") && l.contains_key("head"))
+            .ok_or_else(|| invalid("serves.land must be {base, head}: the tested pair the rung proves".to_owned()))?;
+        let mut kept = serde_json::Map::new();
+        for name in ["base", "head"] {
+            let id = pair[name].as_str().filter(|t| (t.len() == 40 || t.len() == 64) && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .ok_or_else(|| invalid(format!("serves.land.{name} must be one commit id")))?;
+            kept.insert(name.to_owned(), json!(id));
+        }
+        out.insert("land".to_owned(), Value::Object(kept));
+    }
+    Ok(Value::Object(out))
+}
+
+/// The hello feature of a fabd that realizes or refuses the following asks by name
+/// rather than keeping it unread in the request's extra map: go/fabclient sends `control`, `cache_results`,
+/// `rerun_since`, `state` or a `fab-step-plan` argv only to a fabd naming it, so no older fabd drops one silently.
+pub const SUBMIT_FIELDS_CLOSED_FEATURE: &str = "submit-fields-closed/1";
+
+/// Refuses unsupported state before anything is kept. Other unsupported features are checked after suite resolution:
+/// a dropped `control: main` would test the snapshot and call it trunk, a dropped `state` would run without its home.
+/// gen3's fabd refused a field it did not take (UNKNOWN_FIELD); the request struct here flattens any field into `extra`,
+/// so each of these is refused by name instead.
+/// - `state`: gen3 fabd/statehome.py `home()` with policy.state.homes empty, its shipped default; this fabd holds no
+///   state homes, so every name refuses for every project and no job reads or writes another project's state.
+/// - `control`, `cache_results`, `rerun_since`: gen3 server.py:1310 reads them with testoptions.validate first, so its
+///   refusals come in its words (test_options::validate); an ask that passes is refused next, since gen3 ran it only
+///   under native audit custody (land/operations.py bind_qualification: the node's audit runner and worker, whose
+///   per-module evidence land_results records), and this fabd carries neither.
+/// - argv `fab-step-plan ...`: gen3 fabd/nativesteps.py `admit` (a supervised step plan), not wired here either.
+fn refuse_unserved_state(params: &Value) -> Result<(), FabError> {
+    if let Some(state) = params.get("state").filter(|v| !v.is_null()) {
+        let name = state.as_str().ok_or_else(|| FabError::new(crate::ErrorCode::Invalid, "state names a state home"))?;
+        let project = params.get("project").and_then(Value::as_str).unwrap_or_default();
+        return Err(FabError::new(
+            crate::ErrorCode::StateUnconfigured,
+            format!("no state home '{name}' for project {project}: the setting policy.state.homes names only none"),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_unserved_observations(params: &Value, kind: Option<&str>) -> Result<(), FabError> {
+    let asked: Vec<&str> = ["control", "cache_results", "rerun_since"]
+        .into_iter()
+        .filter(|name| {
+            params.get(*name).is_some_and(|v| {
+                if *name == "cache_results" { *v != Value::Bool(false) } else { !v.is_null() }
+            })
+        })
+        .collect();
+    if !asked.is_empty() {
+        crate::test_options::validate(params, kind).map_err(|r| {
+            let code = if r.code == "INVALID" { crate::ErrorCode::Invalid } else { crate::ErrorCode::BadRequest };
+            FabError::new(code, r.detail)
+        })?;
+        return Err(FabError::new(
+            crate::ErrorCode::Unavailable,
+            format!(
+                "{}: native test observations require an audit runner and land_results owner, which this fabd does not carry; nothing was submitted",
+                asked.join("/")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn job_list_submitted_by(
+    snap: &crate::store::StoreSnapshot,
+    default_fleet: &str,
+    raw: &str,
+) -> String {
+    if raw.contains('/') {
+        return raw.to_owned();
+    }
+    if let Some(p) = snap.principals.get(raw) {
+        let fleet = p
+            .extra
+            .get("fleet")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_fleet);
+        let name = p
+            .extra
+            .get("fleet_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&p.name);
+        if !fleet.is_empty() {
+            return format!("{fleet}/{name}");
+        }
+    } else if !default_fleet.is_empty() && !raw.is_empty() {
+        return format!("{default_fleet}/{raw}");
+    }
+    raw.to_owned()
+}
+
+fn job_fleet_of(
+    snap: &crate::store::StoreSnapshot,
+    default_fleet: &str,
+    raw: &str,
+) -> Option<String> {
+    if let Some((fleet, _)) = raw.split_once('/') {
+        return (!fleet.is_empty()).then(|| fleet.to_owned());
+    }
+    if let Some(p) = snap.principals.get(raw) {
+        let fleet = p
+            .extra
+            .get("fleet")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_fleet);
+        return (!fleet.is_empty()).then(|| fleet.to_owned());
+    }
+    (!default_fleet.is_empty()).then(|| default_fleet.to_owned())
+}
+
+fn job_matches_submitted_by(
+    snap: &crate::store::StoreSnapshot,
+    default_fleet: &str,
+    job: &JobRecord,
+    formatted: &str,
+    want: &str,
+) -> bool {
+    if job.submitted_by == want || formatted == want {
+        return true;
+    }
+    if let Some(p) = snap.principals.get(&job.submitted_by) {
+        let fleet = p
+            .extra
+            .get("fleet")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_fleet);
+        if !fleet.is_empty() && format!("{fleet}/{}", p.name) == want {
+            return true;
+        }
+    }
+    false
+}
+
+fn attempt_doc(
+    att: &crate::store::AttemptRecord,
+    job: &JobRecord,
+    snap: &crate::store::StoreSnapshot,
+) -> Value {
+    let node_rec = snap.nodes.get(&att.host);
+    let existing_cont = att.extra.get("contention").and_then(Value::as_object);
+    let cont_node = existing_cont
+        .and_then(|c| c.get("node"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&att.host);
+    let cont_boot = existing_cont
+        .and_then(|c| c.get("node_boot_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            att.extra
+                .get("node_boot_id")
+                .or_else(|| att.extra.get("boot_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+        .or_else(|| node_rec.and_then(crate::probe::boot_id_of));
+    let cont_exec = existing_cont
+        .and_then(|c| c.get("executor"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            att.extra
+                .get("executor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            job.extra
+                .get("executor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| node_rec.map(RpcDispatcher::node_executor))
+        .unwrap_or(if att.host == "local" { "local" } else { "nodes" });
+    let mut contention = existing_cont.cloned().unwrap_or_default();
+    contention.insert("node".to_owned(), json!(cont_node));
+    contention.insert(
+        "node_boot_id".to_owned(),
+        cont_boot.map(Value::String).unwrap_or(Value::Null),
+    );
+    contention.insert("executor".to_owned(), json!(cont_exec));
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("attempt_id".to_owned(), json!(att.attempt_id));
+    obj.insert("job_id".to_owned(), json!(att.job_id));
+    obj.insert(
+        "fence".to_owned(),
+        att.extra
+            .get("fence")
+            .cloned()
+            .unwrap_or_else(|| json!(att.attempt_num)),
+    );
+    obj.insert("node".to_owned(), json!(att.host));
+    obj.insert("state".to_owned(), json!(att.state));
+    obj.insert("exit_code".to_owned(), json!(att.exit_code));
+    if let Some(ref reason) = att.reason {
+        obj.insert("reason".to_owned(), json!(reason));
+    }
+    if att.state == JobState::Failed {
+        let fc = att
+            .extra
+            .get(FAILURE_CLASS_KEY)
+            .and_then(Value::as_str)
+            .and_then(FailureClass::parse)
+            .unwrap_or_else(|| classify_failure(att.exit_code, att.reason.as_deref()));
+        obj.insert(FAILURE_CLASS_KEY.to_owned(), json!(fc.as_str()));
+    }
+    obj.insert("started_ms".to_owned(), json!(att.started_ms));
+    obj.insert("finished_ms".to_owned(), json!(att.finished_ms));
+    obj.insert("log_path".to_owned(), json!(att.log_path));
+    if let Some(iso) = att.extra.get("isolation").filter(|v| !v.is_null()) {
+        obj.insert("isolation".to_owned(), iso.clone());
+    }
+    obj.insert("contention".to_owned(), Value::Object(contention));
+    Value::Object(obj)
+}
+
+pub(crate) fn job_doc_with_snapshot(
+    job: &JobRecord,
+    snap: &crate::store::StoreSnapshot,
+) -> Value {
+    let mut val = job_doc(job);
+    let mut matching: Vec<&crate::store::AttemptRecord> = snap
+        .attempts
+        .values()
+        .filter(|att| {
+            att.job_id == job.job_id
+                && att
+                    .extra
+                    .get("project")
+                    .or_else(|| att.extra.get("project_id"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|p| p == job.project)
+        })
+        .collect();
+    matching.sort_by(|a, b| {
+        let a_ms = a
+            .extra
+            .get("created_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(a.started_ms);
+        let b_ms = b
+            .extra
+            .get("created_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(b.started_ms);
+        a_ms.cmp(&b_ms)
+            .then_with(|| a.attempt_num.cmp(&b.attempt_num))
+            .then_with(|| a.attempt_id.cmp(&b.attempt_id))
+    });
+    let attempts: Vec<Value> = matching
+        .iter()
+        .map(|att| attempt_doc(att, job, snap))
+        .collect();
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(iso) = matching
+            .last()
+            .and_then(|att| att.extra.get("isolation"))
+            .filter(|v| !v.is_null() && obj.get("isolation").is_none_or(Value::is_null))
+        {
+            obj.insert("isolation".to_owned(), iso.clone());
+        }
+        if obj
+            .get("executor")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            let resolved_exec = attempts
+                .last()
+                .and_then(|a| a.get("contention"))
+                .and_then(|c| c.get("executor"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    job.assigned_host
+                        .as_deref()
+                        .and_then(|h| snap.nodes.get(h))
+                        .map(RpcDispatcher::node_executor)
+                })
+                .or_else(|| {
+                    job.assigned_host
+                        .as_deref()
+                        .map(|h| if h == "local" { "local" } else { "nodes" })
+                })
+                .or_else(|| {
+                    job.extra
+                        .get("placement")
+                        .and_then(|p| p.get("executor"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    snap.settings
+                        .get("default_executor")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(ex) = resolved_exec {
+                obj.insert("executor".to_owned(), json!(ex));
+            }
+        }
+        if let Some(last_c) = attempts
+            .last()
+            .and_then(|a| a.get("contention"))
+            .filter(|_| obj.get("contention").is_none_or(Value::is_null))
+        {
+            obj.insert("contention".to_owned(), last_c.clone());
+        }
+        obj.insert("attempts".to_owned(), Value::Array(attempts));
+        // gen3 queue_doc: a queued job's queue says what caller constraint holds it (caller_wait), the same words
+        // status.read's queued rows carry (build_queued_row), so a follower tells its own pin from fab's judgment.
+        if job.state == JobState::Accepted {
+            let waited = obj.get("queue").and_then(|q| q.get("waited_s")).and_then(Value::as_u64).unwrap_or(0);
+            let waiting_on = RpcDispatcher::job_waiting_on(job, waited, snap);
+            if let Some(queue) = obj.get_mut("queue").and_then(Value::as_object_mut) {
+                queue.insert("waiting_on".to_owned(), json!(waiting_on));
+            }
+        } else if let Some(queue) = obj.get_mut("queue").and_then(Value::as_object_mut) {
+            let queued = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
+            let began = matching.last().map(|att| att.started_ms).filter(|ms| *ms >= queued);
+            queue.insert("waited_s".to_owned(), json!(began.map(|ms| (ms - queued) / 1000)));
+        }
+    }
+    val
+}
+
+pub(crate) fn job_doc(job: &JobRecord) -> Value {
+    let mut val = serde_json::to_value(job).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("node".to_owned(), job.assigned_host.as_ref().map(|h| Value::String(h.clone())).unwrap_or(Value::Null));
+        obj.insert("terminal".to_owned(), Value::Bool(job.state.is_terminal()));
+        match job.effective_failure_class() {
+            Some(fc) => { obj.insert(FAILURE_CLASS_KEY.to_owned(), json!(fc.as_str())); }
+            None => { obj.remove(FAILURE_CLASS_KEY); }
+        }
+        let queued = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
+        if job.requeue_count > 0 { obj.insert("requeued_at".to_owned(), json!(queued)); }
+        obj.insert("placement_disk".to_owned(), if job.state == JobState::Accepted { job.extra.get("placement_disk").cloned().unwrap_or(Value::Null) } else { Value::Null });
+        // gen3 queue_doc: only a queued job's age counts up, "so a moved job's run is never read as its wait". Once it left
+        // the queue the number is its attempt's start less its queueing (job_doc_with_snapshot), null where no start is known.
+        let waited = (job.state == JobState::Accepted).then(|| now_ms().saturating_sub(queued) / 1000);
+        obj.insert("queue".to_owned(), json!({ "waited_s": waited, "queued_ms": queued, "requeue_count": job.requeue_count }));
+        // gen3 engine.job_doc: a queued job's `reason` is its queue's last placement judgment (queue_reason of
+        // job_queue.last_reason), never an earlier attempt's end. gen5 records that judgment as extra.last_reason, and
+        // the follow/status line reads `reason` (go/fabclient/follow.go QueueSummary); without it every waiting seat
+        // read "placement reason unknown (not yet reported)" (12-11).
+        if job.state == JobState::Accepted {
+            if let Some(judged) = job.extra.get("last_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                obj.insert("reason".to_owned(), json!(judged));
+            }
+        }
+
+        // Additive Gen3 aliases alongside Gen5 fields; never overwrite an already-populated field.
+        if obj.get("project_id").is_none_or(Value::is_null) {
+            obj.insert("project_id".to_owned(), json!(job.project));
+        }
+        if obj.get("repo_id").is_none_or(Value::is_null) {
+            obj.insert("repo_id".to_owned(), json!(job.repo));
+        }
+        if obj.get("argv").is_none_or(Value::is_null) {
+            obj.insert("argv".to_owned(), json!(job.command));
+        }
+        if obj.get("created_at").is_none_or(Value::is_null) {
+            obj.insert("created_at".to_owned(), json!(job.created_ms as f64 / 1000.0));
+        }
+        if let Some(ms) = job
+            .finished_ms
+            .filter(|_| obj.get("finished_at").is_none_or(Value::is_null))
+        {
+            obj.insert("finished_at".to_owned(), json!(ms as f64 / 1000.0));
+        }
+        if obj.get("grant").is_none_or(Value::is_null) {
+            obj.insert("grant".to_owned(), json!(job.allocated_cores));
+        }
+        let cpu_cores = if job.allocated_cores > 0 {
+            job.allocated_cores
+        } else {
+            job.max_cores.max(1)
+        };
+        let cpu_millicores = u64::from(cpu_cores).saturating_mul(1000);
+        let cpu_min_millicores = job
+            .extra
+            .get("cpu_min_millicores")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| u64::from(job.min_cores.max(1)).saturating_mul(1000));
+        let wall_ms = job
+            .extra
+            .get("wall_ms")
+            .and_then(Value::as_u64)
+            .filter(|w| *w > 0)
+            .or_else(|| (job.timeout_secs > 0).then(|| job.timeout_secs.saturating_mul(1000)));
+        if obj.get("resources").is_none_or(Value::is_null) {
+            obj.insert("resources".to_owned(), json!({}));
+        }
+        if let Some(res) = obj.get_mut("resources").and_then(Value::as_object_mut) {
+            // Old Gen5 rows kept a raw resource map only alongside a recorded wall limit.
+            // Read the ask before synthesizing a legacy grant alias; max_cores is the fallback ask, not the allocation.
+            let asked_milli = job.extra.get("cpu_millicores_asked").and_then(Value::as_u64)
+                .or_else(|| res.get("cpu_millicores").and_then(Value::as_u64).filter(|&m| m > 0))
+                .unwrap_or_else(|| u64::from(job.max_cores.max(1)).saturating_mul(1000));
+            res.entry("cpu_millicores_asked".to_owned()).or_insert_with(|| json!(asked_milli));
+            res.entry("cpu_millicores".to_owned()).or_insert_with(|| json!(cpu_millicores));
+            res.entry("cpu_min_millicores".to_owned()).or_insert_with(|| json!(cpu_min_millicores));
+            if let Some(w) = wall_ms {
+                res.entry("wall_ms".to_owned()).or_insert_with(|| json!(w));
+            }
+            if let Some(memory) = job.extra.get("memory_ask_bytes").and_then(Value::as_u64) {
+                res.entry("memory_bytes".to_owned()).or_insert_with(|| json!(memory));
+            }
+            let scratch = job.extra.get("scratch_ask_bytes").and_then(Value::as_u64)
+                .filter(|&bytes| bytes > 0).unwrap_or(job.scratch_bytes);
+            res.entry("scratch_bytes".to_owned()).or_insert_with(|| json!(scratch));
+        }
+        if obj.get("kind").is_none_or(Value::is_null) && job.land_priority && job.extra.contains_key("land") {
+            obj.insert("kind".to_owned(), json!("LAND"));
+        }
+        if let Some(tree) = job
+            .extra
+            .get("verified_tree")
+            .filter(|v| !v.is_null() && obj.get("tree").is_none_or(Value::is_null))
+        {
+            obj.insert("tree".to_owned(), tree.clone());
+        }
+    }
+    val
+}
+
+fn artifact_stream_max_bytes(config: &FabConfig) -> usize {
+    usize::try_from(config.pack_max_bytes)
+        .unwrap_or(config.max_raw_stream_bytes)
+        .max(config.max_raw_stream_bytes)
+}
+
+fn collect_artifact_files(
+    root: &std::path::Path,
+    rel_prefix: &str,
+    out: &mut Vec<(String, u32, Vec<u8>)>,
+    total_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<(), FabError> {
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+        .map_err(|e| FabError::internal(format!("read artifact dir: {e}")))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| FabError::internal(format!("read artifact dir entry: {e}")))?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return Err(FabError::internal("artifact entry name is not valid UTF-8"));
+        };
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| FabError::internal(format!("stat artifact entry '{name}': {e}")))?;
+        let rel = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            collect_artifact_files(&path, &rel, out, total_bytes, max_bytes)?;
+        } else if ft.is_file() {
+            let bytes = fleetd_infra::fs::read_regular(&path)
+                .map_err(|e| FabError::internal(format!("read artifact '{rel}': {e}")))?;
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            if *total_bytes > max_bytes {
+                return Err(FabError::bad_request(
+                    "artifact stream exceeds max_artifact_bytes",
+                ));
+            }
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                (meta.permissions().mode() & 0o777) | 0o600
+            };
+            #[cfg(not(unix))]
+            let mode = 0o644u32;
+            out.push((rel, mode, bytes));
+        } else {
+            return Err(FabError::internal(format!(
+                "artifact entry '{rel}' is not a regular file or directory"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_ustar_archive(
+    entries: &[(String, u32, Vec<u8>)],
+    max_bytes: usize,
+) -> Result<Vec<u8>, FabError> {
+    let mut out = Vec::new();
+    for (name, mode, body) in entries {
+        let mut hdr = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() <= 100 {
+            hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+        } else {
+            let split = name_bytes[..name_bytes.len().min(156)]
+                .iter()
+                .rposition(|&b| b == b'/')
+                .filter(|&i| (1..=155).contains(&i) && name_bytes.len() - i - 1 <= 100);
+            let Some(idx) = split else {
+                return Err(FabError::bad_request(format!(
+                    "artifact path '{name}' exceeds ustar header limit"
+                )));
+            };
+            hdr[345..345 + idx].copy_from_slice(&name_bytes[..idx]);
+            let rest = &name_bytes[idx + 1..];
+            hdr[..rest.len()].copy_from_slice(rest);
+        }
+        let mode_oct = format!("{:07o}\0", mode & 0o7777);
+        hdr[100..108].copy_from_slice(mode_oct.as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", body.len());
+        if size_oct.len() != 12 {
+            return Err(FabError::bad_request(
+                "artifact file exceeds ustar size limit",
+            ));
+        }
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        hdr[329..337].copy_from_slice(b"0000000\0");
+        hdr[337..345].copy_from_slice(b"0000000\0");
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let chksum = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chksum.as_bytes());
+
+        let padded_body = body.len().next_multiple_of(512);
+        if out
+            .len()
+            .saturating_add(512)
+            .saturating_add(padded_body)
+            .saturating_add(1024)
+            > max_bytes
+        {
+            return Err(FabError::bad_request(
+                "artifact stream exceeds max_artifact_bytes",
+            ));
+        }
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(body);
+        if padded_body > body.len() {
+            out.resize(out.len() + (padded_body - body.len()), 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    Ok(out)
+}
+
+fn decode_payload_bytes(params: &Value) -> Result<Vec<u8>, FabError> {
+    if let Some(hex) = params.get("data_hex").and_then(Value::as_str) {
+        return fleetd_infra::crypto::hex_decode_lower(hex)
+            .ok_or_else(|| FabError::bad_request("invalid lowercase hex in 'data_hex'"));
+    }
+    if let Some(text) = params.get("data_utf8").and_then(Value::as_str) {
+        return Ok(text.as_bytes().to_vec());
+    }
+    Err(FabError::bad_request(
+        "expected 'data_hex' or 'data_utf8' payload field",
+    ))
+}
+
+fn fmt_age_s(secs: u64) -> String {
+    if secs >= 3600 { format!("{}h", secs / 3600) } else if secs >= 60 { format!("{}m", secs / 60) } else { format!("{secs}s") }
+}
+
+fn save_reboot_row(snap: &mut crate::store::StoreSnapshot, host: &str, doc: &Value) {
+    let entry = snap.extra.entry("reboot_rows".to_owned()).or_insert_with(|| json!({}));
+    if !entry.is_object() { *entry = json!({}); }
+    if let Some(m) = entry.as_object_mut() { m.insert(host.to_owned(), doc.clone()); }
+}
+
+fn valid_ack_word(w: &str) -> bool {
+    !w.is_empty() && w.len() <= 255 && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b':' | b'-' | b'*' | b'?'))
+}
+
+fn parse_ack_words(params: &Value) -> Result<Vec<String>, FabError> {
+    let Some(v) = params.get("ack_drop").filter(|v| !v.is_null()) else { return Ok(Vec::new()); };
+    let arr = v.as_array().ok_or_else(|| FabError::bad_request("ack_drop must be a list of unit names or globs"))?;
+    arr.iter().map(|x| x.as_str().filter(|s| valid_ack_word(s)).map(str::to_owned).ok_or_else(|| FabError::bad_request("ack_drop is a list of unit names or globs (letters, digits, @._:-, * and ?)"))).collect()
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti, mut star, mut m) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) { pi += 1; ti += 1; }
+        else if pi < p.len() && p[pi] == b'*' { star = Some(pi); m = ti; pi += 1; }
+        else if let Some(s) = star { pi = s + 1; m += 1; ti = m; } else { return false; }
+    }
+    while pi < p.len() && p[pi] == b'*' { pi += 1; }
+    pi == p.len()
+}
+
+fn is_acked_unit(unit: Option<&str>, acks: &[String]) -> bool {
+    unit.is_some_and(|u| acks.iter().any(|a| u == a || u.strip_suffix(".service") == Some(a.as_str()) || glob_match(a, u)))
+}
+
+fn is_exempt_unit(unit: &str) -> bool {
+    if unit.starts_with("fabd-") { return true; }
+    for pfx in ["docker-", "libpod-", "crio-", "cri-containerd-"] {
+        if let Some(mid) = unit.strip_prefix(pfx).and_then(|s| s.strip_suffix(".scope")) {
+            if !mid.is_empty() && mid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) { return true; }
+        }
+    }
+    false
+}
+
+fn unit_of_cgroup(cg: &str) -> (Option<String>, String) {
+    let (mut unit, mut scope) = (None, "system".to_owned());
+    for part in cg.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
+        if let Some(uid) = part.strip_prefix("user@").and_then(|s| s.strip_suffix(".service")).filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit())) {
+            unit = Some(part.to_owned()); scope = format!("user:{uid}");
+        } else if [".service", ".scope", ".socket", ".mount", ".swap"].iter().any(|s| part.ends_with(s)) {
+            unit = Some(part.to_owned());
+        }
+    }
+    (unit, scope)
+}
+
+struct ListenerOwner { pid: u32, process: String, unit: Option<String>, scope: String, transient: Option<String>, paths: Vec<String> }
+struct ListenerRow { proto: String, addr: String, port: String, owners: Vec<ListenerOwner> }
+struct ListenerInv { sudo: bool, listeners: Vec<ListenerRow>, transient: Vec<String>, volatile: Vec<String> }
+
+fn parse_ss_owners(rest: &str) -> Vec<(u32, String)> {
+    let (mut out, mut s) = (Vec::new(), rest);
+    while let Some(i) = s.find("(\"") {
+        let after = &s[i + 2..];
+        let Some(q) = after.find("\",pid=") else { break; };
+        let name = &after[..q];
+        let digits: String = after[q + 6..].chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(pid) = digits.parse::<u32>() { out.push((pid, name.to_owned())); }
+        s = &after[q + 6..];
+    }
+    out
+}
+
+fn parse_listener_inventory(text: &str) -> Option<ListenerInv> {
+    let (mut cgroups, mut paths, mut transient) = (BTreeMap::<u32, String>::new(), BTreeMap::<u32, Vec<String>>::new(), BTreeMap::<(String, String), String>::new());
+    let (mut volatile, mut rows, mut sudo, mut ended) = (BTreeSet::<String>::new(), Vec::new(), false, false);
+    for line in text.lines() {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match word {
+            "SUDO" => sudo = rest.trim() == "1",
+            "SS" => {
+                let f: Vec<&str> = rest.split_whitespace().collect();
+                if f.len() >= 5 {
+                    let (addr, port) = f[4].rsplit_once(':').unwrap_or(("", f[4]));
+                    rows.push((f[0].to_owned(), addr.to_owned(), port.to_owned(), parse_ss_owners(rest)));
+                }
+            }
+            "CG" => if let Some((p, cg)) = rest.split_once(' ') { if let Ok(pid) = p.parse() { cgroups.insert(pid, cg.trim().to_owned()); } }
+            "EXE" | "ARG" => if let Some((p, raw)) = rest.split_once(' ') {
+                if let Ok(pid) = p.parse() {
+                    let path = raw.trim().strip_suffix(" (deleted)").unwrap_or(raw.trim()).to_owned();
+                    let list = paths.entry(pid).or_default();
+                    if !path.is_empty() && !list.contains(&path) { list.push(path); }
+                }
+            }
+            "TRANSIENT" | "RUNTIME" => {
+                let kind = word.to_ascii_lowercase();
+                let r = rest.trim();
+                if let Some(u) = r.strip_prefix("system ") { transient.insert(("system".to_owned(), u.trim().to_owned()), kind); }
+                else if let Some(tail) = r.strip_prefix("/run/user/") {
+                    let parts: Vec<&str> = tail.splitn(4, '/').collect();
+                    if parts.len() == 4 && parts[1] == "systemd" && matches!(parts[2], "transient" | "user") && !parts[0].is_empty() && parts[0].bytes().all(|b| b.is_ascii_digit()) {
+                        transient.insert((format!("user:{}", parts[0]), parts[3].to_owned()), kind);
+                    }
+                }
+            }
+            "VOLATILE" => { volatile.insert(rest.trim().replace("\\040", " ")); }
+            "END" => ended = true,
+            _ => {}
+        }
+    }
+    if !ended { return None; }
+    let listeners = rows.into_iter().map(|(proto, addr, port, owners)| {
+        let mut found = Vec::new();
+        for (pid, process) in owners {
+            if found.iter().any(|o: &ListenerOwner| o.pid == pid) { continue; }
+            let (unit, scope) = unit_of_cgroup(cgroups.get(&pid).map_or("", String::as_str));
+            let tr = unit.as_ref().and_then(|u| transient.get(&(scope.clone(), u.clone())).cloned());
+            found.push(ListenerOwner { pid, process, unit, scope, transient: tr, paths: paths.get(&pid).cloned().unwrap_or_default() });
+        }
+        ListenerRow { proto, addr, port, owners: found }
+    }).collect();
+    let tr_list = transient.iter().map(|((sc, u), k)| format!("{k} {sc} {u}")).collect();
+    Some(ListenerInv { sudo, listeners, transient: tr_list, volatile: volatile.into_iter().collect() })
+}
+
+fn volatile_path_match(paths: &[String], volatile: &[String]) -> Option<(String, String)> {
+    let mut mounts: Vec<&str> = volatile.iter().map(String::as_str).chain(std::iter::once("/tmp")).filter(|m| !m.is_empty() && *m != "/").collect();
+    mounts.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    mounts.dedup();
+    for p in paths {
+        for m in &mounts {
+            let prefix = format!("{}/", m.trim_end_matches('/'));
+            if p == m || p.starts_with(&prefix) { return Some((p.clone(), (*m).to_owned())); }
+        }
+    }
+    None
+}
+
+struct RefusalEntry { unit: Option<String>, scope: String, process: String, pid: u32, listens: Vec<String>, why: Vec<String> }
+
+fn reboot_refusals(inv: &ListenerInv, acks: &[String]) -> Vec<Value> {
+    let mut out: BTreeMap<(String, String), RefusalEntry> = BTreeMap::new();
+    for row in &inv.listeners {
+        let where_s = format!("{} {}:{}", row.proto, row.addr, row.port);
+        for o in &row.owners {
+            if o.unit.as_deref().is_some_and(is_exempt_unit) || is_acked_unit(o.unit.as_deref(), acks) { continue; }
+            let mut why = Vec::new();
+            if let Some(ref tr) = o.transient { why.push(format!("{tr} unit ({}), gone after a reboot", o.scope)); }
+            if let Some((p, m)) = volatile_path_match(&o.paths, &inv.volatile) { why.push(format!("{p} is on {m}, emptied by a reboot")); }
+            if why.is_empty() { continue; }
+            let key = match &o.unit { Some(u) => (o.scope.clone(), u.clone()), None => ("pid".to_owned(), o.pid.to_string()) };
+            let e = out.entry(key).or_insert_with(|| RefusalEntry { unit: o.unit.clone(), scope: o.scope.clone(), process: o.process.clone(), pid: o.pid, listens: Vec::new(), why });
+            if !e.listens.contains(&where_s) { e.listens.push(where_s.clone()); }
+        }
+    }
+    out.into_values().map(|e| json!({ "unit": e.unit, "scope": e.scope, "process": e.process, "pid": e.pid, "listens": e.listens, "why": e.why })).collect()
+}
+
+fn reboot_refusal_text(host: &str, refused: &[Value]) -> String {
+    let named: Vec<String> = refused.iter().map(|e| {
+        let u = e["unit"].as_str().unwrap_or("a process in no unit");
+        let ls = e["listens"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        let why = e["why"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        format!("{u} ({} pid {}) listens {ls}: {why}", e["process"].as_str().unwrap_or(""), e["pid"])
+    }).collect();
+    let acks: Vec<String> = refused.iter().filter_map(|e| e["unit"].as_str().map(|u| format!("--ack-drop {u}"))).collect();
+    let ack_s = if acks.is_empty() { "--ack-drop UNIT".to_owned() } else { acks.join(" ") };
+    let (it, each) = if refused.len() == 1 { ("it", "it") } else { ("them", "each") };
+    format!("{host}: reboot refused (node.reboot_refuse_transient_listeners): {}. A reboot would drop {it} for good: install {each} as a persistent unit (a unit file under /etc/systemd/system or ~/.config/systemd/user, enabled, its binary off tmpfs), or accept the loss: fab maint reboot {host} {ack_s}", named.join(" | "))
+}
+
+fn reboot_inventory_record(inv: &ListenerInv, epoch: u64, acks: &[String]) -> Value {
+    let listeners: Vec<Value> = inv.listeners.iter().map(|r| json!({
+        "proto": r.proto, "addr": r.addr, "port": r.port,
+        "owners": r.owners.iter().map(|o| json!({ "process": o.process, "unit": o.unit, "scope": o.scope, "transient": o.transient })).collect::<Vec<_>>(),
+    })).collect();
+    let dropped: BTreeSet<String> = inv.listeners.iter().flat_map(|r| &r.owners)
+        .filter_map(|o| o.unit.as_deref().filter(|u| is_acked_unit(Some(u), acks)).map(str::to_owned)).collect();
+    json!({ "at": epoch, "sudo": inv.sudo, "transient": inv.transient, "listeners": listeners, "dropped": dropped.into_iter().collect::<Vec<_>>() })
+}
+
+fn missing_listeners_after(before: &Value, after: &ListenerInv) -> Vec<Value> {
+    let ports: BTreeSet<(&str, &str)> = after.listeners.iter().map(|r| (r.proto.as_str(), r.port.as_str())).collect();
+    let units: BTreeSet<(&str, &str)> = after.listeners.iter().flat_map(|r| &r.owners).filter_map(|o| o.unit.as_deref().map(|u| (o.scope.as_str(), u))).collect();
+    before.get("listeners").and_then(Value::as_array).into_iter().flatten().filter(|row| {
+        let (proto, port) = (row["proto"].as_str().unwrap_or(""), row["port"].as_str().unwrap_or(""));
+        if ports.contains(&(proto, port)) { return false; }
+        let owners = row["owners"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if owners.iter().any(|o| o["unit"].as_str().is_some_and(|u| units.contains(&(o["scope"].as_str().unwrap_or("system"), u)))) { return false; }
+        !(owners.is_empty() && port.parse::<u32>().is_ok_and(|p| p >= 32768))
+    }).cloned().collect()
+}
+
+fn listener_word(row: &Value) -> String {
+    let owners: Vec<String> = row["owners"].as_array().into_iter().flatten()
+        .map(|o| format!("{} ({})", o["unit"].as_str().unwrap_or("no unit"), o["process"].as_str().unwrap_or(""))).collect();
+    let who = if owners.is_empty() { "owner unread".to_owned() } else { owners.join(", ") };
+    format!("{} {}:{} {who}", row["proto"].as_str().unwrap_or(""), row["addr"].as_str().unwrap_or(""), row["port"].as_str().unwrap_or(""))
+}
+
+fn reboot_line(doc: &Value) -> String {
+    let mut s = format!("reboot phase={}", doc["phase"].as_str().unwrap_or("idle"));
+    if let Some(u) = doc.get("refused").and_then(|r| r.get("units")).and_then(Value::as_array) {
+        let names: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() { s.push_str(&format!("; would drop {}", names.join(", "))); }
+    }
+    if let Some(m) = doc.get("after").and_then(|a| a.get("missing")).and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let words: Vec<&str> = m.iter().filter_map(Value::as_str).collect();
+        s.push_str(&format!("; after its last reboot {} listener(s) did not come back: {}", words.len(), words.join(" | ")));
+    }
+    s
+}
+
+#[allow(dead_code)]
+fn _job_state_lint_use(_: JobState) {}
+
+#[cfg(test)]
+mod auth_policy_tests {
+    //! Authority-only fixtures: no sockets, command execution, or file-backed store.
+    use super::*;
+    use crate::store::{AuditEntry, StoreSnapshot};
+    use crate::ErrorCode;
+
+    struct MemoryStore(StoreSnapshot);
+
+    impl FabStore for MemoryStore {
+        fn writer_epoch(&self) -> u64 { self.0.writer_epoch }
+        fn writer_instance(&self) -> &str { &self.0.writer_instance }
+        fn snapshot(&self) -> &StoreSnapshot { &self.0 }
+        fn snapshot_mut(&mut self) -> &mut StoreSnapshot { &mut self.0 }
+        fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
+        fn append_audit(&mut self, _: &str, _: &str, _: &str) -> Result<AuditEntry, FabError> {
+            panic!("a policy check must not record an effect");
+        }
+        fn verify_audit_chain(&self) -> Result<u64, FabError> { Ok(0) }
+    }
+
+    fn fixture() -> MemoryStore {
+        let mut snapshot = StoreSnapshot::new("fixture", 1, "fixture".into());
+        let mut reader = snapshot.principals["root"].clone();
+        reader.name = "reader".into();
+        reader.domain_admin = false;
+        snapshot.principals.insert(reader.name.clone(), reader);
+        MemoryStore(snapshot)
+    }
+
+    fn key(text: &str) -> PrincipalKey {
+        PrincipalKey {
+            key_id: "fixture-key".into(),
+            public_key_hex: text.into(),
+            revoked: false,
+            added_ms: 0,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn digest() -> PrincipalToken {
+        PrincipalToken {
+            token_id: "fixture-token".into(),
+            token_sha256: "fixture-digest".into(),
+            revoked: false,
+            added_ms: 0,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn signing_bindings_reject_duplicates_in_both_supported_ed25519_encodings() {
+        let mut store = fixture();
+        let hex = "00".repeat(32);
+        let ssh = format!("AAAAC3NzaC1lZDI1NTE5AAAAI{}", "A".repeat(43));
+        let ssh = format!("ssh-ed25519 {ssh} fixture-comment");
+        store.0.bind_signing_key("reader", key(&hex)).unwrap();
+        assert_eq!(store.principal_for_key(&hex).unwrap().name, "reader");
+        assert!(store.0.bind_signing_key("root", key(&ssh)).is_err());
+        assert!(store.0.bind_signing_key("reader", key(&hex)).is_err());
+        assert!(store.0.principals["root"].keys.is_empty());
+
+        let mut inactive = key(&ssh);
+        inactive.revoked = true;
+        store.0.principals.get_mut("root").unwrap().keys.push(inactive);
+        assert!(store.principal_for_key(&hex).is_none());
+        assert!(store.principal_for_key(&ssh).is_none());
+    }
+
+    #[test]
+    fn bearer_requires_an_unambiguous_active_admin_binding() {
+        let mut store = fixture();
+        store.0.bind_bearer("root", digest()).unwrap();
+        assert_eq!(store.principal_for_token_sha256("fixture-digest").unwrap().name, "root");
+        assert!(store.0.bind_bearer("reader", digest()).is_err());
+        assert!(store.0.principals["reader"].tokens.is_empty());
+
+        let root = store.0.principals.get_mut("root").unwrap();
+        root.domain_admin = false;
+        assert!(store.principal_for_token_sha256("fixture-digest").is_none());
+        store.0.principals.get_mut("root").unwrap().domain_admin = true;
+        store.0.principals.get_mut("reader").unwrap().tokens.push(digest());
+        assert!(store.principal_for_token_sha256("fixture-digest").is_none());
+    }
+
+    fn grant(cap: &str) -> Grant {
+        Grant {
+            id: cap.into(),
+            principal: "reader".into(),
+            capability: cap.into(),
+            project: Some("project-a".into()),
+            repo: Some("repo-a".into()),
+            granted_by: "root".into(),
+            shared: false,
+            revoked: false,
+            created_ms: 0,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn job() -> JobRecord {
+        JobRecord {
+            job_id: "fixture-job".into(),
+            project: "project-a".into(),
+            repo: "repo-a".into(),
+            submitted_by: "root".into(),
+            command: Vec::new(),
+            workdir: None,
+            env: BTreeMap::new(),
+            state: JobState::Cancelled,
+            min_cores: 1,
+            max_cores: 1,
+            allocated_cores: 0,
+            pin_host: None,
+            strict: false,
+            exclude_hosts: Vec::new(),
+            land_priority: false,
+            priority: crate::DEFAULT_JOB_PRIORITY.into(),
+            scratch_bytes: 0,
+            assigned_host: None,
+            current_attempt_id: None,
+            attempt_count: 0,
+            exit_code: None,
+            log_path: None,
+            artifacts: Vec::new(),
+            created_ms: 0,
+            queued_ms: 0,
+            deadline_ms: None,
+            timeout_secs: 0,
+            requeue_count: 0,
+            reserved_cpus: Vec::new(),
+            updated_ms: 0,
+            finished_ms: None,
+            displaced_by: None,
+            expected_wall_ms: None,
+            revision: 1,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn scoped_receipts_replay_only_while_the_original_grant_stands() {
+        let policy = PolicyEngine::new(FabConfig::default());
+        let mut store = fixture();
+        let job = job();
+        store.0.jobs.insert(job.job_id.clone(), job);
+        let by_job = json!({"job_id": "fixture-job", "project": "project-a"});
+        let by_submit = json!({"project": "project-a", "repo": "repo-a"});
+        for (op, cap, params) in [
+            ("job.submit", "job.submit", &by_submit),
+            ("job.cancel", "job.cancel", &by_job),
+            ("job.resize", "job.cancel", &by_job),
+        ] {
+            store.0.grants = vec![grant(cap)];
+            let proof = |store: &MemoryStore, hash| {
+                RpcDispatcher::authorized_receipt(
+                    store, &policy, None, "reader", op, params, "test-key", hash,
+                )
+            };
+            assert!(matches!(proof(&store, "same"), Ok(ReceiptMatch::New)));
+            let value = json!("held-result");
+            store.record_receipt("reader", op, "test-key", "same", value.clone()).unwrap();
+            assert!(matches!(proof(&store, "same"), Ok(ReceiptMatch::Replay(v)) if v == value));
+            assert!(matches!(proof(&store, "different"), Ok(ReceiptMatch::Conflict { .. })));
+            store.0.grants[0].revoked = true;
+            assert_eq!(proof(&store, "same").unwrap_err().code, ErrorCode::Forbidden);
+            assert_eq!(proof(&store, "different").unwrap_err().code, ErrorCode::Forbidden);
+            assert!(store.0.principals["reader"].active);
+        }
+        assert_eq!(store.0.receipts.len(), 3);
+    }
+
+    #[test]
+    fn job_scope_uses_stored_repo_and_distinct_capability() {
+        let policy = PolicyEngine::new(FabConfig::default());
+        let mut store = fixture();
+        let job = job();
+        store.0.jobs.insert(job.job_id.clone(), job);
+        let mut other = grant("job.cancel");
+        other.repo = Some("repo-b".into());
+        store.0.grants = vec![other, grant("job.read")];
+        assert_eq!(
+            policy.authorize_job(&store, "reader", "job.read", "fixture-job", None).unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        assert!(policy.authorize_job(&store, "reader", "job.read", "fixture-job", Some("project-a")).is_ok());
+        assert_eq!(
+            policy.authorize_job(&store, "reader", "job.read", "fixture-job", Some("project-b")).unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            policy.authorize_job(&store, "reader", "job.cancel", "fixture-job", Some("project-a")).unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+    }
+
+    #[test]
+    fn ustar_archive_preserves_exec_mode_and_pack_max_bytes_exceeds_256_mib() {
+        let cfg = FabConfig::default();
+        let cap = artifact_stream_max_bytes(&cfg);
+        assert!(
+            cap > 256 * 1024 * 1024,
+            "artifact stream cap must exceed 256 MiB for large bundles, got {cap}"
+        );
+        assert_eq!(cap, usize::try_from(cfg.pack_max_bytes).unwrap_or(cfg.max_raw_stream_bytes).max(cfg.max_raw_stream_bytes));
+
+        let entries = vec![
+            ("./.fabd-artifacts.json".to_owned(), 0o644, b"{}".to_vec()),
+            ("./tree/bin/fleetd".to_owned(), 0o755, b"#!/bin/sh\n".to_vec()),
+        ];
+        let tar = build_ustar_archive(&entries, cap).expect("build ustar");
+        assert_eq!(&tar[100..108], b"0000644\0", "manifest mode must be 0644");
+        // First entry is 512 header + 512 padded body = 1024 bytes offset for second entry header.
+        let second_hdr = &tar[1024..1536];
+        assert_eq!(&second_hdr[100..108], b"0000755\0", "executable artifact must preserve 0755 mode");
+    }
+}
+
+#[cfg(test)]
+mod submit_selector_parity_tests {
+    //! Lane B of the gen3 submit parity: what fabd does with --exact, --focus, --research and --suite's request fields
+    //! (gen3 d343085b0f08 fabd/server.py:1310-1343, fabd/testoptions.py:79-108).
+    use super::*;
+    use crate::store::{AuditEntry, Project, StoreSnapshot};
+    use crate::ErrorCode;
+
+    struct MemoryStore(StoreSnapshot);
+
+    impl FabStore for MemoryStore {
+        fn writer_epoch(&self) -> u64 { self.0.writer_epoch }
+        fn writer_instance(&self) -> &str { &self.0.writer_instance }
+        fn snapshot(&self) -> &StoreSnapshot { &self.0 }
+        fn snapshot_mut(&mut self) -> &mut StoreSnapshot { &mut self.0 }
+        fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
+        fn append_audit(&mut self, _: &str, _: &str, _: &str) -> Result<AuditEntry, FabError> { panic!("no effect here") }
+        fn verify_audit_chain(&self) -> Result<u64, FabError> { Ok(0) }
+    }
+
+    fn submit(extra: Value) -> Result<SubmitRequest, FabError> {
+        let mut params = json!({"project": "demo", "repo": "repo", "argv": ["true"], "resources": {"cpu_millicores": 8000, "cpu_min_millicores": 2000}});
+        for (k, v) in extra.as_object().unwrap() { params[k] = v.clone(); }
+        RpcDispatcher::parse_submit_request(&params)
+    }
+
+    #[test]
+    fn exact_reason_places_all_or_nothing_and_is_validated() {
+        let req = submit(json!({"cores_exact": "  bench needs 8  "})).unwrap();
+        assert_eq!((req.min_cores, req.max_cores), (Some(8), Some(8)), "an exact ask drops its least");
+        assert_eq!(req.extra["cores_exact"], json!("bench needs 8"));
+        assert!(req.extra["resources"].get("cpu_min_millicores").is_none());
+        let flat = submit(json!({"min_cores": 2, "max_cores": 8, "cores_exact": "bench needs 8"})).unwrap();
+        assert_eq!((flat.min_cores, flat.max_cores), (Some(8), Some(8)), "a flat minimum is also dropped");
+        let loose = submit(json!({})).unwrap();
+        assert_eq!((loose.min_cores, loose.max_cores), (Some(2), Some(8)));
+        let plain = RpcDispatcher::parse_submit_request(&json!({"project": "demo", "repo": "repo", "argv": ["true"], "resources": {"cpu_millicores": 8000}})).unwrap();
+        assert_eq!((plain.min_cores, plain.max_cores), (None, Some(8)), "a plain --cores 8 states no least");
+        for bad in [json!(""), json!("   "), json!(true), json!("a\nb"), json!("left\u{2028}right"), json!("x".repeat(crate::STRICT_REASON_MAX + 1))] {
+            let err = submit(json!({"cores_exact": bad})).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Invalid, "{bad}");
+            assert!(err.message.starts_with("cores_exact must be the exact ask's reason: one printable line of 1 to 200"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn focus_is_refused_never_run_unfocused() {
+        let err = submit(json!({"focus": true})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Invalid);
+        assert!(err.message.contains("focus requires land.select.kind=python-modules"), "{}", err.message);
+        assert_eq!(submit(json!({"focus": "yes"})).unwrap_err().message, "focus must be boolean");
+        assert!(submit(json!({"focus": false})).is_ok());
+    }
+
+    #[test]
+    fn research_names_the_research_class_and_unknown_classes_are_refused() {
+        assert_eq!(submit(json!({"priority": "research"})).unwrap().priority, "background");
+        assert_eq!(submit(json!({"priority": "p0"})).unwrap().priority, "p0");
+        assert_eq!(submit(json!({})).unwrap().priority, "normal");
+        let err = submit(json!({"priority": "urgent"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Invalid);
+        assert_eq!(err.message, "priority must name one of p0, normal, background");
+    }
+
+    #[test]
+    fn a_bare_suite_takes_its_suites_kind_and_argv() {
+        let mut snapshot = StoreSnapshot::new("fixture", 1, "fixture".into());
+        snapshot.projects.insert("demo".into(), Project { name: "demo".into(), description: String::new(), created_ms: 0,
+            extra: [(crate::kind_identity::PROJECT_CONFIG_KEY.to_owned(), json!({"ci": {"default_suite": "default", "suites": {
+                "default": {"kind": "TEST", "argv": null},
+                "smoke": {"kind": "BUILD", "argv": ["make", "smoke"]},
+            }}}))].into_iter().collect() });
+        let store = MemoryStore(snapshot);
+        let mut req = RpcDispatcher::parse_submit_request(&json!({"project": "demo", "repo": "repo", "suite": "smoke"})).unwrap();
+        RpcDispatcher::take_suite(&store, &mut req, 128).unwrap();
+        assert_eq!(req.kind.as_deref(), Some("BUILD"));
+        assert_eq!(req.extra.get("suite"), Some(&json!("smoke")));
+        assert_eq!(req.command, vec!["make".to_owned(), "smoke".to_owned()]);
+        let mut named = RpcDispatcher::parse_submit_request(&json!({"project": "demo", "repo": "repo", "suite": "smoke", "argv": ["true"]})).unwrap();
+        RpcDispatcher::take_suite(&store, &mut named, 128).unwrap();
+        assert_eq!(named.command, vec!["true".to_owned()], "a named command stands over the suite's");
+        let mut explicit = RpcDispatcher::parse_submit_request(&json!({"project": "demo", "repo": "repo", "kind": "TEST", "suite": "smoke", "argv": ["true"]})).unwrap();
+        RpcDispatcher::take_suite(&store, &mut explicit, 128).unwrap();
+        assert_eq!(explicit.kind.as_deref(), Some("TEST"), "the valid suite does not override an explicit kind");
+        let mut typo = RpcDispatcher::parse_submit_request(&json!({"project": "demo", "repo": "repo", "kind": "TEST", "suite": "smkoe", "argv": ["true"]})).unwrap();
+        assert!(RpcDispatcher::take_suite(&store, &mut typo, 128).unwrap_err().message.contains("UNKNOWN_SUITE: smkoe"));
+        let mut too_long = RpcDispatcher::parse_submit_request(&json!({"project": "demo", "repo": "repo", "suite": "smoke"})).unwrap();
+        assert_eq!(RpcDispatcher::take_suite(&store, &mut too_long, 1).unwrap_err().code, ErrorCode::TooLarge);
+        let mut bare = RpcDispatcher::parse_submit_request(&json!({"project": "demo", "repo": "repo"})).unwrap();
+        RpcDispatcher::take_suite(&store, &mut bare, 128).unwrap();
+        assert!(bare.command.is_empty(), "the shipped default suite carries no argv: the submit still refuses an empty command");
+        assert_eq!(bare.extra.get("suite"), Some(&json!("default")));
+        let mut unselected = RpcDispatcher::parse_submit_request(&json!({"project":"demo","repo":"repo","kind":"TEST","argv":["true"]})).unwrap();
+        RpcDispatcher::take_suite(&store, &mut unselected, 128).unwrap();
+        assert!(!unselected.extra.contains_key("suite"), "explicit kind and argv did not select a suite");
+    }
+}

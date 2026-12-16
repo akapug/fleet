@@ -1,0 +1,1404 @@
+//! `ownerwords.find` and `ownerwords.nearest`: the owner's record of his own words as quote-check reads it (gen3
+//! fleetd/hooks/ownerwords.py `Index` at :271, `Withdrawals` :137, `refresh_miss` :375, `find` :428, `nearest` :448,
+//! `excerpt` :473, `cite` :755, and fleetd/hooks/rungs/quote_check.py `_nearest` :263).
+//!
+//! THE RECORD is `quote_check.record_file` (`{global}/.state/owner-words.jsonl`), the file the `owner_words` timer appends
+//! to (crate::ownerbackfill), with its withdrawal sidecar beside it. Before 12-09 this reader read
+//! `{global}/.state/ownerwords/index.jsonl`, a path nothing in gen5 writes, and answered `{hit: null, why: null}` when it
+//! was absent: every quote of his words was noted as in no record of his.
+//!
+//! One index per record path is held by the process and read past a byte cursor, never whole per call. A record that
+//! does not read, is corrupt or ends in a torn line answers `why` (gen3's own words), so the rule says UNKNOWN instead
+//! of a misattribution. On a miss the active transcript's unread tail (at most `quote_check.miss_scan_mb`) is read for
+//! words he typed that the timer has not appended yet, each line classified by the strict owner reader the backfill uses
+//! (`settle::owner_provenance::Ledgers`); a line that reader cannot decide is `why`, never a guess.
+//!
+//! Divergence: gen3 parses every unread transcript line; this parses only the lines that carry a human turn's or a
+//! queued command's bytes (the backfill's own prefilter), the only ones `owner_row` can accept.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::fs::open_no_follow;
+use fleetd_infra::regex::{python as py_regex, Regex};
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{json, Map, Value};
+
+use super::{catalog_default, is_py_space, read_json_opt, LiveFactContext, LiveReader};
+use crate::settle::owner_provenance::Ledgers;
+
+pub(crate) static READERS: &[(&str, LiveReader)] = &[("ownerwords.find", read_find), ("ownerwords.nearest", read_nearest)];
+
+const K_CONTEXT: &str = "quote_check.context_chars";
+const K_MISS_MB: &str = "quote_check.miss_scan_mb";
+const K_SUBJECT: &str = "quote_check.subject_words";
+/// Record paths one process holds an index for (tests open many estates).
+const HELD_MAX: usize = 16;
+/// gen3 `HUMAN` and `QUEUED` (ownerwords.py:799-800): the bytes a line must carry to be a candidate.
+const HUMAN: &[u8] = b"\"turnOrigin\":\"human\"";
+const QUEUED: &[u8] = b"\"queued_command\"";
+
+/// gen3 `_STOP`.
+const STOP: &[&str] = &[
+    "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were", "but", "not", "have", "has", "had",
+    "his", "her", "him", "she", "they", "them", "their", "there", "then", "than", "what", "when", "where", "which", "who",
+    "why", "how", "all", "any", "can", "could", "would", "should", "will", "shall", "just", "about", "into", "from",
+    "over", "under", "also", "its", "it's", "i'm", "im", "dont", "don't", "doesnt", "doesn't", "did", "does", "been",
+    "being", "our", "ours", "out", "off", "too", "very", "more", "most", "some", "such", "only", "own", "same", "other",
+    "each", "few", "both", "here", "now", "get", "got", "let", "lets", "make", "made", "like", "well", "yes", "yeah",
+    "okay", "ok",
+];
+
+/// gen3 `_FOLD`: curly quotes and dashes to ASCII, one character for one.
+pub(crate) fn fold_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        '\u{2014}' | '\u{2013}' => '-',
+        _ => c,
+    }
+}
+
+/// gen3 `fold(text)`: flattened whitespace with ASCII quotes, the text a match and an excerpt read.
+pub(crate) fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split(is_py_space).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(word.chars().map(fold_char));
+    }
+    out
+}
+
+/// gen3 `lower_in_place(flat)`: lowercased one character for one, so a character offset in it is one in `flat`.
+fn lower_in_place(flat: &str) -> String {
+    flat.chars()
+        .map(|c| {
+            let mut low = c.to_lowercase();
+            match (low.next(), low.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'%'
+}
+
+/// gen3 `_WORD.findall(lowered)`, `_WORD = [a-z0-9%]+(?:['-][a-z0-9%]+)*`.
+fn find_words(lowered: &str) -> Vec<&str> {
+    let b = lowered.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        if !is_word_byte(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_word_byte(b[i]) {
+            i += 1;
+        }
+        while i + 1 < b.len() && (b[i] == b'\'' || b[i] == b'-') && is_word_byte(b[i + 1]) {
+            i += 1;
+            while i < b.len() && is_word_byte(b[i]) {
+                i += 1;
+            }
+        }
+        out.push(&lowered[start..i]);
+    }
+    out
+}
+
+/// gen3 `_content(lowered)`: the content words of already folded, lowercased text.
+pub(crate) fn content_words(lowered: &str) -> BTreeSet<String> {
+    find_words(lowered)
+        .into_iter()
+        .filter(|w| !STOP.contains(w) && (w.len() > 2 || w.bytes().any(|c| c.is_ascii_digit())))
+        .map(str::to_string)
+        .collect()
+}
+
+/// gen3 `words(text)`.
+fn words(text: &str) -> BTreeSet<String> {
+    content_words(&fold(text).to_lowercase())
+}
+
+pub(crate) use fleetd_infra::ownerwords::withdrawn_path;
+
+/// gen3 `excerpt(row, at, width)`: `width` characters of `flat` around character offset `at`, an ellipsis where cut.
+fn excerpt(flat: &str, at: usize, width: usize) -> String {
+    let chars: Vec<char> = flat.chars().collect();
+    let end = chars.len().min(at.saturating_sub(width / 2).saturating_add(width));
+    let start = end.saturating_sub(width);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('\u{2026}');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// gen3 `cite(row)`: how a reader names a row so it can be reopened. gen3 named its `ownerwords.py open`, a script no gen5
+/// release ships (12-11); the row itself holds his words verbatim with the transcript place they came from, so the citation
+/// names the row in the record, and an open directive's row is closed with `fleet chat ack` (fleetd-chat ackop.rs).
+fn cite(id: &str) -> String {
+    let short: String = id.chars().take(8).collect();
+    format!(
+        "reopen: row {short} of the owner's record (quote_check.record_file, default <fleet global>/.state/owner-words.jsonl: \
+         his words verbatim and the transcript place they came from); a directive's row closes with fleet chat ack {short} done \
+         --sha S|--task T|--reply TEXT"
+    )
+}
+
+/// gen3 quote_check `_when(at)`.
+fn when(at: &str) -> String {
+    let at = if at.is_empty() { "date unknown" } else { at };
+    at.chars().take(16).map(|c| if c == 'T' { ' ' } else { c }).collect()
+}
+
+/// The name Python gives an `OSError`, which gen3's `why` carries.
+fn os_error_name(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        ErrorKind::NotFound => "FileNotFoundError",
+        ErrorKind::PermissionDenied => "PermissionError",
+        ErrorKind::IsADirectory => "IsADirectoryError",
+        ErrorKind::NotADirectory => "NotADirectoryError",
+        _ => "OSError",
+    }
+}
+
+/// `data[..end]` split into lines with their offsets from the start of `data` (gen3 `lines` :634).
+fn lines(data: &[u8], end: usize) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        if at >= end {
+            return None;
+        }
+        let nl = data[at..end].iter().position(|b| *b == b'\n').map_or(end, |p| at + p);
+        let line = (at, &data[at..nl]);
+        at = nl + 1;
+        Some(line)
+    })
+}
+
+/// `len` bytes of `file` from `offset`.
+fn read_at(file: &mut File, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(len).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+struct Row {
+    id: String,
+    at: String,
+    seat: Option<String>,
+    session: Option<String>,
+    flat: String,
+    low: String,
+    /// Folded text with `<pasted_content ...>...</pasted_content>` removed when present; `None` matches `flat`.
+    body_no_paste: Option<String>,
+    seen: BTreeSet<String>,
+}
+
+impl Row {
+    fn body(&self) -> &str {
+        self.body_no_paste.as_deref().unwrap_or(&self.flat)
+    }
+}
+
+/// Remove `<pasted_content ...>...</pasted_content>` blocks (gen3 `_PASTED`), replacing each with a space.
+fn strip_pasted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("<pasted_content") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "<pasted_content".len()..];
+        let boundary = after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if !boundary {
+            out.push_str("<pasted_content");
+            rest = after;
+            continue;
+        }
+        let Some(gt) = after.find('>') else {
+            out.push_str("<pasted_content");
+            rest = after;
+            continue;
+        };
+        let inside = &after[gt + 1..];
+        out.push(' ');
+        let mut scan = inside;
+        let mut closed = None;
+        while let Some(cpos) = scan.find("</pasted_content") {
+            let cafter = &scan[cpos + "</pasted_content".len()..];
+            let cboundary = cafter
+                .as_bytes()
+                .first()
+                .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            if cboundary {
+                if let Some(cgt) = cafter.find('>') {
+                    closed = Some(&cafter[cgt + 1..]);
+                    break;
+                }
+            }
+            scan = cafter;
+        }
+        match closed {
+            Some(rem) => rest = rem,
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// gen3 `Withdrawals`: the sidecar read past a byte cursor; `ids` are the rows a withdrawal stands on now.
+struct Withdrawals {
+    path: PathBuf,
+    ino: Option<(u64, u64)>,
+    offset: u64,
+    ids: HashSet<String>,
+    version: u64,
+    why: Option<String>,
+    corrupt: bool,
+}
+
+impl Withdrawals {
+    fn new(path: PathBuf) -> Self {
+        Withdrawals { path, ino: None, offset: 0, ids: HashSet::new(), version: 0, why: None, corrupt: false }
+    }
+
+    fn restart(&mut self) {
+        let version = self.version + 1;
+        *self = Withdrawals::new(std::mem::take(&mut self.path));
+        self.version = version;
+    }
+
+    fn refresh(&mut self) {
+        let mut file = match open_no_follow(&self.path, OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if self.offset > 0 || self.ino.is_some() {
+                    self.restart(); // the sidecar was taken away: every row it withdrew stands again
+                }
+                self.why = None;
+                return;
+            }
+            Err(e) => {
+                self.why = Some(format!("the withdrawal record did not read ({})", os_error_name(&e)));
+                return;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                self.why = Some(format!("the withdrawal record did not read ({})", os_error_name(&e)));
+                return;
+            }
+        };
+        if self.ino != Some((meta.dev(), meta.ino())) || meta.len() < self.offset {
+            self.restart();
+            self.ino = Some((meta.dev(), meta.ino()));
+        }
+        if meta.len() > self.offset {
+            let data = match read_at(&mut file, self.offset, meta.len() - self.offset) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.why = Some(format!("the withdrawal record did not read ({})", os_error_name(&e)));
+                    return;
+                }
+            };
+            let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+            for (_, raw) in lines(&data, end).filter(|(_, l)| !l.is_empty()) {
+                let line = serde_json::from_slice::<Value>(raw).ok();
+                let id = line.as_ref().and_then(|l| l.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty());
+                match (id, line.as_ref().and_then(|l| l.get("act")).and_then(Value::as_str)) {
+                    (Some(id), Some("withdraw")) => {
+                        self.ids.insert(id.to_string());
+                    }
+                    (Some(id), Some("restore")) => {
+                        self.ids.remove(id);
+                    }
+                    _ => self.corrupt = true,
+                }
+            }
+            if end > 0 {
+                self.version += 1;
+            }
+            self.offset += end as u64;
+        }
+        self.why = self.corrupt.then(|| "corrupt withdrawal record".to_string());
+    }
+}
+
+/// A transcript's read position: its (dev, inode), the offset read up to, and whether a line in it did not parse.
+type Active = ((u64, u64), u64, bool);
+
+/// gen3 `Index`: the record as this process holds it, rows oldest first, read past a byte cursor.
+struct Index {
+    path: PathBuf,
+    ino: Option<(u64, u64)>,
+    offset: u64,
+    head: Vec<u8>,
+    every: Vec<Row>,
+    /// `every` less the withdrawn rows, by position: the rows a lookup reads.
+    rows: Vec<usize>,
+    ids: HashSet<String>,
+    df: HashMap<String, usize>,
+    why: Option<String>,
+    corrupt: bool,
+    active: HashMap<PathBuf, Active>,
+    gone: Withdrawals,
+    gone_seen: Option<u64>,
+}
+
+impl Index {
+    fn new(path: PathBuf) -> Self {
+        let gone = Withdrawals::new(withdrawn_path(&path));
+        Index {
+            path,
+            ino: None,
+            offset: 0,
+            head: Vec::new(),
+            every: Vec::new(),
+            rows: Vec::new(),
+            ids: HashSet::new(),
+            df: HashMap::new(),
+            why: None,
+            corrupt: false,
+            active: HashMap::new(),
+            gone,
+            gone_seen: None,
+        }
+    }
+
+    fn restart(&mut self) {
+        *self = Index::new(std::mem::take(&mut self.path));
+    }
+
+    /// gen3 `refresh`: read what was appended since the last read, then take the withdrawals.
+    fn refresh(&mut self) {
+        self.read();
+        self.withdraw();
+    }
+
+    fn withdraw(&mut self) {
+        self.gone.refresh();
+        if self.gone_seen != Some(self.gone.version) {
+            self.gone_seen = Some(self.gone.version);
+            self.rows.clear();
+            self.df.clear();
+            for (n, row) in self.every.iter().enumerate() {
+                if !self.gone.ids.contains(&row.id) {
+                    self.rows.push(n);
+                    for w in &row.seen {
+                        *self.df.entry(w.clone()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        if self.why.is_none() {
+            self.why = self.gone.why.clone();
+        }
+    }
+
+    /// gen3 `_read`.
+    fn read(&mut self) {
+        let mut file = match open_no_follow(&self.path, OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.restart();
+                self.why = Some(format!("no record yet at {}", self.path.display()));
+                return;
+            }
+            Err(e) => {
+                self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                return;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                self.why = Some("the record did not read (IsADirectoryError)".to_string());
+                return;
+            }
+            Err(e) => {
+                self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                return;
+            }
+        };
+        let key = (meta.dev(), meta.ino());
+        if self.ino != Some(key) || meta.len() < self.offset {
+            self.restart();
+            self.ino = Some(key);
+        }
+        if meta.len() == self.offset {
+            self.why = self.corrupt.then(|| "corrupt owner record".to_string());
+            return;
+        }
+        if !self.head.is_empty() {
+            // Replaced under the same inode: read it again whole.
+            match read_at(&mut file, 0, self.head.len() as u64) {
+                Ok(probe) if probe == self.head => {}
+                Ok(_) => {
+                    self.restart();
+                    self.ino = Some(key);
+                }
+                Err(e) => {
+                    self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                    return;
+                }
+            }
+        }
+        let data = match read_at(&mut file, self.offset, meta.len() - self.offset) {
+            Ok(d) => d,
+            Err(e) => {
+                self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                return;
+            }
+        };
+        let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1); // a torn tail waits for its newline
+        if self.offset == 0 {
+            self.head = data[..end.min(64)].to_vec();
+        }
+        for (_, raw) in lines(&data, end).filter(|(_, l)| !l.is_empty()) {
+            let added = match serde_json::from_slice::<Value>(raw) {
+                Ok(Value::Object(row)) => self.add(&row),
+                _ => false,
+            };
+            self.corrupt |= !added;
+        }
+        self.offset += end as u64;
+        self.why = if self.corrupt {
+            Some("corrupt owner record".to_string())
+        } else if end < data.len() {
+            Some("incomplete owner record".to_string())
+        } else {
+            None
+        };
+    }
+
+    /// gen3 `_add`: false for a row with no id or no text; a row whose id is held already is kept once.
+    fn add(&mut self, row: &Map<String, Value>) -> bool {
+        let (Some(id), Some(text)) = (row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()), row.get("text").and_then(Value::as_str))
+        else {
+            return false;
+        };
+        if !self.ids.insert(id.to_string()) {
+            return true;
+        }
+        let flat = fold(text);
+        let low = lower_in_place(&flat);
+        // `low` is `flat`'s whole lower unless a character lowered apart (gen3 `_LOWER_APART`).
+        let seen = if flat.contains(['\u{0130}', '\u{03a3}']) { words(&flat) } else { content_words(&low) };
+        let at = row.get("at").and_then(Value::as_str).unwrap_or("").to_string();
+        let seat = row.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let session = row.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let body_no_paste = text.contains("<pasted_content").then(|| fold(&strip_pasted(text)));
+        if !self.gone.ids.contains(id) {
+            self.rows.push(self.every.len());
+            for w in &seen {
+                *self.df.entry(w.clone()).or_default() += 1;
+            }
+        }
+        self.every.push(Row { id: id.to_string(), at, seat, session, flat, low, body_no_paste, seen });
+        true
+    }
+
+    /// gen3 `refresh_miss(transcript)`: the record re-read, then the active transcript's unread tail, at most `cap` bytes
+    /// of it, for the owner's words the timer has not appended yet. A line the strict reader cannot decide leaves the
+    /// cursor where it was and says why.
+    fn refresh_miss(&mut self, transcript: Option<&str>, cap: u64, reader: &Ledgers<'_>) {
+        self.refresh();
+        let Some(path) = transcript.filter(|t| !t.is_empty()).map(PathBuf::from) else { return };
+        let unreadable = |e: &std::io::Error| Some(format!("active transcript unreadable ({})", os_error_name(e)));
+        // fail-open-allow: the transcript is the harness's file, opened as gen3 opens it (links followed); its error is the why
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                self.why = unreadable(&e);
+                return;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                self.why = unreadable(&e);
+                return;
+            }
+        };
+        if !meta.is_file() {
+            self.why = Some("active transcript unreadable (OSError)".to_string());
+            return;
+        }
+        let (ino, size) = ((meta.dev(), meta.ino()), meta.len());
+        let (held, mut offset, mut corrupt) = self.active.get(&path).copied().unwrap_or(((0, 0), 0, false));
+        if held != ino || offset > size {
+            (offset, corrupt) = (0, false);
+        }
+        let read_start = if size - offset > cap { size - cap - 1 } else { offset };
+        let read = if size - offset > cap {
+            // Start one byte early so a cut that lands on a line boundary keeps that line whole.
+            let start = size - cap - 1;
+            read_at(&mut file, start, cap + 1).map(|data| {
+                let cut = data.iter().position(|b| *b == b'\n').map_or(data.len(), |p| p + 1);
+                offset = start + cut as u64;
+                data[cut..].to_vec()
+            })
+        } else {
+            read_at(&mut file, offset, size - offset)
+        };
+        let data = match read {
+            Ok(d) => d,
+            Err(e) => {
+                self.why = unreadable(&e);
+                return;
+            }
+        };
+        if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && !data.is_empty() {
+            fleetd_infra::fs::fadvise_dontneed_range(&file, read_start, size.saturating_sub(read_start));
+        }
+        drop(file);
+        let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+        for (_, raw) in lines(&data, end) {
+            if !raw.windows(HUMAN.len()).any(|w| w == HUMAN) && !raw.windows(QUEUED.len()).any(|w| w == QUEUED) {
+                continue;
+            }
+            let record = match serde_json::from_slice::<Value>(raw) {
+                Ok(r @ Value::Object(_)) => r,
+                _ => {
+                    corrupt = true;
+                    continue;
+                }
+            };
+            match reader.backfill_row(&record) {
+                Ok(Some(row)) => {
+                    self.add(&row);
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    self.why = Some("owner provenance unavailable for the active transcript".to_string());
+                    return;
+                }
+            }
+        }
+        self.active.insert(path, (ino, offset + end as u64, corrupt));
+        if corrupt || end < data.len() {
+            self.why = Some("active transcript corrupt or incomplete".to_string());
+        }
+    }
+
+    /// gen3 `find(span)`: the newest row holding `span` (folded, case-blind), and the character offset it starts at. A span
+    /// with an ellipsis is found when every piece stands in one row, in order.
+    fn find(&self, span: &str) -> Option<(&Row, usize)> {
+        let low = fold(span).to_lowercase();
+        let pieces: Vec<&str> = low.split("...").flat_map(|p| p.split('\u{2026}')).map(|p| p.trim_matches(is_py_space)).filter(|p| !p.is_empty()).collect();
+        if pieces.is_empty() {
+            return None;
+        }
+        'rows: for row in self.rows.iter().rev().map(|n| &self.every[*n]) {
+            let (mut at, mut first) = (0usize, None);
+            for piece in &pieces {
+                let Some(hit) = row.low[at..].find(piece).map(|p| at + p) else { continue 'rows };
+                first.get_or_insert(hit);
+                at = hit + piece.len();
+            }
+            return Some((row, row.low[..first.unwrap_or(0)].chars().count()));
+        }
+        None
+    }
+
+    /// gen3 `nearest(text, ignore)`: the row sharing the most rare words with `text` (each scored by its log inverse
+    /// document count, an adjacent pair found together scored again), and the shared words rarest first.
+    fn nearest(&self, text: &str, ignore: &HashSet<String>) -> Option<(&Row, Vec<String>)> {
+        let want: BTreeSet<String> = words(text).into_iter().filter(|w| !ignore.contains(w)).collect();
+        if want.is_empty() || self.rows.is_empty() {
+            return None;
+        }
+        let n = self.rows.len() as f64;
+        let idf: HashMap<&str, f64> =
+            want.iter().map(|w| (w.as_str(), ((n + 1.0) / (self.df.get(w).copied().unwrap_or(0) as f64 + 1.0)).ln())).collect();
+        let lowered = fold(text).to_lowercase();
+        let seq = find_words(&lowered);
+        let pairs: Vec<(String, f64)> = seq
+            .windows(2)
+            .filter(|p| want.contains(p[0]) && want.contains(p[1]))
+            .map(|p| (format!("{} {}", p[0], p[1]), idf[p[0]] + idf[p[1]]))
+            .collect();
+        let (mut best, mut score) = (None, 0.0f64);
+        for row in self.rows.iter().map(|n| &self.every[*n]) {
+            let mut got: f64 = want.iter().filter(|w| row.seen.contains(*w)).map(|w| idf[w.as_str()]).sum();
+            if got > 0.0 {
+                got += pairs.iter().filter(|(pair, _)| row.low.contains(pair.as_str())).map(|(_, s)| s).sum::<f64>();
+            }
+            if got >= score && got > 0.0 {
+                (best, score) = (Some(row), got); // rows run oldest first, so a tie goes to the newer record
+            }
+        }
+        let best = best?;
+        let mut shared: Vec<String> = want.iter().filter(|w| best.seen.contains(*w)).cloned().collect();
+        shared.sort_by(|a, b| idf[b.as_str()].total_cmp(&idf[a.as_str()]).then_with(|| a.cmp(b)));
+        Some((best, shared))
+    }
+}
+
+fleetd_infra::heap_size!(Row; id, at, seat, session, flat, low, body_no_paste, seen);
+fleetd_infra::heap_size!(Withdrawals; path, ids, why);
+fleetd_infra::heap_size!(Index; path, head, every, rows, ids, df, why, active, gone);
+
+static INDEX_HELD: OnceLock<Mutex<HashMap<PathBuf, Index>>> = OnceLock::new();
+
+fn with_index<R>(path: PathBuf, f: impl FnOnce(&mut Index) -> R) -> R {
+    let mut held = INDEX_HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if !held.contains_key(&path) && held.len() >= HELD_MAX {
+        held.clear();
+    }
+    f(held.entry(path.clone()).or_insert_with(|| Index::new(path)))
+}
+
+fn setting<'a>(ctx: &'a LiveFactContext, key: &str) -> Option<&'a Value> {
+    ctx.settings.get(key).or_else(|| catalog_default(key))
+}
+
+fn setting_int(ctx: &LiveFactContext, key: &str, default: i64) -> i64 {
+    setting(ctx, key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(default)
+}
+
+fn record_path(ctx: &LiveFactContext) -> PathBuf {
+    fleetd_infra::ownerwords::record_path(&ctx.global_dir, ctx.settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), None)
+}
+
+const MAX_MISS_MB: i64 = 256;
+
+fn miss_cap_bytes(mb: i64) -> u64 {
+    (mb.clamp(1, MAX_MISS_MB) as u64) << 20
+}
+
+fn miss_cap(ctx: &LiveFactContext) -> u64 {
+    miss_cap_bytes(setting_int(ctx, K_MISS_MB, 8))
+}
+
+/// `ownerwords.find(span, transcript)` -> `{hit: {id, at, excerpt, cite} | null, why}` (gen3 quote_check `note_lines`'s
+/// lookup: the record, then on a miss or an unread record the active transcript).
+fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let span = args.get(0).and_then(Value::as_str).ok_or("ownerwords.find wants [span, transcript]")?;
+    let transcript = args.get(1).and_then(Value::as_str);
+    let width = setting_int(ctx, K_CONTEXT, 300).max(0) as usize;
+    let reader = Ledgers::new(&ctx.global_dir, &ctx.settings);
+    Ok(with_index(record_path(ctx), |idx| {
+        idx.refresh();
+        let mut hit = if idx.rows.is_empty() { None } else { idx.find(span) };
+        if hit.is_none() || idx.why.is_some() {
+            idx.refresh_miss(transcript, miss_cap(ctx), &reader);
+            hit = idx.find(span);
+        }
+        match (&idx.why, hit) {
+            (Some(why), _) => json!({"hit": null, "why": why}),
+            (None, Some((row, at))) => json!({
+                "hit": {"id": row.id, "at": row.at, "excerpt": excerpt(&row.flat, at, width), "cite": cite(&row.id)},
+                "why": null,
+            }),
+            (None, None) => json!({"hit": null, "why": null}),
+        }
+    }))
+}
+
+/// The words that name him, never the claim (gen3 quote_check `_nearest`): each one-word subject word, its possessive,
+/// and "per".
+fn ignore_words(ctx: &LiveFactContext) -> HashSet<String> {
+    let mut ignore = HashSet::from(["per".to_string()]);
+    for word in setting(ctx, K_SUBJECT).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        let word = word.trim_matches(is_py_space).to_lowercase();
+        if !word.is_empty() && !word.contains(' ') {
+            ignore.insert(format!("{word}'s"));
+            ignore.insert(word);
+        }
+    }
+    ignore
+}
+
+/// `ownerwords.nearest(sentence, width)` -> `{clause, why}`: the nearest-record clause gen3's `_nearest` writes, after
+/// the record and the active transcript are read; `why` when they do not read.
+fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let sentence = args.get(0).and_then(Value::as_str).ok_or("ownerwords.nearest wants [sentence, width]")?;
+    let width = args.get(1).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).ok_or("ownerwords.nearest wants a width")?.max(0) as usize;
+    let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str);
+    let reader = Ledgers::new(&ctx.global_dir, &ctx.settings);
+    let ignore = ignore_words(ctx);
+    Ok(with_index(record_path(ctx), |idx| {
+        idx.refresh_miss(transcript, miss_cap(ctx), &reader);
+        if let Some(why) = &idx.why {
+            return json!({"clause": null, "why": why});
+        }
+        let clause = if idx.rows.is_empty() {
+            " His record is empty here (no rows): nothing to compare.".to_string()
+        } else {
+            match idx.nearest(sentence, &ignore) {
+                None => " No record of his shares a rare word with it.".to_string(),
+                Some((row, shared)) => {
+                    let at = shared.iter().find_map(|w| row.low.find(w.as_str())).map_or(0, |b| row.low[..b].chars().count());
+                    let short: String = row.id.chars().take(8).collect();
+                    let names: Vec<&str> = shared.iter().take(4).map(String::as_str).collect();
+                    format!(
+                        " Nearest record of his (shares {}): record {short} ({}): \"{}\"",
+                        names.join(", "),
+                        when(&row.at),
+                        excerpt(&row.flat, at, width)
+                    )
+                }
+            }
+        };
+        json!({"clause": clause, "why": null})
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Open owner directives (gen3 fleetd/hooks/directives.py)
+// ---------------------------------------------------------------------------
+
+const K_DIR_ENABLED: &str = "owner_directives.enabled";
+const K_DIR_SHOWN: &str = "owner_directives.max_shown";
+const K_DIR_QUOTE: &str = "owner_directives.quote_chars";
+const K_DIR_CHARS: &str = "owner_directives.inject_chars";
+const K_DIR_MIN: &str = "owner_directives.min_chars";
+const K_DIR_AGE: &str = "owner_directives.max_age_h";
+const K_DIR_ASK: &str = "owner_directives.ask_pattern";
+const K_DIR_NARROW: &str = "owner_directives.narrow_words";
+const K_DIR_BROAD: &str = "owner_directives.broad_words";
+const K_SHELL_ACTS: &str = "quote_check.shell_acts";
+const K_SPAWN_TOOLS: &str = "quote_check.spawn_tools";
+const DIR_TAG: &str = "[fleet owner]";
+
+use fleetd_infra::ownerwords::acts_path;
+
+struct RelayRec {
+    source_id: String,
+    recipient: String,
+    by: String,
+    at: String,
+}
+
+/// gen3 `directives.Acts`: append-only sidecar read past a byte cursor.
+struct DirectivesActs {
+    path: PathBuf,
+    ino: Option<(u64, u64)>,
+    offset: u64,
+    sessions: HashMap<String, String>,
+    slugs: HashMap<String, String>,
+    closed: HashSet<String>,
+    relays: HashMap<String, RelayRec>,
+}
+
+impl DirectivesActs {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            ino: None,
+            offset: 0,
+            sessions: HashMap::new(),
+            slugs: HashMap::new(),
+            closed: HashSet::new(),
+            relays: HashMap::new(),
+        }
+    }
+
+    fn restart(&mut self) {
+        *self = Self::new(std::mem::take(&mut self.path));
+    }
+
+    fn refresh(&mut self) {
+        let mut file = match open_no_follow(&self.path, OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if self.offset > 0 || self.ino.is_some() {
+                    self.restart();
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+        let Ok(meta) = file.metadata() else { return };
+        let key = (meta.dev(), meta.ino());
+        if self.ino != Some(key) || meta.len() < self.offset {
+            self.restart();
+            self.ino = Some(key);
+        }
+        if meta.len() == self.offset {
+            return;
+        }
+        let Ok(data) = read_at(&mut file, self.offset, meta.len() - self.offset) else { return };
+        let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+        for (_, raw) in lines(&data, end).filter(|(_, l)| !l.is_empty()) {
+            let Ok(Value::Object(line)) = serde_json::from_slice::<Value>(raw) else { continue };
+            let Some(act) = line.get("act").and_then(Value::as_str) else { continue };
+            match act {
+                "bind" => {
+                    if let (Some(sess), Some(seat)) = (
+                        line.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                        line.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                    ) {
+                        self.sessions.insert(sess.to_string(), seat.to_string());
+                    }
+                }
+                "slug" => {
+                    if let (Some(id), Some(slug)) = (
+                        line.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                        line.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                    ) {
+                        self.slugs.insert(id.to_string(), slug.to_string());
+                    }
+                }
+                "close" => {
+                    if let Some(id) = line.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.closed.insert(id.to_string());
+                    }
+                }
+                "reopen" => {
+                    if let Some(id) = line.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.closed.remove(id);
+                    }
+                }
+                "relay" => {
+                    if let (Some(id), Some(source_id), Some(recipient), Some(by), Some(_row_id)) = (
+                        line.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                        line.get("source_id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                        line.get("recipient").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                        line.get("by").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                        line.get("relay_row_id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                    ) {
+                        let at = line.get("at").and_then(Value::as_str).unwrap_or("").to_string();
+                        self.relays.entry(id.to_string()).or_insert(RelayRec {
+                            source_id: source_id.to_string(),
+                            recipient: recipient.to_string(),
+                            by: by.to_string(),
+                            at,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.offset += end as u64;
+    }
+}
+
+fleetd_infra::heap_size!(RelayRec; source_id, recipient, by, at);
+fleetd_infra::heap_size!(DirectivesActs; path, sessions, slugs, closed, relays);
+
+static ACTS_HELD: OnceLock<Mutex<HashMap<PathBuf, DirectivesActs>>> = OnceLock::new();
+
+fn with_acts<R>(path: PathBuf, f: impl FnOnce(&mut DirectivesActs) -> R) -> R {
+    let mut held = ACTS_HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if !held.contains_key(&path) && held.len() >= HELD_MAX {
+        held.clear();
+    }
+    f(held.entry(path.clone()).or_insert_with(|| DirectivesActs::new(path)))
+}
+
+/// Non-blocking heap census readings of `facts/ownerwords.rs` (`INDEX_HELD` and `ACTS_HELD`).
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::Reading;
+    let idx_base = Reading::new("hooks.ownerwords.index", "facts/ownerwords.rs:INDEX_HELD", "HELD_MAX")
+        .bound(HELD_MAX);
+    let idx = match INDEX_HELD.get() {
+        Some(m) => idx_base.read(m, |r, held| r.of(held.len(), held)),
+        None => idx_base.entries(0).bytes(0),
+    };
+    let acts_base = Reading::new("hooks.ownerwords.acts", "facts/ownerwords.rs:ACTS_HELD", "HELD_MAX")
+        .bound(HELD_MAX);
+    let acts = match ACTS_HELD.get() {
+        Some(m) => acts_base.read(m, |r, held| r.of(held.len(), held)),
+        None => acts_base.entries(0).bytes(0),
+    };
+    vec![idx, acts]
+}
+
+struct OpenDirective {
+    id: String,
+    at: f64,
+    words: String,
+    slug: String,
+    relayed_by: Option<String>,
+    source_id: Option<String>,
+}
+
+fn setting_bool(ctx: &LiveFactContext, key: &str, default: bool) -> bool {
+    setting(ctx, key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn setting_words(ctx: &LiveFactContext, key: &str) -> Vec<String> {
+    setting(ctx, key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn asks(words: &str, min_chars: usize, re: &Regex) -> bool {
+    if words.chars().count() < min_chars {
+        return false;
+    }
+    let bytes = words.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'.' | b'!' | b'?') {
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'.' | b'!' | b'?') {
+            i += 1;
+        }
+        let sent = &words[start..i];
+        if !sent.trim_end().ends_with('?') && re.is_match(sent) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_word_or_apos(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\''
+}
+
+fn is_word_or_dash(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+fn preceded_by_negation(low: &str, start: usize) -> bool {
+    let mut from = start.saturating_sub(8);
+    while from < start && !low.is_char_boundary(from) {
+        from += 1;
+    }
+    let slice = &low[from..start];
+    let trimmed = slice.trim_end_matches(is_py_space);
+    if trimmed.len() == slice.len() {
+        return false;
+    }
+    for neg in ["not", "no", "never"] {
+        if let Some(before) = trimmed.strip_suffix(neg) {
+            if before.chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_phrase(words: &str, phrases: &[String], skip_negated: bool) -> Option<usize> {
+    let low = lower_in_place(words);
+    for raw in phrases {
+        let p = fold(raw).to_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(&p) {
+            let start = from + rel;
+            let end = start + p.len();
+            let left_ok = low[..start].chars().next_back().is_none_or(|c| !is_word_or_apos(c));
+            let right_ok = low[end..].chars().next().is_none_or(|c| !is_word_or_apos(c));
+            if left_ok && right_ok && (!skip_negated || !preceded_by_negation(&low, start)) {
+                return Some(low[..start].chars().count());
+            }
+            from = end;
+        }
+    }
+    None
+}
+
+fn names_slug(text: &str, slug: &str) -> bool {
+    let low = text.to_lowercase();
+    let needle = slug.to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(rel) = low[from..].find(&needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let left_ok = low[..start].chars().next_back().is_none_or(|c| !is_word_or_dash(c));
+        let right_ok = low[end..].chars().next().is_none_or(|c| !is_word_or_dash(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn directive_quote(words: &str, width: usize, around: Option<usize>) -> String {
+    let chars: Vec<char> = words.chars().collect();
+    if chars.len() <= width {
+        return words.to_string();
+    }
+    let span = width.saturating_sub(2);
+    let start = around.map_or(0, |a| a.saturating_sub(width / 3));
+    let end = chars.len().min(start.saturating_add(span));
+    let start = end.saturating_sub(span);
+    let mid: String = chars[start..end].iter().collect();
+    let mut out = String::new();
+    if start > 0 {
+        out.push('\u{2026}');
+    }
+    out.push_str(mid.trim());
+    if end < chars.len() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// The owner directive id a line prints: a record UUID's first two groups (`a59193fa-1405`). It carries the dash that
+/// routes `fleet chat ack <id> done` to the directive and not to a chat row (fleetd-chat ackop `owner_directive_call`);
+/// the first group alone (8 hex, printed until 12-12) is a chat row id's shape too.
+const SHOWN_ID: usize = 13;
+
+fn take_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn open_directives(
+    ctx: &LiveFactContext,
+    seat: Option<&str>,
+    session: Option<&str>,
+) -> (Vec<OpenDirective>, bool) {
+    let now = ctx.now_epoch;
+    let horizon = setting_int(ctx, K_DIR_AGE, 24).max(1) as f64 * 3600.0;
+    let min_chars = setting_int(ctx, K_DIR_MIN, 60).max(0) as usize;
+    let max_shown = setting_int(ctx, K_DIR_SHOWN, 3).max(0) as usize;
+    let ask_pat = setting(ctx, K_DIR_ASK).and_then(Value::as_str).unwrap_or("");
+    let ask_re = py_regex(ask_pat).ok();
+    let rec_path = record_path(ctx);
+    let sidecar = acts_path(&rec_path);
+
+    with_index(rec_path, |idx| {
+        idx.refresh();
+        with_acts(sidecar, |acts| {
+            acts.refresh();
+            let bind_needed = match (seat, session) {
+                (Some(st), Some(sid)) => acts.sessions.get(sid).map(String::as_str) != Some(st),
+                _ => false,
+            };
+            let mut found = Vec::new();
+            let mut by_id: HashMap<&str, &Row> = HashMap::new();
+            // One owner prompt the record holds twice (fleetd_infra::ownerwords::twin_key) is one directive: a close of
+            // either row closes it, and it is shown once.
+            let twin = |row: &Row| fleetd_infra::ownerwords::twin_key(row.session.as_deref(), &row.at, &row.flat);
+            let closed_twins: HashSet<String> = idx
+                .rows
+                .iter()
+                .map(|&pos| &idx.every[pos])
+                .filter(|row| acts.closed.contains(&row.id))
+                .filter_map(twin)
+                .collect();
+            let mut shown_twins: HashSet<String> = HashSet::new();
+            for &pos in &idx.rows {
+                let row = &idx.every[pos];
+                by_id.insert(row.id.as_str(), row);
+                let Some(at) = UtcTimestamp::parse_iso_utc(&row.at).map(UtcTimestamp::as_unix_f64) else {
+                    continue;
+                };
+                if now - at > horizon || at - now > 300.0 {
+                    continue;
+                }
+                let owner = row
+                    .seat
+                    .as_deref()
+                    .or_else(|| row.session.as_deref().and_then(|s| acts.sessions.get(s).map(String::as_str)));
+                let mine = (seat.is_some() && owner == seat)
+                    || (owner.is_none() && session.is_some() && row.session.as_deref() == session);
+                if !mine || acts.closed.contains(&row.id) {
+                    continue;
+                }
+                if let Some(key) = twin(row) {
+                    if closed_twins.contains(&key) || !shown_twins.insert(key) {
+                        continue;
+                    }
+                }
+                let words = row.body();
+                if ask_re.as_ref().is_some_and(|re| asks(words, min_chars, re)) {
+                    let slug = acts
+                        .slugs
+                        .get(&row.id)
+                        .cloned()
+                        .unwrap_or_else(|| take_chars(&row.id, 6));
+                    found.push(OpenDirective {
+                        id: row.id.clone(),
+                        at,
+                        words: words.to_string(),
+                        slug,
+                        relayed_by: None,
+                        source_id: None,
+                    });
+                }
+            }
+            if let Some(seat_name) = seat {
+                for (rid, rec) in &acts.relays {
+                    if rec.recipient != seat_name || acts.closed.contains(rid) {
+                        continue;
+                    }
+                    let Some(src) = by_id.get(rec.source_id.as_str()) else { continue };
+                    let Some(at) = UtcTimestamp::parse_iso_utc(&rec.at).map(UtcTimestamp::as_unix_f64) else {
+                        continue;
+                    };
+                    if now - at > horizon || at - now > 300.0 {
+                        continue;
+                    }
+                    let words = src.body();
+                    if words.is_empty() {
+                        continue;
+                    }
+                    let slug = acts
+                        .slugs
+                        .get(rid)
+                        .cloned()
+                        .unwrap_or_else(|| take_chars(rid, 10));
+                    found.push(OpenDirective {
+                        id: rid.clone(),
+                        at,
+                        words: words.to_string(),
+                        slug,
+                        relayed_by: Some(rec.by.clone()),
+                        source_id: Some(rec.source_id.clone()),
+                    });
+                }
+            }
+            found.sort_by(|a, b| b.at.total_cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+            found.truncate(max_shown);
+            (found, bind_needed)
+        })
+    })
+}
+
+/// `directives.prompt_lines` directly from `owner-words.jsonl` + `owner-words.directives.jsonl`.
+pub(crate) fn directives_prompt_lines(ctx: &LiveFactContext, seat: Option<&str>) -> Value {
+    if !setting_bool(ctx, K_DIR_ENABLED, true) || ctx.sidechain_agent().is_some() {
+        return json!({ "text": "", "ids": [] });
+    }
+    let session = ctx.session_id();
+    let (shown, bind_needed) = open_directives(ctx, seat, session);
+    if shown.is_empty() {
+        return json!({ "text": "", "ids": [], "bind": bind_needed });
+    }
+    let cap = setting_int(ctx, K_DIR_CHARS, 1000).max(0) as usize;
+    let quote_chars = setting_int(ctx, K_DIR_QUOTE, 200).max(40) as usize;
+    let broad = setting_words(ctx, K_DIR_BROAD);
+    let head = format!(
+        "{DIR_TAG} Open directives, his words, newest first; your passive headline names each [slug] with its state. Close with evidence: fleet store get hook:owner-directives."
+    );
+    let mut lines = vec![head];
+    let mut used = lines[0].chars().count();
+    let mut ids = Vec::new();
+    for d in &shown {
+        let hit = find_phrase(&d.words, &broad, false);
+        let ex = directive_quote(&d.words, quote_chars, hit);
+        let age = crate::settle::ownerask::oa_age(ctx.now_epoch - d.at);
+        let line = match &d.relayed_by {
+            Some(by) => format!(
+                "- [{}] {} [RELAYED by {} from {}], {} ago: \"{}\" closed by: nothing yet",
+                d.slug,
+                take_chars(&d.id, 10),
+                by,
+                take_chars(d.source_id.as_deref().unwrap_or(""), 8),
+                age,
+                ex
+            ),
+            None => format!(
+                "- [{}] {}, {} ago: \"{}\" closed by: nothing yet",
+                d.slug,
+                take_chars(&d.id, SHOWN_ID),
+                age,
+                ex
+            ),
+        };
+        let len = line.chars().count();
+        if used + 1 + len > cap {
+            break;
+        }
+        lines.push(line);
+        ids.push(Value::String(d.id.clone()));
+        used += 1 + len;
+    }
+    if lines.len() == 1 {
+        return json!({ "text": "", "ids": [], "bind": bind_needed });
+    }
+    json!({ "text": lines.join("\n"), "ids": ids, "bind": bind_needed })
+}
+
+fn collect_strings(v: &Value, depth: usize, out: &mut Vec<String>) {
+    if depth > 6 {
+        return;
+    }
+    match v {
+        Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_strings(item, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                collect_strings(val, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn act_text(ctx: &LiveFactContext) -> Option<String> {
+    let tool = ctx.scalars.tool.as_str()?;
+    let tin = ctx.payload.get("tool_input").and_then(Value::as_object);
+    if matches!(tool, "Bash" | "Monitor") {
+        let acts = setting_words(ctx, K_SHELL_ACTS);
+        if acts.is_empty() {
+            return None;
+        }
+        let cmd_str = ctx.scalars.command.as_deref().unwrap_or("");
+        if !acts.iter().any(|lead| lead.split_whitespace().next().is_some_and(|w| cmd_str.contains(w))) {
+            return None;
+        }
+        let read = ctx.shell_read().ok()?;
+        let mut sent = Vec::new();
+        for cmd in &read.commands {
+            let argv: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+            if argv.is_empty() {
+                continue;
+            }
+            let joined = argv.join(" ");
+            if acts.iter().any(|a| names_slug(&joined, a)) {
+                let spoken: Vec<&str> = argv[1..].iter().copied().filter(|w| w.trim().contains(' ')).collect();
+                if spoken.is_empty() {
+                    sent.push(argv[1..].join(" "));
+                } else {
+                    sent.push(spoken.join("\n"));
+                }
+                if let Some((body, _)) = &cmd.stdin_body {
+                    sent.push(body.clone());
+                }
+            }
+        }
+        return (!sent.is_empty()).then(|| sent.join("\n"));
+    }
+    let spawn_tools = setting_words(ctx, K_SPAWN_TOOLS);
+    if spawn_tools.iter().any(|t| t == tool) {
+        let mut parts = Vec::new();
+        if let Some(m) = tin {
+            for val in m.values() {
+                collect_strings(val, 0, &mut parts);
+            }
+        }
+        return (!parts.is_empty()).then(|| parts.join("\n"));
+    }
+    None
+}
+
+fn scope_note_already_said(ctx: &LiveFactContext, session: &str, steer: &str) -> bool {
+    let seg: String = session
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let trimmed = seg.trim_matches('.');
+    let safe = if trimmed.is_empty() { "default" } else { trimmed };
+    let path = ctx.state_root.join(".state/scope-notes").join(format!("{safe}.json"));
+    read_json_opt(&path)
+        .ok()
+        .flatten()
+        .and_then(|d| d.get("entries").and_then(Value::as_array).cloned())
+        .is_some_and(|entries| {
+            entries.iter().any(|e| {
+                e.get("steer").and_then(Value::as_str) == Some(steer)
+                    && e.get("agent").and_then(Value::as_str).is_none()
+            })
+        })
+}
+
+/// `directives.scope_note` directly from `owner-words.jsonl` + `owner-words.directives.jsonl`.
+pub(crate) fn directives_scope_note(ctx: &LiveFactContext, seat: Option<&str>) -> Value {
+    if !setting_bool(ctx, K_DIR_ENABLED, true) || ctx.sidechain_agent().is_some() {
+        return Value::Null;
+    }
+    let Some(raw_text) = act_text(ctx) else { return Value::Null };
+    let folded = fold(&raw_text);
+    let narrow_words = setting_words(ctx, K_DIR_NARROW);
+    let Some(narrow_at) = find_phrase(&folded, &narrow_words, true) else { return Value::Null };
+    let broad_words = setting_words(ctx, K_DIR_BROAD);
+    let session = ctx.session_id();
+    let (shown, _) = open_directives(ctx, seat, session);
+    let low_text = raw_text.to_lowercase();
+    for d in &shown {
+        let short_id = take_chars(&d.id, 8).to_lowercase();
+        if !low_text.contains(&short_id) && !names_slug(&raw_text, &d.slug) {
+            continue;
+        }
+        let Some(broad_at) = find_phrase(&d.words, &broad_words, false) else { continue };
+        let said = directive_quote(&folded, 90, Some(narrow_at));
+        let his = directive_quote(&d.words, 90, Some(broad_at));
+        let line = format!(
+            "{DIR_TAG} scope: this act says \"{said}\" about [{}]; his words ({}) say \"{his}\". It goes on; say why you narrowed his directive, or widen the work.",
+            d.slug,
+            take_chars(&d.id, SHOWN_ID),
+        );
+        let steer = format!("owner-directives.scope.{}", &sha256_hex(line.as_bytes())[..12]);
+        if let Some(sid) = session {
+            if scope_note_already_said(ctx, sid, &steer) {
+                return Value::Null;
+            }
+            return json!({ "line": line, "session": sid, "agent": Value::Null, "steer": steer });
+        }
+        return Value::String(line);
+    }
+    Value::Null
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn miss_cap_bytes_clamps_extreme_values_without_shift_overflow() {
+        assert_eq!(miss_cap_bytes(i64::MAX), (MAX_MISS_MB as u64) << 20);
+        assert_eq!(miss_cap_bytes(1 << 44), (MAX_MISS_MB as u64) << 20);
+        assert_eq!(miss_cap_bytes(0), 1 << 20);
+        assert_eq!(miss_cap_bytes(-10), 1 << 20);
+        assert_eq!(miss_cap_bytes(8), 8 << 20);
+    }
+
+    #[test]
+    fn directive_quote_handles_extreme_around_offset_without_overflow() {
+        let text = "a".repeat(200);
+        let q = directive_quote(&text, 40, Some(usize::MAX));
+        assert!(!q.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cite_tests {
+    /// A citation names the row and the native verbs, never a gen3 script or interpreter (gen5 ships no ownerwords.py).
+    #[test]
+    fn a_citation_names_the_row_and_no_gen3_script() {
+        let line = super::cite("c7cafe67-c90f-498f-b5ca-e78910fe221a");
+        assert!(line.starts_with("reopen: row c7cafe67 of the owner's record"), "{line}");
+        assert!(line.contains("fleet chat ack c7cafe67 done --sha S|--task T|--reply TEXT"), "{line}");
+        for gone in ["ownerwords.py", "python3", "--state-root", "fleetd/hooks/"] {
+            assert!(!line.contains(gone), "the citation names a gen3 script reader ({gone:?}): {line}");
+        }
+    }
+}

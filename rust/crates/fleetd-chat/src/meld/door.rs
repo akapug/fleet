@@ -1,0 +1,2547 @@
+//! The meld door (gen3 fleetd/chatread/parts/meld.py): a room two or more seats converge in, as rows and nothing else.
+//!
+//! The room is the state: a seat's status and members are a function of the room's rows and one read position, so there is
+//! no second store to replay. `answer` builds the rows, the client signs each (`sign_hex`), and `chat.post` commits them. A
+//! row that closes on a commit carries the block it owes the agreement record (`block_of`): the client has fleetd hear it
+//! (`meld.block`) before the row posts, and `chat.post` refuses a close nobody heard (`unheard`). An outcome on a commit is
+//! the agreement record's alone: no count of rows in the room agrees anything. What the door prints is data, meld.json
+//! beside this file (gen3's own).
+//!
+//! Every verb gen3's door serves is served here. Each call that read a room ends by printing again what the seat is still owed
+//! among the rows it passed (`_again`, over delivery.rs `owed`). Left out: a stall wake's rescuers are not read, and a rapid
+//! meld's end record is not written, since both are the meeting timer's (stallwake.py) and no meeting timer runs here yet.
+
+use super::block::{self as meldblock};
+use super::{converge, meeting, standing};
+use crate::agreement::{self, RoomRecord};
+use crate::postop::{Poster, Refused};
+use crate::render::{Line, Row};
+use crate::rows::read_checked;
+use crate::store::{seat_key, slug, ChatStore};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use fleetd_infra::pyjson::{self, PyJson};
+use std::sync::OnceLock;
+
+type R<T> = Result<T, Refused>;
+
+mod contests;
+mod help;
+mod pack;
+mod pair;
+mod rapid;
+mod stallwake;
+pub use rapid::{commit_check as rapid_commit_check, lines as rapid_melds_lines, wait as rapid_wait};
+pub use stallwake::Watch;
+/// `review(tip, peers)`: each peer's review eligibility (the seat domain's answer).
+pub type Review<'a> = &'a dyn Fn(&str, &[String]) -> BTreeMap<String, Value>;
+/// The rows one call showed or claims: (index, the lines that showed it, or None for a row read silently).
+type Seen = Vec<(usize, Option<String>)>;
+/// Peers grouped by the one reason they share.
+type ByReason = Vec<(String, Vec<String>)>;
+
+pub const MARKERS: [&str; 4] = ["YIELD", "HOLD", "DONE", "ABORT"];
+pub const EXIT_NOTHING: i64 = 3;
+pub const EXIT_ABORT: i64 = 4;
+const SUBMIT: &str = "MELD SUBMIT";
+const SETTING_STATUS_H: &str = "meld.owed_turn_window_h";
+const EVERY_VERB: [&str; 5] = ["--seat", "--room", "--wait", "-h", "--help"];
+
+// ---------------------------------------------------------------------------------------------------------------- text
+
+fn texts() -> &'static Map<String, Value> {
+    static TEXT: OnceLock<Map<String, Value>> = OnceLock::new();
+    TEXT.get_or_init(|| serde_json::from_str(include_str!("meld.json")).expect("meld.json is a JSON object"))
+}
+
+type Kw<'a> = &'a [(&'a str, String)];
+
+/// Python's `template % dict`: `%(name)s` and `%(name)d` take the named value, `%%` is a percent sign.
+fn fmt(tpl: &str, kw: Kw) -> String {
+    let mut out = String::new();
+    let mut rest = tpl;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        if let Some(after) = tail.strip_prefix('%') {
+            out.push('%');
+            rest = after;
+        } else if let Some(named) = tail.strip_prefix('(') {
+            let close = named.find(')').unwrap_or(named.len());
+            let name = &named[..close];
+            out.push_str(kw.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str()).unwrap_or(""));
+            rest = named.get(close + 2..).unwrap_or("");
+        } else {
+            out.push('%');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What this door prints for `key`: its lines (a meld.json list, or one line).
+fn tl(key: &str, kw: Kw) -> Vec<String> {
+    match texts().get(key) {
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(|s| fmt(s, kw)).collect(),
+        Some(Value::String(s)) => vec![fmt(s, kw)],
+        _ => vec![key.to_string()],
+    }
+}
+
+fn t(key: &str, kw: Kw) -> String {
+    tl(key, kw).join("\n")
+}
+
+fn t_next(key: &str, kw: Kw) -> String {
+    let tpl = texts().get("next_step").and_then(|n| n.get(key)).and_then(Value::as_str).unwrap_or(key);
+    fmt(tpl, kw)
+}
+
+fn refused(text: String) -> Refused {
+    Refused { text, rc: 2 }
+}
+
+fn refuse(via: &str, key: &str, kw: Kw) -> Refused {
+    refused(format!("fleet chat {via}: {}", t(key, kw)))
+}
+
+fn kv(k: &'static str, v: impl ToString) -> (&'static str, String) {
+    (k, v.to_string())
+}
+
+pub fn usage(via: &str) -> String {
+    t("usage", &[kv("via", via), kv("outcome", meldblock::OUTCOME_LINE), kv("agree", meldblock::agree_command("ROOM", "SHA", true, &[]))])
+}
+
+// -------------------------------------------------------------------------------------------------------- python words
+
+fn py_space(c: char) -> bool {
+    meldblock::is_py_space(c)
+}
+
+fn word_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+fn cf(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// names._sentence_safe: a seat name as a sentence may quote it.
+fn safe(s: &str) -> String {
+    crate::render::launder(s)
+}
+
+fn names(xs: &[String], sep: &str) -> String {
+    xs.iter().map(|x| safe(x)).collect::<Vec<_>>().join(sep)
+}
+
+fn pinned<'a>(xs: impl IntoIterator<Item = &'a String>) -> String {
+    xs.into_iter().map(|x| safe(x)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
+}
+
+fn at_names(xs: &[String]) -> String {
+    xs.iter().map(|x| format!("@{}", safe(x))).collect::<Vec<_>>().join(", ")
+}
+
+fn has(names: &[String], seat: &str) -> bool {
+    names.iter().any(|x| cf(x) == cf(seat))
+}
+
+fn sorted(xs: &BTreeSet<String>) -> Vec<String> {
+    xs.iter().cloned().collect()
+}
+
+fn digits_at(s: &str, from: usize) -> Option<(i64, usize)> {
+    let run = s[from..].bytes().take_while(u8::is_ascii_digit).count();
+    (run > 0).then(|| (s[from..from + run].parse().unwrap_or(i64::MAX), from + run))
+}
+
+/// A run of `[\w.-]` (or with `extra`) at `from`: its end.
+fn name_run(s: &str, from: usize, extra: &str) -> usize {
+    from + s[from..].chars().take_while(|&c| word_char(c) || c == '.' || c == '-' || extra.contains(c)).map(char::len_utf8).sum::<usize>()
+}
+
+/// `_EPOCH_RE.search`: `\[MELD(?:-INVITE)? e:(\d+)\]`.
+fn epoch_stamp(text: &str) -> Option<i64> {
+    text.match_indices("[MELD").find_map(|(i, _)| {
+        let mut j = i + 5;
+        if text[j..].starts_with("-INVITE") {
+            j += 7;
+        }
+        let j = j + text[j..].strip_prefix(" e:").map(|_| 3)?;
+        let (n, end) = digits_at(text, j)?;
+        text[end..].starts_with(']').then_some(n)
+    })
+}
+
+/// `_READY_RE.search`: `\bREADY:(\d+)\b`.
+fn ready_stamp(text: &str) -> Option<i64> {
+    text.match_indices("READY:").find_map(|(i, _)| {
+        if text[..i].chars().next_back().is_some_and(word_char) {
+            return None;
+        }
+        let (n, end) = digits_at(text, i + 6)?;
+        (!text[end..].chars().next().is_some_and(word_char)).then_some(n)
+    })
+}
+
+/// `_MARKER_RE.search`: `\[(YIELD|HOLD|DONE|ABORT)\]\s*$`.
+fn floor_marker(text: &str) -> Option<&'static str> {
+    let t = text.trim_end_matches(py_space);
+    MARKERS.into_iter().find(|m| t.ends_with(&format!("[{m}]")))
+}
+
+/// `_SEED_RE.match`: `\A\s*\[MELD e:(\d+)\] PROBLEM: `.
+fn seed_stamp(text: &str) -> Option<i64> {
+    let t = text.trim_start_matches(py_space);
+    let (n, end) = digits_at(t, t.strip_prefix("[MELD e:").map(|_| 8)?)?;
+    t[end..].starts_with("] PROBLEM: ").then_some(n)
+}
+
+/// `re.findall(r"convener=([\w.-]+) invited=", text)`.
+fn conveners(text: &str) -> Vec<String> {
+    text.match_indices("convener=")
+        .filter_map(|(i, _)| {
+            let start = i + 9;
+            let end = name_run(text, start, "");
+            (end > start && text[end..].starts_with(" invited=")).then(|| text[start..end].to_string())
+        })
+        .collect()
+}
+
+/// `_INVITED_RE`: `convener=[\w.-]+ invited=([\w.,-]+)(?= cap=\d| \|)`.
+fn invited(seed: &str) -> Vec<String> {
+    for (i, _) in seed.match_indices("convener=") {
+        let end = name_run(seed, i + 9, "");
+        let Some(at) = (end > i + 9).then(|| seed[end..].strip_prefix(" invited=")).flatten() else { continue };
+        let start = seed.len() - at.len();
+        let stop = name_run(seed, start, ",");
+        let rest = &seed[stop..];
+        let capped = rest.strip_prefix(" cap=").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        if stop > start && (rest.starts_with(" |") || capped) {
+            return seed[start..stop].split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// `pk.AtToken([A-Za-z0-9._-]{1,64})`: each `@name` not glued to a name before it.
+fn at_tokens(text: &str) -> Vec<String> {
+    let cs: Vec<char> = text.chars().collect();
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let (mut out, mut pos) = (Vec::new(), 0);
+    while let Some(at) = (pos..cs.len()).find(|&i| cs[i] == '@') {
+        let start = at + 1;
+        let mut j = start;
+        while j < cs.len() && j - start < 64 && name(cs[j]) {
+            j += 1;
+        }
+        if j == start || (at > 0 && name(cs[at - 1])) {
+            pos = at + 1;
+            continue;
+        }
+        out.push(cs[start..j].iter().collect());
+        pos = j;
+    }
+    out
+}
+
+fn rows_text(m: &Row, key: &str) -> String {
+    m.get(key).map(crate::render::py_str).unwrap_or_default()
+}
+
+fn now_s() -> i64 {
+    crate::readop::now_epoch()
+}
+
+// ------------------------------------------------------------------------------------------------------------ the room
+
+/// One row that says something: (sender, text, epoch, READY's epoch, marker), as `_parse` reads it.
+#[derive(Clone, Debug)]
+struct Said {
+    from: String,
+    text: String,
+    epoch: Option<i64>,
+    ready: Option<i64>,
+    marker: Option<&'static str>,
+}
+
+/// `_parse`: a foreign row says nothing here, and a quoted DONE in a plain post is no close the door sealed.
+fn parse(m: &Row) -> Option<Said> {
+    if m.get("foreign").is_some_and(|f| !f.is_null()) || crate::render::truthy(m.get("react")) {
+        return None;
+    }
+    let text = m.get("text").and_then(Value::as_str).unwrap_or("");
+    let from = rows_text(m, "from");
+    if text.is_empty() || from.is_empty() {
+        return None;
+    }
+    let mut marker = floor_marker(text);
+    if marker == Some("DONE") && m.get("meld_marker").and_then(Value::as_str) != Some("DONE") {
+        marker = None;
+    }
+    Some(Said { from, text: text.to_string(), epoch: epoch_stamp(text), ready: ready_stamp(text), marker })
+}
+
+/// gen3 fleetd/gcrooms.py `finished`: every party of the newest round (the convener and the seats its problem statement
+/// invited) closed its side with a DONE the door sealed or an ABORT; a room with no stamped round is not finished.
+pub fn finished(rows: Vec<Row>) -> bool {
+    let room = Room::of(rows);
+    let (Some(epoch), Some(convener), seed) = room.seed(None, true) else { return false };
+    if convener.is_empty() {
+        return false;
+    }
+    let mut parties: BTreeSet<String> = invited(seed.as_deref().unwrap_or("")).into_iter().collect();
+    parties.insert(convener);
+    let closed: BTreeSet<String> = room
+        .said()
+        .filter(|s| s.epoch == Some(epoch) && matches!(s.marker, Some("DONE" | "ABORT")))
+        .map(|s| s.from.clone())
+        .collect();
+    parties.is_subset(&closed)
+}
+
+/// gen3 meldstanding.fold(rows, carries)["pair"]: the standing room's pair as its rows (and carried resume points) say.
+pub fn standing_pair(rows: &[Row], carries: Option<&[Value]>) -> Vec<String> {
+    let parsed = pair::standing_rows(rows);
+    let head = parsed.first().map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
+    standing::fold(&parsed, carries, head.as_deref()).pair
+}
+
+struct Room {
+    rows: Vec<Row>,
+    said: Vec<Option<Said>>,
+}
+
+impl Room {
+    fn of(rows: Vec<Row>) -> Self {
+        let said = rows.iter().map(parse).collect();
+        Self { rows, said }
+    }
+
+    fn read(store: &ChatStore, room: &str) -> R<Self> {
+        let got = read_checked(store, room);
+        if got.fault.as_deref() == Some("unreadable") {
+            return Err(refused(t("unreadable", &[kv("room", room)])));
+        }
+        Ok(Self::of(got.rows.clone()))
+    }
+
+    fn with(&self, more: impl IntoIterator<Item = Row>) -> Self {
+        Self::of(self.rows.iter().cloned().chain(more).collect())
+    }
+
+    fn said(&self) -> impl Iterator<Item = &Said> {
+        self.said.iter().flatten()
+    }
+
+    /// `_door_turns`: (sender, epoch) of each turn the door sealed (`meld_marker`).
+    fn door_turns(&self) -> Vec<(String, i64)> {
+        self.rows
+            .iter()
+            .zip(&self.said)
+            .filter(|(m, _)| crate::render::truthy(m.get("meld_marker")))
+            .filter_map(|(_, s)| s.as_ref().and_then(|s| Some((s.from.clone(), s.epoch?))))
+            .collect()
+    }
+
+    /// `_seeds`: (epoch, convener, text, index) of each problem statement its convener wrote.
+    fn seeds(&self) -> Vec<(i64, String, String, usize)> {
+        self.said
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let s = s.as_ref()?;
+                let e = seed_stamp(&s.text)?;
+                let conv = conveners(&s.text);
+                (conv.last().is_none_or(|c| *c == s.from)).then(|| (e, s.from.clone(), s.text.clone(), i))
+            })
+            .collect()
+    }
+
+    /// `_seed`: (epoch, convener, text) of the newest problem statement, or the one at `epoch`; loose, a room with none
+    /// answers from its first stamped row.
+    fn seed(&self, epoch: Option<i64>, loose: bool) -> (Option<i64>, Option<String>, Option<String>) {
+        let found = self.seeds().into_iter().filter(|s| epoch.is_none_or(|e| e == s.0)).max_by_key(|s| (s.0, s.3));
+        if let Some((e, c, text, _)) = found {
+            return (Some(e), Some(c), Some(text));
+        }
+        if loose {
+            if let Some(s) = self.said().find(|s| s.epoch.is_some() && epoch.is_none_or(|e| Some(e) == s.epoch)) {
+                return (s.epoch, Some(s.from.clone()), Some(s.text.clone()));
+            }
+        }
+        (epoch, None, None)
+    }
+
+    /// `_reviewers`: the seats the room's invite asked, at `epoch` (else the newest).
+    fn reviewers(&self, epoch: Option<i64>) -> Vec<String> {
+        invited(self.seed(epoch, false).2.as_deref().unwrap_or(""))
+    }
+
+    /// `_seat_epoch`: the newest epoch this seat convened or joined, or one where the door sealed a turn of its.
+    fn seat_epoch(&self, seat: &str) -> Option<i64> {
+        let convened = self.seeds().into_iter().filter(|s| s.1 == seat).map(|s| s.0);
+        let joined = self.said().filter(|s| s.from == seat && s.ready.is_some() && s.epoch == s.ready && s.marker.is_none()).filter_map(|s| s.epoch);
+        let turns = self.door_turns().into_iter().filter(|(f, _)| f == seat).map(|(_, e)| e);
+        convened.chain(joined).chain(turns).max()
+    }
+
+    fn no_epoch(&self, room: &str, epoch: i64, how: &str) -> String {
+        let held: BTreeSet<i64> = self.seeds().iter().map(|s| s.0).collect();
+        let mut out = t("no_epoch", &[kv("epoch", epoch), kv("room", room)]);
+        if held.is_empty() {
+            out += &t("holds_none", &[]);
+            out += how;
+        } else {
+            out += &t("holds", &[kv("held", held.iter().map(|e| format!("e:{e}")).collect::<Vec<_>>().join(", "))]);
+        }
+        out
+    }
+
+    /// `_named_seed`: (convener, seed) at `epoch`, or the refusal naming the epochs the room holds.
+    fn named_seed(&self, room: &str, epoch: i64, via: &str) -> R<(String, String)> {
+        match self.seed(Some(epoch), false) {
+            (_, Some(c), Some(s)) => Ok((c, s)),
+            _ => Err(refused(format!("fleet chat {via}: {}", self.no_epoch(room, epoch, &t("was_invited", &[kv("room", room)]))))),
+        }
+    }
+}
+
+/// `_room_ref`: ROOM or ROOM@EPOCH.
+fn room_ref(reference: &str, via: &str) -> R<(String, Option<i64>)> {
+    let Some((room, epoch)) = reference.split_once('@') else { return Ok((reference.to_string(), None)) };
+    let room = room.trim_start();
+    let epoch = epoch.trim_end();
+    let ok = !room.is_empty() && !room.contains(py_space) && !epoch.is_empty() && epoch.len() <= 12 && epoch.bytes().all(|b| b.is_ascii_digit());
+    if !ok {
+        return Err(refuse(via, "room_ref", &[kv("got", crate::render::py_repr(&json!(reference)))]));
+    }
+    Ok((room.to_string(), epoch.parse().ok()))
+}
+
+// ----------------------------------------------------------------------------------------------- one seat's side of it
+
+/// `_state`: this seat's side of a meld, its own rows wherever they are and the others' as far as it has read.
+#[derive(Clone, Debug, Default)]
+struct St {
+    epoch: i64,
+    convener: Option<String>,
+    seed: String,
+    role: &'static str,
+    invited: Vec<String>,
+    accept: BTreeSet<String>,
+    done: BTreeSet<String>,
+    spoke: BTreeSet<String>,
+    joined: BTreeSet<String>,
+    aborted: bool,
+    own_done: bool,
+    own_spoke: bool,
+    converge: bool,
+    blind: Option<i64>,
+    revealed: bool,
+    revealed_by: Option<String>,
+    outside: Vec<String>,
+}
+
+struct Door<'a> {
+    store: &'a ChatStore,
+    poster: &'a Poster<'a>,
+    seat: String,
+    via: String,
+    client: Value,
+    session: Option<String>,
+    review: Review<'a>,
+}
+
+impl Door<'_> {
+    fn state(&self, room: &Room, epoch: i64, idx: usize) -> St {
+        let seat = self.seat.as_str();
+        let (_, convener, seed) = room.seed(Some(epoch), true);
+        let seed = seed.unwrap_or_default();
+        let invited = invited(&seed);
+        let mut st = St {
+            epoch,
+            role: if convener.as_deref() == Some(seat) { "convener" } else { "joiner" },
+            accept: convener.iter().chain(invited.iter()).filter(|s| *s != seat).cloned().collect(),
+            converge: converge::is_converge(&seed),
+            blind: converge::blind_window(&seed),
+            convener,
+            invited,
+            seed,
+            ..St::default()
+        };
+        let mut mine = room.rows.len();
+        for (i, got) in room.said.iter().enumerate() {
+            let Some(got) = got else { continue };
+            if got.from != seat || got.epoch.is_some_and(|e| e != epoch) {
+                continue;
+            }
+            if got.ready.is_some() && got.marker.is_none() {
+                mine = mine.min(i);
+            } else if let Some(mk) = got.marker.filter(|_| seed_stamp(&got.text).is_none()) {
+                st.own_spoke = true;
+                st.own_done |= mk == "DONE";
+                st.aborted |= mk == "ABORT";
+            }
+        }
+        for s in room.said[..mine].iter().flatten() {
+            if s.from != seat && s.epoch.is_some() && s.ready == Some(epoch) && s.marker.is_none() {
+                st.accept.insert(s.from.clone());
+            }
+        }
+        if seed_stamp(&st.seed).is_none() {
+            let conv = st.convener.clone().unwrap_or_default();
+            st.accept.remove(&conv);
+            st.accept.extend(room.door_turns().into_iter().filter(|(_, e)| *e == epoch).map(|(f, _)| f));
+            st.accept.remove(seat);
+        }
+        for s in room.said[..idx.min(room.said.len())].iter().flatten() {
+            self.step(&mut st, s);
+        }
+        st
+    }
+
+    /// `_step`: one row read by this seat -> what it is to the reader: None, or (kind, marker, sender).
+    fn step(&self, st: &mut St, got: &Said) -> Option<(&'static str, Option<&'static str>, String)> {
+        let seat = self.seat.as_str();
+        if got.from == seat || got.epoch.is_some_and(|e| e != st.epoch) {
+            return None;
+        }
+        let (frm, text, marker) = (got.from.clone(), got.text.as_str(), got.marker);
+        let party = st.accept.contains(&frm) || st.convener.as_deref() == Some(frm.as_str());
+        if st.blind.is_some() && converge::is_reveal(text, st.epoch) && (party || frm == converge::SENDER) {
+            if st.revealed && !(st.revealed_by.as_deref() == Some(converge::SENDER) && frm != converge::SENDER) {
+                return None;
+            }
+            st.revealed = true;
+            st.revealed_by = Some(frm.clone());
+            return Some(("reveal", marker, frm));
+        }
+        if st.blind.is_some() && marker == Some("HOLD") && converge::is_sealed(text, st.epoch) && party {
+            st.spoke.insert(frm.clone());
+            return Some(("sealed", marker, frm));
+        }
+        if got.ready.is_some() && marker.is_none() && got.ready == Some(st.epoch) {
+            st.accept.insert(frm.clone());
+            let first = st.joined.is_empty() && st.spoke.is_empty() && !st.own_spoke && st.role == "convener";
+            st.joined.insert(frm.clone());
+            return first.then_some(("ready", None, frm));
+        }
+        if !st.accept.is_empty() && !st.accept.contains(&frm) {
+            return (got.ready.is_some() || marker.is_some()).then_some(("outsider", None, frm));
+        }
+        let marker = marker?;
+        if st.own_done && matches!(marker, "YIELD" | "HOLD") {
+            return Some(("late", Some(marker), frm));
+        }
+        let members: BTreeSet<String> = st.accept.iter().cloned().chain([seat.to_string()]).collect();
+        let outside = if matches!(marker, "YIELD" | "HOLD") { self.outside_mentions(text, &members) } else { Vec::new() };
+        st.spoke.insert(frm.clone());
+        if !outside.is_empty() {
+            st.aborted = true;
+            st.outside = outside;
+            return Some(("mismatch", Some(marker), frm));
+        }
+        let named = st.convener.as_deref() == Some(frm.as_str()) || st.invited.contains(&frm);
+        if marker == "ABORT" && seed_stamp(&st.seed).is_some() && !named {
+            st.done.insert(frm.clone());
+            return Some(("departed", Some(marker), frm));
+        }
+        st.aborted |= marker == "ABORT";
+        if marker == "DONE" {
+            st.done.insert(frm.clone());
+        }
+        Some((match marker { "ABORT" => "abort", "DONE" => "done", _ => "floor" }, Some(marker), frm))
+    }
+
+    /// `_outside_mentions`: direct @addresses outside this meld's members. Only a token that can wake a seat is one, and an
+    /// unreadable roster proves no token is prose.
+    fn outside_mentions(&self, text: &str, members: &BTreeSet<String>) -> Vec<String> {
+        let (rows, failed) = crate::roster::roster_checked(self.store);
+        let known: BTreeSet<String> = members.iter().filter(|m| !m.is_empty()).map(|m| cf(m)).collect();
+        let keys: BTreeSet<String> = rows.keys().map(|k| cf(k)).collect();
+        let now = now_s();
+        let aliases: BTreeMap<String, String> = rows
+            .iter()
+            .flat_map(|(key, row)| crate::roster::rename_aliases(row.as_object(), now).into_iter().map(move |(old, _)| (cf(&old), cf(key))))
+            .collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for token in at_tokens(&crate::address::strip_code_spans(text)) {
+            let low = cf(&token);
+            if known.contains(&low) || crate::address::broadcast_token(&format!("@{token}")) {
+                continue;
+            }
+            let seat = if keys.contains(&low) { Some(low.clone()) } else { aliases.get(&low).cloned() };
+            if (failed || seat.is_some_and(|s| !known.contains(&s))) && !out.iter().any(|(l, _)| *l == low) {
+                out.push((low, token));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter().map(|(_, t)| t).collect()
+    }
+}
+
+/// `_status`: where this seat's side stands.
+fn status(st: &St) -> &'static str {
+    let all_done = !st.accept.is_empty() && st.accept.is_subset(&st.done);
+    if st.aborted || st.own_done {
+        return if st.aborted { "aborted" } else if all_done { "done-mutual" } else { "done" };
+    }
+    if all_done {
+        return "peer-done";
+    }
+    if st.role == "convener" && st.joined.is_empty() && st.spoke.is_empty() && !st.own_spoke {
+        "invited"
+    } else {
+        "active"
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------- read positions
+
+fn read_json_checked(path: &std::path::Path) -> std::io::Result<Option<Map<String, Value>>> {
+    let bytes = match fleetd_infra::fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(m)) => Ok(Some(m)),
+        Ok(_) | Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid json object",
+        )),
+    }
+}
+
+fn read_json(path: &std::path::Path) -> Option<Map<String, Value>> {
+    read_json_checked(path).ok().flatten()
+}
+
+type TipLines = (BTreeSet<String>, BTreeSet<String>);
+
+/// Each (checkout, tip)'s diff lines, cleared whole past 64 tips.
+static TIP_LINES: OnceLock<std::sync::Mutex<BTreeMap<(String, String), TipLines>>> = OnceLock::new();
+
+/// The meld door's held tip diffs and the rapid meld's locks.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    let mut out = rapid::census();
+    if let Some(held) = TIP_LINES.get() {
+        out.push(fleetd_infra::heap::Reading::new("chat.meld.tip_lines", "meld/door.rs:TIP_LINES", "64 tips, cleared whole").bound(64).read(held, |r, held| r.of(held.len(), held)));
+    }
+    out
+}
+
+/// `_tip_lines`: (the change's hunk lines, the paths it names) or None when this checkout can't read `tip`, held per (checkout,
+/// tip) because a commit's diff never changes, so the say path starts no process for a tip it has read.
+fn tip_lines(root: &str, tip: &str) -> Option<TipLines> {
+    let held = TIP_LINES.get_or_init(Default::default);
+    let key = (root.to_string(), tip.to_string());
+    if let Some(got) = held.lock().ok().and_then(|h| h.get(&key).cloned()) {
+        return Some(got);
+    }
+    let (rc, diff) = crate::gitread::git(root, &["diff", "--no-color", "--no-ext-diff", &format!("{tip}^!")]);
+    if rc != Some(0) || diff.is_empty() {
+        return None;
+    }
+    let got = meeting::hunk_lines(&String::from_utf8_lossy(&diff));
+    if let Ok(mut h) = held.lock() {
+        if h.len() >= 64 {
+            h.clear();
+        }
+        h.insert(key, got.clone());
+    }
+    Some(got)
+}
+
+fn read_json_value(path: &std::path::Path) -> Option<Value> {
+    let bytes = fleetd_infra::fs::read_regular(path).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+fn int_of(v: Option<&Value>) -> Option<i64> {
+    v.filter(|v| v.is_i64() || v.is_u64()).and_then(Value::as_i64)
+}
+
+/// `_resolve`: `idx` as it stands in `rows`, found again by the id of the row before it after a rotation; 0 when gone.
+fn resolve(rows: &[Row], idx: i64, last: Option<&Value>) -> usize {
+    let id_at = |i: usize| rows.get(i).and_then(|r| r.get("id"));
+    let Some(last) = last.filter(|v| !v.is_null()) else { return idx.max(0) as usize };
+    if idx > 0 && (idx as usize) <= rows.len() && id_at(idx as usize - 1) == Some(last) {
+        return idx as usize;
+    }
+    (0..rows.len()).rev().find(|&i| id_at(i) == Some(last)).map_or(0, |i| i + 1)
+}
+
+impl Door<'_> {
+    /// `_cursor_index`: how many of `rows` this session's delivery cursor (gen3's file under state/cursor) stands past.
+    /// len(rows) with no session or no cursor: nothing would deliver, so nothing is carried. A cursor that names no row it
+    /// stands after reads 0. Rows match by id; an id-less row's digest key is not computed here, so it matches nothing and
+    /// reads 0 (a re-show, never a loss).
+    fn cursor_index(&self, room: &str, rows: &[Row]) -> usize {
+        let Some(session) = self.session.as_deref() else { return rows.len() };
+        let mut name = format!("{}.cursor.{}", slug(room), seat_key(&self.seat));
+        if !session.is_empty() {
+            name.push('.');
+            name.extend(slug(session).chars().take(8));
+        }
+        let cur_path = self.store.state_path("cursor", &name);
+        let cur = match read_json_checked(&cur_path) {
+            Ok(None) => return rows.len(),
+            Ok(Some(c)) if int_of(c.get("off")).is_some() => c,
+            Ok(Some(_)) | Err(_) => return 0,
+        };
+        let (known, key) = crate::cursor::cursor_row(&Value::Object(cur.clone()));
+        let off = cur.get("off").is_some_and(|o| o.as_i64() != Some(0));
+        match key {
+            Some(key) if known && off => rows.iter().position(|m| m.get("id").and_then(Value::as_str) == Some(key.as_str())).map_or(0, |i| i + 1),
+            _ => 0,
+        }
+    }
+
+    /// `_path`: `<chat_dir>/<slug(room)>.<kind>.<seat_key>.json`, gen3's own file.
+    fn path(&self, room: &str, kind: &str) -> std::path::PathBuf {
+        self.store.chat_dir.join(format!("{}.{kind}.{}.json", slug(room), seat_key(&self.seat)))
+    }
+
+    /// `_position`: how many of the room's rows this seat has read at this epoch. A say that read rows moves it only once
+    /// its own row is in the room.
+    fn position(&self, room: &str, rows: &[Row], epoch: i64) -> usize {
+        let raw = match read_json_checked(&self.path(room, "meldread")) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                let old = read_json(&self.path(room, "meld"));
+                return old
+                    .filter(|o| int_of(o.get("epoch")) == Some(epoch))
+                    .and_then(|o| int_of(o.get("idx")))
+                    .filter(|&i| i >= 0 && i as usize <= rows.len())
+                    .map_or(0, |i| i as usize);
+            }
+            Err(_) => return 0,
+        };
+        let Some(mut idx) = int_of(raw.get("idx")).filter(|_| int_of(raw.get("epoch")) == Some(epoch)) else { return 0 };
+        let mut last = raw.get("id").cloned();
+        if let Some(pending) = raw.get("pending").and_then(Value::as_object) {
+            let row = pending.get("row").filter(|r| crate::render::truthy(Some(r)));
+            if let (Some(i), Some(row)) = (int_of(pending.get("idx")), row) {
+                if rows.iter().any(|r| r.get("id") == Some(row)) {
+                    idx = i;
+                    last = pending.get("id").cloned();
+                }
+            }
+        }
+        resolve(rows, idx, last.as_ref())
+    }
+
+    /// `_carry_end`: what this seat read at `epoch` before receipts; a position written since keeps the floor it found.
+    fn carry_end(&self, room: &str, rows: &[Row], epoch: i64) -> usize {
+        match read_json_checked(&self.path(room, "meldread")) {
+            Ok(Some(raw)) => {
+                let floor = (int_of(raw.get("epoch")) == Some(epoch))
+                    .then(|| raw.get("floor").and_then(Value::as_object))
+                    .flatten();
+                match floor {
+                    Some(f) => int_of(f.get("idx")).map_or(0, |i| resolve(rows, i, f.get("id"))),
+                    None => self.position(room, rows, epoch),
+                }
+            }
+            Ok(None) => self.position(room, rows, epoch),
+            Err(_) => 0,
+        }
+    }
+
+    /// `_save_position`: where this seat has read to; `pending` (the read's end, the row whose commit shows it) moves it
+    /// only once that row is in the room.
+    fn save_position(&self, room: &str, rows: &[Row], epoch: i64, idx: usize, pending: Option<(usize, &str)>) {
+        let id_before = |i: usize| if i > 0 && i <= rows.len() { rows[i - 1].get("id").cloned().unwrap_or(Value::Null) } else { Value::Null };
+        let floor = self.carry_end(room, rows, epoch);
+        let mut got = json!({"room": room, "self": self.seat, "epoch": epoch, "idx": idx, "id": id_before(idx),
+                             "floor": {"idx": floor, "id": id_before(floor)}});
+        if let Some((end, row)) = pending {
+            got["pending"] = json!({"idx": end, "id": id_before(end), "row": row});
+        }
+        let _ = crate::store::atomic_write(&self.path(room, "meldread"), got.to_string().as_bytes());
+    }
+
+    // ------------------------------------------------------------------------------------------- norms and the meeting
+
+    /// `_team_norms`: the convener's team norms now (gen3 reads them per project; one estate here).
+    fn team_norms(&self) -> meeting::Norms {
+        let s = self.poster.settings;
+        meeting::Norms {
+            style: Some(s.text(meeting::STYLE)),
+            stall_m: Some(s.int(meeting::STALL)),
+            abandon_h: Some(s.int(meeting::ABANDON)),
+            quote: Some(s.flag(meeting::QUOTE)),
+            ..meeting::Norms::default()
+        }
+    }
+
+    fn seed_norms(&self, seed: &str) -> meeting::Norms {
+        let fallback = if meeting::norms_search(seed).is_some() { meeting::Norms::default() } else { self.team_norms() };
+        meeting::read_norms(seed, &fallback)
+    }
+
+    fn review_tip(&self, st: &St) -> Option<String> {
+        (!st.seed.is_empty()).then(|| self.seed_norms(&st.seed).tip).flatten()
+    }
+
+    /// The agreement record for `room` (`agreementops.room_record`), None when it can't be read.
+    fn record(&self, room: &str) -> Option<RoomRecord> {
+        let ctx = agreement::TargetContext {
+            domain_id: "local",
+            project_id: self.poster.me.project_id.as_deref(),
+            repo_id: None,
+        };
+        agreement::room_record_with(self.store, &self.store.global_dir, &ctx, room, false).ok()
+    }
+
+    /// `life_of`: the meeting's state at this epoch, read from every row of it.
+    fn life(&self, room_name: &str, room: &Room, st: &St) -> meeting::Life {
+        let spoken: Vec<meeting::Spoken> = room
+            .rows
+            .iter()
+            .zip(&room.said)
+            .filter_map(|(m, s)| {
+                let s = s.as_ref().filter(|s| s.epoch == Some(st.epoch))?;
+                let at = meeting::row_time(m.get("ts").and_then(Value::as_str));
+                Some(meeting::Spoken { from: s.from.clone(), text: s.text.clone(), at, marker: s.marker.map(str::to_string), ready: s.ready.map(i128::from) })
+            })
+            .collect();
+        let convener = st.convener.clone().unwrap_or_else(|| self.seat.clone());
+        let n = self.seed_norms(&st.seed);
+        let parties: Vec<String> = std::iter::once(convener).chain(st.invited.iter().cloned()).collect();
+        meeting::lifecycle(&spoken, &parties, now_s(), &n, self.record(room_name).as_ref())
+    }
+
+    /// `_floor_now`: whose floor it is at this seat's epoch, from the last marker it sent (anywhere) or read (before `idx`).
+    fn floor_now(&self, room: &Room, st: &St, idx: usize) -> &'static str {
+        let mut floor = if st.role == "convener" { "you" } else { "them" };
+        for (i, s) in room.said.iter().enumerate() {
+            let Some(s) = s else { continue };
+            if s.epoch.is_some_and(|e| e != st.epoch) || seed_stamp(&s.text).is_some() {
+                continue;
+            }
+            match s.marker {
+                Some(mk @ ("YIELD" | "HOLD")) if s.from == self.seat => floor = if mk == "YIELD" { "them" } else { "you" },
+                Some(mk @ ("YIELD" | "HOLD")) if i < idx && st.accept.contains(&s.from) => floor = if mk == "YIELD" { "you" } else { "them" },
+                _ => {}
+            }
+        }
+        floor
+    }
+
+    /// `next_key`: the meld.json `next_step` row for the state this seat's side is in.
+    fn next_key(&self, room_name: &str, room: &Room, st: &St, idx: usize) -> String {
+        let (status, tip) = (status(st), self.review_tip(st));
+        let life = self.life(room_name, room, st);
+        if status == "aborted" {
+            return "aborted".into();
+        }
+        if status == "done-mutual" && tip.is_some() && life.state != "agreed" {
+            let got = self.record(room_name);
+            return if got.is_some_and(|r| !r.heard.contains(&self.seat)) { "sealing" } else { "abandoned" }.into();
+        }
+        if status == "done-mutual" {
+            // The land ledger's word on the tip (agreementops.landing_state: `land.log` through the project's fabd-client.json
+            // binding) is duty 03's read, ledger row py_file:fabd/client.py (status rewrite). Until that client answers, the
+            // tip's landing reads unknown, as gen3 answers with no binding.
+            return if tip.is_none() { "sealed" } else { "unknown_review" }.into();
+        }
+        if matches!(life.state.as_str(), "abandoned" | "stalled") {
+            return life.state;
+        }
+        if st.blind.is_some() && matches!(status, "invited" | "active") {
+            let (sealed, revealed) = converge::state(&self.converge_rows(room), st.epoch, &self.blind_parties(st));
+            if !revealed {
+                return if has(&sealed, &self.seat) { "converge_sealed" } else { "converge_blind" }.into();
+            }
+        }
+        let key = match status {
+            "done" => "countersign",
+            "peer-done" => "close",
+            "invited" => "wait_join",
+            _ if self.floor_now(room, st, idx) == "you" => "your_floor",
+            _ => "their_floor",
+        };
+        if tip.is_some() && matches!(key, "wait_join" | "your_floor" | "close") { format!("{key}_review") } else { key.into() }
+    }
+
+    fn converge_rows(&self, room: &Room) -> Vec<converge::ConvergeRow> {
+        room.rows
+            .iter()
+            .map(|m| converge::ConvergeRow {
+                foreign: m.get("foreign").is_some_and(|f| !f.is_null()),
+                from: rows_text(m, "from"),
+                text: rows_text(m, "text"),
+                meld_marker: m.get("meld_marker").and_then(Value::as_str).map(str::to_string),
+            })
+            .collect()
+    }
+
+    fn blind_parties(&self, st: &St) -> Vec<String> {
+        st.convener.iter().cloned().chain(st.invited.iter().filter(|p| Some(*p) != st.convener.as_ref()).cloned()).collect()
+    }
+
+    /// `_next`: the one `next:` line every recv, say, agree, invite and join ends with.
+    fn next(&self, room_name: &str, room: &Room, st: &St, idx: usize, key: Option<&str>) -> String {
+        let key = key.map_or_else(|| self.next_key(room_name, room, st, idx), str::to_string);
+        let tip = self.review_tip(st);
+        let open: BTreeSet<String> = st.accept.difference(&st.done).cloned().collect();
+        let who = if !open.is_empty() { sorted(&open) } else if !st.accept.is_empty() { sorted(&st.accept) } else { st.invited.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect() };
+        let agree = tip.as_deref().map(|tip| meldblock::agree_command(room_name, tip, st.role == "convener", &st.invited)).unwrap_or_default();
+        let who = names(&who, ", ");
+        t_next(&key, &[kv("via", &self.via), kv("room", room_name), kv("who", if who.is_empty() { "the peer".into() } else { who }),
+                       kv("tip", tip.as_deref().unwrap_or("SHA")), kv("agree", agree)])
+    }
+
+    /// `_members`: who is in this seat's epoch.
+    fn members(&self, room: &Room, st: &St) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = st.accept.iter().cloned().chain(st.convener.clone()).chain([self.seat.clone()]).collect();
+        out.extend(room.said().filter(|s| s.ready == Some(st.epoch) && s.epoch == Some(st.epoch) && s.marker.is_none()).map(|s| s.from.clone()));
+        out
+    }
+
+    /// `_turns`: each member's newest turn at this epoch.
+    fn turns(&self, room: &Room, st: &St) -> BTreeMap<String, (String, String)> {
+        let members = self.members(room, st);
+        let mut out: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for s in room.said() {
+            let kind = if seed_stamp(&s.text).is_some() {
+                Some("PROBLEM".to_string())
+            } else if let Some(mk) = s.marker {
+                Some(mk.to_string())
+            } else if s.ready.is_some() && !out.contains_key(&s.from) {
+                Some("READY".to_string())
+            } else {
+                None
+            };
+            if let Some(kind) = kind.filter(|_| members.contains(&s.from) && s.epoch == Some(st.epoch)) {
+                out.insert(s.from.clone(), (kind, s.text.clone()));
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- what a read shows
+
+/// `_READY_ROW` fullmatch: `@[\w.-]+ \[MELD e:(\d+)\] READY:\1 \([\w.-]+ joined [^\s()]+\)`.
+fn ready_row_epoch(text: &str) -> Option<i64> {
+    let rest = text.strip_prefix('@')?;
+    let end = name_run(rest, 0, "");
+    let rest = rest[end..].strip_prefix(" [MELD e:").filter(|_| end > 0)?;
+    let (e, at) = digits_at(rest, 0)?;
+    let rest = rest[at..].strip_prefix("] READY:")?;
+    let (r, at) = digits_at(rest, 0)?;
+    let rest = rest[at..].strip_prefix(" (")?;
+    let end = name_run(rest, 0, "");
+    let tail = rest[end..].strip_prefix(" joined ").filter(|_| end > 0)?.strip_suffix(')')?;
+    (e == r && !tail.is_empty() && !tail.contains(|c: char| py_space(c) || c == '(' || c == ')')).then_some(e)
+}
+
+/// `_INVITE_ROW` match: `(?:@?[\w.-]+ )+\[MELD-INVITE e:(\d+)\] room=(\S+) JOIN: fleet chat [\w-]+ join \2@\1 THEN: ...`.
+fn invite_row_epoch(text: &str) -> Option<i64> {
+    let at = text.find(" [MELD-INVITE e:")?;
+    let lead = &text[..at];
+    if lead.is_empty() || !lead.split(' ').all(|w| { let w = w.strip_prefix('@').unwrap_or(w); !w.is_empty() && name_run(w, 0, "") == w.len() }) {
+        return None;
+    }
+    let rest = &text[at + 16..];
+    let (e, end) = digits_at(rest, 0)?;
+    let rest = rest[end..].strip_prefix("] room=")?;
+    let room_end = rest.find(py_space)?;
+    let room = &rest[..room_end];
+    let rest = rest[room_end..].strip_prefix(" JOIN: fleet chat ")?;
+    let via_end = name_run(rest, 0, "") ;
+    let rest = rest[via_end..].strip_prefix(" join ")?.strip_prefix(&format!("{room}@{e} THEN: fleet chat "))?;
+    let via_end = name_run(rest, 0, "");
+    rest[via_end..].strip_prefix(&format!(" recv {room} || topic: "))?;
+    Some(e)
+}
+
+/// `_protocol`: a row of this epoch's own protocol from another seat that the door reads silently: its invite, or a READY.
+fn protocol(s: &Said, seat: &str, epoch: i64) -> bool {
+    if s.from == seat || s.epoch != Some(epoch) || s.marker.is_some() {
+        return false;
+    }
+    let door = if s.ready == Some(epoch) { ready_row_epoch(&s.text) } else { invite_row_epoch(&s.text) };
+    door == Some(epoch)
+}
+
+struct Chunk {
+    rc: Option<i64>,
+    lines: Vec<String>,
+    next: usize,
+    ignored: Vec<String>,
+    late: usize,
+    seen: Vec<(usize, Option<String>)>,
+}
+
+impl Door<'_> {
+    fn ignored(&self, ignored: &[String], accept: &BTreeSet<String>) -> Vec<String> {
+        if ignored.is_empty() {
+            return Vec::new();
+        }
+        vec![t("ignored", &[kv("n", ignored.len()), kv("who", pinned(ignored)), kv("pinned", pinned(accept))])]
+    }
+
+    fn floor_line(&self, marker: &str, frm: &str, st: &St, room: &str) -> String {
+        let c = [kv("via", &self.via), kv("room", room), kv("who", safe(frm)), kv("n", st.accept.len() + 1)];
+        if st.accept.len() <= 1 {
+            return t(if marker == "YIELD" { "floor_yours" } else { "floor_peers" }, &c);
+        }
+        if marker != "YIELD" {
+            return t("floor_held", &c);
+        }
+        let pending: Vec<String> = st.accept.iter().filter(|x| *x != frm && !st.done.contains(*x) && !st.spoke.contains(*x)).cloned().collect();
+        let pending = if pending.is_empty() { "no one else".to_string() } else { names(&pending, ", ") };
+        t("floor_open", &[c[0].clone(), c[1].clone(), c[2].clone(), c[3].clone(), kv("pending", pending)])
+    }
+
+    fn done_tail(&self, kind: &str, frm: &str, st: &St, room_name: &str, room: &Room, closing: bool) -> String {
+        let c = |extra: Vec<(&'static str, String)>| {
+            let mut v = vec![kv("via", &self.via), kv("room", room_name), kv("who", safe(frm)), kv("done", st.done.len()), kv("of", st.accept.len())];
+            v.extend(extra);
+            v
+        };
+        if st.accept.iter().any(|p| !st.done.contains(p)) {
+            if kind == "departed" {
+                return t("departed_open", &c(vec![]));
+            }
+            return t("closed_open", &c(vec![kv("rest", t(if closing { "countersigns" } else { "standup_goes_on" }, &[]))]));
+        }
+        let tail = if closing {
+            t("sealed", &c(vec![kv("outcome", self.sealed_outcome(room_name, room, st))]))
+        } else {
+            t(if st.accept.len() == 1 { "peer_left" } else { "all_closed" }, &c(vec![]))
+        };
+        if kind == "departed" { t("departed", &c(vec![kv("tail", tail)])) } else { tail }
+    }
+
+    /// `_sealed_outcome`: what a sealed meld agreed, in the words `status` uses.
+    fn sealed_outcome(&self, room_name: &str, room: &Room, st: &St) -> String {
+        let life = self.life(room_name, room, st);
+        if life.state == "agreed" {
+            return t("sealed_agreed", &[]);
+        }
+        t("sealed_unagreed", &[kv("why", if life.why.is_empty() { "no agreement".into() } else { life.why }), kv("via", "meld")])
+    }
+
+    /// `_chunk`: the next chunk from a member at or after `start`; rc None when there is none.
+    fn chunk(&self, room_name: &str, room: &Room, st: &mut St, start: usize) -> Chunk {
+        let mut got = Chunk { rc: None, lines: Vec::new(), next: room.rows.len(), ignored: Vec::new(), late: 0, seen: Vec::new() };
+        for i in start..room.rows.len() {
+            let closing = st.own_done;
+            let Some(said) = room.said[i].as_ref() else { continue };
+            let event = self.step(st, said);
+            let Some((kind, marker, frm)) = event.clone().filter(|e| !matches!(e.0, "outsider" | "late")) else {
+                match event {
+                    Some(("outsider", _, frm)) => got.ignored.push(frm),
+                    Some(("late", ..)) => got.late += 1,
+                    None if protocol(said, &self.seat, st.epoch) => got.seen.push((i, None)),
+                    _ => {}
+                }
+                continue;
+            };
+            let c = [kv("via", &self.via), kv("room", room_name), kv("epoch", st.epoch), kv("who", safe(&frm)), kv("text", &said.text)];
+            let tail = self.ignored(&got.ignored, &st.accept);
+            let lines: Vec<String> = match kind {
+                "mismatch" => {
+                    let members: BTreeSet<String> = st.accept.iter().cloned().chain([self.seat.clone()]).collect();
+                    got.lines = tl("mismatch", &[kv("room", room_name), kv("addressed", at_names(&st.outside)), kv("pinned", pinned(&members))]);
+                    got.rc = Some(EXIT_ABORT);
+                    got.next = i + 1;
+                    return got;
+                }
+                "abort" => tl("abort", &c),
+                "ready" => vec![t("ready_in", &c)],
+                "sealed" | "reveal" => vec![t("head", &c), t(&format!("converge_{kind}"), &[])],
+                "done" | "departed" => vec![t("head", &c), self.done_tail(kind, &frm, st, room_name, room, closing)],
+                _ => vec![t("head", &c), self.floor_line(marker.unwrap_or(""), &frm, st, room_name)],
+            };
+            got.lines = lines.into_iter().chain(tail).collect();
+            got.rc = Some(if kind == "abort" { EXIT_ABORT } else { 0 });
+            got.next = i + 1;
+            got.seen.push((i, Some(got.lines.join("\n"))));
+            return got;
+        }
+        got
+    }
+
+    fn nothing_lines(&self, room_name: &str, room: &Room, st: &St, ignored: &[String], late: usize) -> Vec<String> {
+        let c = [kv("via", &self.via), kv("room", room_name)];
+        let tail = self.ignored(ignored, &st.accept);
+        let life = self.life(room_name, room, st);
+        let head: Vec<String> = if life.state == "abandoned" {
+            vec![t("abandoned", &[c[0].clone(), c[1].clone(), kv("why", &life.why)])]
+        } else if life.state == "stalled" {
+            vec![t("stalled", &[c[0].clone(), c[1].clone(), kv("idle", life.idle_m), kv("why", &life.why)])]
+        } else if st.own_done {
+            let open: Vec<String> = st.accept.difference(&st.done).cloned().collect();
+            let who = if open.is_empty() { "?".into() } else { names(&open, ", ") };
+            let mut out = vec![t("closing", &[c[0].clone(), c[1].clone(), kv("who", who)])];
+            if late > 0 {
+                out.push(t("late", &[kv("n", late)]));
+            }
+            out
+        } else {
+            let unjoined: Vec<String> = st.accept.iter().filter(|p| !st.joined.contains(*p) && !st.spoke.contains(*p) && !st.done.contains(*p)).cloned().collect();
+            if !unjoined.is_empty() && st.spoke.is_empty() && st.done.is_empty() {
+                tl("nojoin", &[c[0].clone(), c[1].clone(), kv("who", names(&unjoined, ", "))])
+            } else {
+                let holders = if is_pair(room_name) { self.holders(room, st) } else { Vec::new() };
+                if holders.is_empty() {
+                    tl("quiet", &c)
+                } else {
+                    let mut out = vec![t("held", &c)];
+                    for (who, why) in holders {
+                        let who = if who == self.seat { "you are".to_string() } else { format!("{} is", safe(&who)) };
+                        out.push(t("holding", &[kv("who", who), kv("why", why)]));
+                    }
+                    out.push(t("held_tail", &c));
+                    out
+                }
+            }
+        };
+        head.into_iter().chain(tail).collect()
+    }
+
+    /// The members whose newest turn is a HOLD saying `HOLDING:` and why (`_HOLDING_RE`), in a pair room.
+    fn holders(&self, room: &Room, st: &St) -> Vec<(String, String)> {
+        self.turns(room, st)
+            .into_iter()
+            .filter(|(_, (mark, _))| mark == "HOLD")
+            .filter_map(|(who, (_, text))| {
+                let body = text.trim_end_matches(py_space);
+                let body = MARKERS.iter().find_map(|m| body.strip_suffix(&format!("[{m}]"))).unwrap_or(text.as_str());
+                let why = holding_why(body)?;
+                Some((who, meldblock::joined(&why).chars().take(160).collect()))
+            })
+            .collect()
+    }
+}
+
+/// `_HOLDING_RE.search` group 1: `(?m)\bHOLDING:[ \t]*(.*)$`, non-empty once stripped.
+fn holding_why(text: &str) -> Option<String> {
+    text.match_indices("HOLDING:").find_map(|(i, _)| {
+        if text[..i].chars().next_back().is_some_and(word_char) {
+            return None;
+        }
+        let rest = text[i + 8..].trim_start_matches([' ', '\t']);
+        let line = rest.split('\n').next().unwrap_or("");
+        Some(line.to_string())
+    }).filter(|w| !w.trim().is_empty())
+}
+
+/// `_is_pair`: a task's pair room (`<word>-<n>`) or a minted pair room.
+fn is_pair(room: &str) -> bool {
+    if let Some(rest) = room.strip_prefix("meld-0-pair-") {
+        return (1..=48).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if room.starts_with("meld-") || room.starts_with("dm-") {
+        return false;
+    }
+    let Some((word, n)) = room.rsplit_once('-') else { return false };
+    let word_ok = (1..=16).contains(&word.len())
+        && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !word.starts_with('-')
+        && !word.ends_with('-');
+    word_ok && (1..=9).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `_MINTED`: `meld-\d+-[a-z0-9-]{1,64}`.
+fn is_minted(room: &str) -> bool {
+    let Some(rest) = room.strip_prefix("meld-") else { return false };
+    let Some((n, tail)) = rest.split_once('-') else { return false };
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (1..=64).contains(&tail.len()) && tail.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `_ROW_ROOM`: a meld room minted for one task row.
+fn is_row_room(room: &str) -> bool {
+    let Some(rest) = room.strip_prefix("meld-") else { return false };
+    let Some((n, tail)) = rest.split_once('-') else { return false };
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let task = |s: &str| is_pair(s) && !s.starts_with("meld-0-pair-");
+    match tail.split_once("--") {
+        Some((head, slug)) => task(head) && (1..=64).contains(&slug.len()) && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        None => tail.rsplit_once('-').is_some_and(|(w, _)| w.len() <= 16 && !w.contains('-') && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) && task(tail),
+    }
+}
+
+/// `_receipts`: what `chat.read` answers for the rows it printed, for the rows one meld call showed.
+fn receipts(room: &str, rows: &[Row], seen: &[(usize, Option<String>)]) -> Vec<Value> {
+    let printed: Vec<(usize, &Row, Option<Line>)> = seen
+        .iter()
+        .filter(|(i, _)| *i < rows.len())
+        .map(|(i, line)| (*i, &rows[*i], line.clone().map(|text| Line { text, partial: false })))
+        .collect();
+    if printed.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({"room": room, "receipt": crate::readop::receipt(&printed)})]
+}
+
+// --------------------------------------------------------------------------------------------------------- the verbs
+
+/// One verb's answer before the receipts are built: its lines, notes, exit code, the rows the client signs, and what it read.
+#[derive(Default)]
+struct Answer {
+    lines: Vec<String>,
+    notes: Vec<String>,
+    rc: i64,
+    posts: Vec<Map<String, Value>>,
+    recv_after: Option<String>,
+    read: Option<(String, Vec<Row>, usize, Seen)>,
+    /// The wait the client makes once the posts are in (`rapid`): {room, hold_ms}.
+    rapid_wait: Option<Value>,
+    /// gen3's answer members past the seven every verb carries, in gen3's order (`contests`: contests, aggregates, scope,
+    /// unreadable_rooms).
+    extra: Vec<(String, PyJson)>,
+}
+
+fn said_lines(lines: Vec<String>) -> Answer {
+    Answer { lines, ..Answer::default() }
+}
+
+/// `_door_notes`: each post's door note moved into the answer's notes, where its sender reads it.
+fn door_notes(mut out: Answer) -> R<Answer> {
+    for post in &mut out.posts {
+        if let Some(Value::String(note)) = post.remove("note").filter(|n| n.as_str().is_some_and(|s| !s.is_empty())) {
+            out.notes.push(note);
+        }
+    }
+    Ok(out)
+}
+
+fn flag(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    let val = (i + 1 < args.len()).then(|| args.remove(i + 1));
+    args.remove(i);
+    val
+}
+
+fn switch(args: &mut Vec<String>, name: &str) -> bool {
+    args.iter().position(|a| a == name).map(|i| args.remove(i)).is_some()
+}
+
+fn is_hex40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `_broadcast_refusal`: a broadcast token wakes nobody in a meld.
+/// `_HOLDING_RE.match`: the text opens with `HOLDING:`.
+fn holding(text: &str) -> bool {
+    text.starts_with("HOLDING:")
+}
+
+fn broadcast_refusal(text: &str) -> R<()> {
+    for token in at_tokens(text) {
+        if crate::address::broadcast_token(&format!("@{token}")) {
+            let word: String = token.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            return Err(refused(t("broadcast", &[kv("token", word)])));
+        }
+    }
+    Ok(())
+}
+
+/// `_say_text`: the chunk as it posts. A trailing diff context line is spaces only, so only an empty margin goes.
+fn say_text(raw: &str, via: &str) -> R<String> {
+    if raw.trim_matches(py_space).is_empty() {
+        return Err(refuse(via, "say_empty", &[]));
+    }
+    let mut lines: Vec<&str> = raw.trim_end_matches('\n').split('\n').collect();
+    let mut tail: Vec<&str> = Vec::new();
+    while lines.len() > 1 && lines.last().is_some_and(|l| l.trim_matches(py_space).is_empty()) {
+        tail.insert(0, lines.pop().unwrap_or_default());
+    }
+    let head = lines.join("\n").trim_start_matches(py_space).to_string();
+    if tail.is_empty() {
+        return Ok(head);
+    }
+    Ok(format!("{head}\n{}{}", tail.join("\n"), if raw.ends_with('\n') { "\n" } else { "" }))
+}
+
+impl Door<'_> {
+    fn seal(&self, room: &str, text: &str, marker: Option<&str>) -> R<Map<String, Value>> {
+        self.poster.seal(room, text, Some(&self.client), marker)
+    }
+
+    fn refuse(&self, key: &str, kw: Kw) -> Refused {
+        refuse(&self.via, key, kw)
+    }
+
+    /// `_seat_word` + `_invitee`: the roster seat a verb's seat word names, or the refusal of the whole verb.
+    fn invitee(&self, name: &str, verb: &str) -> R<String> {
+        let word = name.trim_start_matches('@');
+        let ok = !word.is_empty() && word.len() <= 64 && !word.starts_with('-') && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !ok {
+            return Err(self.refuse("not_seat", &[kv("word", crate::render::py_repr(&json!(word)))]));
+        }
+        self.poster.resolve_seat(word).map_err(|why| {
+            self.refuse("unknown_seat", &[kv("verb", verb), kv("why", why.strip_prefix("fleet chat: ").unwrap_or(&why))])
+        })
+    }
+
+    /// `_eligible`: a review invite's check, from the seat domain's eligibility answer (`fleet chat seats --for TIP`).
+    fn eligible(&self, tip: Option<&str>, invited: &[String]) -> R<Vec<String>> {
+        let Some(tip) = tip else { return Ok(Vec::new()) };
+        let got = (self.review)(tip, invited);
+        let state = |p: &String| got.get(p).and_then(|g| g.get("state")).and_then(Value::as_str).unwrap_or("").to_string();
+        let reason = |p: &String| got.get(p).and_then(|g| g.get("reason")).and_then(Value::as_str).unwrap_or("").to_string();
+        let cant: Vec<String> = invited.iter().filter(|p| state(p) == "unavailable").map(|p| format!("@{}: {}", safe(p), reason(p))).collect();
+        if !cant.is_empty() {
+            return Err(self.refuse("invite_cannot_take", &[kv("tip", tip), kv("which", cant.join("; "))]));
+        }
+        let (mut unknown, mut queued): (ByReason, ByReason) = (Vec::new(), Vec::new());
+        for p in invited {
+            let code = got.get(p).and_then(|g| g.get("code")).and_then(Value::as_str);
+            let bucket = match state(p).as_str() {
+                "UNKNOWN" => &mut unknown,
+                "eligible" if code == Some("busy") => &mut queued,
+                _ => continue,
+            };
+            match bucket.iter_mut().find(|(r, _)| *r == reason(p)) {
+                Some((_, peers)) => peers.push(p.clone()),
+                None => bucket.push((reason(p), vec![p.clone()])),
+            }
+        }
+        let line = |key: &str, (reason, peers): &(String, Vec<String>)| t(key, &[kv("peers", at_names(peers)), kv("reason", reason), kv("tip", tip)]);
+        Ok(unknown.iter().map(|u| line("invite_review_unknown", u)).chain(queued.iter().map(|q| line("invite_review_queued", q))).collect())
+    }
+
+    /// `_stale_lines`: (lines, behind) for a review tip, from what the caller's checkout measured of it (client.stale).
+    fn stale_lines(&self, tip: Option<&str>) -> (Vec<String>, bool) {
+        let Some(tip) = tip.filter(|t| is_hex40(t)) else { return (Vec::new(), false) };
+        let short = &tip[..12];
+        let got = self.client.get("stale").and_then(Value::as_object);
+        let state = got.and_then(|g| g.get("state")).and_then(Value::as_str);
+        let Some(got) = got.filter(|g| g.get("tip").and_then(Value::as_str) == Some(tip) && matches!(state, Some("current" | "stale" | "UNKNOWN"))) else {
+            return (vec![t("tip_check_unknown", &[kv("tip", short), kv("why", "this fleet client measured nothing of it (one older than the check)")])], false);
+        };
+        if state == Some("UNKNOWN") {
+            let why = got.get("why").filter(|w| crate::render::truthy(Some(w))).map(crate::render::py_str).unwrap_or_else(|| "no reason given".into());
+            return (vec![t("tip_check_unknown", &[kv("tip", short), kv("why", safe(&why.chars().take(200).collect::<String>()))])], false);
+        }
+        let trunk: String = got.get("trunk").filter(|w| crate::render::truthy(Some(w))).map(crate::render::py_str).unwrap_or_else(|| "the trunk".into()).chars().take(80).collect();
+        let mut out = Vec::new();
+        if got.get("landed") == Some(&Value::Bool(true)) {
+            out.push(t("tip_landed", &[kv("tip", short), kv("trunk", safe(&trunk))]));
+        }
+        let newer: Vec<&Map<String, Value>> = got.get("newer").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
+            .filter(|c| c.get("sha").and_then(Value::as_str).is_some_and(is_hex40)).collect();
+        let count = int_of(got.get("count")).filter(|&c| c >= newer.len() as i64).unwrap_or(newer.len() as i64);
+        if state == Some("stale") && !newer.is_empty() {
+            let tasks: Vec<String> = got.get("tasks").and_then(Value::as_array).into_iter().flatten().map(crate::render::py_str)
+                .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())).collect();
+            let r = newer[0].get("ref").filter(|w| crate::render::truthy(Some(w))).map(crate::render::py_str).unwrap_or_else(|| "its lane".into());
+            let mut lane = safe(&r.chars().take(120).collect::<String>());
+            if !tasks.is_empty() {
+                lane += &format!(" ({})", tasks.iter().map(|t| format!("task/{t}")).collect::<Vec<_>>().join(", "));
+            }
+            let subject: String = rows_text(newer[0], "subject").chars().filter(|c| !"@[]|".contains(*c)).take(120).collect();
+            let capped = if got.get("capped") == Some(&Value::Bool(true)) { "+" } else { "" };
+            out.push(t("tip_stale", &[kv("lane", lane), kv("n", format!("{count}{capped}")), kv("s", if count == 1 { "" } else { "s" }), kv("tip", short),
+                                       kv("newest", &rows_text(newer[0], "sha")[..12]), kv("subject", subject)]));
+        }
+        let behind = !out.is_empty();
+        (out, behind)
+    }
+
+    /// `_participant_row`: a converge meld's immutable participant snapshot, from the client's facts or the seat record.
+    fn participant(&self, name: &str) -> PyJson {
+        let word = |k: &str| if name == self.seat { self.client.get(k).map(crate::render::py_str).unwrap_or_default().trim().chars().take(80).collect() } else { String::new() };
+        let (mut fam, mut model): (String, String) = (word("family"), word("model"));
+        let unknown = |s: &str| s.is_empty() || s == "UNKNOWN";
+        if unknown(&fam) || unknown(&model) {
+            if let Some(rec) = read_json(&self.store.global_dir.join("seats").join(format!("{name}.json"))).filter(|r| r.get("seat").and_then(Value::as_str) == Some(name)) {
+                let text = |k: &str| rec.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(80).collect::<String>());
+                if unknown(&fam) {
+                    fam = text("family").unwrap_or(fam);
+                }
+                let raw = if rec.get("harness").and_then(Value::as_str) == Some("claude-proxy") { "upstream_model" } else { "model" };
+                if unknown(&model) {
+                    model = text(raw).unwrap_or(model);
+                }
+            }
+        }
+        let or_unknown = |s: String| if s.is_empty() { "UNKNOWN".to_string() } else { s };
+        PyJson::Object(vec![("seat".into(), PyJson::str(name)), ("family".into(), PyJson::Str(or_unknown(fam))), ("model".into(), PyJson::Str(or_unknown(model)))])
+    }
+
+    /// `reach` (gen3 parts/meld.py:140-148): `Err(why)` when no wake can reach `seat` (resting, or DEAF), a warning, never a
+    /// refusal; `Ok(true)` when it is mid-turn and hears the invite at its next hook (BUSY); `Ok(false)` for any other path.
+    fn reach(&self, seat: &str) -> Result<bool, String> {
+        let now = crate::readop::now_epoch() as f64;
+        if self.poster.held_line(seat, now).is_some() {
+            return Err(format!("{seat} is resting"));
+        }
+        match self.poster.wake_verdict(seat, now) {
+            Some((verdict, _)) if verdict == crate::beacons::DEAF => Err(format!("{seat} has no live beacon")),
+            Some((verdict, _)) => Ok(verdict == crate::beacons::BUSY),
+            None => Ok(false),
+        }
+    }
+
+    /// `_invite`: the seed and the invite row, signed by the convener's client.
+    #[allow(clippy::too_many_arguments)]
+    fn invite(&self, peers: &str, topic: &str, into: Option<&str>, ring: Option<&str>, tip: Option<&str>, ask: Option<&str>, converging: bool, blind: bool, topic_tag: Option<&str>) -> R<(String, Answer)> {
+        let seat = self.seat.clone();
+        let mut invited: Vec<String> = Vec::new();
+        for raw in peers.replace(',', " ").split_whitespace() {
+            let name = self.invitee(raw, "invite")?;
+            if name == seat {
+                return Err(self.refuse("invite_self", &[kv("seat", &seat)]));
+            }
+            if !invited.contains(&name) {
+                invited.push(name);
+            }
+        }
+        let topic = topic.trim_matches(py_space).to_string();
+        if invited.is_empty() || topic.is_empty() {
+            return Err(self.refuse(if invited.is_empty() { "invite_no_peer" } else { "invite_no_topic" }, &[]));
+        }
+        let unknown = self.eligible(tip, &invited)?;
+        let everyone: BTreeSet<String> = invited.iter().cloned().chain([seat.clone()]).collect();
+        let outside = self.outside_mentions(&topic, &everyone);
+        if !outside.is_empty() {
+            return Err(self.refuse("invite_mismatch", &[kv("addressed", at_names(&outside)), kv("pinned", pinned(&everyone))]));
+        }
+        broadcast_refusal(&topic)?;
+        let mut epoch = now_s();
+        if let Some(into) = into {
+            if slug(into) != into || !(is_minted(into) || is_pair(into)) {
+                return Err(self.refuse("invite_bad_room", &[kv("room", crate::render::py_repr(&json!(into)))]));
+            }
+            let held = Room::read(self.store, into)?;
+            epoch = held.rows.iter().filter_map(|m| m.get("text").and_then(Value::as_str)).flat_map(all_epochs).map(|e| e + 1).fold(epoch, i64::max);
+        }
+        let room = into.map_or_else(|| {
+            let cut: String = slug(&topic).chars().take(24).collect();
+            let cut = cut.trim_matches('-');
+            format!("meld-{epoch}-{}", if cut.is_empty() { "topic" } else { cut })
+        }, str::to_string);
+        let shown: Vec<String> = invited.iter().map(|p| safe(p)).collect();
+        let team = self.team_norms();
+        let window = blind.then(|| self.poster.settings.int(converge::SETTING_WINDOW));
+        let mut norms = meeting::stamp(&team, tip, ask, converging, window);
+        if let Some(tag) = topic_tag {
+            norms += &format!(" topic={tag}");
+        }
+        let ring_text: String = ring.map(|r| r.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()).unwrap_or_default();
+        let c = [kv("via", &self.via), kv("room", &room), kv("epoch", epoch), kv("topic", &topic), kv("seat", &seat), kv("invited", invited.join(",")),
+                 kv("peers", shown.join(",")), kv("ring", &ring_text), kv("norms", &norms), kv("window", window.unwrap_or(0))];
+        let later = t(if is_pair(&room) { "seed_pair" } else { "seed_design" }, &[]);
+        let mut seed = t("seed", &[c.as_slice(), &[kv("later", later)]].concat());
+        if converging {
+            let participants: Vec<PyJson> = std::iter::once(&seat).chain(invited.iter()).map(|p| self.participant(p)).collect();
+            seed = format!("{}| participants={} [HOLD]", seed.strip_suffix("[HOLD]").unwrap_or(&seed), pyjson::dumps(&PyJson::Array(participants)));
+        }
+        let (stale, behind) = self.stale_lines(tip);
+        let mut row = shown.iter().map(|d| if ring.is_some() { d.clone() } else { format!("@{d}") }).collect::<Vec<_>>().join(" ");
+        row += &t("invite_row", &c);
+        if ring.is_some() {
+            row += &t("invite_ring", &c);
+        }
+        if ask == Some("help") {
+            row += &t("help_row", &c);
+        }
+        if converging {
+            row += &t(if blind { "converge_blind_row" } else { "converge_row" }, &c);
+        }
+        if behind {
+            row += &stale.iter().map(|l| format!(" || {l}")).collect::<String>();
+        }
+        let mut wake = Vec::new();
+        for (p, d) in invited.iter().zip(&shown) {
+            let reach = if ring.is_some() { Ok(false) } else { self.reach(p) };
+            wake.push(if self.poster.membership(p) != "JOINED" {
+                t("wake_unrostered", &[c.as_slice(), &[kv("peer", d)]].concat())
+            } else if let Err(why) = &reach {
+                t("wake_unreachable", &[kv("why", safe(why)), kv("stall", team.stall_m())])
+            } else if reach == Ok(true) {
+                t("wake_midturn", &[c.as_slice(), &[kv("peer", d), kv("mid_turn", crate::beacons::MID_TURN)]].concat())
+            } else {
+                t(if ring.is_some() { "wake_ring" } else { "wake_row" }, &[c.as_slice(), &[kv("peer", d)]].concat())
+            });
+        }
+        self.save_position(&room, &[], epoch, 0, None);
+        let posts = vec![self.seal(&room, &seed, Some("HOLD"))?, self.seal(&room, &row, None)?];
+        let held = Room::of(posts.iter().filter_map(|p| p.get("row").and_then(Value::as_object).cloned()).collect());
+        let st = self.state(&held, epoch, 0);
+        let mut lines = vec![t("invited", &c)];
+        if converging {
+            lines.push(t(if blind { "converge_blind_invited" } else { "converge_invited" }, &c));
+        }
+        lines.extend(wake);
+        lines.extend(unknown);
+        lines.extend(stale);
+        lines.push(self.next(&room, &held, &st, 0, Some(if blind { "converge_blind" } else if tip.is_some() { "wait_join_review" } else { "wait_join" })));
+        Ok((room, Answer { lines, posts, ..Answer::default() }))
+    }
+
+    /// `_join_plan`: (the epoch, the READY's text, the lines), or a refusal.
+    fn join_plan(&self, room_name: &str, want: Option<i64>, room: &Room) -> R<(i64, String, Vec<String>)> {
+        let (epoch, convener) = match want {
+            None => {
+                let (e, c, _) = room.seed(None, true);
+                (e, c)
+            }
+            Some(w) => (Some(w), Some(room.named_seed(room_name, w, &self.via)?.0)),
+        };
+        let Some(epoch) = epoch else { return Err(self.refuse("no_seed", &[kv("room", room_name)])) };
+        let convener = convener.unwrap_or_default();
+        let current = room.seat_epoch(&self.seat);
+        let c = [kv("via", &self.via), kv("room", room_name), kv("seat", &self.seat), kv("epoch", epoch), kv("convener", safe(&convener)),
+                 kv("current", current.map_or("None".into(), |c| c.to_string()))];
+        if convener == self.seat || current.is_some_and(|c| c >= epoch) {
+            let key = if convener == self.seat { "join_own" } else if current == Some(epoch) { "join_same" } else { "join_past" };
+            return Err(self.refuse(key, &c));
+        }
+        let mut lines = vec![t("joined", &c)];
+        if room.seeds().len() > 1 {
+            lines.push(t("log", &c));
+        }
+        Ok((epoch, t("ready", &c), lines))
+    }
+
+    fn join(&self, reference: &str) -> R<Answer> {
+        let (room_name, want) = room_ref(reference, &self.via)?;
+        let room = Room::read(self.store, &room_name)?;
+        let (epoch, text, mut lines) = self.join_plan(&room_name, want, &room)?;
+        self.save_position(&room_name, &[], epoch, 0, None);
+        let post = self.seal(&room_name, &text, None)?;
+        let after = room.with(post.get("row").and_then(Value::as_object).cloned());
+        lines.push(self.next(&room_name, &after, &self.state(&after, epoch, 0), 0, None));
+        Ok(Answer { lines, posts: vec![post], ..Answer::default() })
+    }
+
+    /// `_recv`: the next chunk from a member, at once; none is exit 3 (waiting, not an error).
+    fn recv(&self, reference: &str) -> R<Answer> {
+        let (room_name, want) = room_ref(reference, &self.via)?;
+        let room = Room::read(self.store, &room_name)?;
+        let epoch = room.seat_epoch(&self.seat);
+        let c = [kv("via", &self.via), kv("room", &room_name), kv("epoch", epoch.map_or("None".into(), |e| e.to_string())),
+                 kv("want", want.map_or("None".into(), |w| w.to_string()))];
+        let Some(epoch) = epoch else { return Err(self.refuse("no_state", &c)) };
+        if let Some(w) = want {
+            if room.seed(Some(w), false).2.is_none() {
+                return Err(refused(format!("fleet chat {}: {}", self.via, room.no_epoch(&room_name, w, ""))));
+            }
+            if w != epoch {
+                return Err(self.refuse("recv_other", &c));
+            }
+        }
+        let idx = self.position(&room_name, &room.rows, epoch);
+        let mut st = self.state(&room, epoch, idx);
+        match status(&st) {
+            "aborted" => {
+                return Err(refused(format!("fleet chat {}: {}\n{}", self.via, t("recv_aborted", &c), self.next(&room_name, &room, &st, idx, None))));
+            }
+            s @ ("done-mutual" | "peer-done") => {
+                let said = if s == "done-mutual" {
+                    t("recv_done-mutual", &[c.as_slice(), &[kv("outcome", self.sealed_outcome(&room_name, &room, &st))]].concat())
+                } else {
+                    let who = names(&sorted(&st.done), ", ");
+                    t("recv_peer-done", &[c.as_slice(), &[kv("who", if who.is_empty() { "the peer".into() } else { who })]].concat())
+                };
+                return Ok(said_lines(vec![said, self.next(&room_name, &room, &st, idx, None)]));
+            }
+            _ => {}
+        }
+        let got = self.chunk(&room_name, &room, &mut st, idx);
+        self.save_position(&room_name, &room.rows, epoch, got.next, None);
+        let read = Some((room_name.clone(), room.rows.clone(), got.next, self.pair_claims(&room, epoch, idx).into_iter().chain(got.seen).collect()));
+        let (rc, mut lines) = match got.rc {
+            Some(rc) => (rc, got.lines),
+            None => (EXIT_NOTHING, self.nothing_lines(&room_name, &room, &st, &got.ignored, got.late)),
+        };
+        lines.push(self.next(&room_name, &room, &st, got.next, None));
+        Ok(if rc == 0 { Answer { lines, read, ..Answer::default() } } else { Answer { notes: lines, rc, read, ..Answer::default() } })
+    }
+
+    /// `_again`: (lines, [(index, line)]) of the rows among the first `upto` that the seat's delivery cursor still owes it
+    /// (delivery.rs `owed`) and this call neither printed nor claims, printed again oldest first, so a refused receipt or a row the
+    /// door never prints cannot hold back every row after it. `left`: (bytes, lines) of one whole read the call's own lines leave.
+    /// A row that does not fit is named with the read that delivers it, and the pass stops there, as the cursor does.
+    fn again(&self, room: &str, rows: &[Row], upto: usize, claimed: &BTreeSet<usize>, left: (i64, i64)) -> (Vec<String>, Seen) {
+        if upto == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let law = crate::needs_act::Law::of(self.poster.settings);
+        let sc = crate::deliverable::seat_scope(self.store, &self.seat, crate::readop::now_epoch());
+        let owed = match crate::delivery::owed(
+            self.store,
+            &law,
+            room,
+            &self.seat,
+            self.session.as_deref(),
+            &sc,
+        ) {
+            Ok(owed) => owed,
+            Err(_) => return (Vec::new(), Vec::new()),
+        };
+        if owed.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let at = self.cursor_index(room, rows);
+        let mut place: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, row) in rows.iter().enumerate().take(upto.min(rows.len())).skip(at.min(rows.len())) {
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                place.entry(id).or_insert(i);
+            }
+        }
+        let mut want: Vec<usize> = owed.iter().filter_map(|(row, _, _)| row.as_ref()?.get("id").and_then(Value::as_str).and_then(|id| place.get(id).copied())).filter(|i| !claimed.contains(i)).collect();
+        want.sort_unstable();
+        let (mut lines, mut shown, (mut bytes, mut height)) = (Vec::new(), Vec::new(), left);
+        let full = (crate::render::FULL_BYTES, crate::render::FULL_LINES);
+        for (n, &i) in want.iter().enumerate() {
+            let text = rows[i].get("text").and_then(Value::as_str).unwrap_or("");
+            let row = t("again_row", &[kv("room", room), kv("who", safe(&rows_text(&rows[i], "from"))), kv("text", text)]);
+            let line = if shown.is_empty() { format!("{}\n{row}", t("again_head", &[kv("room", room)])) } else { row.clone() };
+            let (cost, tall) = crate::render::size(&line);
+            if cost as i64 > bytes || tall as i64 > height {
+                let id = rows[i].get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("?");
+                let c = [kv("n", want.len() - n), kv("room", room), kv("id", id), kv("kib", full.0 / 1024), kv("lines", full.1)];
+                let fits = cost <= full.0 / 2 && tall <= full.1 / 2;
+                let key = if crate::render::whole(&[Some(row.as_str())]) == 0 { "again_never" } else if fits { "again_more" } else { "again_long" };
+                lines.push(t(key, &c));
+                break;
+            }
+            bytes -= cost as i64;
+            height -= tall as i64;
+            lines.extend(line.split('\n').map(str::to_string));
+            shown.push((i, Some(line)));
+        }
+        (lines, shown)
+    }
+
+    /// `_pair_claims`: the door's own invite and READY rows of this epoch behind the cursor, read silently. With no
+    /// session there is no cursor and nothing to claim; no read before receipts ran here, so nothing is carried.
+    fn pair_claims(&self, room: &Room, epoch: i64, idx: usize) -> Vec<(usize, Option<String>)> {
+        if self.session.is_none() {
+            return Vec::new();
+        }
+        (0..idx.min(room.said.len())).filter(|&i| room.said[i].as_ref().is_some_and(|s| protocol(s, &self.seat, epoch))).map(|i| (i, None)).collect()
+    }
+}
+
+/// Every `[MELD e:N]` / `[MELD-INVITE e:N]` stamp a text quotes (`_EPOCH_RE.findall`).
+fn all_epochs(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("[MELD") {
+        if let Some(e) = epoch_stamp(&rest[i..]).filter(|_| rest[i..].starts_with("[MELD e:") || rest[i..].starts_with("[MELD-INVITE e:")) {
+            out.push(e);
+        }
+        rest = &rest[i + 5..];
+    }
+    out
+}
+
+impl Door<'_> {
+    /// `_done_refusal`: a closing line with a block is read by the one parser the agreement reads it with, in every room,
+    /// and a room named for a task owes one. A design meld closes with no block.
+    fn done_refusal(&self, room: &str, text: &str, seed: &str, at: Option<(i64, &Room)>) -> Option<String> {
+        let (parsed, why) = meldblock::parse_outcome(text);
+        let why = why.unwrap_or_default();
+        let chain = seed.contains("(chain ") || seed.contains("opening-chain=");
+        if (parsed.is_some() || why == meldblock::NO_BLOCK) && converge::is_converge(seed) {
+            // A blind room's AGREED waits for the REVEAL (converge.py).
+            let revealed = match at {
+                Some((epoch, held)) if converge::blind_window(seed).is_some_and(|w| w != 0) => {
+                    let parties: Vec<String> = conveners(seed).last().cloned().into_iter().chain(invited(seed)).collect();
+                    converge::state(&self.converge_rows(held), epoch, &parties).1
+                }
+                _ => true,
+            };
+            let refusal = match &parsed {
+                None => Some("a converge meld closes with a MELD OUTCOME block (AGREED on the exact tip, or SPLIT/RESEARCH)"),
+                Some(p) if p.get("outcome").map(String::as_str) == Some("AGREED") && !revealed => {
+                    Some("a blind converge meld cannot close AGREED before the REVEAL")
+                }
+                Some(_) => None,
+            };
+            if let Some(refusal) = refusal {
+                return Some(t("converge_done_refused", &[kv("room", room), kv("why", refusal), kv("line", meldblock::OUTCOME_LINE)]));
+            }
+        }
+        if parsed.is_some() || (why == meldblock::NO_BLOCK && !(is_pair(room) || is_row_room(room) || chain)) {
+            return None;
+        }
+        let plain = why.replace(&format!(" — the block is one line: {}", meldblock::OUTCOME_LINE), "");
+        let what = if is_pair(room) { "pair" } else if seed.contains("(chain ") { "chain" } else { "cited" };
+        let reviewers = Room::read(self.store, room).map(|r| r.reviewers(None)).unwrap_or_default();
+        Some(t("outcome_refused", &[kv("room", room), kv("what", t(&format!("owes_{what}"), &[])), kv("plain", plain), kv("line", meldblock::OUTCOME_LINE),
+                                    kv("agree", meldblock::agree_command(room, "SHA", true, &reviewers))]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn close_row(&self, room: &str, epoch: i64, mention: &str, text: &str, marker: &str, seed: &str, held: &Room) -> R<Map<String, Value>> {
+        let row = format!("{mention}[MELD e:{epoch}] {text} [{marker}]");
+        if marker == "DONE" {
+            if let Some(why) = self.done_refusal(room, &row, seed, Some((epoch, held))) {
+                return Err(refused(format!("fleet chat {}: {why}", self.via)));
+            }
+        }
+        self.seal(room, &row, Some(marker))
+    }
+
+    /// `_say_past`: a close into a meld this seat has moved past; its live one is untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn say_past(&self, room_name: &str, room: &Room, epoch: i64, seed: &str, convener: &str, marker: &str, text: &str) -> R<Answer> {
+        let c = [kv("room", room_name), kv("epoch", epoch), kv("marker", marker), kv("seat", &self.seat)];
+        let parties: BTreeSet<String> = std::iter::once(convener.to_string()).chain(invited(seed)).collect();
+        if !matches!(marker, "DONE" | "ABORT") {
+            return Err(self.refuse("past_floor", &c));
+        }
+        let closes: Vec<(&str, &str)> = room.said().filter(|s| parties.contains(&s.from) && s.epoch == Some(epoch)).filter_map(|s| s.marker.filter(|m| matches!(*m, "DONE" | "ABORT")).map(|m| (s.from.as_str(), m))).collect();
+        let done: BTreeSet<&str> = closes.iter().filter(|(_, m)| *m == "DONE").map(|(f, _)| *f).collect();
+        let why = if closes.iter().any(|(_, m)| *m == "ABORT") {
+            Some("past_aborted")
+        } else if parties.iter().all(|p| done.contains(p.as_str())) {
+            Some("past_sealed")
+        } else if closes.iter().any(|(f, _)| *f == self.seat) {
+            Some("past_again")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(self.refuse(why, &c));
+        }
+        let mention: String = parties.iter().filter(|p| **p != self.seat).map(|p| format!("@{} ", safe(p))).collect();
+        let post = self.close_row(room_name, epoch, &mention, text, marker, seed, room)?;
+        Ok(Answer { lines: vec![t("past_said", &c)], posts: vec![post], ..Answer::default() })
+    }
+
+    /// `_converge_say`: a say in a blind converge meld's first round, as the answer it posts, or None for the say's ordinary
+    /// path (not blind, the reveal already out, or a close). A party's first chunk is its DIAGNOSIS: its text goes to its blind
+    /// room, the meld room gets the sealed row that wakes nobody, and the say that seals the last required party's diagnosis
+    /// posts the REVEAL with every diagnosis in it.
+    #[allow(clippy::too_many_arguments)]
+    fn converge_say(&self, room_name: &str, epoch: i64, marker: &str, text: &str, st: &St, room: &Room, members: &BTreeSet<String>) -> R<Option<Answer>> {
+        let c = [kv("via", &self.via), kv("room", room_name), kv("epoch", epoch), kv("seat", safe(&self.seat)), kv("marker", converge::MARKER)];
+        let Some(window) = st.blind else {
+            if marker == converge::MARKER {
+                return Err(self.refuse("converge_marker_outside", &c));
+            }
+            return Ok(None);
+        };
+        let parties = self.blind_parties(st);
+        let (sealed, revealed) = converge::state(&self.converge_rows(room), epoch, &parties);
+        if revealed {
+            if marker == converge::MARKER {
+                return Err(self.refuse("converge_revealed", &c));
+            }
+            return Ok(None);
+        }
+        if matches!(marker, "DONE" | "ABORT") {
+            return Ok(None);
+        }
+        if !has(&parties, &self.seat) {
+            return Err(self.refuse("converge_not_party", &[c.as_slice(), &[kv("parties", pinned(&parties))]].concat()));
+        }
+        if has(&sealed, &self.seat) {
+            return Err(self.refuse("converge_already_in", &[c.as_slice(), &[kv("window", window)]].concat()));
+        }
+        broadcast_refusal(text)?;
+        let everyone: BTreeSet<String> = members.iter().cloned().chain([self.seat.clone()]).collect();
+        let outside = self.outside_mentions(text, &everyone);
+        if !outside.is_empty() {
+            return Err(refused(format!("fleet chat {}: {}", self.via, tl("mismatch", &[kv("room", room_name), kv("addressed", at_names(&outside)), kv("pinned", pinned(&everyone))]).join("\n"))));
+        }
+        let mut sealed = sealed;
+        sealed.push(self.seat.clone());
+        let req = converge::required_parties(st.convener.as_deref(), &st.invited);
+        let n = req.iter().filter(|p| has(&sealed, p)).count();
+        let diagnosis = converge::diagnosis_row(epoch as i128, &self.seat, text);
+        let mut blind = self.seal(&converge::blind_room(room_name, epoch as i128, &self.seat), &diagnosis, None)?;
+        let dropped = blind.get_mut("row").and_then(Value::as_object_mut).and_then(|r| r.remove("addressees")).is_some();
+        if dropped {
+            let sign = blind.get("row").map(crate::store::canonical_row_bytes).transpose().map_err(|e| refused(format!("chat.post: {e}")))?.unwrap_or_default();
+            blind.insert("sign_hex".into(), json!(fleetd_infra::crypto::hex_encode(&sign)));
+        }
+        let mut posts = vec![blind, self.seal(room_name, &converge::sealed_row(epoch as i128, &self.seat, n, req.len()), Some("HOLD"))?];
+        let mut lines = vec![t("converge_said", &[c.as_slice(), &[kv("n", n), kv("of", req.len())]].concat())];
+        if n == req.len() {
+            let mut pending = Map::new();
+            pending.insert("from".into(), json!(self.seat));
+            pending.insert("text".into(), json!(diagnosis));
+            pending.insert("blind".into(), json!(true));
+            let got = self.diagnoses(room_name, epoch, &sealed, Some((&self.seat, text)));
+            let reveal = self.reveal_with_pack(room_name, epoch, &got, &parties, &self.seat, "every invited party is in", &room.rows, &[pending]) + " [YIELD]";
+            posts.push(self.seal(room_name, &reveal, Some("YIELD"))?);
+            lines.push(t("converge_revealing", &c));
+            lines.push(reveal);
+        }
+        let after = room.with(posts.iter().filter(|p| p.get("room").and_then(Value::as_str) == Some(room_name)).filter_map(|p| p.get("row").and_then(Value::as_object).cloned()));
+        let now = self.state(&after, epoch, after.rows.len());
+        lines.push(self.next(room_name, &after, &now, after.rows.len(), None));
+        Ok(Some(Answer { posts, lines, ..Answer::default() }))
+    }
+
+    /// `converge.diagnoses`: (seat, its diagnosis text) for each seat whose blind room holds one at `epoch`, the newest each
+    /// wrote; `pending`, a diagnosis this call is about to post.
+    fn diagnoses(&self, room: &str, epoch: i64, seats: &[String], pending: Option<(&str, &str)>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for seat in seats {
+            if let Some((_, text)) = pending.filter(|(who, _)| cf(who) == cf(seat)) {
+                out.push((seat.clone(), text.to_string()));
+                continue;
+            }
+            let got = read_checked(self.store, &converge::blind_room(room, epoch as i128, seat));
+            if let Some(fault) = &got.fault {
+                out.push((seat.clone(), format!("[diagnosis unreadable: {fault}]")));
+                continue;
+            }
+            let said = got.rows.iter().rev().map(|r| (rows_text(r, "text"), rows_text(r, "from"))).find(|(text, from)| cf(from) == cf(seat) && pack::diag_epoch(text) == Some(epoch));
+            if let Some((text, _)) = said {
+                let end = pack::diag_match(&text).map_or(0, |(_, end)| end);
+                out.push((seat.clone(), text[end..].trim().to_string()));
+            }
+        }
+        out
+    }
+
+    /// `converge.reveal_row`: every party @-named once (the sender excepted), each take whole, the round's next move, then the
+    /// round's ROUND PACK line when one was built.
+    fn reveal_row(room: &str, epoch: i64, got: &[(String, String)], parties: &[String], sender: &str, why: &str, pack: Option<&str>) -> String {
+        let mut named: Vec<&String> = parties.iter().filter(|p| !p.is_empty() && p.as_str() != sender).collect();
+        named.sort_by_key(|p| cf(p));
+        let mention = named.iter().map(|p| format!("@{p}")).collect::<Vec<_>>().join(" ");
+        let head = format!("{mention} [MELD e:{epoch}] REVEAL converge round 1 ({why}): {} diagnosis(es)", got.len());
+        let mut parts = vec![head.trim().to_string()];
+        if got.is_empty() {
+            parts.push("no diagnosis came in before the window closed".into());
+        }
+        parts.extend(got.iter().map(|(seat, text)| format!("--- DIAGNOSIS {seat} ({}) ---\n{text}", converge::blind_room(room, epoch as i128, seat))));
+        parts.push("NEXT: say whose take is best; that seat makes this round's fixes and the others read them. When nobody can find a problem, close AGREED on the exact tip; else the best critique makes the next round's fixes.".into());
+        parts.extend(pack.map(str::to_string));
+        parts.join("\n\n")
+    }
+
+    /// `converge.reveal_with_pack`: the REVEAL's text with this round's ROUND PACK line, built from the room's rows, the takes
+    /// about to be shown and the REVEAL itself.
+    #[allow(clippy::too_many_arguments)]
+    fn reveal_with_pack(&self, room: &str, epoch: i64, got: &[(String, String)], parties: &[String], sender: &str, why: &str, rows: &[Row], pending: &[Row]) -> String {
+        let text = Self::reveal_row(room, epoch, got, parties, sender, why, None);
+        let mut more = pending.to_vec();
+        let mut me = Map::new();
+        me.insert("from".into(), json!(sender));
+        me.insert("text".into(), json!(text));
+        more.push(me);
+        match self.pack_line(room, Some(epoch), rows, &more, self.cwd()) {
+            Some(line) => Self::reveal_row(room, epoch, got, parties, sender, why, Some(&line)),
+            None => text,
+        }
+    }
+
+    /// `_say`: one chunk with its marker. A seat not yet in the meld joins it first.
+    fn say(&self, reference: &str, marker: &str, raw: &str) -> R<Answer> {
+        let (room_name, want) = room_ref(reference, &self.via)?;
+        let marker = marker.to_uppercase();
+        if !MARKERS.contains(&marker.as_str()) && marker != converge::MARKER {
+            return Err(self.refuse("marker", &[]));
+        }
+        let read = Room::read(self.store, &room_name)?;
+        let mut epoch = read.seat_epoch(&self.seat);
+        let (mut posts, mut out) = (Vec::new(), Vec::new());
+        if let Some(w) = want {
+            let (convener, seed) = read.named_seed(&room_name, w, &self.via)?;
+            if epoch.is_some_and(|e| e > w) {
+                return self.say_past(&room_name, &read, w, &seed, &convener, &marker, &say_text(raw, &self.via)?);
+            }
+        }
+        let mut room = Room::of(read.rows.clone());
+        if epoch.is_none_or(|e| want.is_some_and(|w| e < w)) {
+            let (e, ready, joined) = self.join_plan(&room_name, want, &read)?;
+            self.save_position(&room_name, &[], e, 0, None);
+            out.push(t("auto_joined", &[]));
+            out.extend(joined);
+            let post = self.seal(&room_name, &ready, None)?;
+            room = room.with(post.get("row").and_then(Value::as_object).cloned());
+            posts.push(post);
+            epoch = Some(e);
+        }
+        let epoch = epoch.unwrap_or_default();
+        let idx = self.position(&room_name, &read.rows, epoch);
+        let st = self.state(&room, epoch, idx);
+        let s = status(&st);
+        if matches!(s, "aborted" | "done-mutual") {
+            return Err(self.refuse(&format!("say_{s}"), &[kv("room", &room_name)]));
+        }
+        let mut text = say_text(raw, &self.via)?;
+        let mut members = self.members(&room, &st);
+        members.remove(&self.seat);
+        if st.converge {
+            let facts = converge::contest_lines(&text).map_err(|why| self.refuse("contest_malformed", &[kv("why", why)]))?;
+            let parties: Vec<String> = st.convener.iter().cloned().chain(st.invited.iter().cloned()).collect();
+            for fact in &facts {
+                let kind = fact.get("kind").and_then(Value::as_str).unwrap_or("");
+                let named = fact.get("seat").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "best" | "built") && !has(&parties, named) {
+                    return Err(self.refuse("contest_participant", &[kv("seat", named)]));
+                }
+            }
+            text = self.typed_contests(raw, &text);
+        }
+        if let Some(blind) = self.converge_say(&room_name, epoch, &marker, &text, &st, &room, &members)? {
+            posts.extend(blind.posts);
+            out.extend(blind.lines);
+            return Ok(Answer { posts, lines: out, ..Answer::default() });
+        }
+        let (kept, quoted) = self.quote_rule(&text, &st);
+        text = kept;
+        if marker == "HOLD" && self.review_tip(&st).is_some() && !holding(text.trim_matches(py_space)) && crate::holdclass::parse_hold_class(&text).is_none() {
+            return Err(self.refuse("hold_class_required", &[]));
+        }
+        let mut closed: BTreeSet<String> = st.done.intersection(&members).cloned().collect();
+        closed.extend(room.said().filter(|s| members.contains(&s.from) && s.epoch.is_none_or(|e| e == epoch) && s.marker == Some("DONE")).map(|s| s.from.clone()));
+        if matches!(marker.as_str(), "YIELD" | "HOLD") {
+            if !members.is_empty() && members.is_subset(&closed) {
+                let key = if self.review_tip(&st).is_some() { "close_review" } else { "close" };
+                return Err(refused(format!("fleet chat {}: {}\n{}", self.via, t("peer_closed", &[kv("room", &room_name), kv("who", pinned(&closed)), kv("marker", &marker)]),
+                                           self.next(&room_name, &room, &st, idx, Some(key)))));
+            }
+            broadcast_refusal(&text)?;
+            let everyone: BTreeSet<String> = members.iter().cloned().chain([self.seat.clone()]).collect();
+            let outside = self.outside_mentions(&text, &everyone);
+            if !outside.is_empty() {
+                return Err(refused(format!("fleet chat {}: {}", self.via, tl("mismatch", &[kv("room", &room_name), kv("addressed", at_names(&outside)), kv("pinned", pinned(&everyone))]).join("\n"))));
+            }
+        }
+        let mention: String = if marker == "HOLD" {
+            String::new()
+        } else {
+            let turns = self.turns(&room, &st);
+            members.iter().filter(|p| !closed.contains(*p) && !turns.get(*p).is_some_and(|(k, _)| matches!(k.as_str(), "DONE" | "ABORT"))).map(|p| format!("@{} ", safe(p))).collect()
+        };
+        if st.converge && matches!(marker.as_str(), "YIELD" | "HOLD" | "DONE") {
+            text = self.with_tip_line(&room_name, &room.rows, epoch, &text, &marker, &mention);
+        }
+        let post = self.close_row(&room_name, epoch, &mention, &text, &marker, &st.seed, &room)?;
+        let row_id = post.get("row").and_then(|r| r.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+        posts.push(post);
+        out.push(t("said", &[kv("room", &room_name), kv("epoch", epoch), kv("seat", &self.seat), kv("marker", &marker)]));
+        out.extend(quoted);
+        if marker == "DONE" {
+            out.push(t("said_done", &[kv("room", &room_name)]));
+        }
+        let (news, seen, after) = self.news(&room_name, &read, &st, epoch, idx, &row_id);
+        let rows = read.with(posts.iter().filter_map(|p| p.get("row").and_then(Value::as_object).cloned()));
+        let now = self.state(&rows, epoch, after);
+        out.extend(news);
+        out.push(self.next(&room_name, &rows, &now, after, None));
+        Ok(Answer { lines: out, posts, read: Some((room_name.clone(), read.rows.clone(), idx.max(after), self.pair_claims(&read, epoch, idx).into_iter().chain(seen).collect())), ..Answer::default() })
+    }
+
+    /// The say's CONTEST lines as typed row metadata: the server, not the prose, stamps the caller's family and model.
+    fn typed_contests(&self, raw: &str, text: &str) -> String {
+        if !raw.lines().any(|l| l.starts_with("CONTEST: ")) {
+            return text.to_string();
+        }
+        let witness = |k: &str| self.client.get(k).map(crate::render::py_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "UNKNOWN".into()).chars().take(80).collect::<String>();
+        raw.split('\n')
+            .map(|line| match line.strip_prefix("CONTEST: ").filter(|j| !j.is_empty()).and_then(pyjson::loads).filter(|v| matches!(v, PyJson::Object(_))) {
+                Some(mut doc) => {
+                    doc.set("family", PyJson::str(&witness("family")));
+                    doc.set("model", PyJson::str(&witness("model")));
+                    format!("CONTEST: {}", pyjson::dumps(&doc))
+                }
+                None => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `_quote_rule`: under the team's quote rule a numbered finding on a commit must quote a line of that change. The tip's
+    /// diff is read in the caller's checkout, which this resident does not open, so a finding it would check is said unread.
+    fn quote_rule(&self, text: &str, st: &St) -> (String, Option<String>) {
+        let n = self.seed_norms(&st.seed);
+        let Some(tip) = n.tip.filter(|_| n.quote == Some(true) && meeting::has_finding(text)) else { return (text.to_string(), None) };
+        let root = self.client.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(".");
+        let Some((lines, paths)) = tip_lines(root, &tip) else { return (text.to_string(), Some(t("quote_unread", &[kv("tip", &tip[..12])]))) };
+        let (kept, dropped) = meeting::quote_check_lines(text, &lines, &paths);
+        if dropped == 0 {
+            return (text.to_string(), None);
+        }
+        (kept, Some(t("quote_dropped", &[kv("n", dropped), kv("tip", &tip[..12])])))
+    }
+
+    /// `_news`: what the members said since this seat last read, so a turn is one call. The read moves only once this say's
+    /// own row is in the room.
+    fn news(&self, room_name: &str, room: &Room, st: &St, epoch: i64, idx: usize, row_id: &str) -> (Vec<String>, Seen, usize) {
+        let mut st = st.clone();
+        let (mut lines, mut seen, mut i) = (Vec::new(), Vec::new(), idx);
+        while i < room.rows.len() {
+            let got = self.chunk(room_name, room, &mut st, i);
+            lines.extend(got.lines);
+            seen.extend(got.seen);
+            i = got.next;
+            if got.rc != Some(0) {
+                break;
+            }
+        }
+        if i > idx {
+            self.save_position(room_name, &room.rows, epoch, idx, Some((i, row_id)));
+        }
+        let lines = if lines.is_empty() { lines } else { std::iter::once(t("since_read", &[])).chain(lines).collect() };
+        (lines, seen, i)
+    }
+
+    /// `_agree`: one seat's AGREED block by named fields, checked before it posts: the row `say` writes is what the agreement reads.
+    fn agree(&self, mut args: Vec<String>) -> R<Answer> {
+        let (bar, falsifiers, findings, nxt) = (flag(&mut args, "--bar"), flag(&mut args, "--falsifiers"), flag(&mut args, "--findings"), flag(&mut args, "--next"));
+        let author = switch(&mut args, "--author");
+        let (room_name, epoch) = match args.first() {
+            Some(a) => room_ref(a, &self.via)?,
+            None => ("ROOM".to_string(), None),
+        };
+        let room = if args.is_empty() { Room::of(Vec::new()) } else { Room::read(self.store, &room_name)? };
+        let reviewers = room.reviewers(epoch.or_else(|| room.seat_epoch(&self.seat)));
+        let nxt = nxt.or_else(|| (args.len() == 2).then(|| meldblock::room_next(&reviewers, &args[1])));
+        if args.len() != 2 {
+            let tip = args.get(1).map_or("SHA", String::as_str);
+            return Err(self.refuse("agree_usage", &[kv("agree", meldblock::agree_command(&room_name, tip, true, &reviewers))]));
+        }
+        let tip = args[1].clone();
+        let submit = if author { format!("{SUBMIT} {tip} ") } else { String::new() };
+        let line = if bar.is_some() || falsifiers.is_some() || findings.is_some() {
+            let (Some(bar), Some(falsifiers), Some(findings), Some(nxt)) = (bar, falsifiers, findings, nxt) else {
+                return Err(self.refuse("agree_usage", &[kv("agree", meldblock::agree_command(&room_name, &tip, true, &reviewers))]));
+            };
+            format!("{submit}MELD OUTCOME: AGREED | BAR: {bar} | FALSIFIERS: {falsifiers} | FINDINGS: {findings} | TIP: {tip} | NEXT: {nxt}")
+        } else {
+            let at = epoch.or_else(|| room.seat_epoch(&self.seat)).or_else(|| room.seed(None, false).0);
+            submit + &self.countersign(&room, at, &tip, &room_name, &reviewers)?
+        };
+        if let (None, Some(why)) = meldblock::parse_outcome(&line) {
+            return Err(self.refuse("agree_bad", &[kv("why", why)]));
+        }
+        let mut out = if standing::is_standing_room(&room_name) { self.standing_say(&room_name, &line, "DONE", None)? } else { self.say(&args[0], "DONE", &line)? };
+        let (stale, _) = self.stale_lines(Some(&tip));
+        if !stale.is_empty() {
+            let last = out.lines.pop();
+            out.lines.extend(stale);
+            out.lines.extend(last);
+        }
+        Ok(out)
+    }
+
+    /// `_countersign`: a bare `agree ROOM TIP` joins the AGREED another seat's DONE already stands on, in that close's words.
+    fn countersign(&self, room: &Room, epoch: Option<i64>, tip: &str, room_name: &str, reviewers: &[String]) -> R<String> {
+        let want = meldblock::outcome_tip(Some(tip));
+        let mut last: BTreeMap<String, Option<meldblock::Outcome>> = BTreeMap::new();
+        for s in room.said() {
+            if cf(&s.from) != cf(&self.seat) && s.marker == Some("DONE") && epoch.is_none_or(|e| s.epoch == Some(e)) {
+                last.insert(cf(&s.from), meldblock::parse_outcome(&s.text).0);
+            }
+        }
+        let standing: Vec<&meldblock::Outcome> = last.values().flatten().filter(|b| b.get("outcome").map(String::as_str) == Some("AGREED")).collect();
+        if let Some(b) = standing.iter().rev().find(|b| b.get("tip") == want.as_ref()) {
+            let get = |k: &str| b.get(k).cloned().unwrap_or_default();
+            if get("falsifiers").is_empty() {
+                return Ok(format!("AGREED {tip}"));
+            }
+            let next = b.get("next").filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| meldblock::room_next(reviewers, tip));
+            return Ok(format!("MELD OUTCOME: AGREED | BAR: {} | FALSIFIERS: {} | FINDINGS: {} | TIP: {tip} | NEXT: {next}", get("bar"), get("falsifiers"), get("findings")));
+        }
+        if !standing.is_empty() {
+            let tips: BTreeSet<String> = standing.iter().filter_map(|b| b.get("tip").cloned()).collect();
+            return Err(self.refuse("agree_other_tip", &[kv("room", room_name), kv("tip", tip), kv("standing", tips.into_iter().collect::<Vec<_>>().join(", ")),
+                                                         kv("agree", meldblock::agree_command(room_name, tip, true, reviewers))]));
+        }
+        Ok(format!("AGREED {tip}"))
+    }
+
+    /// `_status_lines`: one line per meld room this seat read inside the status window.
+    fn status_lines(&self) -> Vec<String> {
+        let suffix = format!(".meldread.{}.json", seat_key(&self.seat));
+        let window = self.poster.settings.int(SETTING_STATUS_H) * 3600;
+        let rooms: BTreeSet<String> = std::fs::read_dir(&self.store.chat_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(&suffix))
+            .filter_map(|e| read_json(&e.path())?.get("room")?.as_str().map(str::to_string))
+            .filter(|room| !room.is_empty() && moved_within(self.store, room, window))
+            .collect();
+        let mut out = Vec::new();
+        for room_name in rooms {
+            let Ok(room) = Room::read(self.store, &room_name) else { continue };
+            let Some(epoch) = room.seat_epoch(&self.seat) else { continue };
+            let st = self.state(&room, epoch, room.rows.len());
+            let life = self.life(&room_name, &room, &st);
+            let peer = if st.role == "joiner" { st.convener.clone().unwrap_or_default() } else { st.invited.first().cloned().unwrap_or_else(|| "?".into()) };
+            let why = if life.why.is_empty() { String::new() } else { format!(" ({})", life.why) };
+            out.push(t("status_row", &[kv("room", &room_name), kv("role", st.role), kv("status", status(&st)), kv("state", &life.state), kv("why", why), kv("peer", safe(&peer))]));
+        }
+        out
+    }
+
+
+}
+
+// --------------------------------------------------------------------------------------------- the melds a seat owes
+
+/// A meld whose next move is the seat's: the room, why (the meeting's own words, or the take it has not posted), and how
+/// many minutes it has waited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwedMeld {
+    pub room: String,
+    pub why: String,
+    pub waited_m: i64,
+}
+
+/// The melds that wait on `seat`, over the rooms `fleet chat meld status` lists for it (each it read inside
+/// `meld.owed_turn_window_h`), each judged by the meeting lifecycle `status` reads (`Door::life`), read with no poster: a
+/// stalled meeting whose owed seats name it, or a converge meld where another party posted its take, this seat posted
+/// none, and the problem has stood `take_after_s` (a convener owes its own take like any party; 12-12: the console meld
+/// waited 4h42m on its convener's take while `status` called it active). An agreed or abandoned meeting owes nothing.
+/// The refocus line's "melds waiting on you" (fleetd-hooks facts/owed_by.rs) reads it.
+pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, take_after_s: i64, now: i64) -> Vec<OwedMeld> {
+    let suffix = format!(".meldread.{}.json", seat_key(seat));
+    let window = settings.int(SETTING_STATUS_H) * 3600;
+    let rooms: BTreeSet<String> = std::fs::read_dir(&store.chat_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(&suffix))
+        .filter_map(|e| read_json(&e.path())?.get("room")?.as_str().map(str::to_string))
+        .filter(|room| !room.is_empty() && moved_within(store, room, window))
+        .collect();
+    let team = meeting::Norms {
+        style: Some(settings.text(meeting::STYLE)),
+        stall_m: Some(settings.int(meeting::STALL)),
+        abandon_h: Some(settings.int(meeting::ABANDON)),
+        quote: Some(settings.flag(meeting::QUOTE)),
+        ..meeting::Norms::default()
+    };
+    let mut out = Vec::new();
+    for room_name in rooms {
+        let Ok(room) = Room::read(store, &room_name) else { continue };
+        let Some(epoch) = room.seat_epoch(seat).or_else(|| {
+            let (e, _, seed) = room.seed(None, false);
+            seed.filter(|s| invited(s).iter().any(|i| i == seat)).and(e)
+        }) else { continue };
+        let (_, convener, seed) = room.seed(Some(epoch), true);
+        let seed = seed.unwrap_or_default();
+        let parties: Vec<String> = convener.into_iter().chain(invited(&seed)).collect();
+        if !parties.iter().any(|p| p == seat) {
+            continue;
+        }
+        let spoken: Vec<meeting::Spoken> = room
+            .rows
+            .iter()
+            .zip(&room.said)
+            .filter_map(|(m, s)| {
+                let s = s.as_ref().filter(|s| s.epoch == Some(epoch))?;
+                let at = meeting::row_time(m.get("ts").and_then(Value::as_str));
+                Some(meeting::Spoken { from: s.from.clone(), text: s.text.clone(), at, marker: s.marker.map(str::to_string), ready: s.ready.map(i128::from) })
+            })
+            .collect();
+        let fallback = if meeting::norms_search(&seed).is_some() { meeting::Norms::default() } else { team.clone() };
+        let norms = meeting::read_norms(&seed, &fallback);
+        let record = agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), &room_name, false).ok();
+        let life = meeting::lifecycle(&spoken, &parties, now, &norms, record.as_ref());
+        if matches!(life.state.as_str(), "agreed" | "abandoned") {
+            continue;
+        }
+        if life.owed.iter().any(|s| s == seat) {
+            out.push(OwedMeld { room: room_name, why: life.why, waited_m: life.idle_m });
+            continue;
+        }
+        // a take is a marked row that is not the problem statement (a seed row carries the convener's [HOLD] too)
+        let took = |p: &str| spoken.iter().any(|s| s.from == p && s.marker.is_some() && seed_stamp(&s.text).is_none());
+        let first = spoken.iter().filter_map(|s| s.at).min();
+        let posted: Vec<&String> = parties.iter().filter(|p| *p != seat && took(p)).collect();
+        if let Some(first) = first.filter(|f| converge::is_converge(&seed) && !took(seat) && !posted.is_empty() && now - f >= take_after_s) {
+            let names: Vec<&str> = posted.iter().map(|p| p.as_str()).collect();
+            out.push(OwedMeld { room: room_name, why: format!("{} posted a take; yours is not in", names.join(", ")), waited_m: (now - first).div_euclid(60) });
+        }
+    }
+    out
+}
+
+/// Gen3 `review_of`: only a real meld's newest seed can name a review, never an arbitrary room or reply.
+pub(super) fn review_of(store: &ChatStore, room: &str) -> std::io::Result<Option<(String, String)>> {
+    if slug(room) != room || !(is_minted(room) || is_pair(room)) { return Ok(None); }
+    let got = read_checked(store, room);
+    if got.fault.is_some() || got.identity.is_none() { return Err(std::io::ErrorKind::InvalidData.into()); }
+    let (_, author, seed) = Room::of(got.rows.clone()).seed(None, false);
+    let tip = seed.and_then(|s| meeting::read_norms(&s, &meeting::Norms::default()).tip);
+    Ok(author.zip(tip))
+}
+
+/// Gen3 `conveners_of_tip`: a bare tip shared by different conveners is ambiguous. Never count a failed
+/// candidate read as a design room: its newest seed could identify a different author.
+pub(super) fn conveners_of_tip(store: &ChatStore, settings: &crate::settings::Settings, tip: &str) -> std::io::Result<BTreeSet<String>> {
+    let window = settings.int(SETTING_STATUS_H).saturating_mul(3600);
+    let mut authors = BTreeSet::new();
+    for room in crate::readop::rooms(store, false)? {
+        if !(is_minted(&room) || is_pair(&room)) { continue; }
+        let moved = std::fs::symlink_metadata(store.room_path(&room))?.modified()?;
+        if moved.elapsed().unwrap_or_default().as_secs() as i64 > window { continue; }
+        if let Some((seat, found)) = review_of(store, &room)? {
+            if found == tip { authors.insert(seat); }
+        }
+    }
+    Ok(authors)
+}
+
+/// `_recent` without a door: a room that moved inside the status window.
+fn moved_within(store: &ChatStore, room: &str, window: i64) -> bool {
+    let moved = std::fs::symlink_metadata(store.room_path(room)).ok().filter(|m| m.file_type().is_file()).and_then(|m| m.modified().ok());
+    let age = moved.and_then(|m| std::time::SystemTime::now().duration_since(m).ok()).map_or(i64::MAX, |d| d.as_secs() as i64);
+    moved.is_some() && age <= window
+}
+
+// --------------------------------------------------------------------------------------------- the block a close owes
+
+/// `block_of`: what a row owes the agreement record when it holds an outcome on a commit. The seat's own process adds the
+/// tree and says it (`meld.block`) BEFORE the row posts. `pending`: the rows this call is about to post, read as if in the room.
+pub fn block_of(store: &ChatStore, row: &Map<String, Value>, room: &str, pending: &[Map<String, Value>]) -> Option<Value> {
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    if row.get("foreign").is_some_and(|f| !f.is_null()) {
+        return None;
+    }
+    let parsed = meldblock::parse_outcome(text).0?;
+    if !matches!(parsed.get("outcome").map(String::as_str), Some("AGREED" | "SPLIT")) {
+        return None;
+    }
+    let tip = meldblock::code_tip(parsed.get("tip").map(String::as_str))?;
+    let block = match meldblock::outcome_headers(text).next() {
+        Some(at) => text[at..].split('\n').next().unwrap_or("").to_string(),
+        None => format!("{} {tip}", parsed.get("outcome").map(String::as_str).unwrap_or("AGREED")),
+    };
+    let seat = row.get("from").and_then(Value::as_str).unwrap_or("");
+    let got = read_checked(store, room);
+    let rows: Vec<Row> = if got.fault.is_none() { got.rows.clone() } else { Vec::new() };
+    let wrote = got.fault.is_none()
+        && rows.iter().chain(pending).any(|m| {
+            let t = m.get("text").map(crate::render::py_str).unwrap_or_default();
+            m.get("from").and_then(Value::as_str) == Some(seat) && t.contains(SUBMIT) && t.contains(&tip)
+        });
+    let reviewers = Room::of(rows).reviewers(None);
+    Some(json!({"room": room, "tip": tip, "block": block, "author": wrote,
+                "key": format!("block:{seat}:{}", row.get("id").map(crate::render::py_str).unwrap_or_default()),
+                "agree": meldblock::agree_command(room, &tip, true, &reviewers), "unheard": unheard_line(room, &tip, &reviewers)}))
+}
+
+/// `unheard`: the one line a close the agreement record has not heard prints, here and in the client that could not tell it.
+pub fn unheard(store: &ChatStore, room: &str, tip: &str) -> String {
+    let got = read_checked(store, room);
+    let reviewers = if got.fault.is_none() { Room::of(got.rows.clone()).reviewers(None) } else { Vec::new() };
+    unheard_line(room, tip, &reviewers)
+}
+
+fn unheard_line(room: &str, tip: &str, reviewers: &[String]) -> String {
+    t("not_heard", &[kv("room", room), kv("tip", tip), kv("agree", meldblock::agree_command(room, tip, true, reviewers))])
+}
+
+/// A meld row that closes on a commit posts only once fleetd holds its block (ops.py `_heard_first`): the room and the record
+/// never disagree, and a block nobody heard closes nothing. -> the refusal, or None.
+pub fn heard_first(store: &ChatStore, seat: &str, row: &Value, room: &str) -> Option<String> {
+    heard_first_in(store, None, seat, row, room)
+}
+
+pub fn heard_first_in(store: &ChatStore, project_id: Option<&str>, seat: &str, row: &Value, room: &str) -> Option<String> {
+    let block = block_of(store, row.as_object()?, room, std::slice::from_ref(row.as_object()?))?;
+    let text = block.get("block").and_then(Value::as_str).unwrap_or("");
+    let tip = block.get("tip").and_then(Value::as_str).unwrap_or("");
+    match agreement::heard_in(store, project_id, seat, room, text) {
+        Ok(true) => None,
+        Ok(false) => Some(unheard(store, room, tip)),
+        Err(e) => Some(format!("fleet chat: fleetd could not read its agreement record ({e}); nothing was posted")),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------- answer
+
+/// The flags each meld verb reads past the ones every verb takes: (switches, valued, the positional its text starts at, rest).
+#[allow(clippy::type_complexity)]
+fn verb_flags(verb: &str) -> Option<(&'static [&'static str], &'static [&'static str], Option<usize>, &'static [&'static str])> {
+    Some(match verb {
+        "standing" => (&[], &[], Some(1), &["--say"]),
+        "pull" => (&[], &[], Some(2), &[]),
+        "advise" => (&[], &["--class", "--hold-class"], Some(2), &[]),
+        "invite" => (&["--threshold", "--question", "--converge", "--no-converge", "--blind"], &["--into", "--ring", "--tip", "--topic"], Some(1), &[]),
+        "say" => (&[], &["--marker", "--class", "--hold-class"], Some(1), &[]),
+        "join" | "status" | "leave" => (&[], &[], None, &[]),
+        "recv" => (&[], &["--timeout"], None, &[]),
+        "contests" => (&["--json"], &["--hours", "--topic", "--family"], None, &[]),
+        "pack" => (&["--print"], &["--round", "--winner", "--repo"], None, &[]),
+        "agree" => (&["--author"], &["--bar", "--falsifiers", "--findings", "--next"], None, &[]),
+        "help" => (&[], &["--lane", "--decision", "--option", "--read", "--turns"], None, &[]),
+        "rapid" => (&["--open", "--agree", "--split"], &["--hold"], Some(1), &[]),
+        _ => return None,
+    })
+}
+
+/// One `chat.meld` request, as the door reads it.
+pub struct Request<'a> {
+    pub via: &'a str,
+    pub args: Vec<String>,
+    pub body: Option<&'a str>,
+    pub client: Value,
+    pub session: Option<String>,
+}
+
+/// `answer`: one `fleet chat meld` call. Lines to print and rows the client signs, each with the block it owes; nothing a
+/// seat could write under another's name, since the seat is the key's. `review(tip, peers)`: each peer's review eligibility.
+/// The answer is gen3's (ops.py `meld_op`), its members in gen3's order: `contests --json` prints it as it came.
+pub fn answer(store: &ChatStore, poster: &Poster<'_>, req: Request<'_>, review: Review<'_>) -> PyJson {
+    let door = Door { store, poster, seat: poster.me.name.clone(), via: req.via.to_string(), client: req.client, session: req.session, review };
+    let mut got = door.verb(req.args, req.body).unwrap_or_else(|r| Answer { notes: vec![r.text], rc: r.rc, ..Answer::default() });
+    let read = got.read.take();
+    let pending: Vec<Map<String, Value>> = got.posts.iter().filter_map(|p| p.get("row").and_then(Value::as_object).cloned()).collect();
+    let posts: Vec<Value> = got
+        .posts
+        .into_iter()
+        .map(|mut p| {
+            let room = p.get("room").and_then(Value::as_str).unwrap_or("").to_string();
+            let block = p.get("row").and_then(Value::as_object).and_then(|row| block_of(store, row, &room, &pending));
+            p.insert("block".into(), block.unwrap_or(Value::Null));
+            Value::Object(p)
+        })
+        .collect();
+    // _show_owed: every meld call that read a room ends by printing first what the seat is still owed among the rows it passed,
+    // within what its own lines leave of one whole read, and builds the one receipt from everything printed, in print order.
+    let receipts = match read {
+        None => Vec::new(),
+        Some((room, rows, upto, seen)) => {
+            let said = got.lines.iter().chain(&got.notes).map(|x| crate::render::size(x)).fold((0, 0), |a, s| (a.0 + s.0 as i64, a.1 + s.1 as i64));
+            let left = (crate::render::FULL_BYTES as i64 - said.0, crate::render::FULL_LINES as i64 - said.1);
+            let claimed: BTreeSet<usize> = seen.iter().map(|(i, _)| *i).collect();
+            let (again, shown) = door.again(&room, &rows, upto, &claimed, left);
+            got.lines = again.into_iter().chain(std::mem::take(&mut got.lines)).collect();
+            receipts(&room, &rows, &shown.into_iter().chain(seen).collect::<Vec<_>>())
+        }
+    };
+    let texts = |items: &[String]| PyJson::Array(items.iter().map(|s| PyJson::str(s)).collect());
+    let mut out = PyJson::obj([
+        ("lines", texts(&got.lines)),
+        ("notes", texts(&got.notes)),
+        ("rc", PyJson::int(got.rc)),
+        ("posts", PyJson::Array(posts.iter().map(PyJson::from).collect())),
+        ("recv_after", got.recv_after.map_or(PyJson::Null, |room| PyJson::obj([("room", PyJson::str(&room))]))),
+        ("rapid_wait", got.rapid_wait.as_ref().map_or(PyJson::Null, PyJson::from)),
+        ("receipts", PyJson::Array(receipts.iter().map(PyJson::from).collect())),
+    ]);
+    for (key, value) in got.extra {
+        out.set(&key, value);
+    }
+    out
+}
+
+impl Door<'_> {
+    /// `_verb`: the dispatch.
+    fn verb(&self, words: Vec<String>, body: Option<&str>) -> R<Answer> {
+        let mut args = words;
+        if let Some(named) = flag(&mut args, "--seat").filter(|n| !n.is_empty()) {
+            if !crate::names::recipient_matches(&named, &self.seat) {
+                return Err(refused(t("wrong_seat", &[kv("named", safe(&named)), kv("seat", &self.seat)])));
+            }
+        }
+        let room_flag = flag(&mut args, "--room");
+        let wait = switch(&mut args, "--wait");
+        let verb = args.first().cloned().unwrap_or_else(|| "status".into());
+        if wait && verb != "invite" {
+            return Err(refused(format!("fleet chat {via} {verb}: --wait is only {q}invite{q}'s (it arms the room waiter after an invite); {verb} does not wait. To park on a room: fleet chat wait --seat SEAT --room ROOM", via = self.via, q = '\u{60}')));
+        }
+        if let Some(room) = room_flag.filter(|_| matches!(verb.as_str(), "say" | "recv" | "join" | "leave" | "agree" | "advise" | "pull" | "rapid")) {
+            if args.get(1) != Some(&room) {
+                args.insert(1, room);
+            }
+        }
+        if args.iter().take(2).any(|a| a == "-h" || a == "--help") {
+            return Ok(said_lines(vec![usage(&self.via)]));
+        }
+        if let Some((switches, valued, text_at, rest)) = verb_flags(&verb) {
+            let known: Vec<&str> = switches.iter().chain(EVERY_VERB.iter()).copied().collect();
+            let tail = args.get(1..).unwrap_or(&[]);
+            if let Some(refusal) = fleetd_infra::argv::unknown_flag(&format!("fleet chat {} {verb}", self.via), tail, &known, valued, text_at, rest) {
+                return Err(refused(refusal));
+            }
+        }
+        self.poster.touch_seen(&self.seat);
+        let standing_room = args.get(1).is_some_and(|r| standing::is_standing_room(r));
+        if verb == "standing" {
+            return if args.len() >= 2 { self.standing(&args[1..], body) } else { Ok(Answer { lines: vec![usage(&self.via)], notes: vec![t("standing_usage", &[kv("via", &self.via)])], rc: 2, ..Answer::default() }) };
+        }
+        if verb == "pull" && args.len() >= 3 {
+            return self.pull(&args[1], &args[2], &args[3..].join(" "));
+        }
+        if verb == "invite" && args.iter().position(|a| a == "--into").and_then(|i| args.get(i + 1)).is_some_and(|r| standing::is_standing_room(r)) {
+            if args.iter().any(|a| a == "--converge" || a == "--blind") {
+                return Err(self.refuse("converge_standing", &[]));
+            }
+            let into = flag(&mut args, "--into").unwrap_or_default();
+            let mut peers = Vec::new();
+            for peer in args.get(1).map(|p| p.replace(',', " ")).unwrap_or_default().split_whitespace() {
+                peers.push(self.invitee(peer, "invite")?);
+            }
+            let mut out = Answer::default();
+            for peer in peers {
+                let one = self.add(&into, &peer)?;
+                out.lines.extend(one.lines);
+                out.posts.extend(one.posts);
+            }
+            return Ok(out);
+        }
+        if standing_room && matches!(verb.as_str(), "leave" | "join" | "recv") {
+            return match verb.as_str() {
+                "leave" => self.leave(&args[1]),
+                "join" => self.standing_join(&args[1]),
+                _ => self.standing_recv(&args[1]),
+            };
+        }
+        match verb.as_str() {
+            "invite" if args.len() >= 3 => self.invite_verb(args, wait),
+            "join" if args.len() >= 2 => self.join(&args[1]),
+            "recv" if args.len() >= 2 => {
+                flag(&mut args, "--timeout");
+                match args.get(1) {
+                    Some(room) => self.recv(room),
+                    None => Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() }),
+                }
+            }
+            "say" if args.len() >= 2 => {
+                let marker = flag(&mut args, "--marker");
+                let hold_cls = self.hold_class_flag(&mut args)?;
+                if hold_cls.is_some() && marker.as_deref().unwrap_or("").to_uppercase() != "HOLD" {
+                    return Err(self.refuse("hold_class_marker", &[kv("what", format!("--marker {}", marker.as_deref().unwrap_or("none"))), kv("want", "--marker HOLD")]));
+                }
+                if args.len() < 2 {
+                    return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
+                }
+                crate::postop::refuse_leading_words(&mut args, 2, &["--marker", "--seat", "--class", "--hold-class"], &format!("{} say", self.via), "<room> [--marker M] [--class C] <text...>")?;
+                let mut text = crate::postop::one_body(args[2..].join(" "), body, &format!("{} say", self.via))?;
+                if let Some(cls) = hold_cls {
+                    text = crate::holdclass::format_hold_text(&text, cls).map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
+                }
+                let marker = marker.unwrap_or_default();
+                let standing_room = standing::is_standing_room(&args[1]);
+                door_notes(if standing_room { self.standing_say(&args[1], &text, &marker, None)? } else { self.say(&args[1], &marker, &text)? })
+            }
+            "agree" => self.agree(args[1..].to_vec()),
+            "status" => {
+                let lines = self.status_lines();
+                Ok(said_lines(if lines.is_empty() { vec![t("no_melds", &[kv("via", &self.via), kv("seat", &self.seat)])] } else { lines }))
+            }
+            "contests" => self.contests(args),
+            "pack" => self.pack(args),
+            "rapid" => door_notes(self.rapid(args[1..].to_vec(), body)?),
+            "help" => self.help(args[1..].to_vec()),
+            "advise" => self.advise(args[1..].to_vec(), body),
+            _ => Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() }),
+        }
+    }
+
+    fn invite_verb(&self, mut args: Vec<String>, wait: bool) -> R<Answer> {
+        let (into, ring, tip) = (flag(&mut args, "--into"), flag(&mut args, "--ring"), flag(&mut args, "--tip"));
+        let blind = switch(&mut args, "--blind");
+        let explicit = switch(&mut args, "--converge");
+        let no_converge = switch(&mut args, "--no-converge");
+        let converging = !no_converge || explicit;
+        if converging && no_converge {
+            return Err(self.refuse("converge_conflict", &[]));
+        }
+        if blind && !converging {
+            return Err(self.refuse("blind_alone", &[]));
+        }
+        if let Some(tip) = tip.as_deref().filter(|t| !is_hex40(t)) {
+            return Err(self.refuse("bad_tip", &[kv("tip", crate::render::py_repr(&json!(tip)))]));
+        }
+        for f in ["--threshold", "--question"] {
+            if args.iter().any(|a| a == f) {
+                return Err(self.refuse("council_flag", &[kv("flag", f), kv("via", &self.via)]));
+            }
+        }
+        let topic_tag = flag(&mut args, "--topic");
+        if topic_tag.as_deref().is_some_and(|t| !converge::TOPICS.contains(&t)) {
+            return Err(self.refuse("contest_topic", &[kv("topics", converge::TOPICS.join(","))]));
+        }
+        let Some(peers) = args.get(1) else {
+            return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
+        };
+        let (room, mut out) = self.invite(peers, &args[2..].join(" "), into.as_deref(), ring.as_deref(), tip.as_deref(), None, converging, blind, topic_tag.as_deref())?;
+        if wait {
+            out.recv_after = Some(room);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod prod_panic_audit2_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn run_meld(args: &[&str]) -> PyJson {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-meld-door-audit2-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let chat = dir.join("chat");
+        let global = dir.join("global");
+        let _ = std::fs::create_dir_all(&chat);
+        let _ = std::fs::create_dir_all(&global);
+        let store = ChatStore::new(&chat, &global);
+        let settings = crate::settings::Settings::new(&global);
+        let wake = crate::wait::WakePlane::new();
+        let poster = Poster::new(&store, &settings, &wake, crate::postop::Caller {
+                name: "tester".into(),
+                public_key_hex: String::new(),
+                principal_id: None,
+                project_id: None,
+            });
+        let review = |_: &str, _: &[String]| BTreeMap::new();
+        let out = answer(
+            &store,
+            &poster,
+            Request {
+                via: "meld",
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                body: None,
+                client: json!({}),
+                session: None,
+            },
+            &review,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[test]
+    fn prod_panic_audit2_empty_args_defaults_to_status() {
+        let out = run_meld(&[]);
+        assert_eq!(out.get("rc"), Some(&PyJson::int(0)));
+    }
+
+    #[test]
+    fn prod_panic_audit2_recv_flag_only_no_panic() {
+        let out = run_meld(&["recv", "--timeout", "5"]);
+        assert_eq!(out.get("rc"), Some(&PyJson::int(2)));
+    }
+
+    #[test]
+    fn prod_panic_audit2_say_flag_only_no_panic() {
+        let out = run_meld(&["say", "--marker", "YIELD"]);
+        assert_eq!(out.get("rc"), Some(&PyJson::int(2)));
+    }
+
+    #[test]
+    fn prod_panic_audit2_invite_flag_only_no_panic() {
+        let out = run_meld(&["invite", "--into", "meld-1-x"]);
+        assert_eq!(out.get("rc"), Some(&PyJson::int(2)));
+    }
+}

@@ -1,0 +1,193 @@
+fab capacity shows no FREE-SLOTS column and no slots= figure: gen5 fabd's capacity.read (c8534239f5) sends neither,
+and admission never read them, so every row printed a missing value (go/cmd/fabclient c3d11a4c46 prints the same).
+
+diff --git a/cmd/fabc/capacity_placement_test.go b/cmd/fabc/capacity_placement_test.go
+index 87e4968..bb3153e 100644
+--- a/cmd/fabc/capacity_placement_test.go
++++ b/cmd/fabc/capacity_placement_test.go
+@@ -10,8 +10,8 @@ func TestCapacityLateNamesDaemonAndRetainsOldObservation(t *testing.T) {
+ 		t.Run(map[bool]string{false: "cold", true: "cached"}[cached], func(t *testing.T) {
+ 			setupEnv(t, func(op string, _ map[string]any) map[string]any {
+ 				node := map[string]any{"host": "box", "state": "LATE", "held": false,
+-					"probe_error": "fabd node probe still pending", "free": map[string]any{"cores": 20, "slots": 3},
+-					"running": map[string]any{"jobs": 1, "cores": 12}, "slots": 4, "budget_cores": 32}
++					"probe_error": "fabd node probe still pending", "free": map[string]any{"cores": 20},
++					"running": map[string]any{"jobs": 1, "cores": 12}, "budget_cores": 32}
+ 				if cached {
+ 					node["probe"] = map[string]any{"load": 2.5, "stale_s": 40}
+ 				}
+@@ -63,9 +63,9 @@ func TestCapacityShowsCPUProvenanceWithoutChangingDiagnosticLoad(t *testing.T) {
+ 					t.Fatalf("unexpected op %s", op)
+ 				}
+ 				node := map[string]any{"host": "box", "state": "UP", "held": false,
+-					"free":    map[string]any{"cores": 4, "slots": 3},
++					"free":    map[string]any{"cores": 4},
+ 					"running": map[string]any{"jobs": 1, "cores": 12},
+-					"probe":   map[string]any{"load": 40.5}, "slots": 4, "reserve_cores": 0, "budget_cores": 32}
++					"probe":   map[string]any{"load": 40.5}, "reserve_cores": 0, "budget_cores": 32}
+ 				if tc.source != "" {
+ 					node["load_source"], node["sample_age_s"], node["unread_reason"] = tc.source, tc.age, tc.unread
+ 				} else {
+diff --git a/cmd/fabc/gc_classes_test.go b/cmd/fabc/gc_classes_test.go
+index da690a2..4e59895 100644
+--- a/cmd/fabc/gc_classes_test.go
++++ b/cmd/fabc/gc_classes_test.go
+@@ -54,16 +54,16 @@ func TestCapacityRenderPrintsEveryNodesClassLine(t *testing.T) {
+ 			gc := map[string]any{"last_gc_line": "gc (every 3600s): rc 0: freed 0.0G",
+ 				"last_gc_classes": classes}
+ 			return map[string]any{"host": host, "state": "UP", "held": false,
+-				"free":    map[string]any{"cores": 1, "slots": 1},
++				"free":    map[string]any{"cores": 1},
+ 				"running": map[string]any{"jobs": 0, "cores": 0},
+-				"probe":   map[string]any{"load": 0}, "slots": 1, "reserve_cores": 0, "budget_cores": 1, "gc": gc}
++				"probe":   map[string]any{"load": 0}, "reserve_cores": 0, "budget_cores": 1, "gc": gc}
+ 		}
+ 		a := node("a", map[string]any{"cargo-src": []any{float64(2048), float64(3)}})
+ 		b := node("b", map[string]any{"docker": []any{float64(5), float64(1)}})
+ 		c := node("c", map[string]any{"go-build": []any{float64(1), float64(1)}})
+-		d := map[string]any{"host": "d", "state": "UP", "held": false, "free": map[string]any{"cores": 1, "slots": 1},
++		d := map[string]any{"host": "d", "state": "UP", "held": false, "free": map[string]any{"cores": 1},
+ 			"running": map[string]any{"jobs": 0, "cores": 0}, "probe": map[string]any{"load": 0},
+-			"slots": 1, "reserve_cores": 0, "budget_cores": 1,
++			"reserve_cores": 0, "budget_cores": 1,
+ 			"gc": map[string]any{"reachable": false, "error": "d did not answer"}}
+ 		return map[string]any{"ok": true, "nodes": []any{a, b, c, d}, "queued": []any{}}
+ 	})
+diff --git a/cmd/fabc/gen5_capacity_no_slots_test.go b/cmd/fabc/gen5_capacity_no_slots_test.go
+new file mode 100644
+index 0000000..86b8e2d
+--- /dev/null
++++ b/cmd/fabc/gen5_capacity_no_slots_test.go
+@@ -0,0 +1,40 @@
++package main
++
++import (
++	"strings"
++	"testing"
++)
++
++// gen5 fabd's capacity.read (fleet-gen5 c8534239f5) sends no free.slots and no node slots; admission never read them. The
++// table and the node line show only what the reply carries: no FREE-SLOTS column and no slots= figure, so no row prints a
++// missing value, while reserve= and budget= stay.
++func TestGen5CapacityShowsNoSlotFigure(t *testing.T) {
++	setupEnv(t, func(op string, _ map[string]any) map[string]any {
++		if op != "capacity.read" {
++			t.Fatalf("unexpected op %s", op)
++		}
++		return map[string]any{"ok": true, "queued": []any{}, "nodes": []any{map[string]any{
++			"host": "node-b", "state": "UP", "held": false, "free": map[string]any{"cores": 12},
++			"running": map[string]any{"jobs": 1, "cores": 4}, "probe": map[string]any{"load": 3},
++			"load_source": "proc_stat", "sample_age_s": 2, "reserve_cores": 2, "budget_cores": 30}}}
++	})
++	code, out, stderr := captureLogCommand(t, "capacity")
++	if code != 0 {
++		t.Fatalf("exit=%d stderr=%s", code, stderr)
++	}
++	if strings.Contains(out, "SLOTS") || strings.Contains(out, "slots=") || strings.Contains(out, "slot headroom") {
++		t.Fatalf("capacity prints a slot figure gen5 fabd never sends:\n%s", out)
++	}
++	if !strings.Contains(out, "  node-b reserve=2 budget=30\n") {
++		t.Fatalf("node line lost reserve= or budget=:\n%s", out)
++	}
++	for _, line := range strings.Split(out, "\n") {
++		if strings.HasPrefix(line, "node-b ") {
++			if f := strings.Fields(line); len(f) != 6 || f[2] != "12" || f[3] != "proc_stat@2s" || f[4] != "1/4" {
++				t.Fatalf("row is not NODE STATE FREE-CORES CPU-SOURCE RUNNING QUEUED: %q", line)
++			}
++			return
++		}
++	}
++	t.Fatalf("no node-b row:\n%s", out)
++}
+diff --git a/cmd/fabc/main_test.go b/cmd/fabc/main_test.go
+index 41d552f..4633f1f 100644
+--- a/cmd/fabc/main_test.go
++++ b/cmd/fabc/main_test.go
+@@ -1068,8 +1068,8 @@ func TestBookMemGb(t *testing.T) {
+ 				"book": map[string]any{"holder": "lab-server", "id": "b1", "state": "ACTIVE", "prio": 0, "cores": 8, "mem_gb": 120}}}}
+ 		case "capacity.read":
+ 			return map[string]any{"ok": true, "queued": []any{}, "nodes": []any{map[string]any{
+-				"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8, "slots": 2},
+-				"running": map[string]any{"jobs": 0, "cores": 0}, "slots": 2, "reserve_cores": 0, "budget_cores": 32,
++				"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8},
++				"running": map[string]any{"jobs": 0, "cores": 0}, "reserve_cores": 0, "budget_cores": 32,
+ 				"booked_mem_gb": 120, "booked_mem_holder": "lab-server"}}}
+ 		}
+ 		return map[string]any{"ok": true}
+@@ -1583,12 +1583,12 @@ func TestCapacityPrintsMeasuredSpeed(t *testing.T) {
+ 	setupEnv(t, func(op string, fields map[string]any) map[string]any {
+ 		if op == "capacity.read" {
+ 			return map[string]any{"ok": true, "queued": []any{}, "nodes": []any{
+-				map[string]any{"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8, "slots": 2},
+-					"running": map[string]any{"jobs": 0, "cores": 0}, "slots": 2, "reserve_cores": 0, "budget_cores": 34,
++				map[string]any{"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8},
++					"running": map[string]any{"jobs": 0, "cores": 0}, "reserve_cores": 0, "budget_cores": 34,
+ 					"measured_speed": map[string]any{"declared": 0.35, "speed": 0.1109, "factor": 0.3169, "comparisons": 3,
+ 						"weight": 1.5}},
+-				map[string]any{"host": "node-b", "state": "UP", "free": map[string]any{"cores": 8, "slots": 2},
+-					"running": map[string]any{"jobs": 0, "cores": 0}, "slots": 2, "reserve_cores": 0, "budget_cores": 44,
++				map[string]any{"host": "node-b", "state": "UP", "free": map[string]any{"cores": 8},
++					"running": map[string]any{"jobs": 0, "cores": 0}, "reserve_cores": 0, "budget_cores": 44,
+ 					"measured_speed": nil}}}
+ 		}
+ 		return map[string]any{"ok": true}
+diff --git a/cmd/fabc/read.go b/cmd/fabc/read.go
+index 788baab..c16b668 100644
+--- a/cmd/fabc/read.go
++++ b/cmd/fabc/read.go
+@@ -576,19 +576,20 @@ func cmdCapacity(argv []string) int {
+ 		}
+ 		return checked
+ 	}
+-	fmt.Printf("%-10s %-11s %-11s %-15s %-11s %-21s %s\n",
+-		"NODE", "STATE", "FREE-CORES", "CPU-SOURCE", "FREE-SLOTS", "RUNNING", "QUEUED")
++	// gen5 fabd's capacity.read sends no slot figure (build_slots bounded nothing in admission), so the table shows
++	// none: a FREE-SLOTS column printed a missing value on every row (gen5 go/cmd/fabclient c3d11a4c46 prints the same).
++	fmt.Printf("%-10s %-11s %-11s %-15s %-21s %s\n",
++		"NODE", "STATE", "FREE-CORES", "CPU-SOURCE", "RUNNING", "QUEUED")
+ 	// The one legend line: RUNNING's two numbers were read as a cap (naive r10 task 5).
+ 	fmt.Println(capacityLegend)
+ 	queued, _ := reply["queued"].([]any)
+ 	for _, nodeAny := range nodes.([]any) {
+ 		node, _ := nodeAny.(map[string]any)
+ 		state := fabd.PyStr(node["state"])
+-		freeCores, freeSlots := "-", "-"
++		freeCores := "-"
+ 		if state != "MAINT" && state != "EXCLUDED" {
+ 			free, _ := node["free"].(map[string]any)
+ 			freeCores = pyNum(free["cores"])
+-			freeSlots = pyNum(free["slots"])
+ 		}
+ 		running, _ := node["running"].(map[string]any)
+ 		runCell := fmt.Sprintf("%d/%s", fabd.NumInt(running["jobs"]), pyNum(running["cores"]))
+@@ -598,8 +599,8 @@ func cmdCapacity(argv []string) int {
+ 		} else if age, ok := fabd.NumIntOK(node["sample_age_s"]); ok {
+ 			source += fmt.Sprintf("@%ds", age)
+ 		}
+-		fmt.Printf("%-10s %-11s %-11s %-15s %-11s %-21s %s\n",
+-			fabd.PyStr(node["host"]), state, freeCores, source, freeSlots, runCell, "-")
++		fmt.Printf("%-10s %-11s %-11s %-15s %-21s %s\n",
++			fabd.PyStr(node["host"]), state, freeCores, source, runCell, "-")
+ 		if fabd.Truthy(node["probe_pending"]) && state != "LATE" {
+ 			fmt.Printf("  %s %s\n", fabd.PyStr(node["host"]), fabd.PyStr(node["probe_pending_reason"]))
+ 		}
+@@ -636,8 +637,8 @@ func cmdCapacity(argv []string) int {
+ 				ceiling += " (quiet_cores)"
+ 			}
+ 		}
+-		fmt.Printf("  %s slots=%s reserve=%s budget=%s%s\n", fabd.PyStr(node["host"]),
+-			pyNum(node["slots"]), pyNum(node["reserve_cores"]), pyNum(node["budget_cores"]), ceiling)
++		fmt.Printf("  %s reserve=%s budget=%s%s\n", fabd.PyStr(node["host"]),
++			pyNum(node["reserve_cores"]), pyNum(node["budget_cores"]), ceiling)
+ 		// What placement ranks it by where the same work was timed on other nodes, beside its catalog (fabd
+ 		// executors.measured_speeds; fabd/client.py prints the same).
+ 		if speed, _ := node["measured_speed"].(map[string]any); len(speed) > 0 {
+@@ -721,7 +722,7 @@ func meterExit(meter map[string]any, check bool) int {
+ }
+ 
+ // capacityLegend says what each column of `fab capacity` counts, under its header.
+-const capacityLegend = "(RUNNING jobs/cores: jobs and held cores; FREE-CORES/FREE-SLOTS: core/slot headroom, not an admission promise; " +
++const capacityLegend = "(RUNNING jobs/cores: jobs and held cores; FREE-CORES: core headroom, not an admission promise; " +
+ 	"CPU-SOURCE: CPU sample source @age, ? unknown; " +
+ 	"QUEUED: jobs waiting for a node)"
+ 

@@ -1,0 +1,1103 @@
+//! Gen5 Duty 5 (`fleetd-bones`) Slice C2 — Family lanes, width, lane capacity, lane-end, lane-fill & lane-slots passes.
+//!
+//! Ported from Gen3 `fleetd/bones/{familylanes,width,widthread,widthresource,lanecap,laneend,laneendread,lanefill,laneslots}.py`.
+//! All thresholds and windows are carried in typed config structs with named defaults (DECISIONS.md in the plan home: no hardcodes).
+//! File locks and atomic writes use `fleetd_infra::fs`; UTC timestamps use `fleetd_infra::time::UtcTimestamp`;
+//! digests use `fleetd_infra::crypto::sha256_hex`.
+
+#![forbid(unsafe_code)]
+
+use crate::seat_passes::{clock_day_hm, locked_write_json, parse_ts_epoch};
+use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+// ============================================================================
+// Shared glob matcher (`fnmatch.fnmatchcase` parity for widthresource / lanefill)
+// ============================================================================
+
+/// Case-sensitive glob matching (`*` and `?`), matching Python `fnmatch.fnmatchcase` for seat/resource patterns.
+pub fn fnmatch_case(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+// ============================================================================
+// 1. Family Lanes (`familylanes.py`)
+// ============================================================================
+
+pub const FAMILY_REST_RECORD: &str = "family-rest.json";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopHolder {
+    pub seat: Option<String>,
+    pub row: Option<String>,
+    pub title: Option<String>,
+    pub priority: Option<String>,
+    pub why: Option<String>,
+}
+
+fn priority_rank(p: Option<&str>) -> u8 {
+    match p.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "p0" | "critical" => 0,
+        "p1" | "high" => 1,
+        "p2" | "medium" => 2,
+        "p3" | "low" => 3,
+        _ => 4,
+    }
+}
+
+struct RankedRow {
+    rank: u8,
+    created: f64,
+    rid: String,
+    seat: String,
+    title: Option<String>,
+    priority: Option<String>,
+}
+
+/// Find the split seat holding the top-ranked open row (`claimed:<seat>` ref).
+pub fn top_holder(records: &BTreeMap<String, Value>, seats: &[String]) -> TopHolder {
+    let want: BTreeSet<String> = seats.iter().map(|s| s.to_lowercase()).collect();
+    let mut best: Option<RankedRow> = None;
+    for (rid, rec) in records {
+        let st = rec.get("state").and_then(Value::as_str).unwrap_or("");
+        if matches!(st, "done" | "abandoned") {
+            continue;
+        }
+        let holder = rec
+            .get("refs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|r| {
+                let low = r.to_lowercase();
+                low.strip_prefix("claimed:").map(|s| s.trim().to_string())
+            })
+            .filter(|h| want.contains(h));
+        let Some(seat_lower) = holder else { continue };
+        let seat_name = seats
+            .iter()
+            .find(|s| s.to_lowercase() == seat_lower)
+            .cloned()
+            .unwrap_or(seat_lower);
+        let priority = rec.get("priority").and_then(Value::as_str).map(String::from);
+        let rank = priority_rank(priority.as_deref());
+        let created = rec.get("created").and_then(parse_ts_epoch).unwrap_or(f64::INFINITY);
+        let title = rec.get("title").and_then(Value::as_str).map(String::from);
+        let cand = RankedRow { rank, created, rid: rid.clone(), seat: seat_name, title, priority };
+        let replace = match &best {
+            None => true,
+            Some(cur) => (cand.rank, cand.created, &cand.rid) < (cur.rank, cur.created, &cur.rid),
+        };
+        if replace {
+            best = Some(cand);
+        }
+    }
+    match best {
+        None => TopHolder {
+            seat: None,
+            row: None,
+            title: None,
+            priority: None,
+            why: Some("no split seat holds an open row".into()),
+        },
+        Some(r) => TopHolder {
+            seat: Some(r.seat),
+            row: Some(r.rid),
+            title: r.title,
+            priority: r.priority,
+            why: None,
+        },
+    }
+}
+
+/// Persist the family-rest record atomically under its lock.
+pub fn save_family_rest(
+    state_dir: &Path,
+    rested: &BTreeMap<String, Value>,
+    lock_wait: Duration,
+) -> Result<(), String> {
+    let path = state_dir.join(FAMILY_REST_RECORD);
+    let doc = json!({"v": 1, "seats": rested});
+    locked_write_json(&path, &doc, lock_wait)
+}
+
+// ============================================================================
+// 2. Width, Width Reader & Width Resource (`width.py`, `widthread.py`, `widthresource.py`)
+// ============================================================================
+
+pub const UNDER_WIDTH_PREFIX: &str = "under-width/";
+pub const LANE_OWING_PREFIX: &str = "lane-owing/";
+
+/// Last matching `seat-glob=resource` wins (`widthresource.binding`).
+pub fn width_resource_binding(rules: &[String], seat: &str) -> Option<String> {
+    let seat_low = seat.to_lowercase();
+    for word in rules.iter().rev() {
+        let Some((pat, src)) = word.split_once('=') else { continue };
+        if fnmatch_case(&pat.to_lowercase(), &seat_low) {
+            return Some(src.to_string());
+        }
+    }
+    None
+}
+
+/// `running/effective`, `running/uncapped`, or `UNKNOWN` (`width.width_text`).
+pub fn width_text(running: Option<i64>, effective: Option<i64>) -> String {
+    match running {
+        None => "UNKNOWN".into(),
+        Some(r) => match effective {
+            None => format!("{r}/uncapped"),
+            Some(e) => format!("{r}/{e}"),
+        },
+    }
+}
+
+pub fn width_clause(
+    under: bool,
+    running: Option<i64>,
+    effective: Option<i64>,
+    held: Option<i64>,
+    resource: Option<&str>,
+) -> Option<String> {
+    if !under {
+        return None;
+    }
+    let h_str = held.map_or_else(|| "None".into(), |h| h.to_string());
+    let plural = if held == Some(1) { "" } else { "s" };
+    Some(format!(
+        "width {}, {h_str} row{plural} held; idle {}",
+        width_text(running, effective),
+        resource.unwrap_or("None")
+    ))
+}
+
+pub fn deficit_clause(running: Option<i64>, effective: Option<i64>, deficit: Option<&str>) -> Option<String> {
+    let said = deficit.filter(|s| !s.is_empty())?;
+    Some(format!("lanes {}: {said} (fleet capacity board)", width_text(running, effective)))
+}
+
+pub fn nowork_clause(
+    running: Option<i64>,
+    effective: Option<i64>,
+    state: &str,
+    why: Option<&str>,
+    rows: &[(String, String)],
+) -> Option<String> {
+    if state == "unknown" {
+        return Some(format!(
+            "lanes {}: NO WORK UNKNOWN, {} (fleet capacity board)",
+            width_text(running, effective),
+            why.unwrap_or("unread")
+        ));
+    }
+    if state == "proven" && !rows.is_empty() {
+        let plural = if rows.len() == 1 { "" } else { "s" };
+        let joined = rows
+            .iter()
+            .map(|(rid, w)| format!("{rid} {w}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Some(format!(
+            "lanes {}: PROVEN NO WORK, {} held row{plural}, none dispatchable: {joined} (fleet capacity board)",
+            width_text(running, effective),
+            rows.len()
+        ));
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwingRef {
+    pub id: String,
+    pub ts: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WidthRow {
+    pub since: f64,
+    pub at: f64,
+    pub resource: Option<String>,
+    pub ready: Option<i64>,
+    pub valid_until: f64,
+    pub width: Option<String>,
+    pub held: Option<i64>,
+    pub project: Option<String>,
+    pub lead: Option<String>,
+    pub owing: Option<OwingRef>,
+    pub owing_until: Option<f64>,
+    pub owing_since: Option<f64>,
+}
+
+impl WidthRow {
+    pub fn owing_fresh(&self, now: f64) -> bool {
+        self.owing.is_some()
+            && self.owing_until.is_some_and(|u| u > now)
+            && self.owing_since.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WidthState {
+    pub seats: BTreeMap<String, WidthRow>,
+    pub clear: BTreeSet<String>,
+}
+
+impl WidthState {
+    pub fn apply(&mut self, ev_at: f64, data: &Value) {
+        let Some(seat) = data.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let owing = data.get("owing").and_then(|v| {
+            let id = v.get("id")?.as_str().filter(|s| !s.is_empty())?.to_string();
+            let ts = v.get("ts")?.as_f64().filter(|x| x.is_finite())?;
+            Some(OwingRef { id, ts })
+        });
+        let owing_until = data.get("owing_valid_until").and_then(Value::as_f64);
+        let owing_fresh = owing.is_some() && owing_until.is_some_and(|u| u > ev_at);
+
+        let held = self.seats.get(seat).cloned();
+        let owing_since = if owing_fresh {
+            if held
+                .as_ref()
+                .is_some_and(|h| h.owing == owing && h.owing_until.is_some_and(|u| u > ev_at))
+            {
+                held.as_ref().and_then(|h| h.owing_since)
+            } else {
+                Some(ev_at)
+            }
+        } else {
+            None
+        };
+
+        let under = data.get("under").and_then(Value::as_bool) == Some(true);
+        let resource = data.get("resource").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+        let valid_until = data.get("valid_until").and_then(Value::as_f64);
+        let width_str = data.get("width").and_then(Value::as_str).map(String::from);
+        let held_cnt = data.get("held").and_then(Value::as_i64);
+        let project = data.get("project").and_then(Value::as_str).map(String::from);
+        let lead = data.get("lead").and_then(Value::as_str).map(String::from);
+
+        if under && resource.is_some() && valid_until.is_some_and(|u| u > ev_at) {
+            let carried = data.get("since").and_then(Value::as_f64);
+            let same = held.as_ref().is_some_and(|h| {
+                h.resource == resource && h.project == project && h.valid_until > ev_at
+            });
+            let start = if same {
+                held.as_ref().map_or(ev_at, |h| h.since)
+            } else if self.clear.contains(seat) {
+                ev_at
+            } else {
+                carried.map_or(ev_at, |c| c.min(ev_at))
+            };
+            self.seats.insert(
+                seat.to_string(),
+                WidthRow {
+                    since: start,
+                    at: ev_at,
+                    resource,
+                    ready: data.get("ready").and_then(Value::as_i64),
+                    valid_until: valid_until.unwrap_or(0.0),
+                    width: width_str,
+                    held: held_cnt,
+                    project,
+                    lead,
+                    owing: None,
+                    owing_until: None,
+                    owing_since: None,
+                },
+            );
+        } else if owing_fresh {
+            self.seats.insert(
+                seat.to_string(),
+                WidthRow {
+                    since: ev_at,
+                    at: ev_at,
+                    resource: None,
+                    ready: None,
+                    valid_until: 0.0,
+                    width: width_str,
+                    held: held_cnt,
+                    project,
+                    lead,
+                    owing: None,
+                    owing_until: None,
+                    owing_since: None,
+                },
+            );
+        } else {
+            self.seats.remove(seat);
+            self.clear.insert(seat.to_string());
+            return;
+        }
+
+        if let Some(row) = self.seats.get_mut(seat) {
+            if let Some(os) = owing_since {
+                row.owing = owing;
+                row.owing_until = owing_until;
+                row.owing_since = Some(os);
+            } else {
+                row.owing = None;
+                row.owing_until = None;
+                row.owing_since = None;
+            }
+        }
+    }
+
+    pub fn query(&self, now: f64) -> Vec<String> {
+        let live: Vec<(&String, &WidthRow)> = self
+            .seats
+            .iter()
+            .filter(|(_, r)| r.valid_until > now || r.owing_fresh(now))
+            .collect();
+        if live.is_empty() {
+            return vec!["width: no seat reads under its width".into()];
+        }
+        let under_count = live.iter().filter(|(_, r)| r.valid_until > now).count();
+        let mut out = if under_count > 0 {
+            vec![format!("width: {under_count} seat(s) under their width")]
+        } else {
+            vec![format!("width: {} seat(s) with idle lanes and owing work", live.len())]
+        };
+        for (seat, r) in live {
+            if r.valid_until > now {
+                let lead_note = r
+                    .lead
+                    .as_deref()
+                    .map_or_else(String::new, |l| format!(" (lead {l})"));
+                let ready_s = r.ready.map_or_else(|| "None".into(), |n| n.to_string());
+                out.push(format!(
+                    "  {seat:<20} {}, idle {}, {ready_s} ready rows, since {}{lead_note}",
+                    r.width.as_deref().unwrap_or("UNKNOWN"),
+                    r.resource.as_deref().unwrap_or("None"),
+                    clock_day_hm(r.since)
+                ));
+            }
+            if r.owing_fresh(now) {
+                if let (Some(ref ow), Some(os)) = (&r.owing, r.owing_since) {
+                    out.push(format!(
+                        "  {seat:<20} owing {}, oldest not-running held row, since {}",
+                        ow.id,
+                        clock_day_hm(os)
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn due(&self, wait_s: f64, now: f64) -> (Option<String>, Option<f64>) {
+        let mut keys = Vec::new();
+        let mut wake: Option<f64> = None;
+        for (seat, row) in &self.seats {
+            if now >= row.valid_until {
+                continue;
+            }
+            let at = row.since + wait_s;
+            if now >= at {
+                keys.push(format!("{seat}@{}", (row.since * 1e6).round() as i64));
+            } else if wake.is_none_or(|w| at < w) {
+                wake = Some(at);
+            }
+        }
+        ((!keys.is_empty()).then(|| keys.join(",")), wake)
+    }
+
+    pub fn owing_due(&self, grace_s: f64, now: f64) -> (Option<String>, Option<f64>) {
+        let mut keys = Vec::new();
+        let mut wake: Option<f64> = None;
+        for (seat, row) in &self.seats {
+            if !row.owing_fresh(now) {
+                continue;
+            }
+            let os = row.owing_since.unwrap_or(now);
+            let at = os + grace_s;
+            if now >= at {
+                keys.push(format!("{seat}@{}", (os * 1e6).round() as i64));
+            } else if wake.is_none_or(|w| at < w) {
+                wake = Some(at);
+            }
+        }
+        ((!keys.is_empty()).then(|| keys.join(",")), wake)
+    }
+}
+
+pub fn width_action_text(recipient: &str, seat: &str, row: &WidthRow, oid: &str) -> String {
+    let actor = recipient.eq_ignore_ascii_case(seat);
+    let tag = if actor { "[ACT]" } else { "[FYI]" };
+    let must = if actor { String::new() } else { format!("{seat} must ") };
+    let ready_s = row.ready.map_or_else(|| "None".into(), |n| n.to_string());
+    format!(
+        "{tag} @{recipient} {seat} has idle {} with {ready_s} ready rows ({} lanes) past capacity.under_width_obligation_s; {must}use that resource or hand back the ready work. {oid}",
+        row.resource.as_deref().unwrap_or("None"),
+        row.width.as_deref().unwrap_or("UNKNOWN")
+    )
+}
+
+pub fn owing_action_text(recipient: &str, seat: &str, row: &WidthRow, oid: &str) -> String {
+    let actor = recipient.eq_ignore_ascii_case(seat);
+    let tag = if actor { "[ACT]" } else { "[FYI]" };
+    let must = if actor { String::new() } else { format!("{seat} must ") };
+    let (oid_row, ts) = row
+        .owing
+        .as_ref()
+        .map_or(("?", 0.0), |o| (o.id.as_str(), o.ts));
+    format!(
+        "{tag} @{recipient} a lane deficit is measured at {seat} ({}): {oid_row} is the oldest not-running held row (since {}). {must}dispatch it or record a proven block with its reason. {oid}",
+        row.width.as_deref().unwrap_or("UNKNOWN"),
+        clock_day_hm(ts)
+    )
+}
+
+/// Input parameters for updating durable width-resource continuity (`widthresource.continuity`).
+#[derive(Clone, Copy, Debug)]
+pub struct ContinuityInput<'a> {
+    pub seat: &'a str,
+    pub under: bool,
+    pub project: Option<&'a str>,
+    pub resource: Option<&'a str>,
+    pub valid_until: Option<f64>,
+}
+
+/// Update durable resource-idle continuity checkpoint (`widthresource.continuity`).
+pub fn update_width_continuity(
+    state_dir: &Path,
+    input: &ContinuityInput<'_>,
+    now: f64,
+    lock_wait: Duration,
+) -> f64 {
+    let key = sha256_hex(input.seat.as_bytes());
+    let path = state_dir.join(format!("width-resource-{key}.json"));
+    let prev: Option<Value> = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false)
+        .ok()
+        .and_then(|(b, _)| json::decode(&b).ok());
+    if !input.under {
+        if prev.is_some_and(|v| !v.is_null()) {
+            let _ = locked_write_json(&path, &Value::Null, lock_wait);
+        }
+        return now;
+    }
+    let same = prev.as_ref().is_some_and(|p| {
+        json::py_eq_int(p.get("v"), 1)
+            && p.get("seat").and_then(Value::as_str) == Some(input.seat)
+            && p.get("project").and_then(Value::as_str) == input.project
+            && p.get("resource").and_then(Value::as_str) == input.resource
+            && p.get("until").and_then(Value::as_f64).is_some_and(|u| u > now)
+            && p.get("since").and_then(Value::as_f64).is_some_and(|s| s <= now)
+    });
+    let since = if same {
+        prev.as_ref().and_then(|p| p.get("since")).and_then(Value::as_f64).unwrap_or(now)
+    } else {
+        now
+    };
+    let cur = json!({"v": 1, "seat": input.seat, "project": input.project, "resource": input.resource, "since": since, "until": input.valid_until});
+    if prev.as_ref() != Some(&cur) && locked_write_json(&path, &cur, lock_wait).is_err() {
+        return now;
+    }
+    since
+}
+
+// ============================================================================
+// 3. Lane Capacity (`lanecap.py`)
+// ============================================================================
+
+pub const LANECAP_SKIP_MODES: [&str; 2] = ["WALLED", "UNKNOWN"];
+
+/// Families whose measured per-minute share reached `line` in any sample (`lanecap.at_width`).
+pub fn at_width(rows: &[Value], line: f64) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let Some(pace) = r.get("pace").and_then(Value::as_object) else { continue };
+        for (fam, val) in pace {
+            if let Some(got) = val.as_f64().filter(|&x| x >= line) {
+                let entry = out.entry(fam.clone()).or_insert(0.0);
+                if got > *entry {
+                    *entry = got;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdleFamily {
+    pub pct: f64,
+    pub mode: Option<String>,
+    pub seats: Vec<(String, String, i64, i64)>,
+}
+
+fn seat_rows_from_sample(row: &Value) -> Vec<(String, String, String, i64, i64)> {
+    let Some(arr) = row.get("seats").and_then(Value::as_array) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(items) = entry.as_array() else { continue };
+        if items.len() < 5 {
+            continue;
+        }
+        let seat = items[0].as_str().unwrap_or("").to_string();
+        let proj = items[1].as_str().unwrap_or("").to_string();
+        let fam = items[2].as_str().unwrap_or("").to_string();
+        let Some(run) = items[3].as_i64() else { continue };
+        let Some(eff) = items[4].as_i64() else { continue };
+        out.push((seat, proj, fam, run, eff));
+    }
+    out
+}
+
+fn mode_of(families: Option<&serde_json::Map<String, Value>>, family: &str) -> Option<String> {
+    let map = families?;
+    let val = map
+        .get(family)
+        .or_else(|| (family == "anthropic").then(|| map.get("claude")).flatten())?;
+    val.as_array()?.first()?.as_str().map(String::from)
+}
+
+/// Identify families idle through `window_s` under `share` (`lanecap.idle_families`).
+pub fn idle_families(
+    recent: &[Value],
+    window_s: f64,
+    share: f64,
+    now: f64,
+    pace_line: Option<f64>,
+) -> BTreeMap<String, IdleFamily> {
+    let rows: Vec<&Value> = recent
+        .iter()
+        .filter(|r| r.get("at").and_then(Value::as_f64).is_some_and(|at| now - at <= window_s))
+        .collect();
+    let Some(first_at) = rows.first().and_then(|r| r.get("at")).and_then(Value::as_f64) else {
+        return BTreeMap::new();
+    };
+    if now - first_at < 0.9 * window_s {
+        return BTreeMap::new();
+    }
+    let full = pace_line.map(|line| {
+        let owned: Vec<Value> = rows.iter().map(|r| (*r).clone()).collect();
+        at_width(&owned, line)
+    }).unwrap_or_default();
+
+    let mut per: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+    for r in &rows {
+        let mut sums: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        for (_, _, fam, run, eff) in seat_rows_from_sample(r) {
+            let e = sums.entry(fam).or_insert((0, 0));
+            e.0 = e.0.saturating_add(run);
+            e.1 = e.1.saturating_add(eff);
+        }
+        for (fam, pair) in sums {
+            per.entry(fam).or_default().push(pair);
+        }
+    }
+    let last = *rows.last().expect("non-empty rows");
+    let last_fams = last.get("families").and_then(Value::as_object);
+    let last_seats = seat_rows_from_sample(last);
+    let mut out = BTreeMap::new();
+    for (fam, samples) in per {
+        if samples.len() < rows.len()
+            || samples.iter().any(|&(r, e)| e <= 0 || (r as f64) >= share * (e as f64))
+            || full.contains_key(&fam)
+        {
+            continue;
+        }
+        let mode = mode_of(last_fams, &fam);
+        if mode.as_deref().is_some_and(|m| LANECAP_SKIP_MODES.contains(&m)) {
+            continue;
+        }
+        let seats: Vec<(String, String, i64, i64)> = last_seats
+            .iter()
+            .filter(|(_, _, f, r, e)| f == &fam && r < e)
+            .map(|(s, p, _, r, e)| (s.clone(), p.clone(), *r, *e))
+            .collect();
+        let run: i64 = samples.iter().fold(0i64, |acc, &(r, _)| acc.saturating_add(r));
+        let avail: i64 = samples.iter().fold(0i64, |acc, &(_, e)| acc.saturating_add(e));
+        let pct = if avail > 0 { ((100.0 * run as f64 / avail as f64) * 10.0).round() / 10.0 } else { 0.0 };
+        out.insert(fam, IdleFamily { pct, mode, seats });
+    }
+    out
+}
+
+/// Stable 12-hex-char dedup signature for an offer row-set using `fleetd_infra::crypto::sha256_hex`.
+pub fn offer_sig(rows: &[String]) -> String {
+    sha256_hex(rows.join("\n").as_bytes())[..12].to_string()
+}
+
+/// Parameters for formatting an idle-lane offer message (`lanecap.offer_text`).
+#[derive(Clone, Copy, Debug)]
+pub struct LaneCapOffer<'a> {
+    pub seat: &'a str,
+    pub fam: &'a str,
+    pub pct: f64,
+    pub mode: Option<&'a str>,
+    pub running: i64,
+    pub effective: i64,
+    pub rows: &'a [String],
+    pub window_s: u64,
+    pub escalate_s: u64,
+}
+
+pub fn lanecap_offer_text(offer: &LaneCapOffer<'_>) -> String {
+    let preview: Vec<&str> = offer.rows.iter().take(8).map(String::as_str).collect();
+    format!(
+        "[ACT] @{} idle-lane offer: {} ran {}% of its lanes for the last {} min with budget to draw (mode {}); you have {} idle lane(s) beside {} unclaimed row(s) of your project. Take one through the claim door — `fab task claim <id>` refuses a row another seat holds: {}. Your project lead sees this offer; fleet escalates once if it sits unclaimed past {} min. `fleet q idle-seat` lists every empty Listening seat.",
+        offer.seat,
+        offer.fam,
+        offer.pct,
+        offer.window_s / 60,
+        offer.mode.unwrap_or("metered, no mode row"),
+        offer.effective.saturating_sub(offer.running),
+        offer.rows.len(),
+        preview.join(", "),
+        offer.escalate_s / 60
+    )
+}
+
+// ============================================================================
+// 4. Lane End & Reader (`laneend.py` + `laneendread.py`)
+// ============================================================================
+
+pub const LANE_END_PREFIX: &str = "lane-end/";
+
+#[derive(Clone, Debug)]
+pub struct FinishedLane {
+    pub seat: String,
+    pub row: Option<String>,
+    pub label: Option<String>,
+    pub state: Option<String>,
+    pub why: Option<String>,
+    pub ended_at: Option<f64>,
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LaneEndState {
+    pub lanes: BTreeMap<String, FinishedLane>,
+}
+
+impl LaneEndState {
+    pub fn apply(&mut self, ev_at: f64, data: &Value) {
+        let Some(lane_id) = data.get("lane").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let seat = data.get("seat").and_then(Value::as_str).unwrap_or("");
+        let key = format!("{seat}/{lane_id}");
+        if data.get("finished").and_then(Value::as_bool) != Some(true) {
+            self.lanes.remove(&key);
+            return;
+        }
+        self.lanes.insert(
+            key,
+            FinishedLane {
+                seat: seat.to_string(),
+                row: data.get("row").and_then(Value::as_str).map(String::from),
+                label: data.get("label").and_then(Value::as_str).map(String::from),
+                state: data.get("state").and_then(Value::as_str).map(String::from),
+                why: data.get("why").and_then(Value::as_str).map(String::from),
+                ended_at: data.get("ended_at").and_then(Value::as_f64),
+                at: ev_at,
+            },
+        );
+    }
+
+    pub fn query(&self) -> Vec<String> {
+        if self.lanes.is_empty() {
+            return vec!["lane-end: no finished lane names a task row".into()];
+        }
+        let mut out = vec![format!("lane-end: {} finished lane(s) with a named row", self.lanes.len())];
+        for r in self.lanes.values() {
+            let suffix = r.why.as_deref().map_or_else(String::new, |w| format!(": {w}"));
+            out.push(format!(
+                "  {:<20} {:<10} {}{suffix}",
+                r.seat,
+                r.state.as_deref().unwrap_or("None"),
+                r.row.as_deref().unwrap_or("None")
+            ));
+        }
+        out
+    }
+
+    pub fn due(&self) -> Option<String> {
+        let keys: Vec<&str> = self
+            .lanes
+            .iter()
+            .filter(|(_, r)| r.state.as_deref() == Some("open"))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        (!keys.is_empty()).then(|| keys.join(","))
+    }
+}
+
+pub fn laneend_wake_text(seat: &str, row: &str, label: Option<&str>, lane: &str) -> String {
+    let shown = label.filter(|s| !s.is_empty()).unwrap_or(lane);
+    format!(
+        "[ACT] @{seat} your lane {shown} ended with {row} still open: nothing dispatched it and no block is named on it. Dispatch it (`fab dispatch send <seat> <lane> ... --task {row}`), or name the proven block on the row (`fab task comment {row} 'BLOCKED: <what you measured>'`). `fleet q lane-end` names every such lane."
+    )
+}
+
+// ============================================================================
+// 5. Lane Fill (`lanefill.py`)
+// ============================================================================
+
+pub const LANE_FILL_PREFIX: &str = "lane-fill/";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaneFillDecision {
+    Nudge(Vec<String>),
+    Page(Vec<String>),
+    Skip(String),
+}
+
+/// Pure lane-fill policy (`lanefill.decide`).
+#[allow(clippy::too_many_arguments)]
+pub fn lanefill_decide(
+    cap: Option<i64>,
+    running: Option<i64>,
+    rows: &[String],
+    last_at: Option<f64>,
+    now: f64,
+    window_s: f64,
+    unchanged: u64,
+    stop_after: u64,
+) -> LaneFillDecision {
+    let (Some(c), Some(r)) = (cap.filter(|&c| c > 0), running) else {
+        return LaneFillDecision::Skip("its budget or its lane count did not read".into());
+    };
+    if r >= c {
+        return LaneFillDecision::Skip("it is at its lane budget".into());
+    }
+    if rows.is_empty() {
+        return LaneFillDecision::Skip("it owns no queued row".into());
+    }
+    if let Some(last) = last_at {
+        if now - last < window_s {
+            return LaneFillDecision::Skip(format!("nudged {}s ago", ((now - last).max(0.0)) as i64));
+        }
+    }
+    if stop_after > 0 && unchanged >= stop_after {
+        return LaneFillDecision::Page(rows.to_vec());
+    }
+    LaneFillDecision::Nudge(rows.to_vec())
+}
+
+pub fn waits_on_own_clock(row: &Value, now: f64) -> bool {
+    let Some(mv) = row.get("clock_move").and_then(Value::as_object) else { return false };
+    let because = mv.get("because").and_then(Value::as_str).unwrap_or("").trim();
+    if because.is_empty() {
+        return false;
+    }
+    let due = row.get("due").and_then(Value::as_f64).or_else(|| {
+        let recheck = row.get("recheck_s").and_then(Value::as_f64)?;
+        let touched = row.get("touched").and_then(Value::as_f64)?;
+        Some(touched + recheck)
+    });
+    due.is_some_and(|d| d > now)
+}
+
+pub fn lanefill_stopped_line(
+    seat: &str,
+    running: Option<i64>,
+    cap: Option<i64>,
+    rows: &[String],
+    count: u64,
+) -> String {
+    let r_s = running.map_or_else(|| "None".into(), |n| n.to_string());
+    let c_s = cap.map_or_else(|| "None".into(), |n| n.to_string());
+    format!(
+        "the lane-fill nudge to {seat} has stopped: it was sent {count} time(s) and nothing changed ({r_s}/{c_s} lanes; queued: {}). It is sent again only when the seat's lanes or rows change. Read the seat: its turn may be hung, or its rows wait on someone (`fab task comment <id> 'BLOCKED: <why>'` takes a row out of the nudge).",
+        rows.join(", ")
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct LaneFillRow {
+    pub since: f64,
+    pub at: f64,
+    pub rows: Vec<String>,
+    pub cap: Option<i64>,
+    pub running: Option<i64>,
+    pub why: Option<String>,
+    pub queued_set: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LaneFillState {
+    pub seats: BTreeMap<String, LaneFillRow>,
+}
+
+impl LaneFillState {
+    pub fn apply(&mut self, ev_at: f64, data: &Value) {
+        let Some(seat) = data.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let under = data.get("under").and_then(Value::as_bool).unwrap_or(false);
+        let queued = data.get("queued").and_then(Value::as_bool).unwrap_or(false);
+        if under && queued {
+            let since = self.seats.get(seat).map_or(ev_at, |h| h.since);
+            let rows = data
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            self.seats.insert(
+                seat.to_string(),
+                LaneFillRow {
+                    since,
+                    at: ev_at,
+                    rows,
+                    cap: data.get("cap").and_then(Value::as_i64),
+                    running: data.get("running").and_then(Value::as_i64),
+                    why: data.get("why").and_then(Value::as_str).map(String::from),
+                    queued_set: data.get("queued_set").and_then(Value::as_str).map(String::from),
+                },
+            );
+        } else {
+            self.seats.remove(seat);
+        }
+    }
+
+    pub fn query(&self) -> Vec<String> {
+        if self.seats.is_empty() {
+            return vec!["lane-fill: no seat is under its lane budget with rows queued".into()];
+        }
+        let mut out = vec![format!(
+            "lane-fill: {} seat(s) under their lane budget with owned rows queued",
+            self.seats.len()
+        )];
+        for (seat, r) in &self.seats {
+            let r_s = r.running.map_or_else(|| "None".into(), |n| n.to_string());
+            let c_s = r.cap.map_or_else(|| "None".into(), |n| n.to_string());
+            let why_s = r.why.as_deref().map_or_else(String::new, |w| format!(" ({w})"));
+            out.push(format!(
+                "  {seat:<20} {r_s}/{c_s} lanes, {} row(s) queued since {}{why_s}",
+                r.rows.len(),
+                clock_day_hm(r.since)
+            ));
+        }
+        out
+    }
+}
+
+// ============================================================================
+// 6. Lane Slots (`laneslots.py`)
+// ============================================================================
+
+pub const NOT_ON_DUTY: [&str; 8] = [
+    "asleep", "crashed", "down", "gone", "parked", "paused", "resting", "retired",
+];
+
+#[derive(Clone, Debug)]
+pub struct EmptySlot {
+    pub slot: i64,
+    pub since: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LaneSlotRow {
+    pub at: f64,
+    pub why: Option<String>,
+    pub cap: Option<i64>,
+    pub empty: Vec<EmptySlot>,
+    pub top: Option<String>,
+    pub pages: Option<bool>,
+    pub seat_state: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LaneSlotsState {
+    pub seats: BTreeMap<String, LaneSlotRow>,
+}
+
+impl LaneSlotsState {
+    pub fn apply(&mut self, ev_at: f64, data: &Value) {
+        let Some(seat) = data.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Some(why) = data.get("why").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.seats.insert(
+                seat.to_string(),
+                LaneSlotRow {
+                    at: ev_at,
+                    why: Some(why.to_string()),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+        let empty = data
+            .get("empty")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                Some(EmptySlot {
+                    slot: e.get("slot")?.as_i64()?,
+                    since: e.get("since")?.as_f64()?,
+                })
+            })
+            .collect();
+        self.seats.insert(
+            seat.to_string(),
+            LaneSlotRow {
+                at: ev_at,
+                why: None,
+                cap: data.get("cap").and_then(Value::as_i64),
+                empty,
+                top: data.get("top").and_then(Value::as_str).map(String::from),
+                pages: data.get("pages").and_then(Value::as_bool),
+                seat_state: data.get("seat_state").and_then(Value::as_str).map(String::from),
+            },
+        );
+    }
+
+    pub fn query(&self, now: f64) -> Vec<String> {
+        if self.seats.is_empty() {
+            return vec!["lane-slots: no seat read yet".into()];
+        }
+        let plural = if self.seats.len() == 1 { "" } else { "s" };
+        let mut out = vec![format!("lane-slots: {} seat{plural}", self.seats.len())];
+        for (seat, row) in &self.seats {
+            if let Some(ref why) = row.why {
+                out.push(format!("  {seat:<24} UNKNOWN ({why})"));
+                continue;
+            }
+            let cap_s = row.cap.map_or_else(|| "uncapped".into(), |c| c.to_string());
+            let e_plural = if row.empty.len() == 1 { "" } else { "s" };
+            let oldest = row
+                .empty
+                .iter()
+                .map(|e| now - e.since)
+                .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+            let oldest_s = oldest.map_or_else(String::new, |o| format!(", oldest {}m", (o / 60.0).floor() as i64));
+            let top_s = row.top.as_deref().map_or_else(String::new, |t| format!(", top {t}"));
+            out.push(format!(
+                "  {seat:<24} cap {cap_s}, {} EMPTY slot{e_plural}{oldest_s}{top_s}",
+                row.empty.len()
+            ));
+        }
+        out
+    }
+
+    pub fn due(&self, empty_page_s: f64, lead_page_s: f64, now: f64) -> (Option<String>, Option<f64>) {
+        let mut keys = Vec::new();
+        let mut wake: Option<f64> = None;
+        for (seat, row) in &self.seats {
+            if row.why.is_some() || row.pages == Some(false) || row.top.is_none() {
+                continue;
+            }
+            let st_low = row.seat_state.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            if NOT_ON_DUTY.contains(&st_low.as_str()) {
+                continue;
+            }
+            let (mut seat_min, mut lead_min): (Option<f64>, Option<f64>) = (None, None);
+            for e in &row.empty {
+                let age = now - e.since;
+                let mut at = None;
+                if age >= lead_page_s {
+                    lead_min = Some(lead_min.map_or(e.since, |m| m.min(e.since)));
+                } else if age >= empty_page_s {
+                    seat_min = Some(seat_min.map_or(e.since, |m| m.min(e.since)));
+                    at = Some(e.since + lead_page_s);
+                } else {
+                    at = Some(e.since + empty_page_s);
+                }
+                if let Some(a) = at {
+                    if wake.is_none_or(|w| a < w) {
+                        wake = Some(a);
+                    }
+                }
+            }
+            if let Some(m) = seat_min {
+                keys.push(format!("{seat}@seat@{}", (m * 1e6) as i64));
+            }
+            if let Some(m) = lead_min {
+                keys.push(format!("{seat}@lead@{}", (m * 1e6) as i64));
+            }
+        }
+        ((!keys.is_empty()).then(|| keys.join(",")), wake)
+    }
+}
+
+#[cfg(test)]
+mod hardening_w2_tests {
+    use super::*;
+
+    #[test]
+    fn update_width_continuity_refuses_symlink_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("g5-lane-cont-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat = "seat-sym";
+        let key = sha256_hex(seat.as_bytes());
+        let outside = dir.join("outside.json");
+        let doc = json!({
+            "v": 1,
+            "seat": seat,
+            "project": "p",
+            "resource": "claude",
+            "since": 50.0,
+            "until": 200.0,
+        });
+        std::fs::write(&outside, doc.to_string()).unwrap();
+        let link = dir.join(format!("width-resource-{key}.json"));
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let input = ContinuityInput {
+            seat,
+            under: true,
+            project: Some("p"),
+            resource: Some("claude"),
+            valid_until: Some(200.0),
+        };
+        let since = update_width_continuity(&dir, &input, 100.0, Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(since, 100.0, "symlink checkpoint must not be followed to carry old since");
+    }
+
+    #[test]
+    fn idle_families_and_offer_text_saturate_i64_overflow() {
+        let rows = vec![
+            json!({"at": 100.0, "seats": [["s1", "p", "claude", 0, i64::MAX], ["s2", "p", "claude", 0, 1]]}),
+            json!({"at": 200.0, "seats": [["s1", "p", "claude", 0, i64::MAX], ["s2", "p", "claude", 0, 1]]}),
+        ];
+        let idle = idle_families(&rows, 100.0, 0.5, 200.0, None);
+        assert!(idle.contains_key("claude"));
+        let offer = LaneCapOffer {
+            seat: "s1",
+            fam: "claude",
+            pct: 0.0,
+            mode: None,
+            running: -1,
+            effective: i64::MAX,
+            rows: &[],
+            window_s: 600,
+            escalate_s: 300,
+        };
+        let text = lanecap_offer_text(&offer);
+        assert!(text.contains("idle lane(s)"));
+    }
+}

@@ -1,0 +1,164 @@
+Gen5 12-12 (lane/front-warm-start-pass-1212): a ready front not yet warm, inside the warm bound it gave (warm_by,
+rust/crates/fleetd-front/src/phase.rs publish_ready), is still its start: sock.Starting and startWindow read it so, as gen3's
+fleetd-rs held a ready-not-warm front warming (frontphase.rs, fleetd.front_warm_grace_s). 12-12 18:55Z a flip's front said
+warm 8 ms after ready, then answered no hello for 5 s of its start pass: 12 hooks dial_failed. A record with no warm_by
+(gen3's front, an older gen5) reads as before. Sits last: it touches only wait.go's phase reads, which no earlier patch edits.
+
+diff --git a/internal/sock/gen5_ready_not_warm_test.go b/internal/sock/gen5_ready_not_warm_test.go
+new file mode 100644
+index 0000000000..2ff5f16282
+--- /dev/null
++++ b/internal/sock/gen5_ready_not_warm_test.go
+@@ -0,0 +1,83 @@
++package sock
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++)
++
++// gen5ReadyRecord writes this process's live "ready" record with extra members
++// (warm, warm_by), as gen5's front writes it (rust/crates/fleetd-front/src/phase.rs
++// publish_ready, publish_warm).
++func gen5ReadyRecord(t *testing.T, stateRoot string, extra map[string]any) {
++	t.Helper()
++	if runtime.GOOS != "linux" {
++		t.Skip("linux /proc phase records")
++	}
++	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
++	if err != nil {
++		t.Fatal(err)
++	}
++	rec := map[string]any{"pid": os.Getpid(), "boot_id": strings.TrimSpace(string(boot)),
++		"start_ticks": startTicks(os.Getpid()), "phase": phaseReady, "since": 0}
++	for k, v := range extra {
++		rec[k] = v
++	}
++	raw, err := json.Marshal(rec)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(stateRoot, phaseFile), raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// 12-12 18:55Z: a front said ready, then answered no hello for 5 s of its 16 s
++// start pass, and its warm mark had gone 8 ms after ready. A ready record not
++// yet warm, inside the warm bound its front gave (warm_by), is still that
++// front's start: the hello deadline is waited out, as a "starting" one is.
++func TestAHelloDeadlineToAReadyFrontNotYetWarmIsAStart(t *testing.T) {
++	state, sockPath := servedRoot(t)
++	gen5ReadyRecord(t, state, map[string]any{"warm_by": float64(time.Now().Add(time.Minute).Unix())})
++	stop := silentFront(t, sockPath)
++	defer stop()
++	_, err := Dial(sockPath, 100*time.Millisecond)
++	if !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("dial said %v, not one hello deadline", err)
++	}
++	if !Restarting(sockPath, err) {
++		t.Fatal("Restarting(hello deadline, ready but not warm inside warm_by) = false: a hook would miss the front in its start pass")
++	}
++	if !Starting(sockPath) {
++		t.Fatal("Starting = false for a ready front not yet warm inside its warm bound")
++	}
++}
++
++// Once the front says warm, or its warm bound has passed, a ready record is
++// ready: an unanswered hello is a stall again (task/12029), never waited out.
++func TestAReadyFrontWarmOrPastItsWarmBoundIsReady(t *testing.T) {
++	for name, extra := range map[string]map[string]any{
++		"warm":         {"warm": float64(time.Now().Unix()), "warm_by": float64(time.Now().Add(time.Minute).Unix())},
++		"past warm_by": {"warm_by": float64(time.Now().Add(-time.Second).Unix())},
++		"no warm_by":   {},
++	} {
++		t.Run(name, func(t *testing.T) {
++			state, sockPath := servedRoot(t)
++			gen5ReadyRecord(t, state, extra)
++			stop := silentFront(t, sockPath)
++			defer stop()
++			_, err := Dial(sockPath, 100*time.Millisecond)
++			if !errors.Is(err, os.ErrDeadlineExceeded) {
++				t.Fatalf("dial said %v, not one hello deadline", err)
++			}
++			if Restarting(sockPath, err) || Starting(sockPath) {
++				t.Fatalf("a ready front (%s) read as a start: its stall would be waited out", name)
++			}
++		})
++	}
++}
+diff --git a/internal/sock/wait.go b/internal/sock/wait.go
+index 8dc5b5266b..951a0fa485 100644
+--- a/internal/sock/wait.go
++++ b/internal/sock/wait.go
+@@ -49,6 +49,12 @@ type servePhase struct {
+ 	BootID     string `json:"boot_id"`
+ 	StartTicks uint64 `json:"start_ticks"`
+ 	Phase      string `json:"phase"`
++	// Warm is when a ready front said its warm state loaded (gen3 fleetd/ready.py
++	// publish_warm); 0 while it has not. WarmBy is the bound the front gave that
++	// mark when it said ready (since + fleetd.ready_warm_wait_ms); 0 from a front
++	// that gives none, whose ready is ready at once.
++	Warm   float64 `json:"warm"`
++	WarmBy float64 `json:"warm_by"`
+ }
+ 
+ // readPhase reads the record. The state root is this account's own, but this
+@@ -107,16 +113,30 @@ func startTicks(pid int) uint64 {
+ 	return ticks
+ }
+ 
++// warming says a ready record is still its front's start: not yet warm, inside
++// the bound the front gave its warm mark. A front in its start pass replays the
++// runs it held while it composed, and a hello it leaves unanswered there is a
++// start the caller waits out, not a stall (12-12 18:55Z: warm 8 ms after ready,
++// then 5 s of no answer inside a 16 s start pass, 12 hooks dial_failed). Gen3's
++// fleetd-rs held a ready-not-warm front the same way (frontphase.rs,
++// fleetd.front_warm_grace_s).
++func (p servePhase) warming(now time.Time) bool {
++	if p.Phase != phaseReady || p.Warm != 0 || p.WarmBy == 0 {
++		return false
++	}
++	return float64(now.UnixNano())/1e9 < p.WarmBy
++}
++
+ // Starting says a live front that this boot started is in its start window: it
+-// published "starting" and the process that wrote the record is still that
+-// process. False when no record is there, when the writer is gone (a front
++// published "starting", or "ready" not yet warm inside its warm bound (warming),
++// and the process that wrote the record is still that process. False when no record is there, when the writer is gone (a front
+ // replaced, killed or crashed), and when the writer says "ready". A caller
+ // reads "no record" as no resident rather than as a start: the two are the same
+ // answer to the wait's question (a start is due or under way behind the socket
+ // the manager holds) and different answers to the down hold's.
+ func Starting(sockPath string) bool {
+ 	rec, ok := readPhase(sockPath)
+-	return ok && rec.live() && rec.Phase == phaseStarting
++	return ok && rec.live() && (rec.Phase == phaseStarting || rec.warming(time.Now()))
+ }
+ 
+ // DialDownFile sits in the state root beside hooks-unanswered.jsonl; its mtime
+@@ -145,7 +165,7 @@ func MarkDown(sockPath string) {
+ func startWindow(sockPath string) bool {
+ 	rec, ok := readPhase(sockPath)
+ 	if ok && rec.live() {
+-		return rec.Phase != phaseReady
++		return rec.Phase != phaseReady || rec.warming(time.Now())
+ 	}
+ 	return servedEstate(sockPath)
+ }
+@@ -195,7 +215,7 @@ func Restarting(sockPath string, err error) bool {
+ 		// and nothing answers until the next resident serves, and a 2000 ms
+ 		// hello spent there was spent on a front that was coming (task/12029).
+ 		// The front's published phase decides; a live resident that says it is
+-		// ready is not waited on.
++		// ready is not waited on once it is warm or past its warm bound (warming).
+ 		return startWindow(sockPath)
+ 	}
+ 	return false

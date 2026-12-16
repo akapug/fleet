@@ -1,0 +1,1642 @@
+//! Incremental in-memory owed ledger (`gen3 fleetd/chatread/owedindex.py` + `delivery.py:unanswered`).
+//!
+//! Tracks each room log by `(dev, ino, size, mtime_ns, ctime_ns)` and byte offset `off`, folding
+//! only newly appended bytes on warm calls (`O(change)`) and reading only the surviving owed rows
+//! from disk by exact byte span (`start..end`).
+
+use crate::address;
+use crate::names::canonical;
+use crate::pending::{fold, Fault, Owe};
+use crate::render::{py_str, truthy, Row};
+use crate::store::{dm_room, ChatStore, DM_PREFIX};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const MAX_STORES: usize = 16;
+const COMPACT_DEAD_MIN: usize = 1024;
+
+#[derive(Default)]
+struct Interner {
+    by_str: HashMap<Arc<str>, u32>,
+    strings: Vec<Arc<str>>,
+}
+
+impl Interner {
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.by_str.get(s) { return id; }
+        let id = self.strings.len() as u32;
+        let arc: Arc<str> = Arc::from(s);
+        self.by_str.insert(Arc::clone(&arc), id);
+        self.strings.push(arc);
+        id
+    }
+    fn get(&self, s: &str) -> Option<u32> { self.by_str.get(s).copied() }
+    fn resolve(&self, id: u32) -> &str { &self.strings[id as usize] }
+}
+
+fn insert_sorted(v: &mut Vec<u32>, id: u32) -> bool {
+    match v.binary_search(&id) { Ok(_) => false, Err(pos) => { v.insert(pos, id); true } }
+}
+
+fn remove_sorted(v: &mut Vec<u32>, id: u32) -> bool {
+    match v.binary_search(&id) { Ok(pos) => { v.remove(pos); true } Err(_) => false }
+}
+
+enum SmallIds {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl SmallIds {
+    fn from_sorted(mut v: Vec<u32>) -> Self {
+        if v.len() == 1 { SmallIds::One(v[0]) } else { v.shrink_to_fit(); SmallIds::Many(v) }
+    }
+    fn insert_sorted(&mut self, id: u32) -> bool {
+        match self {
+            SmallIds::One(cur) if *cur == id => false,
+            SmallIds::One(cur) => {
+                let (a, b) = if *cur < id { (*cur, id) } else { (id, *cur) };
+                *self = SmallIds::Many(vec![a, b]);
+                true
+            }
+            SmallIds::Many(v) => insert_sorted(v, id),
+        }
+    }
+    fn push_raw(&mut self, id: u32) {
+        match self {
+            SmallIds::One(cur) => *self = SmallIds::Many(vec![*cur, id]),
+            SmallIds::Many(v) => v.push(id),
+        }
+    }
+    fn remove_sorted(&mut self, id: u32) -> bool {
+        match self {
+            SmallIds::One(cur) if *cur == id => { *self = SmallIds::Many(Vec::new()); true }
+            SmallIds::One(_) => false,
+            SmallIds::Many(v) => remove_sorted(v, id),
+        }
+    }
+    fn contains_sorted(&self, id: u32) -> bool {
+        match self {
+            SmallIds::One(cur) => *cur == id,
+            SmallIds::Many(v) => v.binary_search(&id).is_ok(),
+        }
+    }
+    fn is_empty(&self) -> bool { matches!(self, SmallIds::Many(v) if v.is_empty()) }
+    fn clear(&mut self) { *self = SmallIds::Many(Vec::new()); }
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            SmallIds::One(cur) => std::slice::from_ref(cur),
+            SmallIds::Many(v) => v.as_slice(),
+        }
+    }
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            SmallIds::One(_) => 0,
+            SmallIds::Many(v) => v.capacity() * std::mem::size_of::<u32>(),
+        }
+    }
+}
+
+type CompactPlace = (u32, u64, u64);
+type NamedPlace = (CompactPlace, u64, Option<i128>);
+
+#[derive(Default)]
+struct CompactSaid {
+    ids: HashMap<Box<str>, SmallIds>,
+    named: HashMap<(u32, u32), Vec<NamedPlace>>,
+}
+
+fn later(a: Option<i128>, b: Option<i128>) -> Option<i128> {
+    match (a, b) { (None, x) | (x, None) => x, (Some(x), Some(y)) => Some(x.max(y)) }
+}
+
+impl CompactSaid {
+    #[allow(clippy::too_many_arguments)]
+    fn add_parts(
+        &mut self,
+        strings: &mut Interner,
+        who_id: u32,
+        ids: &BTreeSet<String>,
+        named: &BTreeSet<String>,
+        key: Option<i128>,
+        place: CompactPlace,
+        end: u64,
+    ) {
+        for i in ids {
+            if let Some(whos) = self.ids.get_mut(i.as_str()) { whos.insert_sorted(who_id); }
+            else { self.ids.insert(i.as_str().into(), SmallIds::One(who_id)); }
+        }
+        for n in named {
+            let n_id = strings.intern(n);
+            let list = self.named.entry((who_id, n_id)).or_insert_with(|| Vec::with_capacity(1));
+            if let Some(slot) = list.iter_mut().find(|e| e.0 == place) {
+                slot.1 = slot.1.max(end);
+                slot.2 = later(key, slot.2);
+            } else {
+                list.push((place, end, key));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn answered(
+        &self,
+        strings: &Interner,
+        who: &str,
+        rid: &str,
+        sender_id: u32,
+        place: CompactPlace,
+        end: u64,
+        key: Option<i128>,
+    ) -> bool {
+        let Some(who_id) = strings.get(who) else { return false };
+        if self.ids.get(rid).is_some_and(|w| w.contains_sorted(who_id)) { return true; }
+        self.named.get(&(who_id, sender_id)).is_some_and(|places| {
+            places.iter().any(|(w, last_end, last_key)| {
+                if *w == place { *last_end > end } else { matches!((key, last_key), (Some(k), Some(l)) if l > &k) }
+            })
+        })
+    }
+}
+
+impl CompactSaid {
+    /// Whether a row from `who` (folded) anywhere answered `rid`: its answer ids hold `rid` (a `reply_to`, an ack, or a
+    /// sealed verdict tag's `re=`; the fold reads them through [`FoldRow::answer_of`]). No sender filter: a seat's own
+    /// verdict on a row is its answer (task/13914).
+    fn answered_by(&self, strings: &Interner, who: &str, rid: &str) -> bool {
+        let Some(who_id) = strings.get(who) else { return false };
+        self.ids.get(rid).is_some_and(|w| w.contains_sorted(who_id))
+    }
+}
+
+fn mk_fault(kind: &str, w: &str, reason: &str) -> Fault {
+    Fault { kind: kind.into(), r#where: w.into(), reason: reason.into() }
+}
+
+macro_rules! ignore_other_json {
+    ($ty:ty, $val:expr) => {
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("json") }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$ty, E> { Ok($val) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<$ty, E> { Ok($val) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<$ty, E> { Ok($val) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<$ty, E> { Ok($val) }
+        fn visit_unit<E: de::Error>(self) -> Result<$ty, E> { Ok($val) }
+        fn visit_none<E: de::Error>(self) -> Result<$ty, E> { Ok($val) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<$ty, A::Error> {
+            while s.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($val)
+        }
+    };
+}
+
+#[derive(Default)]
+struct KsigAt(Option<i64>);
+
+impl<'de> serde::Deserialize<'de> for KsigAt {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<i64>;
+            ignore_other_json!(Option<i64>, None);
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut at = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    if k == "at" { at = map.next_value::<Value>()?.as_i64().filter(|a| *a > 0); }
+                    else { map.next_value::<IgnoredAny>()?; }
+                }
+                Ok(at)
+            }
+        }
+        d.deserialize_any(V).map(KsigAt)
+    }
+}
+
+#[derive(Default)]
+struct TextMentions {
+    answer_named: Vec<String>,
+    recip_canon: Vec<String>,
+    /// gen3 `owedindex._runs`: every casefolded run after an `@` either mention pattern matches, a superset of the names
+    /// the text addresses (the asker applies the exact rule).
+    runs: Vec<String>,
+    /// gen3 `address._BROADCAST.search`: an `@all`, `@fleet` or `@everyone`.
+    broadcast: bool,
+}
+
+/// gen3 `owedindex._runs` over `_AT_RUNS` (`@([A-Za-z0-9._/-]+)` and `@([^\s@,;:!?()\[\]{}<>"']+)`): each run, the run
+/// without its trailing dots, its first `/` segment and that segment without its trailing dots, casefolded.
+fn at_runs(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = BTreeSet::new();
+    for (i, c) in chars.iter().enumerate() {
+        if *c != '@' { continue; }
+        let rest = &chars[i + 1..];
+        let narrow: String = rest.iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-')).collect();
+        let wide: String = rest.iter().take_while(|c| !(c.is_whitespace() || "@,;:!?()[]{}<>\"'".contains(**c))).collect();
+        for run in [narrow, wide] {
+            let head = run.split('/').next().unwrap_or("").to_string();
+            for part in [run.as_str(), run.trim_end_matches('.'), head.as_str(), head.trim_end_matches('.')] {
+                if !part.is_empty() { out.insert(part.to_lowercase()); }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn scan_text_mentions(text: &str) -> TextMentions {
+    if !text.as_bytes().contains(&b'@') { return TextMentions::default(); }
+    let (runs, broadcast) = (at_runs(text), address::broadcast_token(text));
+    let clean = address::strip_code_spans(text);
+    let b = clean.as_bytes();
+    let (mut answer_named, mut recip_canon) = (Vec::new(), Vec::new());
+    let edge = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-');
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'@' {
+            let mut j = i + 1;
+            while j < b.len() && (edge(b[j]) || b[j] == b'/') { j += 1; }
+            if j > i + 1 {
+                let f = fold(&clean[i + 1..j]);
+                if !f.is_empty() { answer_named.push(f); }
+            }
+            i = j.max(i + 1);
+        } else { i += 1; }
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'@' && (i == 0 || !edge(b[i - 1])) {
+            let mut j = i + 1;
+            while j < b.len() && j - i <= 64 && edge(b[j]) { j += 1; }
+            if j > i + 1 {
+                let tok = clean[i + 1..j].trim_end_matches('.');
+                i = j;
+                if !tok.is_empty() && !address::broadcast_token(&format!("@{tok}")) {
+                    if let Some(c) = canonical(tok).filter(|c| !c.is_empty()) { recip_canon.push(c); }
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    TextMentions { answer_named, recip_canon, runs, broadcast }
+}
+
+impl<'de> serde::Deserialize<'de> for TextMentions {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TextMentions;
+            ignore_other_json!(TextMentions, TextMentions::default());
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(scan_text_mentions(v)) }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Default::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FoldRow {
+    from: Option<String>,
+    id: Option<String>,
+    ts: Option<String>,
+    ksig_at: Option<i64>,
+    ack: Option<Value>,
+    acks: Option<Value>,
+    ackstate: Option<String>,
+    react: bool,
+    ambient: bool,
+    dm: Option<Value>,
+    dm_display: Option<Value>,
+    rfrom: Option<Value>,
+    reply_to: Option<Value>,
+    tfrom: Option<Value>,
+    addressees: Option<Value>,
+    origin: Option<String>,
+    mentions: TextMentions,
+    tagged: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for FoldRow {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FoldRow;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("a JSON object") }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FoldRow, A::Error> {
+                let mut r = FoldRow::default();
+                let as_opt_str = |v: Value| match v { Value::String(s) => Some(s), _ => None };
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "from" => r.from = as_opt_str(map.next_value()?),
+                        "id" => r.id = as_opt_str(map.next_value()?),
+                        "ts" => r.ts = as_opt_str(map.next_value()?),
+                        "ksig" => r.ksig_at = map.next_value::<KsigAt>()?.0,
+                        "ack" => r.ack = Some(map.next_value()?),
+                        "acks" => r.acks = Some(map.next_value()?),
+                        "ackstate" => r.ackstate = as_opt_str(map.next_value()?),
+                        "react" => r.react = truthy(Some(&map.next_value::<Value>()?)),
+                        "ambient" => r.ambient = truthy(Some(&map.next_value::<Value>()?)),
+                        "dm" => r.dm = Some(map.next_value()?),
+                        "dm_display" => r.dm_display = Some(map.next_value()?),
+                        "rfrom" => r.rfrom = Some(map.next_value()?),
+                        "reply_to" => r.reply_to = Some(map.next_value()?),
+                        "tfrom" => r.tfrom = Some(map.next_value()?),
+                        "addressees" => r.addressees = Some(map.next_value()?),
+                        "origin" => r.origin = as_opt_str(map.next_value()?),
+                        "tagged" => r.tagged = Some(map.next_value()?),
+                        "text" => r.mentions = map.next_value()?,
+                        _ => { map.next_value::<IgnoredAny>()?; }
+                    }
+                }
+                Ok(r)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// One catch-up's pinned alias-policy snapshot (`roster::load_alias_map`, filtered to
+/// multi-name equivalence classes since singleton seats never widen DM lane authorization
+/// beyond `direct_same`), with precomputed DM lane sets so per-row admission stays off disk.
+#[derive(Default)]
+struct AliasPolicySnapshot {
+    groups: BTreeMap<String, BTreeSet<String>>,
+    lanes_by_name: HashMap<String, BTreeSet<String>>,
+}
+
+impl PartialEq for AliasPolicySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.groups == other.groups
+    }
+}
+
+impl Eq for AliasPolicySnapshot {}
+
+impl AliasPolicySnapshot {
+    fn load(store: &ChatStore) -> Self {
+        let alias_map = crate::roster::load_alias_map(store);
+        let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut lanes_by_name: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut group_lanes: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (name, group) in alias_map.iter() {
+            if group.len() <= 1 {
+                continue;
+            }
+            let Some(rep) = group.iter().next().cloned() else { continue };
+            let lanes = group_lanes
+                .entry(rep)
+                .or_insert_with(|| group.iter().map(|n| dm_room(n)).collect());
+            lanes_by_name.insert(name.clone(), lanes.clone());
+            groups.insert(name.clone(), group.clone());
+        }
+        Self { groups, lanes_by_name }
+    }
+
+    fn dm_allowed(&self, dm: &str, dm_canon: Option<&str>, room: &str, target: &str) -> bool {
+        let direct_same = target == room
+            && (dm_room(dm) == room || dm_canon.is_some_and(|c| dm_room(c) == room));
+        if direct_same {
+            return true;
+        }
+        let norm = dm.trim().to_lowercase();
+        let check = |k: &str| {
+            self.lanes_by_name
+                .get(k)
+                .is_some_and(|lanes| lanes.contains(room) && lanes.contains(target))
+        };
+        check(&norm) || dm_canon.is_some_and(check)
+    }
+
+    fn links_lanes(&self, room: &str, target: &str) -> bool {
+        self.lanes_by_name
+            .values()
+            .any(|lanes| lanes.contains(room) && lanes.contains(target))
+    }
+}
+
+/// gen3 `machine.OWNER_RAILS`: the rails an owner's own row arrives on.
+const OWNER_RAILS: [&str; 3] = ["web", "tui", "telegram"];
+
+/// gen3 `owedindex._canon`: the canonical recipient a field names, or nothing.
+fn canon_of(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).and_then(canonical).filter(|c| !c.is_empty())
+}
+
+impl FoldRow {
+    /// gen3 `owedindex.row_keys` less its `from:` key (no address asker reads it): every name the row may be owed to, a
+    /// superset the asker narrows with its exact rule. An ack is no one's.
+    fn address_keys(&self, room: &str, owners: &[String]) -> Vec<String> {
+        if truthy(self.ack.as_ref()) { return Vec::new(); }
+        let mut keys = Vec::new();
+        if room.starts_with(DM_PREFIX) { keys.push(format!("room:{room}")); }
+        keys.extend([self.tfrom.as_ref(), self.dm.as_ref(), self.rfrom.as_ref()].into_iter().filter_map(canon_of));
+        if let Some(Value::Array(items)) = self.addressees.as_ref() {
+            for a in items {
+                if !a.is_object() { keys.push("*".into()); continue; }
+                keys.extend(["canonical", "raw"].iter().filter_map(|f| canon_of(a.get(*f))));
+            }
+        }
+        if self.mentions.broadcast { keys.push("*".into()); }
+        keys.extend(self.mentions.runs.iter().cloned());
+        let from = self.from.as_deref().unwrap_or("").to_lowercase();
+        if self.origin.as_deref().is_some_and(|o| OWNER_RAILS.contains(&o)) && owners.contains(&from) {
+            keys.push(format!("owner:{room}"));
+        }
+        keys
+    }
+
+    fn commit_key(&self) -> Option<i128> {
+        if let Some(at) = self.ksig_at.filter(|a| *a > 0) { return Some(at as i128); }
+        self.ts.as_deref().and_then(crate::readop::parse_ts_epoch).map(|e| e as i128 * 1_000_000_000)
+    }
+
+    fn ack_ids(&self) -> Vec<String> {
+        let Some(Value::String(one)) = self.ack.as_ref() else { return Vec::new() };
+        if one.is_empty() { return Vec::new(); }
+        if let Some(Value::Array(many)) = self.acks.as_ref() {
+            let ids: Option<Vec<String>> = many.iter().map(|a| a.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
+            if let Some(ids) = ids.filter(|ids| ids.first() == Some(one)) { return ids; }
+        }
+        vec![one.clone()]
+    }
+
+    fn answer_of(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut ids: BTreeSet<String> = self.ack_ids().into_iter().collect();
+        // A sealed verdict tag's `re=` names the row it answers, as a reply_to does (task/13914).
+        ids.extend(crate::tags::answer_ids(self.tagged.as_ref()));
+        if let Some(reply) = self.reply_to.as_ref().filter(|v| truthy(Some(v))) {
+            ids.insert(py_str(reply));
+            return (ids, BTreeSet::new());
+        }
+        let mut named: BTreeSet<String> = self.mentions.answer_named.iter().cloned().collect();
+        for v in [self.dm.as_ref(), self.rfrom.as_ref()].into_iter().flatten() {
+            if truthy(Some(v)) { named.insert(fold(&py_str(v))); }
+        }
+        named.remove("");
+        (ids, named)
+    }
+
+    /// `None` rejects the row before folding answers/acks; an empty set admits it without creating an obligation.
+    fn admitted_recipients(&self, ctx: &FoldRoomCtx<'_>) -> Option<BTreeSet<String>> {
+        let room = ctx.room;
+        let is_dm = room.starts_with(DM_PREFIX);
+        let declared = self.dm.as_ref().filter(|v| truthy(Some(v))).map(py_str);
+        let declared_canon = declared.as_deref().and_then(canonical);
+        if is_dm {
+            let target = ctx.dm_target?;
+            if target != room && !ctx.policy.links_lanes(room, target) {
+                return None;
+            }
+            // Legacy and control rows may have no declared target.
+            if let Some(dm) = declared.as_deref() {
+                if !ctx.policy.dm_allowed(dm, declared_canon.as_deref(), room, target) {
+                    return None;
+                }
+            }
+        }
+
+        let mut to = BTreeSet::new();
+        if truthy(self.ack.as_ref()) || self.react || self.ambient { return Some(to); }
+        let author = self.from.as_deref().and_then(canonical);
+        if let Some(dm) = declared {
+            let shown = self.dm_display.as_ref().filter(|v| truthy(Some(v))).map(py_str).unwrap_or(dm);
+            to.insert(declared_canon.unwrap_or(shown));
+        } else if is_dm {
+            if room != dm_room(author.as_deref().unwrap_or("")) {
+                to.insert(format!("room:{room}"));
+            }
+        } else {
+            to.extend(self.mentions.recip_canon.iter().cloned());
+            if let Some(rf) = self.rfrom.as_ref().and_then(Value::as_str).and_then(canonical) { to.insert(rf); }
+        }
+        if let Some(a) = &author { to.remove(a); }
+        Some(to)
+    }
+}
+
+struct OweSlot {
+    room: u32, start: u64, end: u64,
+    rid: Arc<str>, frm: u32, frm_fold: u32, key: Option<i128>, to: SmallIds,
+}
+
+struct FoldRoomCtx<'a> {
+    room: &'a str,
+    dm_target: Option<&'a str>,
+    policy: &'a AliasPolicySnapshot,
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Default)]
+struct RoomState {
+    dev: u64, ino: u64, seen_size: u64, seen_mtime_ns: i64, seen_ctime_ns: i64,
+    off: u64, unterminated: bool, fault: Option<&'static str>, had_answers: bool,
+    dm_target: Option<String>,
+    inline_acks: HashMap<Box<str>, SmallIds>, slots: Vec<u32>,
+    /// Every name a row of this room generation is filed under (gen3 `Index._keys`, by room), interned and sorted: which
+    /// rooms may hold a row for a seat, answered from what is folded, never a walk of the store.
+    keys: Vec<u32>,
+}
+
+#[derive(Default)]
+struct OwedIndex {
+    strings: Interner,
+    rooms: BTreeMap<String, RoomState>,
+    said: CompactSaid,
+    slots: Vec<OweSlot>,
+    cache: RowCache,
+    by_to: HashMap<u32, Vec<u32>>,
+    by_from: HashMap<u32, Vec<u32>>,
+    by_id: HashMap<Arc<str>, SmallIds>,
+    by_pair: HashMap<(u32, u32), Vec<u32>>,
+    live: usize,
+    dead: usize,
+    alias_policy: AliasPolicySnapshot,
+    has_alias_policy: bool,
+    /// gen3 `machine.owner_names()`, read once per catch-up for the `owner:<room>` key.
+    owners: Vec<String>,
+}
+
+fn merge_fault(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'static str> {
+    if a == Some("undecodable") || b == Some("undecodable") { Some("undecodable") } else { a.or(b) }
+}
+
+fn stat_ns(m: &std::fs::Metadata) -> (i64, i64) {
+    (m.mtime() * 1_000_000_000 + m.mtime_nsec(), m.ctime() * 1_000_000_000 + m.ctime_nsec())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CATCH_UP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl OwedIndex {
+    fn clear_all(&mut self) {
+        let owners = std::mem::take(&mut self.owners);
+        *self = Self { owners, ..Self::default() };
+    }
+
+    fn room_dev_ino(&self, room_id: u32) -> (u64, u64) {
+        self.rooms.get(self.strings.resolve(room_id)).map_or((0, 0), |st| (st.dev, st.ino))
+    }
+
+    fn drop_room_slots(&mut self, room: &str) {
+        if let Some(st) = self.rooms.remove(room) {
+            for s in st.slots {
+                let sl = &mut self.slots[s as usize];
+                if !sl.to.is_empty() {
+                    sl.to.clear();
+                    self.live = self.live.saturating_sub(1);
+                    self.dead += 1;
+                }
+            }
+        }
+    }
+
+    fn index_slot(&mut self, idx: u32) {
+        let sl = &self.slots[idx as usize];
+        let room_name = self.strings.resolve(sl.room);
+        if let Some(st) = self.rooms.get_mut(room_name) { st.slots.push(idx); }
+        if !self.strings.resolve(sl.frm).is_empty() { self.by_from.entry(sl.frm).or_default().push(idx); }
+        if !sl.rid.is_empty() {
+            if let Some(e) = self.by_id.get_mut(sl.rid.as_ref()) { e.push_raw(idx); }
+            else { self.by_id.insert(Arc::clone(&sl.rid), SmallIds::One(idx)); }
+        }
+        for &t in sl.to.as_slice() {
+            self.by_to.entry(t).or_default().push(idx);
+            self.by_pair.entry((sl.frm_fold, t)).or_default().push(idx);
+        }
+    }
+
+    fn compact_if_due(&mut self) {
+        if self.dead < COMPACT_DEAD_MIN || self.dead <= self.live { return; }
+        let mut kept: Vec<OweSlot> = self.slots.drain(..).filter(|s| !s.to.is_empty()).collect();
+        kept.shrink_to_fit();
+        self.by_to.clear(); self.by_from.clear(); self.by_id.clear(); self.by_pair.clear();
+        for st in self.rooms.values_mut() { st.slots.clear(); }
+        self.slots = kept;
+        for idx in 0..self.slots.len() { self.index_slot(idx as u32); }
+        self.by_to.shrink_to_fit(); self.by_from.shrink_to_fit();
+        self.by_id.shrink_to_fit(); self.by_pair.shrink_to_fit();
+        for st in self.rooms.values_mut() { st.slots.shrink_to_fit(); }
+        self.live = self.slots.len();
+        self.dead = 0;
+    }
+
+    fn fold_row(&mut self, ctx: &FoldRoomCtx<'_>, start: u64, end: u64, row: &FoldRow) {
+        let filed: Vec<u32> = row.address_keys(ctx.room, &self.owners).iter().map(|k| self.strings.intern(k)).collect();
+        if let Some(st) = self.rooms.get_mut(ctx.room) {
+            for id in filed { insert_sorted(&mut st.keys, id); }
+        }
+        let Some(mut to) = row.admitted_recipients(ctx) else { return; };
+        let (room, dev, ino) = (ctx.room, ctx.dev, ctx.ino);
+        let room_id = self.strings.intern(room);
+        let place: CompactPlace = (room_id, dev, ino);
+        let who = fold(row.from.as_deref().unwrap_or(""));
+        let key = row.commit_key();
+        let (ids, named) = row.answer_of();
+        let mut answered_any = false;
+        if !who.is_empty() && (!ids.is_empty() || !named.is_empty()) {
+            answered_any = true;
+            let who_id = self.strings.intern(&who);
+            self.said.add_parts(&mut self.strings, who_id, &ids, &named, key, place, end);
+            for id in &ids {
+                if let Some(sids) = self.by_id.get(id.as_str()) {
+                    let mut all_dead = true;
+                    for &s in sids.as_slice() {
+                        let sl = &mut self.slots[s as usize];
+                        if sl.to.remove_sorted(who_id) && sl.to.is_empty() {
+                            self.live = self.live.saturating_sub(1); self.dead += 1;
+                        }
+                        if !sl.to.is_empty() { all_dead = false; }
+                    }
+                    if all_dead { self.by_id.remove(id.as_str()); }
+                }
+            }
+            for n in &named {
+                if let Some(n_id) = self.strings.get(n) {
+                    if let Some(sids) = self.by_pair.get(&(n_id, who_id)) {
+                        for &s in sids {
+                            let sl_room = self.slots[s as usize].room;
+                            let (sdev, sino) = if sl_room == room_id { (dev, ino) } else { self.room_dev_ino(sl_room) };
+                            let sl = &mut self.slots[s as usize];
+                            let after = sl.to.contains_sorted(who_id) && if sl_room == room_id && sdev == dev && sino == ino {
+                                end > sl.end
+                            } else {
+                                matches!((sl.key, key), (Some(k), Some(l)) if l > k)
+                            };
+                            if after && sl.to.remove_sorted(who_id) && sl.to.is_empty() {
+                                self.live = self.live.saturating_sub(1); self.dead += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if truthy(row.ack.as_ref()) {
+            if let Some(cwho) = row.from.as_deref().and_then(canonical) {
+                let token = if row.ackstate.as_deref() == Some("withdrawn") { format!("withdrawn:{cwho}") } else { cwho };
+                let tok_id = self.strings.intern(&token);
+                if let Some(st) = self.rooms.get_mut(room) {
+                    for a in row.ack_ids() {
+                        if let Some(v) = st.inline_acks.get_mut(a.as_str()) { v.insert_sorted(tok_id); }
+                        else { st.inline_acks.insert(a.into_boxed_str(), SmallIds::One(tok_id)); }
+                    }
+                    st.had_answers = true;
+                }
+            }
+            return;
+        }
+        if answered_any { if let Some(st) = self.rooms.get_mut(room) { st.had_answers = true; } }
+        if to.is_empty() { return; }
+        let rid = row.id.clone().unwrap_or_default();
+        let who_id = self.strings.intern(&who);
+        to.retain(|name| !self.said.answered(&self.strings, name, &rid, who_id, place, end, key));
+        if to.is_empty() { return; }
+        let frm_str = row.from.as_deref().and_then(canonical).unwrap_or_default();
+        let frm = self.strings.intern(&frm_str);
+        let mut to_ids: Vec<u32> = to.iter().map(|n| self.strings.intern(n)).collect();
+        to_ids.sort_unstable();
+        to_ids.dedup();
+        let idx = self.slots.len() as u32;
+        self.slots.push(OweSlot {
+            room: room_id, start, end,
+            rid: Arc::from(rid.as_str()), frm, frm_fold: who_id, key, to: SmallIds::from_sorted(to_ids),
+        });
+        self.index_slot(idx);
+        self.live += 1;
+    }
+
+    fn fold_bytes(&mut self, ctx: &FoldRoomCtx<'_>, base: u64, data: &[u8]) -> (Option<&'static str>, bool) {
+        let mut fault = std::str::from_utf8(data).is_err().then_some("undecodable");
+        let (mut raw, mut ok, mut pos) = (0usize, 0usize, base);
+        let pieces: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
+        let last = pieces.len().saturating_sub(1);
+        for (n, chunk) in pieces.iter().enumerate() {
+            let end = pos + chunk.len() as u64 + u64::from(n < last);
+            if !chunk.is_empty() {
+                raw += 1;
+                if let Ok(row) = serde_json::from_str::<FoldRow>(&String::from_utf8_lossy(chunk)) {
+                    ok += 1;
+                    self.fold_row(ctx, pos, end, &row);
+                }
+            }
+            pos = end;
+        }
+        if fault.is_none() && ok != raw { fault = Some("torn-rows"); }
+        (fault, !data.is_empty() && !data.ends_with(b"\n"))
+    }
+
+    fn fold_room(
+        &mut self,
+        store: &ChatStore,
+        room: &str,
+        meta: &std::fs::Metadata,
+        dm_target: Option<&str>,
+        policy: &AliasPolicySnapshot,
+    ) -> Result<bool, &'static str> {
+        let (dev, ino, size) = (meta.dev(), meta.ino(), meta.size());
+        let (mtime_ns, ctime_ns) = stat_ns(meta);
+        let can_append = self.rooms.get(room).is_some_and(|st| {
+            st.dev == dev && st.ino == ino && !st.unterminated && size > st.off && st.dm_target.as_deref() == dm_target
+        });
+        // fail-open-allow: open errors map directly to Err("unreadable") and emit a closed index fault
+        let (mut fh, fmeta) = open_log(store, room).map_err(|_| "unreadable")?;
+        let (fdev, fino, fsize) = (fmeta.dev(), fmeta.ino(), fmeta.size());
+        let (fmtime, fctime) = stat_ns(&fmeta);
+        let (mut base, mut data, mut incremental) = (0u64, Vec::new(), false);
+        if can_append && fdev == dev && fino == ino && fsize > self.rooms[room].off {
+            let off = self.rooms[room].off;
+            if off == 0 {
+                fh.read_to_end(&mut data).map_err(|_| "unreadable")?;
+                incremental = true;
+            } else {
+                fh.seek(SeekFrom::Start(off - 1)).and_then(|_| fh.read_to_end(&mut data)).map_err(|_| "unreadable")?;
+                if data.first() == Some(&b'\n') { data.remove(0); base = off; incremental = true; }
+            }
+        }
+        if !incremental {
+            if self.rooms.get(room).is_some_and(|st| st.had_answers) { return Ok(true); }
+            self.drop_room_slots(room);
+            data.clear();
+            fh.seek(SeekFrom::Start(0)).and_then(|_| fh.read_to_end(&mut data)).map_err(|_| "unreadable")?;
+            base = 0;
+            self.rooms.insert(room.to_string(), RoomState { dev: fdev, ino: fino, dm_target: dm_target.map(str::to_string), ..Default::default() });
+        }
+        let end_off = base + data.len() as u64;
+        let ctx = FoldRoomCtx { room, dm_target, policy, dev: fdev, ino: fino };
+        let (chunk_fault, unterminated) = self.fold_bytes(&ctx, base, &data);
+        if let Some(st) = self.rooms.get_mut(room) {
+            st.dev = fdev; st.ino = fino; st.seen_size = fsize.max(end_off);
+            st.seen_mtime_ns = fmtime.max(mtime_ns); st.seen_ctime_ns = fctime.max(ctime_ns);
+            st.off = end_off; st.unterminated = unterminated;
+            st.dm_target = dm_target.map(str::to_string);
+            st.fault = if incremental { merge_fault(st.fault, chunk_fault) } else { chunk_fault };
+        }
+        Ok(false)
+    }
+
+    fn unchanged_room(&self, room: &str, m: &std::fs::Metadata, dm_target: Option<&str>) -> bool {
+        self.rooms.get(room).is_some_and(|st| {
+            let (mt, ct) = stat_ns(m);
+            st.dev == m.dev()
+                && st.ino == m.ino()
+                && st.seen_size == m.size()
+                && st.seen_mtime_ns == mt
+                && st.seen_ctime_ns == ct
+                && st.dm_target.as_deref() == dm_target
+        })
+    }
+
+    /// Return whether both namespaces were listed. Individual unreadable rooms are still named for a direct read.
+    fn catch_up(&mut self, store: &ChatStore, faults: &mut Vec<Fault>) -> bool {
+        #[cfg(test)]
+        CATCH_UP_CALLS.with(|c| c.set(c.get() + 1));
+        self.owners = crate::needs_act::owner_names(&store.settings());
+        let policy = AliasPolicySnapshot::load(store);
+        let mut listed = Vec::new();
+        let mut complete = true;
+        for (dm, kind, w) in [(false, "room-namespace", "rooms"), (true, "dm-namespace", "dm")] {
+            if let Err(e) = crate::readop::list_rooms_into(store, dm, &mut listed) {
+                complete = false;
+                faults.push(mk_fault(kind, w, crate::readop::py_exc_name(&e)));
+            }
+        }
+        let listed_set: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+        let mut need_rebuild = self.has_alias_policy && self.alias_policy != policy;
+        let gone: Vec<String> = self.rooms.keys().filter(|r| !listed_set.contains(r.as_str())).cloned().collect();
+        for r in gone {
+            if self.rooms.get(&r).is_some_and(|st| st.had_answers) { need_rebuild = true; }
+            self.drop_room_slots(&r);
+        }
+        let mut metas = Vec::with_capacity(listed.len());
+        for room in listed {
+            let dm_target = room.starts_with(DM_PREFIX).then(|| store.resolve_dm_target(&room).ok()).flatten();
+            match std::fs::symlink_metadata(store.room_path(&room)) {
+                Ok(m) => {
+                    if let Some(st) = self.rooms.get(&room) {
+                        let append_only = st.dev == m.dev()
+                            && st.ino == m.ino()
+                            && !st.unterminated
+                            && m.size() >= st.off
+                            && st.dm_target.as_deref() == dm_target.as_deref();
+                        if !self.unchanged_room(&room, &m, dm_target.as_deref()) && !append_only && st.had_answers { need_rebuild = true; }
+                    }
+                    metas.push((room, m, dm_target));
+                }
+                Err(e) => {
+                    if self.rooms.get(&room).is_some_and(|st| st.had_answers) { need_rebuild = true; }
+                    self.drop_room_slots(&room);
+                    faults.push(mk_fault("lane", &room, crate::readop::py_exc_name(&e)));
+                }
+            }
+        }
+        for pass in 0..2 {
+            if need_rebuild { self.clear_all(); need_rebuild = false; }
+            let mut restart = false;
+            for (room, meta, dm_target) in &metas {
+                if !self.unchanged_room(room, meta, dm_target.as_deref()) {
+                    match self.fold_room(store, room, meta, dm_target.as_deref(), &policy) {
+                        Ok(true) if pass == 0 => { need_rebuild = true; restart = true; break; }
+                        Ok(_) => {}
+                        Err(why) => { faults.push(mk_fault("index", room, why)); continue; }
+                    }
+                }
+                if let Some(f) = self.rooms.get(room).and_then(|st| st.fault) { faults.push(mk_fault("index", room, f)); }
+            }
+            if !restart { break; }
+        }
+        self.alias_policy = policy;
+        self.has_alias_policy = true;
+        self.compact_if_due();
+        complete
+    }
+
+    fn collect_slots(&self, query: &Query<'_>) -> Vec<usize> {
+        let mut picked = BTreeSet::new();
+        match query {
+            Query::From(names) => {
+                for scf in names {
+                    if let Some(fid) = self.strings.get(scf) {
+                        if let Some(sids) = self.by_from.get(&fid) {
+                            picked.extend(sids.iter().map(|&s| s as usize).filter(|&s| !self.slots[s].to.is_empty()));
+                        }
+                    }
+                }
+            }
+            Query::To { names, only_from_fold } => {
+                let only_id = match only_from_fold {
+                    Some(f) => match self.strings.get(f) { Some(id) => Some(id), None => return Vec::new() },
+                    None => None,
+                };
+                for n in names {
+                    if let Some(nid) = self.strings.get(n) {
+                        if let Some(sids) = self.by_to.get(&nid) {
+                            picked.extend(sids.iter().map(|&s| s as usize).filter(|&s| {
+                                let sl = &self.slots[s];
+                                sl.to.contains_sorted(nid) && only_id.is_none_or(|f| sl.frm_fold == f)
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<usize> = picked.into_iter().collect();
+        out.sort_by(|&a, &b| {
+            let (sa, sb) = (&self.slots[a], &self.slots[b]);
+            let (ra, rb) = (self.strings.resolve(sa.room), self.strings.resolve(sb.room));
+            (ra.starts_with(DM_PREFIX), ra, sa.start).cmp(&(rb.starts_with(DM_PREFIX), rb, sb.start))
+        });
+        out
+    }
+}
+
+pub(crate) enum Query<'a> {
+    From(BTreeSet<String>),
+    To { names: BTreeSet<String>, only_from_fold: Option<&'a str> },
+}
+
+/// One owed index per chat store this process read, past MAX_STORES dropping those no call holds.
+static INDEXES: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<OwedIndex>>>>> = OnceLock::new();
+
+impl fleetd_infra::heap::HeapSize for SmallIds {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            SmallIds::One(_) => 0,
+            SmallIds::Many(ids) => fleetd_infra::heap::HeapSize::heap_bytes(ids),
+        }
+    }
+}
+
+fleetd_infra::heap_size!(Interner; by_str, strings);
+fleetd_infra::heap_size!(CompactSaid; ids, named);
+fleetd_infra::heap_size!(RoomState; inline_acks, slots);
+fleetd_infra::heap_size!(OweSlot; rid, to);
+fleetd_infra::heap_size!(RowCache; held);
+fleetd_infra::heap_size!(OwedIndex; strings, rooms, said, slots, cache, by_to, by_from, by_id, by_pair);
+
+/// The owed index: every owed row of the store (its slot and four lookups), folded once and then by what was appended.
+/// A slot that stops being owed is dead until a compaction drops it, so it is bounded by the rows owed now, not by
+/// history; it is the store's whole owed set held at once.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::{bytes_of, peek, take_sampled, HeapSize, Reading};
+    let Some(all) = INDEXES.get() else { return Vec::new() };
+    let reading = Reading::new("chat.owedindex", "owedindex.rs:INDEXES", "the store's owed rows (dead slots compacted), MAX_STORES stores");
+    let stores: Vec<(PathBuf, Arc<Mutex<OwedIndex>>)> = match peek(all) {
+        Ok(all) => all.iter().map(|(p, i)| (p.clone(), Arc::clone(i))).collect(),
+        Err(why) => return vec![reading.skipped(why)],
+    };
+    let (mut slots, mut bytes, mut sampled) = (0usize, 0u64, false);
+    for (path, idx) in &stores {
+        // A store's index a call holds is not waited for: the reading says which were skipped.
+        match peek(idx) {
+            Ok(idx) => {
+                slots += idx.slots.len();
+                bytes += bytes_of(&*idx) + path.heap_bytes() as u64;
+                sampled |= take_sampled();
+            }
+            Err(why) => return vec![reading.entries(slots).skipped(why)],
+        }
+    }
+    let reading = reading.entries(slots).bytes(bytes);
+    vec![if sampled { reading.estimate() } else { reading }]
+}
+
+fn store_index(chat_dir: &Path) -> Arc<Mutex<OwedIndex>> {
+    let mut g = INDEXES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = g.get(chat_dir) { return Arc::clone(idx); }
+    if g.len() >= MAX_STORES { g.retain(|_, v| Arc::strong_count(v) > 1); }
+    let idx = Arc::new(Mutex::new(OwedIndex::default()));
+    g.insert(chat_dir.to_path_buf(), Arc::clone(&idx));
+    idx
+}
+
+/// The listing is not a guarantee at open time. Match wake's regular, nonblocking, no-follow reads both when
+/// folding a room and when reopening an indexed span.
+fn open_log(store: &ChatStore, room: &str) -> std::io::Result<(File, std::fs::Metadata)> {
+    let path = store.room_path(room);
+    let fh = fleetd_infra::fs::open_no_follow(&path, File::options().read(true), true)?;
+    let meta = fh.metadata()?;
+    if !meta.is_file() { return Err(std::io::ErrorKind::InvalidData.into()); }
+    Ok((fh, meta))
+}
+
+type OpenFiles = HashMap<String, Result<(u64, u64, File), &'static str>>;
+
+/// One store, one chat.owed_row_cache_bytes LRU. Reach reads the line even for a latched row;
+/// a hook asking what its seat is owed may then keep a projection containing the same text.
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub(crate) enum CacheKey {
+    Line(crate::statkey::Stamp, u64, u64),
+    Projection(u64, String, Option<usize>),
+}
+
+pub(crate) enum Cached {
+    Line(Vec<u8>),
+    Projection(Box<crate::pending::CachedProjection>),
+}
+
+impl fleetd_infra::heap::HeapSize for CacheKey {
+    fn heap_bytes(&self) -> usize {
+        match self { Self::Line(..) => 0, Self::Projection(_, seat, _) => seat.capacity() }
+    }
+}
+
+impl fleetd_infra::heap::HeapSize for Cached {
+    fn heap_bytes(&self) -> usize {
+        match self { Self::Line(buf) => buf.len(), Self::Projection(p) => p.bytes }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RowCache {
+    held: crate::statkey::Lru<CacheKey, (usize, Cached)>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl RowCache {
+    // Charge both LRU keys and map nodes as well as the payload, so tiny lines stay bounded too.
+    const OVERHEAD: usize = 224;
+
+    fn trim(&mut self, limit: usize) {
+        while self.bytes > limit {
+            let Some((_, (cost, _))) = self.held.pop_oldest() else { break };
+            self.bytes -= cost;
+        }
+    }
+
+    fn resize(&mut self, limit: usize) {
+        self.limit = limit;
+        self.trim(limit);
+    }
+
+    pub(crate) fn get(&mut self, key: &CacheKey) -> Option<&Cached> {
+        self.held.get_mut(key).map(|(_, value)| &*value)
+    }
+
+    pub(crate) fn insert(&mut self, key: CacheKey, value: Cached) {
+        use fleetd_infra::heap::HeapSize;
+        let cost = Self::OVERHEAD + 2 * key.heap_bytes() + value.heap_bytes();
+        if let Some((old, _)) = self.held.remove_val(&key) { self.bytes -= old; }
+        if cost > self.limit { return; }
+        self.trim(self.limit - cost);
+        self.held.insert(key, (cost, value), usize::MAX);
+        self.bytes += cost;
+    }
+}
+
+/// Never run pending_at under this lock: it queries the index itself.
+pub(crate) fn with_row_cache<T>(store: &ChatStore, limit: usize, f: impl FnOnce(&mut RowCache) -> T) -> T {
+    let index = store_index(&store.chat_dir);
+    let mut idx = index.lock().unwrap_or_else(|e| e.into_inner());
+    idx.cache.resize(limit);
+    f(&mut idx.cache)
+}
+
+fn decode_line(buf: &[u8]) -> Result<Row, &'static str> {
+    let chunk = buf.strip_suffix(b"\n").unwrap_or(buf);
+    match serde_json::from_str::<Value>(&String::from_utf8_lossy(chunk)) {
+        Ok(Value::Object(m)) => Ok(m),
+        _ => Err("undecodable"),
+    }
+}
+
+fn read_row_span(store: &ChatStore, files: &mut OpenFiles, cache: &mut RowCache, room: &str, dev: u64, ino: u64, slot: &OweSlot) -> Result<Row, &'static str> {
+    let (start, end) = (slot.start, slot.end);
+    const ROTATED: &str = "rotated or unreadable since the ledger read it";
+    let entry = files.entry(room.to_string()).or_insert_with(|| {
+        // fail-open-allow: open errors return Err(ROTATED) and emit a closed row fault
+        let (fh, m) = open_log(store, room).map_err(|_| ROTATED)?;
+        Ok((m.dev(), m.ino(), fh))
+    });
+    let (fdev, fino, fh) = entry.as_mut().map_err(|e| *e)?;
+    if *fdev != dev || *fino != ino || end < start { return Err(ROTATED); }
+    // Reopen through open_log even on a hit. An unsettled or unreadable stamp proves nothing;
+    // the ordinary span read still decides success. Never publish a line across a concurrent edit.
+    let len = (end - start) as usize;
+    let cost = len.saturating_add(RowCache::OVERHEAD);
+    let settled = || fh.metadata().ok().and_then(|m| crate::pending::settled_regular_stamp(&m));
+    let stamp = (cost <= cache.limit).then(settled).flatten();
+    if let Some(Cached::Line(line)) = stamp.and_then(|s| cache.get(&CacheKey::Line(s, start, end))) {
+        return decode_line(line);
+    }
+    let mut buf = vec![0u8; len];
+    fh.seek(SeekFrom::Start(start)).and_then(|_| fh.read_exact(&mut buf)).map_err(|_| ROTATED)?;
+    let row = decode_line(&buf)?;
+    if let Some(s) = stamp.filter(|s| fh.metadata().is_ok_and(|m| crate::statkey::stamp_of(&m) == *s)) {
+        cache.insert(CacheKey::Line(s, start, end), Cached::Line(buf));
+    }
+    Ok(row)
+}
+
+/// What the caught-up index says of the rooms a seat's backlog can be in (gen3 `Index.rooms_for` and `Index.rooms("room")`):
+/// `named` the rooms with a row filed under any of `keys`, plus every room the index could not fold (a room it did not
+/// read may hold a row for the seat, so it is named rather than dropped); `plain` the plain rooms it holds, for a seat's
+/// standing rooms. The first call in a process folds the store once (shared with `chat.pending`); every later one folds
+/// only what was appended.
+pub(crate) struct RoomsFor {
+    pub complete: bool,
+    pub named: BTreeSet<String>,
+    pub plain: Vec<String>,
+}
+
+/// A pass-scoped view of the caught-up owed index's per-room key sets: caught up ONCE at the start of a multi-seat
+/// beacon census pass so every seat in the loop answers [`RoomsSnapshot::rooms_for`] in pure memory without repeating
+/// `OwedIndex::catch_up` (directory walks, `stat` on every room, and DM target resolves) per seat.
+pub(crate) struct RoomsSnapshot {
+    complete: bool,
+    by_str: HashMap<Arc<str>, u32>,
+    rooms: Vec<(String, bool, Vec<u32>)>,
+    fault_rooms: Vec<String>,
+    plain: Vec<String>,
+}
+
+/// A mention or broadcast inside another lane is not a reason to scan it. Keep faults as obligations, though:
+/// if wake cannot admit one, the census cannot prove absence by omission.
+fn census_room(room: &str, fault: bool, room_keys: &[u32], ids: &[u32], keys: &BTreeSet<String>) -> bool {
+    fault || (ids.iter().any(|id| room_keys.binary_search(id).is_ok())
+        && (!room.starts_with(DM_PREFIX) || keys.contains(&format!("room:{room}"))))
+}
+
+impl RoomsSnapshot {
+    pub(crate) fn rooms_for(&self, keys: &BTreeSet<String>) -> RoomsFor {
+        let ids: Vec<u32> = keys.iter().filter_map(|k| self.by_str.get(k.as_str()).copied()).collect();
+        let mut named: BTreeSet<String> = self
+            .rooms
+            .iter()
+            .filter(|(r, has_fault, room_keys)| census_room(r, *has_fault, room_keys, &ids, keys))
+            .map(|(r, _, _)| r.clone())
+            .collect();
+        named.extend(self.fault_rooms.iter().cloned());
+        RoomsFor { complete: self.complete, named, plain: self.plain.clone() }
+    }
+}
+
+pub(crate) fn rooms_snapshot(store: &ChatStore) -> RoomsSnapshot {
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut faults = Vec::new();
+    let complete = idx.catch_up(store, &mut faults);
+    let rooms = idx
+        .rooms
+        .iter()
+        .map(|(r, st)| (r.clone(), st.fault.is_some(), st.keys.clone()))
+        .collect();
+    let fault_rooms = faults
+        .into_iter()
+        .filter(|f| matches!(f.kind.as_str(), "index" | "lane"))
+        .map(|f| f.r#where)
+        .collect();
+    let plain = idx.rooms.keys().filter(|r| !r.starts_with(DM_PREFIX)).cloned().collect();
+    let by_str = idx.strings.by_str.clone();
+    RoomsSnapshot { complete, by_str, rooms, fault_rooms, plain }
+}
+
+pub(crate) fn rooms_for(store: &ChatStore, keys: &BTreeSet<String>) -> RoomsFor {
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut faults = Vec::new();
+    let complete = idx.catch_up(store, &mut faults);
+    let ids: Vec<u32> = keys.iter().filter_map(|k| idx.strings.get(k)).collect();
+    let mut named: BTreeSet<String> = idx.rooms.iter()
+        .filter(|(r, st)| census_room(r, st.fault.is_some(), &st.keys, &ids, keys))
+        .map(|(r, _)| r.clone()).collect();
+    named.extend(faults.into_iter().filter(|f| matches!(f.kind.as_str(), "index" | "lane")).map(|f| f.r#where));
+    let plain = idx.rooms.keys().filter(|r| !r.starts_with(DM_PREFIX)).cloned().collect();
+    RoomsFor { complete, named, plain }
+}
+
+/// Whether `who` answered `rid` in any room: a row from `who` whose answer ids name `rid` (`reply_to`, an ack, or a
+/// sealed verdict tag's `re=`). Uses the caught-up incremental owed index (O(change) per room, keeps its place, never a
+/// fresh scan; the index is the one `chat.pending` folds), so the beacon census may ask it per overdue wake without
+/// adding a read path of its own (task/13914). A room the index cannot read contributes no answer.
+pub(crate) fn answered(store: &ChatStore, who: &str, rid: &str) -> bool {
+    if who.is_empty() || rid.is_empty() { return false; }
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut faults = Vec::new();
+    idx.catch_up(store, &mut faults);
+    idx.said.answered_by(&idx.strings, &fold(who), rid)
+}
+
+/// Execute one or more queries against one caught-up snapshot of the incremental owed index.
+pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut Vec<Fault>) -> Vec<Vec<Owe>> {
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    idx.catch_up(store, faults);
+    let idx = &mut *idx;
+    idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
+    let mut acks_by_room: HashMap<String, Arc<crate::pending::AckMap>> = HashMap::new();
+    let mut files: OpenFiles = HashMap::new();
+    let mut results = Vec::with_capacity(queries.len());
+    for q in queries {
+        let mut out = Vec::new();
+        for s in idx.collect_slots(q) {
+            let sl = &idx.slots[s];
+            let room_name = idx.strings.resolve(sl.room).to_string();
+            let frm_name = idx.strings.resolve(sl.frm).to_string();
+            let by_room = acks_by_room.entry(room_name.clone()).or_insert_with(|| {
+                let (map, f) = crate::pending::ack_map_shared(store, &room_name);
+                if let Some(f) = f { faults.push(mk_fault("acks", &room_name, &f)); }
+                map
+            });
+            let file_by = by_room.get(sl.rid.as_ref());
+            let inline_by = idx.rooms.get(&room_name).and_then(|st| st.inline_acks.get(sl.rid.as_ref()));
+            let has_tok = |want: &str| {
+                file_by.is_some_and(|b| b.contains(&Some(want.to_owned())))
+                    || inline_by.is_some_and(|toks| toks.as_slice().iter().any(|&tid| idx.strings.resolve(tid) == want))
+            };
+            let withdrawn = has_tok(&format!("withdrawn:{frm_name}"))
+                || matches!(q, Query::From(names) if names.iter().any(|n| has_tok(&format!("withdrawn:{n}"))));
+            if withdrawn { continue; }
+            let mut to: BTreeSet<String> = sl.to.as_slice().iter().map(|&id| idx.strings.resolve(id).to_string()).collect();
+            if file_by.is_some() || inline_by.is_some() {
+                let dm_tag = format!("room:{room_name}");
+                let dm_acked = file_by.is_some_and(|b| {
+                    b.iter().any(|opt| opt.as_deref().is_some_and(|tok| tok != "withdrawn:None" && dm_room(tok) == room_name))
+                }) || inline_by.is_some_and(|toks| {
+                    toks.as_slice().iter().any(|&tid| dm_room(idx.strings.resolve(tid)) == room_name)
+                });
+                to.retain(|n| !(has_tok(n) || (*n == dm_tag && dm_acked)));
+            }
+            if to.is_empty() { continue; }
+            let (dev, ino) = idx.room_dev_ino(sl.room);
+            match read_row_span(store, &mut files, &mut idx.cache, &room_name, dev, ino, sl) {
+                Ok(row) => out.push(Owe { room: room_name, dev, ino, end: sl.end, rid: sl.rid.to_string(), frm: frm_name, to, row }),
+                Err(why) => faults.push(mk_fault("row", &room_name, why)),
+            }
+        }
+        results.push(out);
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    fn table_bytes(cap: usize, slot: usize) -> usize {
+        if cap == 0 { return 0; }
+        let buckets = ((cap.saturating_mul(8).saturating_add(6)) / 7).next_power_of_two().max(4);
+        buckets.saturating_mul(slot + 1)
+    }
+
+    fn btree_nodes_bytes(len: usize, entry_size: usize) -> usize {
+        if len == 0 { return 0; }
+        // Rust std BTree LeafNode allocates capacity B*2 - 1 = 11 entries + header (~32B) even for 1 item.
+        let nodes = len.div_ceil(6);
+        nodes * (11 * entry_size + 32)
+    }
+
+    fn measure_owed_index_heap(idx: &OwedIndex) -> usize {
+        let mut total = 0usize;
+        // Interner: Vec<Arc<str>> + HashMap<Arc<str>, u32> + single Arc<str> allocation (16B refcount header + len)
+        total += idx.strings.strings.capacity() * size_of::<Arc<str>>();
+        total += table_bytes(idx.strings.by_str.capacity(), size_of::<Arc<str>>() + size_of::<u32>());
+        for s in &idx.strings.strings {
+            total += 16 + s.len();
+        }
+        // rooms BTreeMap<String, RoomState>
+        total += btree_nodes_bytes(idx.rooms.len(), size_of::<String>() + size_of::<RoomState>());
+        for (room, st) in &idx.rooms {
+            total += room.capacity();
+            total += st.slots.capacity() * size_of::<u32>();
+            total += table_bytes(st.inline_acks.capacity(), size_of::<Box<str>>() + size_of::<SmallIds>());
+            for (rid, ackers) in &st.inline_acks {
+                total += rid.len() + ackers.heap_bytes();
+            }
+        }
+        // CompactSaid: ids + named
+        total += table_bytes(idx.said.ids.capacity(), size_of::<Box<str>>() + size_of::<SmallIds>());
+        for (rid, whos) in &idx.said.ids {
+            total += rid.len() + whos.heap_bytes();
+        }
+        total += table_bytes(
+            idx.said.named.capacity(),
+            size_of::<(u32, u32)>() + size_of::<Vec<(CompactPlace, u64, Option<i128>)>>(),
+        );
+        for places in idx.said.named.values() {
+            total += places.capacity() * size_of::<(CompactPlace, u64, Option<i128>)>();
+        }
+        // slots: Vec<OweSlot> (rid Arc<str> shared with by_id, counted once here)
+        total += idx.slots.capacity() * size_of::<OweSlot>();
+        for sl in &idx.slots {
+            total += 16 + sl.rid.len() + sl.to.heap_bytes();
+        }
+        // by_to, by_from, by_id, by_pair
+        for m in [&idx.by_to, &idx.by_from] {
+            total += table_bytes(m.capacity(), size_of::<u32>() + size_of::<Vec<u32>>());
+            for v in m.values() { total += v.capacity() * size_of::<u32>(); }
+        }
+        total += table_bytes(idx.by_id.capacity(), size_of::<Arc<str>>() + size_of::<SmallIds>());
+        for v in idx.by_id.values() { total += v.heap_bytes(); }
+        total += table_bytes(idx.by_pair.capacity(), size_of::<(u32, u32)>() + size_of::<Vec<u32>>());
+        for v in idx.by_pair.values() { total += v.capacity() * size_of::<u32>(); }
+        total
+    }
+
+    #[test]
+    fn owed_index_heap_per_slot_is_compact() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-owedindex-heap-tooth-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ChatStore::new(&dir, &dir);
+        let seats = [
+            "example-alpha-neon", "example-beta-codex", "example-gamma-next", "example-delta-lead",
+            "example-eps-worker", "example-zeta-agent", "example-eta-runner", "example-theta-node",
+            "example-iota-build", "example-kappa-gate", "example-lambda-box", "example-mu-watcher",
+        ];
+        // Build 20 realistic rooms with asks, @mention replies, reply_to answers, and inline acks.
+        let mut seq = 0u64;
+        for r in 0..20 {
+            let room = format!("meld-0-standing-project-room-{r:02}");
+            let mut lines = String::new();
+            for m in 0..40 {
+                seq += 1;
+                let sender = seats[(r + m) % seats.len()];
+                let target1 = seats[(r + m + 1) % seats.len()];
+                let target2 = seats[(r + m + 2) % seats.len()];
+                let id = format!("{seq:012x}");
+                let ts = format!("2026-12-07T00:{:02}:{:02}Z", (seq / 60) % 60, seq % 60);
+                // Unanswered ask addressing two seats (survives as live OweSlot)
+                lines.push_str(&serde_json::json!({
+                    "id": id, "from": sender, "ts": ts,
+                    "text": format!("@{target1} @{target2} please review slice {m}"),
+                }).to_string());
+                lines.push('\n');
+                // Half of asks also get an inline ack from target1, leaving target2 owed
+                if m % 2 == 0 {
+                    seq += 1;
+                    let aid = format!("{seq:012x}");
+                    lines.push_str(&serde_json::json!({
+                        "id": aid, "from": target1, "ts": ts,
+                        "ack": id, "ackstate": "done", "text": "ok",
+                    }).to_string());
+                    lines.push('\n');
+                }
+                // Every 4th ask gets a named @mention reply from target1 in the same room (populates said.named)
+                if m % 4 == 1 {
+                    seq += 1;
+                    let rid = format!("{seq:012x}");
+                    lines.push_str(&serde_json::json!({
+                        "id": rid, "from": target1, "ts": ts,
+                        "text": format!("@{sender} acked and landed"),
+                    }).to_string());
+                    lines.push('\n');
+                }
+                // Every 4th ask gets a reply_to from target1 (populates said.ids)
+                if m % 4 == 3 {
+                    seq += 1;
+                    let rid = format!("{seq:012x}");
+                    lines.push_str(&serde_json::json!({
+                        "id": rid, "from": target1, "ts": ts,
+                        "reply_to": id, "text": "done",
+                    }).to_string());
+                    lines.push('\n');
+                }
+            }
+            std::fs::write(store.room_path(&room), lines).unwrap();
+        }
+
+        let mut idx = OwedIndex::default();
+        let mut faults = Vec::new();
+        idx.catch_up(&store, &mut faults);
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        assert!(idx.live >= 700, "expected >=700 live owed slots, got {}", idx.live);
+
+        let heap = measure_owed_index_heap(&idx);
+        let bytes_per_slot = heap / idx.live;
+        eprintln!(
+            "MEASURE owedindex: live={} dead={} heap={} B ({} B/slot)",
+            idx.live, idx.dead, heap, bytes_per_slot
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            bytes_per_slot <= 550,
+            "chat.owedindex heap bloat: {heap} bytes for {} live slots ({bytes_per_slot} B/slot > 550 B/slot budget)",
+            idx.live
+        );
+    }
+
+    #[test]
+    fn owed_index_compact_preserves_query_and_compaction_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-owedindex-parity-tooth-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ChatStore::new(&dir, &dir);
+
+        // Room A: ask1 answered by reply_to, ask2 answered by same-room @mention, ask3 still owed to seat-b,
+        // ask4 withdrawn via inline ack, ask5 answered cross-room in Room B via later commit_key.
+        let room_a = concat!(
+            "{\"id\":\"a1\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:01:00Z\",\"text\":\"@seat-b q1\"}\n",
+            "{\"id\":\"r1\",\"from\":\"seat-b\",\"ts\":\"2026-12-07T00:01:05Z\",\"reply_to\":\"a1\",\"text\":\"done\"}\n",
+            "{\"id\":\"a2\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:02:00Z\",\"text\":\"@seat-b q2\"}\n",
+            "{\"id\":\"r2\",\"from\":\"seat-b\",\"ts\":\"2026-12-07T00:02:05Z\",\"text\":\"@seat-a handled\"}\n",
+            "{\"id\":\"a3\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:03:00Z\",\"text\":\"@seat-b @seat-c q3\"}\n",
+            "{\"id\":\"k3\",\"from\":\"seat-c\",\"ts\":\"2026-12-07T00:03:05Z\",\"ack\":\"a3\",\"ackstate\":\"done\",\"text\":\"ok\"}\n",
+            "{\"id\":\"a4\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:04:00Z\",\"text\":\"@seat-b q4\"}\n",
+            "{\"id\":\"w4\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:04:05Z\",\"ack\":\"a4\",\"ackstate\":\"withdrawn\",\"text\":\"cancel\"}\n",
+            "{\"id\":\"a5\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:05:00Z\",\"text\":\"@seat-d q5\"}\n",
+        );
+        let room_b = "{\"id\":\"b1\",\"from\":\"seat-d\",\"ts\":\"2026-12-07T00:06:00Z\",\"text\":\"@seat-a answered in room-b\"}\n";
+        std::fs::write(store.room_path("room-a"), room_a).unwrap();
+        std::fs::write(store.room_path("room-b"), room_b).unwrap();
+
+        let mut faults = Vec::new();
+        let mut to_b = BTreeSet::new();
+        to_b.insert("seat-b".into());
+        let mut to_d = BTreeSet::new();
+        to_d.insert("seat-d".into());
+        let res = query_batch(
+            &store,
+            &[
+                Query::From(BTreeSet::from(["seat-a".to_string()])),
+                Query::To { names: to_b, only_from_fold: Some("seat-a") },
+                Query::To { names: to_d, only_from_fold: None },
+            ],
+            &mut faults,
+        );
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        // Only a3 (owed to seat-b) should survive for seat-a and seat-b; a5 was answered cross-room by seat-d.
+        assert_eq!(res[0].len(), 1, "expected only a3 from seat-a, got {:?}", res[0].iter().map(|o| &o.rid).collect::<Vec<_>>());
+        assert_eq!(res[0][0].rid, "a3");
+        assert_eq!(res[0][0].to, BTreeSet::from(["seat-b".to_string()]));
+        assert_eq!(res[1].len(), 1);
+        assert_eq!(res[1][0].rid, "a3");
+        assert!(res[2].is_empty(), "a5 should be answered cross-room by b1");
+
+        // Exercise dead-slot compaction (>= COMPACT_DEAD_MIN dead slots > live) and re-query parity.
+        let mut bulk = String::new();
+        for i in 0..1100 {
+            bulk.push_str(&serde_json::json!({
+                "id": format!("m{i}"), "from": "seat-x", "ts": "2026-12-07T01:00:00Z",
+                "text": format!("@seat-y ask {i}"),
+            }).to_string());
+            bulk.push('\n');
+            bulk.push_str(&serde_json::json!({
+                "id": format!("mr{i}"), "from": "seat-y", "ts": "2026-12-07T01:00:01Z",
+                "reply_to": format!("m{i}"), "text": "ok",
+            }).to_string());
+            bulk.push('\n');
+        }
+        bulk.push_str(&serde_json::json!({
+            "id": "keep1", "from": "seat-x", "ts": "2026-12-07T01:05:00Z",
+            "text": "@seat-y survivor",
+        }).to_string());
+        bulk.push('\n');
+        std::fs::write(store.room_path("room-bulk"), bulk).unwrap();
+
+        let mut to_y = BTreeSet::new();
+        to_y.insert("seat-y".into());
+        let res2 = query_batch(&store, &[Query::To { names: to_y, only_from_fold: Some("seat-x") }], &mut faults);
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        assert_eq!(res2[0].len(), 1);
+        assert_eq!(res2[0][0].rid, "keep1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owed_index_dm_room_never_infers_third_party_recipients_or_leaks_foreign_dm() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-owedindex-dm-privacy-v3-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dm")).unwrap();
+        let store = ChatStore::new(&dir, &dir);
+
+        let bob_dm = dm_room("bob");
+        let eve_dm = dm_room("eve");
+        let cyc_a = dm_room("cyc-a");
+        let cyc_b = dm_room("cyc-b");
+
+        // 1. Restored DM row in dm-bob lacking dm metadata (mentioning @eve + rfrom: eve),
+        //    plus a forged-dm row ("dm": "eve"), plus a legitimate DM row ("dm": "bob").
+        let bob_rows = concat!(
+            "{\"id\":\"r-nodm\",\"from\":\"alice\",\"ts\":\"2026-12-08T10:00:01Z\",\"rfrom\":\"eve\",\"text\":\"@eve restored secret\"}\n",
+            "{\"id\":\"r-forged\",\"from\":\"alice\",\"ts\":\"2026-12-08T10:00:02Z\",\"dm\":\"eve\",\"text\":\"forged dm secret\"}\n",
+            "{\"id\":\"r-legit\",\"from\":\"alice\",\"ts\":\"2026-12-08T10:00:03Z\",\"dm\":\"bob\",\"text\":\"legit dm for bob\"}\n",
+        );
+        std::fs::write(store.room_path(&bob_dm), bob_rows).unwrap();
+
+        // 2. Cyclic/unverifiable DM redirect lane containing a row mentioning @eve: must fail closed.
+        store.write_dm_redirect(&cyc_a, &cyc_b).unwrap();
+        store.write_dm_redirect(&cyc_b, &cyc_a).unwrap();
+        std::fs::write(
+            store.room_path(&cyc_a),
+            "{\"id\":\"r-cyc\",\"from\":\"alice\",\"ts\":\"2026-12-08T10:00:04Z\",\"text\":\"@eve cyclic secret\"}\n",
+        )
+        .unwrap();
+
+        let mut faults = Vec::new();
+        let eve_q = BTreeSet::from(["eve".to_string(), format!("room:{eve_dm}")]);
+        let bob_q = BTreeSet::from(["bob".to_string(), format!("room:{bob_dm}")]);
+        let cyc_q = BTreeSet::from(["cyc-a".to_string(), format!("room:{cyc_a}")]);
+        let res = query_batch(
+            &store,
+            &[
+                Query::To { names: eve_q, only_from_fold: None },
+                Query::To { names: bob_q, only_from_fold: None },
+                Query::To { names: cyc_q, only_from_fold: None },
+            ],
+            &mut faults,
+        );
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        assert!(
+            res[0].is_empty(),
+            "owedindex inferred third-party recipient 'eve' from foreign DM rows: {:?}",
+            res[0].iter().map(|o| (&o.room, &o.rid, &o.to)).collect::<Vec<_>>()
+        );
+        let bob_rids: BTreeSet<&str> = res[1].iter().map(|o| o.rid.as_str()).collect();
+        assert!(
+            bob_rids.contains("r-legit") && bob_rids.contains("r-nodm") && !bob_rids.contains("r-forged"),
+            "bob query must include legit + restored own-lane rows and exclude foreign-dm row: {bob_rids:?}"
+        );
+        let nodm = res[1].iter().find(|o| o.rid == "r-nodm").unwrap();
+        assert_eq!(
+            nodm.to,
+            BTreeSet::from([format!("room:{bob_dm}")]),
+            "restored DM row lacking metadata must bind strictly to room:{bob_dm}, never @eve"
+        );
+        assert!(
+            res[2].is_empty(),
+            "unverifiable cyclic DM room must fail closed: {:?}",
+            res[2].iter().map(|o| (&o.room, &o.rid)).collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gen3 hotfix 7df0ea0fc148: a room file rewritten in place with the same `(dev, ino, size)`
+    /// but moved `(mtime_ns, ctime_ns)` must reopen the fold from byte 0 rather than skipping as
+    /// a zero-byte incremental append.
+    #[test]
+    fn gen3_hotfix_7df0ea0fc148_same_inode_rewrite_reopens_the_fold() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-owedindex-7df0ea0fc148-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rooms")).unwrap();
+        let store = ChatStore::new(&dir, &dir);
+        let room_path = store.room_path("room-a");
+
+        let row1 = "{\"id\":\"r1\",\"from\":\"sender\",\"ts\":\"2026-12-08T10:00:01Z\",\"text\":\"@alice ping\"}\n";
+        let row2 = "{\"id\":\"r2\",\"from\":\"sender\",\"ts\":\"2026-12-08T10:00:01Z\",\"text\":\"@carol ping\"}\n";
+        assert_eq!(row1.len(), row2.len(), "same-size in-place rewrite fixture");
+        std::fs::write(&room_path, row1).unwrap();
+
+        let mut faults = Vec::new();
+        let first = query_batch(
+            &store,
+            &[Query::To { names: BTreeSet::from(["alice".to_string()]), only_from_fold: None }],
+            &mut faults,
+        );
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        assert_eq!(first[0].len(), 1, "initial fold must index @alice row");
+        assert_eq!(first[0][0].rid, "r1");
+
+        let before = std::fs::metadata(&room_path).unwrap();
+        let mut fh = std::fs::OpenOptions::new().write(true).open(&room_path).unwrap();
+        fh.write_all(row2.as_bytes()).unwrap();
+        fh.sync_all().unwrap();
+        let bumped = before.modified().unwrap() + std::time::Duration::from_secs(5);
+        fh.set_modified(bumped).unwrap();
+        drop(fh);
+        let after = std::fs::metadata(&room_path).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino(), before.size()),
+            (after.dev(), after.ino(), after.size()),
+            "rewrite must preserve (dev, ino, size)"
+        );
+        assert_ne!(stat_ns(&before), stat_ns(&after), "rewrite must move stat clocks");
+
+        let second = query_batch(
+            &store,
+            &[
+                Query::To { names: BTreeSet::from(["alice".to_string()]), only_from_fold: None },
+                Query::To { names: BTreeSet::from(["carol".to_string()]), only_from_fold: None },
+            ],
+            &mut faults,
+        );
+        assert!(faults.is_empty(), "unexpected faults after rewrite: {faults:?}");
+        assert!(second[0].is_empty(), "overwritten @alice row must be dropped on reopen: {:?}", second[0].len());
+        assert_eq!(second[1].len(), 1, "rewritten @carol row must be folded after same-inode rewrite");
+        assert_eq!(second[1][0].rid, "r2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_batch_uses_shared_ack_map_without_cloning_ack_acts() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-owedindex-ackmap-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rooms")).unwrap();
+        let store = ChatStore::new(&dir, &dir);
+        let room_path = store.room_path("main");
+        std::fs::write(
+            &room_path,
+            concat!(
+                "{\"id\":\"r1\",\"from\":\"sender\",\"ts\":\"2026-12-13T17:00:01Z\",\"text\":\"@alice one\"}\n",
+                "{\"id\":\"r2\",\"from\":\"sender\",\"ts\":\"2026-12-13T17:00:02Z\",\"text\":\"@alice two\"}\n",
+                "{\"id\":\"r3\",\"from\":\"sender\",\"ts\":\"2026-12-13T17:00:03Z\",\"text\":\"@alice three\"}\n",
+            ),
+        )
+        .unwrap();
+        let ack_path = store.ack_path("main");
+        std::fs::create_dir_all(ack_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ack_path,
+            concat!(
+                "{\"row\":\"r1\",\"seat\":\"alice\",\"state\":\"DONE\",\"ts\":\"2026-12-13T17:00:10Z\"}\n",
+                "{\"row\":\"r2\",\"seat\":\"sender\",\"state\":\"withdrawn\",\"ts\":\"2026-12-13T17:00:11Z\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let before = crate::pending::ACK_ACTS_CLONES.with(std::cell::Cell::get);
+        let mut faults = Vec::new();
+        let res = query_batch(
+            &store,
+            &[Query::To { names: BTreeSet::from(["alice".to_string()]), only_from_fold: None }],
+            &mut faults,
+        );
+        let after = crate::pending::ACK_ACTS_CLONES.with(std::cell::Cell::get);
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        let rids: Vec<&str> = res[0].iter().map(|o| o.rid.as_str()).collect();
+        assert_eq!(rids, vec!["r3"], "r1 is acked and r2 is withdrawn; only r3 remains owed");
+        assert_eq!(after, before, "query_batch must read ack_map_shared without cloning ack_acts");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

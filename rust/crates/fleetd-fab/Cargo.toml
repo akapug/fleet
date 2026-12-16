@@ -1,0 +1,30 @@
+[package]
+name = "fleetd-fab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "Fab build/test/execution daemon, durable store, wire protocol, and RPC service."
+
+[[bin]]
+name = "fabd"
+path = "src/bin/fabd.rs"
+
+[[bin]]
+name = "fabd-scoreboard-follow"
+path = "src/bin/fabd-scoreboard-follow.rs"
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[dependencies]
+fleetd-gates = { path = "../fleetd-gates" }
+fleetd-infra = { path = "../fleetd-infra" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+rusqlite = { version = "0.32", features = ["bundled"] }
+toml = "=0.8.23"
+
+[dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

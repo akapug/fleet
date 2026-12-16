@@ -1,0 +1,27 @@
+fab test --help (cmd/fabc/nodes.go jobFlags) says --host is a preference, not a pin, that a fallen-back job's
+placement_note says "ran on X, not NODE" (gen5 engine.rs plan_placement_with_needs_note, gen3 pin_note), and that a
+recipe needing its node says --strict WHY or fab NODE VERB. It drops "a site with node.pin_fallback queue holds the pin":
+gen5's fleetd-fab reads no node.pin_fallback, so that clause promised a hold no site could get. 12-11: a seat's
+`fab test --host node-a` land kits ran on node-c and node-b and the recipes read the flag as a pin. No earlier patch
+touches nodes.go.
+diff --git a/cmd/fabc/nodes.go b/cmd/fabc/nodes.go
+index 55b3bbc56f..a1f04da28d 100644
+--- a/cmd/fabc/nodes.go
++++ b/cmd/fabc/nodes.go
+@@ -70,11 +70,11 @@ const jobFlags = `job flags:
+   --role ROLE --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host
+   --volume NAME                       a node data volume the inventory declares, bound at its path; repeatable;
+                                       FAB_VOLUME_<NAME> names it; a read-write one needs the job.volumes_rw grant
+-  --host NODE [--fallback|--strict WHY]   a preference: past node.pin_patience_s (60 s) on a full node it runs on the
+-                                      best node that fits and the client says where and why (FAB_EXCLUDE_HOSTS the
+-                                      same); a site with node.pin_fallback queue holds the pin, and --fallback lets it
+-                                      move there; --strict WHY makes a pin or exclusion hard, WHY recorded: node-only
+-                                      fault reproduction, hardware A/B; fab NODE VERB is that hard pin
++  --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s (60 s) on a full node it runs
++                                      on the best node that fits, and the job's placement_note says "ran on X, not
++                                      NODE" (FAB_EXCLUDE_HOSTS the same); a recipe that needs NODE (a node cache,
++                                      timing, hardware A/B) says --strict WHY or fab NODE VERB, the hard pin, WHY
++                                      recorded; fab NODE VERB --fallback is this preference
+   --compiler-use none|rust --isolated-home --open-home --isolated-toolchain POLICY
+   --isolated-limits BYTES TASKS CPU_PERCENT   finite native job-unit limits
+   --isolated-sockets helm-unittest-v1         historical source-owned FOURarg socket handoff

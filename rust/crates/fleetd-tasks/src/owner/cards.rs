@@ -1,0 +1,495 @@
+//! `fleet decide`: decision cards from a seat's door (gen3 fleetd/ownerqueue.py `cmd_decide`). What a card is, which
+//! seat may change it and how, and what its asker is told, is the one copy every door runs (fleetd-chat owner_cards, gen3's
+//! `Queue` card arms): this file is the verb's words alone, its arguments and its lines. A card's asker is its verdict's
+//! return address; only the asker revises or withdraws it, only the seat a request card names answers it, and no seat ever
+//! casts the owner's verdict. `decided` doesn't close a card: only the DM back to the asker does.
+
+use super::{now_ts, pop_valued, say_line, sorted_rows, tail, Chat, OwnerNotifier, Queues, DECIDE_USAGE, INBOX_POINTER, NO_PUSH};
+use crate::ledger::Row;
+use crate::text::repr;
+use crate::verbs::Say;
+use fleetd_chat::owner_cards::{
+    card_rev, claimed, close_tail, filed_by_owner, objects, options, or, parse_body, pushed, py, pyrepr, s, sub, truthy,
+    By, Refused, ANSWERED, CLAIM, DISMISSED, NO_CHAT, WITHDRAWN,
+};
+use serde_json::{json, Value};
+
+fn card_done<T>(say: Say, res: Result<T, Refused>, ok: impl FnOnce(&mut Say, T)) -> Say {
+    match res {
+        Err(Refused::Same(line)) => say_line(&line),
+        Err(why) => say.fail(1, &format!("fleet decide: {}", why.text())),
+        Ok(val) => {
+            let mut say = say;
+            ok(&mut say, val);
+            say
+        }
+    }
+}
+
+pub(crate) fn command(
+    q: &mut Queues,
+    chat: &dyn Chat,
+    notifier: Option<&dyn OwnerNotifier>,
+    args: &[String],
+    seat: Option<&str>,
+    body: Option<&str>,
+) -> Say {
+    let mut say = Say::default();
+    let Some((verb, rest)) = args.split_first() else {
+        return say.fail(2, DECIDE_USAGE);
+    };
+    let mut rest = rest.to_vec();
+    let fail = |say: Say, code: i32, why: &str| say.fail(code, &format!("fleet decide: {why}"));
+    let by = By::seat(seat);
+    match verb.as_str() {
+        "file" => {
+            let asker = pop_valued(&mut rest, "--asker");
+            let source = pop_valued(&mut rest, "--source");
+            let mut refs = Vec::new();
+            while rest.iter().any(|w| w == "--ref") {
+                if let Some(r) = pop_valued(&mut rest, "--ref").filter(|r| !r.is_empty()) {
+                    refs.push(r);
+                }
+            }
+            let title = tail(&rest).trim().to_owned();
+            if title.is_empty() {
+                return say.fail(2, DECIDE_USAGE);
+            }
+            let (context, options) = match parse_body(body.unwrap_or(""), q.settings.max_options) {
+                Ok(parsed) => parsed,
+                Err(why) => return fail(say, 2, &why),
+            };
+            let Some(asker) = asker.filter(|a| !a.is_empty()).or_else(|| seat.map(str::to_owned)) else {
+                return fail(say, 2, "no seat identity in this process — pass --asker <your seat> so the verdict has a return address");
+            };
+            let source = source.filter(|s| !s.is_empty()).or_else(|| seat.map(str::to_owned));
+            // gen3 file_decision (:624-657): the row is filed unclaimed (`_claim` fields stay null); the push is the
+            // notifier's own act, and the retry pass (gen3 `Batch.flush`, ownerqueue.py:1333 — duty 8's resident pass,
+            // resident/pushretry.rs `timer:pass:owner-push-retry`) owns the claim for a card whose push did not leave.
+            match q.cards.file_decision(&title, &context, options, &asker, refs, source) {
+                Err(why) => fail(say, 1, &why),
+                Ok(row) => {
+                    say.out(&format!(
+                        "decision {} filed for the owner: {} ({}) — verdict will DM {}",
+                        s(&row, "id"),
+                        s(&row, "title"),
+                        labels(&row),
+                        s(&row, "asker")
+                    ));
+                    // gen3 cmd_decide file arm (:1628-1630): push the ONE card through the bound notifier.
+                    notify_owner(q, notifier, &row, &mut say);
+                    say
+                }
+            }
+        }
+        "list" => {
+            if let Err(why) = q.cards.book.read() {
+                return fail(say, 1, &format!("ledger unavailable; owner decisions UNKNOWN: {why}"));
+            }
+            let open = rest.iter().any(|w| w == "--open");
+            let rows = sorted_rows(q.cards.book.rows.values(), |r| {
+                !open || !["delivered", WITHDRAWN, DISMISSED, ANSWERED].contains(&s(r, "status"))
+            });
+            if rest.iter().any(|w| w == "--json") {
+                say.out(&serde_json::to_string_pretty(&rows).unwrap_or_default());
+                return say;
+            }
+            if rows.is_empty() {
+                say.out(if open { "no decision cards open" } else { "no decision cards" });
+                return say;
+            }
+            for r in rows {
+                print_card(&mut say, r);
+            }
+            say.err(INBOX_POINTER);
+            say
+        }
+        "show" => {
+            let Some(rid) = rest.first() else {
+                return say.fail(2, DECIDE_USAGE);
+            };
+            if let Err(why) = q.cards.book.read() {
+                return fail(say, 1, &format!("ledger unavailable: {why}"));
+            }
+            let Some(r) = q.cards.book.rows.get(rid) else {
+                return fail(say, 1, &format!("no such card: {rid}"));
+            };
+            if rest.iter().any(|w| w == "--json") {
+                say.out(&serde_json::to_string_pretty(r).unwrap_or_default());
+            } else {
+                show(&mut say, r, chat);
+            }
+            say
+        }
+        "verdict" => {
+            let comment = pop_valued(&mut rest, "--comment").unwrap_or_default();
+            if rest.len() < 2 {
+                return say.fail(2, DECIDE_USAGE);
+            }
+            // A seat or nobody: the one decide refuses, and its sentence names his doors (gen3 Queue.decide through a Seat).
+            card_done(say, q.cards.decide(&rest[0], &rest[1], &comment, by, None), |say, row| {
+                say.out(&format!("card {} decided: {}", s(&row, "id"), py(sub(&row, "verdict").get("label"))));
+            })
+        }
+        "deliver" => {
+            let Some(rid) = rest.first() else {
+                return say.fail(2, DECIDE_USAGE);
+            };
+            card_done(say, q.cards.deliver(chat, rid), |say, (row, reused)| {
+                if reused {
+                    say.out(&crate::verbs::said(
+                        &format!("card {rid}"),
+                        &format!("delivered to {} (dm {})", s(&row, "asker"), py(row.get("delivered_ref"))),
+                    ));
+                } else {
+                    say.out(&format!("card {rid} delivered to {} (dm {})", s(&row, "asker"), s(&row, "delivered_ref")));
+                }
+            })
+        }
+        "comment" => {
+            if rest.len() < 2 {
+                return say.fail(2, DECIDE_USAGE);
+            }
+            card_done(say, q.cards.comment(chat, &rest[0], &tail(&rest[1..]), by), |say, (row, problem)| {
+                say.out(&format!("card {} comment recorded (card stays {})", rest[0], py(row.get("status"))));
+                if let Some(problem) = problem {
+                    say.err(&format!("fleet decide: {problem}"));
+                }
+            })
+        }
+        "answer" => {
+            let mut text = String::new();
+            if let Some(cut) = rest.iter().position(|w| w == "--comment") {
+                text = rest[cut + 1..].join(" ");
+                rest.truncate(cut);
+            }
+            let rev = match take_rev(&mut rest) {
+                Ok(rev) => rev,
+                Err(why) => return fail(say, 2, &why),
+            };
+            if rest.len() < 2 || rest[0].starts_with('-') {
+                return say.fail(2, DECIDE_USAGE);
+            }
+            card_done(say, q.cards.answer(chat, &rest[0], rest[1].trim(), &text, by, rev), |say, (row, problem)| {
+                let a = sub(&row, "answer");
+                say.out(&format!(
+                    "card {} answered by {}: {}{}",
+                    s(&row, "id"),
+                    py(a.get("by")),
+                    py(a.get("label")),
+                    if problem.is_none() { " — the owner is told" } else { " — telling the owner failed" }
+                ));
+                if let Some(problem) = problem {
+                    say.err(&format!("fleet decide: {problem}"));
+                }
+            })
+        }
+        "revise" => {
+            if rest.is_empty() || rest[0].starts_with('-') {
+                return say.fail(2, DECIDE_USAGE);
+            }
+            let rid = rest.remove(0);
+            let rev = match take_rev(&mut rest) {
+                Ok(rev) => rev,
+                Err(why) => return fail(say, 2, &why),
+            };
+            let (context, options) = match parse_body(body.unwrap_or(""), q.settings.max_options) {
+                Ok(parsed) => parsed,
+                Err(why) => return fail(say, 2, &why),
+            };
+            // gen3 revise_decision (:980-1016): the revision is recorded unclaimed; cmd_decide's revise arm (:1724+)
+            // prints the revised line, then pushes the revised card through the bound notifier. The retry pass owns
+            // the claim for a card whose push did not leave.
+            card_done(say, q.cards.revise(chat, &rid, &context, options, &tail(&rest), rev, by, None), move |say, (row, _)| {
+                say.out(&format!(
+                    "decision {} revised to rev {}: {} ({}){}",
+                    s(&row, "id"),
+                    py(row.get("rev")),
+                    py(row.get("title")),
+                    labels(&row),
+                    fmt_answering(row.get("answering_comment_ts"))
+                ));
+                // gen3 cmd_decide revise arm (:1724+): push the revised card through the bound notifier.
+                notify_owner(q, notifier, &row, say);
+            })
+        }
+        "withdraw" => {
+            let cut = rest.iter().position(|w| w == "--because");
+            let ids: Vec<String> = cut.map(|c| rest[..c].to_vec()).unwrap_or_default();
+            let because = cut.map(|c| rest[c + 1..].join(" ").trim().to_owned()).unwrap_or_default();
+            if ids.is_empty() || because.is_empty() || ids.iter().any(|i| i.starts_with('-')) {
+                return say.fail(2, DECIDE_USAGE);
+            }
+            let mut seen = Vec::new();
+            let mut refused = 0;
+            for rid in ids {
+                if seen.contains(&rid) {
+                    continue;
+                }
+                seen.push(rid.clone());
+                match q.cards.withdraw(chat, &rid, &because, by) {
+                    Err(Refused::Same(line)) => return say_line(&line),
+                    Err(why) => {
+                        refused += 1;
+                        say.err(&format!("fleet decide: card {rid} NOT withdrawn: {}", why.text()));
+                    }
+                    Ok((row, _)) => say.out(&format!("card {rid} withdrawn: {}{}", py(row.get("title")), close_tail(&row))),
+                }
+            }
+            say.code = if refused > 0 { 1 } else { 0 };
+            say
+        }
+        "board-sync" => {
+            let n = q.waiting_on_him();
+            say.out(&format!("no board on this version: the owner's queue is the ledger ({n} rows)"));
+            say
+        }
+        _ => say.fail(2, DECIDE_USAGE),
+    }
+}
+
+/// gen3 `ownerqueue.batch_body` (single card): the phone-readable headline for a filed or revised decision card.
+/// The retry pass (resident/pushretry.rs) pushes each owed card through this same arm — gen3's flush pushed the
+/// backlog as ONE batch; gen5 has no consolidation, so it is one push per card.
+pub(crate) fn card_push_body(row: &Row) -> String {
+    let mut lines = vec![py(row.get("title"))];
+    if let Some(rev) = card_rev(row).filter(|&r| r > 1) {
+        let after = if truthy(row.get("answering_comment_ts")) {
+            "after your comment "
+        } else {
+            ""
+        };
+        lines.push(format!("revised {after}(rev {rev})"));
+    }
+    for o in options(row) {
+        lines.push(format!("  {}. {}", py(o.get("key")), py(o.get("label"))));
+    }
+    lines.push(format!(
+        "card {} (asked by {}): answer it on the work tab at your computer; a reply to this push records no verdict yet",
+        py(row.get("id")),
+        py(row.get("asker"))
+    ));
+    lines.join("\n")
+}
+
+/// Notify the owner about a newly filed or revised card via Duty 14's bound notifier, or emit gen3's exact
+/// `unreachable_note` on stderr when no push can leave. Stamps `owner_pushed_ts` when delivery succeeds.
+fn notify_owner(q: &mut Queues, notifier: Option<&dyn OwnerNotifier>, row: &Row, say: &mut Say) {
+    let Some(notifier) = notifier else {
+        say.err(&format!("fleet decide: {NO_PUSH}"));
+        return;
+    };
+    if let Some(note) = notifier.unreachable_note() {
+        say.err(&format!("fleet decide: {note}"));
+        return;
+    }
+    let id = s(row, "id");
+    let body = card_push_body(row);
+    if !notifier.push_card(&body, "fleet decision", id) {
+        say.err("fleet decide: owner push failed — no transport accepted it; this card waits in the web queue");
+        return;
+    }
+    if let Some(_held) = q.cards.book.lock() {
+        if q.cards.book.read().is_ok() {
+            if let Some(current) = q.cards.book.rows.get(id).cloned() {
+                if s(&current, "status") == "open" && card_rev(&current) == card_rev(row) {
+                    let ts = now_ts();
+                    let mut stamped = current;
+                    stamped.insert("owner_pushed_ts".into(), json!(ts));
+                    stamped.insert(CLAIM.into(), Value::Null);
+                    stamped.insert("last_updated".into(), json!(ts));
+                    let _ = q.cards.book.append(&stamped);
+                }
+            }
+        }
+    }
+}
+
+/// `--rev N` taken out of the words: None when not named, the refusal when it names no revision.
+fn take_rev(rest: &mut Vec<String>) -> Result<Option<i64>, String> {
+    if !rest.iter().any(|w| w == "--rev") {
+        return Ok(None);
+    }
+    let raw = pop_valued(rest, "--rev");
+    match raw.as_deref().map(|r| (r, r.parse::<i64>())) {
+        Some((r, Ok(n))) if n >= 1 && r.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(n)),
+        _ => Err(format!(
+            "--rev takes the card's revision number (1, 2, ...), not {}",
+            raw.as_deref().map_or("None".into(), repr)
+        )),
+    }
+}
+
+fn labels(row: &Row) -> String {
+    options(row)
+        .iter()
+        .map(|o| py(o.get("label")))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// gen3 `print_card`: one card's line.
+fn print_card(say: &mut Say, r: &Row) {
+    let v = sub(r, "verdict");
+    let rev = card_rev(r);
+    let mut extra = String::new();
+    if rev != Some(1) {
+        extra.push_str(&format!(
+            "  [rev {}{}]",
+            rev.map_or("UNREADABLE".into(), |n| n.to_string()),
+            if truthy(r.get("answering_comment_ts")) {
+                ", after the owner's comment"
+            } else {
+                ""
+            }
+        ));
+    }
+    if !v.is_empty() {
+        extra.push_str(&format!(" -> {}", py(or(v.get("label"), v.get("choice")))));
+    }
+    let a = sub(r, "answer");
+    if !a.is_empty() {
+        extra.push_str(&format!(
+            " -> {} (answered by {})",
+            py(or(a.get("label"), a.get("choice"))),
+            py(or(a.get("by"), Some(&json!("its seat"))))
+        ));
+    }
+    if s(r, "status") == "open" && !pushed(r) && !filed_by_owner(r) {
+        extra.push_str(&format!(
+            "  [NOT PUSHED to the owner{}]",
+            if claimed(r) { ": claimed, sending" } else { "" }
+        ));
+    }
+    let who = if filed_by_owner(r) {
+        format!("to: {}", py(r.get("to")))
+    } else {
+        format!("asker: {}", py(r.get("asker")))
+    };
+    say.out(&format!(
+        "{}  {:<9}  {}  {}{extra}  ({who})",
+        py(r.get("id")),
+        py(r.get("status")),
+        py(r.get("ts")),
+        py(r.get("title"))
+    ));
+}
+
+fn indented(v: Option<&Value>, pad: &str) -> String {
+    let text = if truthy(v) { py(v) } else { String::new() };
+    format!("{pad}{}", text.replace('\n', &format!("\n{pad}")))
+}
+
+fn fmt_grant(g: &Row) -> String {
+    format!(
+        "{} {} {}{}",
+        py(g.get("kind")),
+        py(g.get("action")),
+        py(g.get("key")),
+        g.get("value").map_or(String::new(), |v| format!(" {}", pyrepr(Some(v))))
+    )
+}
+
+fn fmt_option(o: &Row, pad: &str, with_grant: bool) -> String {
+    let grant = match o.get("authorize") {
+        Some(Value::Object(g)) if with_grant => format!(" :: authorize {}", fmt_grant(g)),
+        _ => String::new(),
+    };
+    let rec = if truthy(o.get("recommended")) { " (recommended)" } else { "" };
+    format!("{pad}[{}] {}{rec} :: {}{grant}", py(o.get("key")), py(o.get("label")), py(o.get("consequence")))
+}
+
+fn fmt_answering(v: Option<&Value>) -> String {
+    if truthy(v) { format!(" — answering the owner's comment of {}", py(v)) } else { String::new() }
+}
+
+fn fmt_comment(row: &Row) -> String {
+    if truthy(row.get("comment")) { format!(" — {}", py(row.get("comment"))) } else { String::new() }
+}
+
+/// gen3 `_show`: one card whole, with its history.
+fn show(say: &mut Say, r: &Row, chat: &dyn Chat) {
+    print_card(say, r);
+    say.out(&indented(r.get("context"), "  "));
+    for o in options(r) {
+        say.out(&fmt_option(&o, "  ", true));
+    }
+    for c in objects(r, "comments") {
+        let on = if truthy(c.get("rev")) { format!(", on rev {}", py(c.get("rev"))) } else { String::new() };
+        say.out(&format!("  comment {} ({}{on}): {}", py(c.get("ts")), py(c.get("by")), py(c.get("text"))));
+    }
+    for m in objects(r, "custody") {
+        say.out(&format!(
+            "  asker moved {}: {} -> {} (goal {})",
+            py(m.get("ts")),
+            py(m.get("from")),
+            py(m.get("to")),
+            py(m.get("goal"))
+        ));
+    }
+    for p in objects(r, "revisions") {
+        say.out(&format!(
+            "  was rev {} ({}){}: {}",
+            py(p.get("rev")),
+            py(p.get("ts")),
+            fmt_answering(p.get("answering_comment_ts")),
+            py(p.get("title"))
+        ));
+        say.out(&indented(p.get("context"), "    "));
+        for o in options(&p) {
+            say.out(&fmt_option(&o, "    ", false));
+        }
+    }
+    for (key, word) in [(WITHDRAWN, "withdrawn"), (DISMISSED, "dismissed")] {
+        if let Some(Value::Object(w)) = r.get(key) {
+            say.out(&format!(
+                "  {word} {} ({}, on rev {}): {}",
+                py(w.get("ts")),
+                py(w.get("by")),
+                py(w.get("rev")),
+                py(w.get("because"))
+            ));
+        }
+    }
+    let a = sub(r, "answer");
+    if !a.is_empty() {
+        say.out(&format!(
+            "  answer {} ({}, on rev {}): {}{}",
+            py(a.get("ts")),
+            py(a.get("by")),
+            py(a.get("rev")),
+            py(a.get("label")),
+            fmt_comment(&a)
+        ));
+    }
+    let v = sub(r, "verdict");
+    if !v.is_empty() {
+        say.out(&format!("  verdict {} ({}): {}{}", py(v.get("ts")), py(v.get("by")), py(v.get("label")), fmt_comment(&v)));
+        if let Some(Value::Object(g)) = v.get("authorize") {
+            say.out(&format!("  authorized: {}", fmt_grant(g)));
+        }
+    }
+    if s(r, "status") == "delivered" {
+        let (asker, dm) = (py(r.get("asker")), py(r.get("delivered_ref")));
+        match chat.dm_present(&asker, &dm) {
+            Some(true) => {}
+            Some(false) => say.out(&format!("  WARNING: delivered evidence GONE — dm {dm} is no longer in {asker}'s lane; `fleet decide deliver {}` re-sends from the ledger", py(r.get("id")))),
+            None => say.out(&format!("  delivered evidence UNKNOWN: whether dm {dm} is still in {asker}'s lane cannot be read ({})", NO_CHAT)),
+        }
+    }
+    if let Some(Value::Array(refs)) = r.get("refs").filter(|&v| truthy(Some(v))) {
+        say.out(&format!("  refs: {}", refs.iter().map(|x| py(Some(x))).collect::<Vec<_>>().join(" ")));
+    }
+    if r.contains_key("cited_by") {
+        let cited: Vec<String> = match r.get("cited_by") {
+            Some(Value::Array(c)) => c.iter().map(|x| py(Some(x))).collect(),
+            _ => Vec::new(),
+        };
+        say.out(&format!(
+            "  cited by: {}{}{}",
+            if cited.is_empty() { "nothing".to_owned() } else { cited.join(" ") },
+            if truthy(r.get("update_due")) { format!(" — update by {}", py(r.get("update_due"))) } else { String::new() },
+            if truthy(r.get("cited_scan")) { format!(" ({})", py(r.get("cited_scan"))) } else { String::new() }
+        ));
+    }
+}

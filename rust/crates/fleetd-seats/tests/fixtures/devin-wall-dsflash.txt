@@ -1,0 +1,7 @@
+ ▲ Quota exhausted
+   Your daily usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.
+ ● ~/dev/akapug/fleet-gen5-wt/seats/devin-pro-dsflash
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Rearm fleet seat, check messages, hand … ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+DeepSeek V4.1 Flash High · bypass · 3 subagents ↓                                                                                                          ctrl+o to expand edits

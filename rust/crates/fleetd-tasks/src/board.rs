@@ -1,0 +1,1571 @@
+//! `fab work list` (op work.list): the lane board. Gen3's run is the spec for what it prints (fleetd/workread.py `cmd_list`
+//! and `_list` over fleetd/workread_source.py, served by fleetd/workreadops.py); the redesign is how it reads. Gen3 ran
+//! every git read of a board as its own process on every call (639 processes and 15 s of CPU over 467 rooms, past the
+//! front's 2 s deadline), then kept whole rendered boards in a time-bounded cache to hide it. Here every git answer is
+//! kept in the resident (`crate::kept`) until the kernel reports a change in what it read, and a board is rendered
+//! fresh from those answers on every call: the custody book and the clock are read each time, so a lease's seconds and
+//! its expiry are exact, and a board with nothing moved starts no process.
+//!
+//! What gen3 production prints that this board prints the same way: liveness is never observed (gen3's LiveWork runs
+//! with `observe_liveness=False`, so no claim reads STALE and no STALE section prints), a caller the front proved no
+//! seat holds no lease token (`seatless`), and a locked holderless room names the one typed recovery route.
+//! What the board reads outside this duty: duty 2's process census (`fleetd_seats::census`) for whether a harness
+//! session is live, asked only when an Agent/Workflow room's metadata needs it; duty 4's land rows through
+//! `vcs::LandRows` (none bound yet, gen3's answer for an absent ledger).
+
+use crate::custody::{Book, Grants};
+use crate::git::{Git, How, Ran};
+use crate::kept::{self, Bounds, Kept};
+use crate::settings::Settings;
+use crate::text::{ascii, clip, repr, scrub};
+use crate::vcs::{self, shlex_join, Caps, NoLandRows, Repo, Verdict, LANE_LANDED};
+use crate::verbs::Say;
+use crate::{Caller, Tasks};
+use fleetd_infra::pyjson::{self, PyJson};
+use serde_json::{Map, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+const PROG: &str = "fab work list";
+const USAGE: &str = "work list [--json] [--all] [--repo PATH]";
+const SWITCHES: [&str; 2] = ["--json", "--all"];
+const VALUED: [&str; 2] = ["--repo", "--seat"];
+/// gen3 NO_ROOMS: the first words of an empty board, which `--all` reads to leave that project out.
+const NO_ROOMS: &str = "fab work: no lane rooms";
+const NO_ROOT: &str = "fab work: not inside a git repo (--repo PATH names one)";
+/// gen3 workread display bounds (RECENT_WRITE_SECONDS, STATUS_BYTES and the holder and lease clips): how a row prints.
+const RECENT_WRITE_S: u64 = 15 * 60;
+const STATUS_BYTES: usize = 160;
+const HOLDER_BYTES: usize = 40;
+const LEASE_BYTES: usize = 64;
+const PROC: &str = "/proc";
+const ANCESTRY_HOPS: usize = 32;
+const GEN_KEY: &str = "fableasegeneration";
+const HOLDER_KEY: &str = "fableaseholder";
+const LEASE_KEY: &str = "fableaseid";
+const MOVE_KEY: &str = "fableasemove";
+const LEFT_KEY: &str = "fableaseleft";
+pub(crate) const OP_MARKERS: [(&str, &str); 7] = [
+    ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect"),
+    ("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("sequencer", "sequencer"),
+];
+const TERMINAL: [&str; 5] = ["completed", "failed", "cancelled", "canceled", "stopped"];
+const RUNNING: [&str; 4] = ["running", "pending", "queued", "in_progress"];
+
+/// gen3 _DANGLING_NOTE.
+const DANGLING_NOTE: &str = "    !! DANGLING CONFLICT: {n} unmerged path(s) with NO git operation in
+       progress — the shape a conflicted `git stash apply/pop` leaves.
+       `git merge --abort` WILL REFUSE (git sees no merge in progress), so
+       do NOT reach for it. Before anything else, check that every
+       conflicted file still has its <<<<<<< markers: if any are resolved,
+       that is SOMEONE'S WORK and clearing it would destroy it.
+       Then clear ONLY THE CONFLICTED PATHS, one at a time:
+         git -C {path} restore --staged --worktree -- <conflicted-path>
+       and re-apply the stash in ITS OWN room.
+       Do NOT use `reset --hard HEAD` — the prohibition is on this line on
+       purpose, so grepping for the command cannot surface a line that
+       reads like an instruction. The marker check above covers the
+       CONFLICTED paths, but a hard reset discards every OTHER uncommitted
+       change in the tree too, which the check never looked at. The mismatch
+       is not hypothetical — it nearly destroyed an unrelated modified test
+       file in a lane whose conflict had nothing to do with it (2026-07-24).
+       Refer to a stash by MESSAGE, never `stash@{N}`: an index is a
+       POSITION and shifts under everyone when any stash is dropped.";
+
+/// gen3 shell.rs `warming` (WARMING % ("room", why)): the answer a board read gives when another read holds the board's
+/// kept answers past `tasks.fold_warm_wait_ms`, so it answers inside its caller's budget instead of queueing (12-09).
+pub(crate) fn warming(waited: std::time::Duration) -> String {
+    format!(
+        "fab work: lane board UNKNOWN — the resident's room fold is warming (another board read holds its kept git answers, this read waited {}ms for it); UNKNOWN, not absent",
+        waited.as_millis()
+    )
+}
+
+/// One registered worktree (gen3 parse_worktree_records over `git worktree list --porcelain -z`).
+#[derive(Clone, Debug)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub locked: bool,
+    pub reason: String,
+}
+
+/// gen3 parse_worktree_records: the rooms, or why the listing does not read.
+pub fn worktrees(ran: &Ran) -> Result<Vec<Worktree>, String> {
+    if !ran.ok() {
+        return Err(if ran.err.is_empty() { "git worktree list failed".into() } else { ran.err.clone() });
+    }
+    if !ran.out.is_empty() && !ran.out.ends_with('\0') {
+        return Err("truncated git worktree porcelain".into());
+    }
+    let mut rows: Vec<Worktree> = Vec::new();
+    let mut open = false;
+    for field in ran.out.split('\0') {
+        if field.is_empty() {
+            open = false;
+        } else if let Some(path) = field.strip_prefix("worktree ") {
+            rows.push(Worktree { path: path.into(), branch: None, head: None, locked: false, reason: String::new() });
+            open = true;
+        } else if !open {
+            return Err("invalid git worktree porcelain: worktree field before record".into());
+        } else if let Some(row) = rows.last_mut() {
+            if let Some(b) = field.strip_prefix("branch ") {
+                row.branch = Some(b.into());
+            } else if let Some(h) = field.strip_prefix("HEAD ") {
+                row.head = Some(h.trim().to_lowercase());
+            } else if field == "locked" || field.starts_with("locked ") {
+                row.locked = true;
+                row.reason = field.get(7..).unwrap_or("").into();
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// The kept answers this duty's resident holds for every board.
+pub struct Resident {
+    kept: Kept,
+}
+
+impl Resident {
+    pub fn new(st: &Settings) -> Resident {
+        Resident { kept: Kept::new(bounds(st)) }
+    }
+
+    /// The kept answers, under the bounds the settings name now: the lane-branch board (`lanes`) reads through them too.
+    pub(crate) fn kept(&mut self, st: &Settings) -> &mut Kept {
+        self.kept.set_bounds(bounds(st));
+        &mut self.kept
+    }
+
+    /// The git processes this resident has started for boards.
+    pub fn started(&self) -> u64 {
+        self.kept.started
+    }
+}
+
+fn bounds(st: &Settings) -> Bounds {
+    Bounds {
+        watch_max: st.board.watch_max,
+        kept_for: st.board.kept_for,
+        kept_bytes: st.board.kept_bytes,
+        buffer: st.board.inotify_buffer,
+        file_bytes: st.board.git_file_bytes,
+    }
+}
+
+/// What one call reads beside the repositories: the state root, the settings, the custody book's grants, the caller.
+struct Ctx<'a> {
+    tasks: &'a Tasks,
+    st: &'a Settings,
+    actor: Option<&'a str>,
+    grants: Grants,
+    git: Git,
+    walk: Git,
+    err: Vec<String>,
+}
+
+/// `fab work list ARGS` in `cwd` for `caller`.
+pub fn list(tasks: &Tasks, resident: &mut Resident, st: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Say {
+    let mut say = Say::default();
+    if let Some((code, line, out)) = guard(args) {
+        if out {
+            say.out(&line);
+            return say;
+        }
+        return say.fail(code, &line);
+    }
+    resident.kept.set_bounds(bounds(st));
+    let repo = flag(args, "--repo");
+    let everywhere = args.iter().any(|a| a == "--all");
+    let start = Path::new(cwd).join(repo.unwrap_or(cwd));
+    let root = crate::work::checkout_root(&start);
+    if root.is_none() && !everywhere {
+        return say.fail(2, NO_ROOT);
+    }
+    let read = Book::open(tasks.root(), st).read();
+    let unread = read.as_ref().err().cloned();
+    let mut ctx = Ctx {
+        tasks,
+        st,
+        actor: caller.name.filter(|n| !n.is_empty()),
+        grants: read.unwrap_or(Grants { rows: Map::new(), now: crate::clock::now() }),
+        git: Git { timeout: st.git_timeout },
+        walk: Git { timeout: st.board.walk_timeout },
+        err: Vec::new(),
+    };
+    let json = args.iter().any(|a| a == "--json");
+    let (code, out) = if everywhere {
+        all(&mut ctx, &mut resident.kept, json, unread.as_deref())
+    } else {
+        one(&mut ctx, &mut resident.kept, &root.expect("checked above"), json, unread.as_deref())
+    };
+    if !out.is_empty() {
+        say.out(out.strip_suffix('\n').unwrap_or(&out));
+    }
+    if !ctx.err.is_empty() {
+        say.err(&ctx.err.join("\n"));
+    }
+    say.code = code;
+    say
+}
+
+/// gen3 guard_tail: (code, line, to stdout) when the words stop here.
+fn guard(args: &[String]) -> Option<(i32, String, bool)> {
+    let (mut junk, mut help, mut seen) = (Vec::new(), false, BTreeSet::new());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-h" || a == "--help" {
+            help = true;
+        } else if VALUED.contains(&a) {
+            if !seen.insert(a) {
+                return Some((2, format!("{PROG}: duplicate {a}"), false));
+            }
+            if args.get(i + 1).is_none_or(|v| v.starts_with('-')) {
+                return Some((2, format!("{PROG}: {a} wants a value"), false));
+            }
+            i += 1;
+        } else if !SWITCHES.contains(&a) {
+            junk.push(a);
+        }
+        i += 1;
+    }
+    if let Some(first) = junk.first() {
+        let known: Vec<&str> = SWITCHES.iter().chain(VALUED.iter()).copied().collect();
+        let hint = crate::argv::suggest(first, &known);
+        return Some((2, format!("{PROG}: unknown arg '{first}'{hint} ({USAGE})"), false));
+    }
+    help.then(|| (0, USAGE.to_owned(), true))
+}
+
+/// gen3 flag_value: the word after `name`, never a flag.
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let at = args.iter().position(|a| a == name)?;
+    args.get(at + 1).map(String::as_str).filter(|v| !v.starts_with('-'))
+}
+
+/// gen3 _all_boards: every registered shared checkout's board.
+fn all(ctx: &mut Ctx, kept: &mut Kept, json: bool, unread: Option<&str>) -> (i32, String) {
+    let path = ctx.tasks.root().join("registry.json");
+    let projects = match fleetd_infra::fs::shared_target(&path)
+        .and_then(|p| fleetd_infra::fs::read_regular(&p))
+        .map_err(|e| crate::text::strerror(&e))
+        .and_then(|b| fleetd_infra::json::decode::<Value>(&b).map_err(|e| e.to_string()))
+    {
+        Ok(doc) => doc.get("projects").cloned(),
+        Err(why) => {
+            ctx.err.push(format!("fab work: the project registry is UNREADABLE ({why}), so `--all` has no projects to walk; nothing read"));
+            return (1, String::new());
+        }
+    };
+    let Some(Value::Object(projects)) = projects else {
+        ctx.err.push("fab work: the project registry is UNREADABLE (not a mapping of projects); nothing read".into());
+        return (1, String::new());
+    };
+    let mut every = Payload::default();
+    let (mut answered, mut failed, mut out) = (0, 0, String::new());
+    for (key, record) in &projects {
+        let Some(path) = record.get("path").and_then(Value::as_str) else { continue };
+        if !path.starts_with('/') || !Path::new(path).join(".git").is_dir() {
+            continue;
+        }
+        let mark = ctx.err.len();
+        let (code, board, doc) = render(ctx, kept, Path::new(path), json, unread);
+        if json {
+            match doc {
+                Some(doc) => {
+                    answered += 1;
+                    every.seat = every.seat.or(doc.seat);
+                    every.lanes.extend(doc.lanes);
+                    every.peeks.extend(doc.peeks);
+                    every.unguarded.extend(doc.unguarded);
+                    every.errors.extend(doc.errors);
+                }
+                None => {
+                    failed += 1;
+                    let why = ctx.err.get(mark).and_then(|e| e.lines().next()).map(str::to_owned).unwrap_or(format!("exit {code}"));
+                    every.errors.push(format!("{key}: its lane board UNKNOWN — {why}"));
+                }
+            }
+            continue;
+        }
+        failed += (code != 0) as usize;
+        if code != 0 || board.starts_with(NO_ROOMS) {
+            continue;
+        }
+        out.push_str(&format!("== {key}  {path}\n{board}"));
+        answered += 1;
+    }
+    if json {
+        every.root = None;
+        return (if answered > 0 { 0 } else { 1 }, format!("{}\n", every.dump()));
+    }
+    if answered == 0 {
+        if failed == 0 {
+            ctx.err.push("fab work: no registered project reads as a shared checkout, so `--all` walked no lane room".into());
+        }
+        return (1, out);
+    }
+    (0, out)
+}
+
+fn one(ctx: &mut Ctx, kept: &mut Kept, root: &Path, json: bool, unread: Option<&str>) -> (i32, String) {
+    let (code, out, _) = render(ctx, kept, root, json, unread);
+    (code, out)
+}
+
+/// One lane row (gen3 list_rows).
+struct Row {
+    lane: String,
+    branch: String,
+    path: String,
+    holder: Option<String>,
+    remaining: Option<i64>,
+    lease: Option<String>,
+    landed: Option<Verdict>,
+    status: Status,
+    locked: bool,
+    reason: String,
+    ahead: String,
+    behind: String,
+}
+
+/// One room's `git status` (gen3 NativeRoomReads.room_status).
+#[derive(Clone, Default)]
+struct Status {
+    dirty: bool,
+    wrote_ago: Option<u64>,
+    clock_skew: bool,
+    unknown: Option<String>,
+    conflicts: usize,
+    operation: Option<String>,
+    dangling: bool,
+}
+
+impl Status {
+    fn word(&self) -> &'static str {
+        if self.dangling {
+            "DANGLING"
+        } else if self.conflicts > 0 {
+            "CONFLICT"
+        } else if self.dirty {
+            "dirty"
+        } else {
+            "clean"
+        }
+    }
+
+    fn unsafe_room(issue: &str) -> Status {
+        Status { dirty: true, unknown: Some(issue.into()), operation: None, ..Status::default() }
+    }
+}
+
+/// The board as one JSON document (gen3 work_list_payload), built from the rows the text prints.
+#[derive(Default)]
+struct Payload {
+    seat: Option<String>,
+    root: Option<String>,
+    lanes: Vec<PyJson>,
+    peeks: Vec<PyJson>,
+    unguarded: Vec<PyJson>,
+    errors: Vec<String>,
+}
+
+impl Payload {
+    fn dump(&self) -> String {
+        let doc = PyJson::Object(vec![
+            ("seat".into(), PyJson::opt(self.seat.as_deref())),
+            ("root".into(), PyJson::opt(self.root.as_deref())),
+            ("lanes".into(), PyJson::Array(self.lanes.clone())),
+            ("peeks".into(), PyJson::Array(self.peeks.clone())),
+            ("unguarded".into(), PyJson::Array(self.unguarded.clone())),
+            ("discovery_errors".into(), PyJson::Array(self.errors.iter().cloned().map(PyJson::Str).collect())),
+        ]);
+        pyjson::dumps_spaced(&doc)
+    }
+}
+
+fn int(n: impl ToString) -> PyJson {
+    PyJson::Int(n.to_string())
+}
+
+/// gen3 _list: one project's board, rendered; with `json` also the document it printed.
+fn render(ctx: &mut Ctx, kept: &mut Kept, root: &Path, json: bool, unread: Option<&str>) -> (i32, String, Option<Payload>) {
+    let root_text = root.display().to_string();
+    let Some((_, common)) = vcs::common_of(root) else {
+        ctx.err.push(format!("fab work: lane board UNKNOWN — {} is no readable checkout", root_text));
+        return (1, String::new(), None);
+    };
+    let caps = Caps { sequence: ctx.st.board.sequence_cap, twin_window: ctx.st.board.twin_window, cherry: ctx.st.board.cherry_cap };
+    let (git, walk) = (Git { timeout: ctx.git.timeout }, Git { timeout: ctx.walk.timeout });
+    let mut repo = Repo::new(kept, &git, &walk, root.to_path_buf(), common.clone(), caps, ctx.st.board.watch_max);
+    let listed = repo.text_raw(&["worktree", "list", "--porcelain", "-z"]);
+    let (registered, registry_error) = match worktrees(&listed) {
+        Ok(rows) => (rows, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    if unread.is_some() {
+        ctx.err.push("fab work: lane board UNKNOWN — claims ledger unreadable".into());
+        return (1, String::new(), None);
+    }
+    let rows = rows(ctx, &mut repo, root, &common, &registered);
+    let area = format!("{root_text}-wt/peeks");
+    let peeks: Vec<&Worktree> = registered.iter().filter(|w| parent(&w.path) == area).collect();
+    let (loose, errors) = unguarded(ctx, &mut repo, root, &common, &registered, registry_error);
+    if json {
+        let doc = payload(ctx.actor, Some(root_text), &rows, &peeks, &loose, errors);
+        return (0, format!("{}\n", doc.dump()), Some(doc));
+    }
+    if rows.is_empty() && peeks.is_empty() && loose.is_empty() && errors.is_empty() {
+        return (0, format!("{NO_ROOMS} — `fab work claim <lane>` opens one at {root_text}-wt/<lane>\n"), None);
+    }
+    let mut out = String::new();
+    let mut put = |line: String| {
+        out.push_str(&line);
+        out.push('\n');
+    };
+    if !rows.is_empty() {
+        put(format!("GUARDED lane rooms — claims and leases apply (read from {root_text}):"));
+        let w = rows.iter().map(|r| r.lane.chars().count()).max().unwrap_or(0);
+        let holds: Vec<String> = rows
+            .iter()
+            .map(|r| match (&r.holder, r.remaining) {
+                (Some(h), Some(left)) => format!("{h} {left}s left"),
+                _ => "-".into(),
+            })
+            .collect();
+        let hw = holds.iter().map(|h| h.chars().count()).chain([6]).max().unwrap_or(6);
+        for (r, hold) in rows.iter().zip(&holds) {
+            let mine = r.lease.as_ref().map(|l| format!("  lease={l} (yours)")).unwrap_or_default();
+            put(format!(
+                "  GUARDED {:<w$}  {:<hw$}  {:<9}  +{}/-{}{}  path={}{}",
+                r.lane, hold, r.status.word(), r.ahead, r.behind, if r.locked { "  locked" } else { "" }, ascii(&r.path), mine
+            ));
+            if r.status.dangling {
+                put(DANGLING_NOTE.replace("{n}", &r.status.conflicts.to_string()).replace("{path}", &ascii(&r.path)));
+            }
+            if let Some(v) = r.landed.as_ref().filter(|v| v.state == LANE_LANDED) {
+                put(format!(
+                    "      LANDED — {}; the lease is still held{}: {}",
+                    v.proof,
+                    if r.status.dirty { " and the room is DIRTY (commit or --park first)" } else { "" },
+                    release_command(r)
+                ));
+            }
+        }
+        let (behind_n, days) = (ctx.st.board.stale_behind, ctx.st.board.stale_idle_days);
+        let mut staled = Vec::new();
+        for r in &rows {
+            let Ok(behind) = r.behind.parse::<u64>() else { continue };
+            if behind < behind_n {
+                continue;
+            }
+            if let Some(age) = commit_age(&mut repo, &common, r, ctx.grants.now) {
+                if age >= days * 86_400.0 {
+                    staled.push((r, behind, age));
+                }
+            }
+        }
+        if !staled.is_empty() {
+            put(format!("STALED LANES — >= {behind_n} behind main with no commit in >= {days:.1} days:"));
+            for (r, behind, age) in staled {
+                put(format!("  {:<w$}  -{behind}  last commit {:.1} days ago (check `git -C {} log -1`)", r.lane, age / 86_400.0, ascii(&r.path)));
+            }
+        }
+        let holderless: Vec<&Row> = rows.iter().filter(|r| r.holder.is_none() && r.ahead.parse::<i64>().unwrap_or(0) > 0).collect();
+        if !holderless.is_empty() {
+            put("HOLDERLESS WITH DELTA — nobody holds these and their branches carry commits; check for your subject here BEFORE claiming a new lane:".into());
+            let mut custody = Custody::new(root, &common);
+            for r in holderless {
+                let words = resume_words(ctx, &mut repo, &mut custody, root, r, &registered);
+                put(format!("  {:<w$}  +{}/-{}  {words}", r.lane, r.ahead, r.behind));
+            }
+        }
+        let overlaps = overlaps(ctx, &mut repo, root, &registered);
+        if !overlaps.is_empty() {
+            put("OVERLAPPING LANES — a lease guards a ROOM, not a DEFECT; these touch the same files:".into());
+            for (a, b, shared) in overlaps {
+                let more = if shared.len() > 4 { format!(" +{} more", shared.len() - 4) } else { String::new() };
+                put(format!("  {a} x {b} — {}{more}", shared.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
+            }
+            put("  file overlap is a PROXY for 'same defect', not proof — check with the other holder before building".into());
+        }
+    }
+    if !peeks.is_empty() {
+        put("PEEK rooms — read-only, disposable (`fab work peek --drop <path>` retires):".into());
+        for p in &peeks {
+            let on = match short_branch(p.branch.as_deref()) {
+                None => "DETACHED".to_owned(),
+                Some(b) => format!("!! on branch {b} (no longer a clean peek)"),
+            };
+            put(format!("  PEEK {}  {on}  path={}{}", base(&p.path), ascii(&p.path), if p.locked { "  locked" } else { "" }));
+        }
+    }
+    for e in &errors {
+        put(format!("WARNING: UNGUARDED discovery UNKNOWN — {}; retain and inspect manually.", ascii(e)));
+    }
+    if !loose.is_empty() {
+        put(format!(
+            "WARNING: {} UNGUARDED Agent/Workflow room{} — visibility and advisory evidence only. No claim/lease protects these rooms, and this output never authorizes cleanup:",
+            loose.len(),
+            if loose.len() != 1 { "s" } else { "" }
+        ));
+        for r in &loose {
+            let (state, evidence) = r.verdict();
+            put(format!(
+                "  UNGUARDED {:<16} id={:<30} tree={:<8} lock={:<8} branch={} path={} evidence={}",
+                state,
+                r.id,
+                if r.status.dirty { "DIRTY" } else { "CLEAN" },
+                if r.locked { "LOCKED" } else { "UNLOCKED" },
+                ascii(if r.branch.is_empty() { "(detached)" } else { &r.branch }),
+                ascii(&r.path),
+                ascii(&evidence)
+            ));
+        }
+    }
+    (0, out, None)
+}
+
+/// The board as one document (gen3 work_list_payload), from the same rows the text prints.
+fn payload(seat: Option<&str>, root: Option<String>, rows: &[Row], peeks: &[&Worktree], loose: &[Loose], errors: Vec<String>) -> Payload {
+    let mut doc = Payload { seat: seat.map(str::to_owned), root, errors, ..Payload::default() };
+    for r in rows {
+        doc.lanes.push(PyJson::Object(vec![
+            ("lane".into(), PyJson::Str(r.lane.clone())),
+            ("branch".into(), PyJson::Str(r.branch.clone())),
+            ("holder".into(), PyJson::opt(r.holder.as_deref())),
+            ("lease".into(), PyJson::opt(r.lease.as_deref())),
+            ("ttl_s".into(), r.remaining.map_or(PyJson::Null, int)),
+            ("clean".into(), PyJson::Bool(r.status.word() == "clean")),
+            ("section".into(), PyJson::str("GUARDED")),
+            ("path".into(), PyJson::Str(r.path.clone())),
+        ]));
+    }
+    for w in peeks {
+        doc.peeks.push(PyJson::Object(vec![
+            ("name".into(), PyJson::Str(base(&w.path).into())),
+            ("path".into(), PyJson::Str(w.path.clone())),
+            ("branch".into(), PyJson::opt(short_branch(w.branch.as_deref()))),
+            ("locked".into(), PyJson::Bool(w.locked)),
+        ]));
+    }
+    doc.unguarded = loose.iter().map(Loose::json).collect();
+    doc
+}
+
+fn parent(path: &str) -> &str {
+    Path::new(path).parent().and_then(Path::to_str).unwrap_or("")
+}
+
+fn base(path: &str) -> &str {
+    Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+
+fn short_branch(branch: Option<&str>) -> Option<&str> {
+    branch.map(|b| b.strip_prefix("refs/heads/").unwrap_or("")).filter(|b| !b.is_empty())
+}
+
+/// gen3 release_command.
+fn release_command(r: &Row) -> String {
+    match &r.lease {
+        Some(l) => format!("fab work release {} --lease {l}", r.lane),
+        None => format!("fab work release {} --lease <{}'s lease, on its `fab work list`>", r.lane, r.holder.as_deref().unwrap_or("its holder")),
+    }
+}
+
+/// gen3 seat_home_claims for one room: its branch renders the seat-home template for its own basename.
+fn seat_home(template: &str, root: &str, w: &Worktree) -> bool {
+    let seat = base(w.path.trim_end_matches('/'));
+    let branch = w.branch.as_deref().unwrap_or("");
+    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    if seat.is_empty() || branch.is_empty() {
+        return false;
+    }
+    let render = |t: &str| t.replace("{repo}", root).replace("{repo_name}", base(root)).replace("{seat}", seat);
+    let shipped = render("seat/{seat}");
+    let configured = if template.contains("{seat}") && !template.replace("{repo}", "").replace("{repo_name}", "").replace("{seat}", "").contains(['{', '}']) {
+        render(template)
+    } else {
+        shipped.clone()
+    };
+    branch == configured || branch == shipped
+}
+
+/// gen3 list_rows: the rooms under `<root>-wt/` joined with the live grants.
+fn rows(ctx: &mut Ctx, repo: &mut Repo, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<Row> {
+    let root_text = root.display().to_string();
+    let lanes_dir = format!("{root_text}-wt");
+    let token = base(&root_text).to_owned();
+    let rooms: Vec<&Worktree> = registered
+        .iter()
+        .filter(|w| parent(&w.path) == lanes_dir && !seat_home(&ctx.st.board.home_branch_template, &root_text, w))
+        .collect();
+    let live: HashMap<String, (Option<String>, i64, Option<String>)> = ctx
+        .grants
+        .all_live()
+        .filter(|(r, _)| clip(scrub(r).trim(), STATUS_BYTES) == *r)
+        .map(|(r, g)| {
+            let raw = g.get("holder").and_then(Value::as_str).unwrap_or("");
+            let holder = Some(clip(scrub(raw).trim(), HOLDER_BYTES)).filter(|h| !h.is_empty());
+            let left = (Grants::end(g).unwrap_or(ctx.grants.now) - ctx.grants.now) as i64;
+            let own = (ctx.actor == Some(raw)).then(|| g.get("lease").and_then(Value::as_str).unwrap_or("")).filter(|l| !l.is_empty());
+            (r.to_owned(), (holder, left, own.map(|l| clip(scrub(l).trim(), LEASE_BYTES))))
+        })
+        .collect();
+    let resource = |lane: &str| format!("worktree:{token}:{lane}");
+    let base_ref = repo.trunk_read(false).map(|t| t.0).unwrap_or_default();
+    let asked: BTreeSet<String> = rooms
+        .iter()
+        .filter(|w| live.contains_key(&resource(base(&w.path))) && w.branch.as_deref() == Some(&format!("refs/heads/lane/{}", base(&w.path))))
+        .map(|w| base(&w.path).to_owned())
+        .collect();
+    let mut landed = repo.lanes_landed(&asked, &NoLandRows);
+    let tips: BTreeSet<String> = rooms.iter().filter_map(|w| short_branch(w.branch.as_deref())).map(str::to_owned).collect();
+    let batch = if base_ref.is_empty() { HashMap::new() } else { repo.ahead_behind_batch(&base_ref, &tips) };
+    let mut out = Vec::new();
+    for w in rooms {
+        let lane = base(&w.path).to_owned();
+        let held = live.get(&resource(&lane));
+        let branch = short_branch(w.branch.as_deref()).unwrap_or("").to_owned();
+        let counts = if base_ref.is_empty() {
+            None
+        } else if !branch.is_empty() {
+            batch.get(&branch).cloned().or_else(|| repo.ahead_behind(&base_ref, &branch, None))
+        } else {
+            repo.ahead_behind(&base_ref, "HEAD", Some(Path::new(&w.path)))
+        };
+        let (behind, ahead) = counts.unwrap_or(("?".into(), "?".into()));
+        let status = room_status(repo, common, Path::new(&w.path), ctx.grants.now);
+        out.push(Row {
+            landed: landed.remove(&lane),
+            lane,
+            branch,
+            path: w.path.clone(),
+            holder: held.and_then(|h| h.0.clone()),
+            remaining: held.map(|h| h.1),
+            lease: held.and_then(|h| h.2.clone()),
+            status,
+            locked: w.locked,
+            reason: w.reason.clone(),
+            ahead,
+            behind,
+        });
+    }
+    out
+}
+
+/// gen3 room_status: one `git status` (kept on the room), then metadata-only lstat of what it names.
+fn room_status(repo: &mut Repo, common: &Path, room: &Path, now: f64) -> Status {
+    let gitdir = vcs::gitdir_of(room);
+    let (git, limit) = (repo.git, repo.watch_max);
+    let deps = || gitdir.as_deref().and_then(|g| kept::room_deps(common, g, room, limit)).unwrap_or_default();
+    let ran = repo.kept.run(
+        git,
+        room,
+        &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+        deps,
+        How { raw: true, read: true, ..How::default() },
+    );
+    if !ran.ok() {
+        let why = if ran.err.is_empty() { "unknown error".into() } else { ran.err.clone() };
+        return Status::unsafe_room(&format!("git status failed: {why}"));
+    }
+    if ran.out.is_empty() {
+        return Status::default();
+    }
+    let entries = match status_entries(&ran.out) {
+        Ok(e) => e,
+        Err(why) => return Status::unsafe_room(&format!("unsafe status record: {why}")),
+    };
+    let (mut newest, mut incomplete): (Option<f64>, BTreeSet<&str>) = (None, BTreeSet::new());
+    for (rel, sub, _) in &entries {
+        if rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
+            incomplete.insert("path escaped checkout");
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(room.join(rel)) else {
+            incomplete.insert("deleted or raced path");
+            continue;
+        };
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+        newest = Some(newest.map_or(mtime, |n: f64| n.max(mtime)));
+        if sub.starts_with('S') && sub != "N..." {
+            incomplete.insert("dirty submodule has no bounded file clock");
+        }
+    }
+    let conflicts = entries.iter().filter(|e| e.2 == 'u').count();
+    let operation = if conflicts > 0 { gitdir.as_deref().map(operation_in_progress) } else { Some(String::new()) };
+    Status {
+        dirty: true,
+        wrote_ago: newest.map(|n| (now - n).max(0.0) as u64),
+        clock_skew: newest.is_some_and(|n| n > now),
+        unknown: Some(incomplete.into_iter().collect::<Vec<_>>().join("; ")).filter(|u| !u.is_empty()),
+        conflicts,
+        dangling: conflicts > 0 && operation.as_deref() == Some(""),
+        operation,
+    }
+}
+
+/// gen3 operation_in_progress: the operation a checkout is mid-way through, "" for none.
+fn operation_in_progress(gitdir: &Path) -> String {
+    OP_MARKERS.iter().find(|(m, _)| gitdir.join(m).exists()).map(|(_, n)| n.to_string()).unwrap_or_default()
+}
+
+/// gen3 _status_entries: (path, submodule field, record letter) per porcelain v2 record.
+fn status_entries(raw: &str) -> Result<Vec<(String, String, char)>, &'static str> {
+    if !raw.is_empty() && !raw.ends_with('\0') {
+        return Err("truncated porcelain v2 record");
+    }
+    let fields: Vec<&str> = raw.split('\0').collect();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i + 1 < fields.len() {
+        let field = fields[i];
+        i += 1;
+        if field.is_empty() {
+            continue;
+        }
+        match field.as_bytes()[0] {
+            b'1' => {
+                let p: Vec<&str> = field.splitn(9, ' ').collect();
+                if p.len() != 9 {
+                    return Err("malformed ordinary record");
+                }
+                out.push((p[8].into(), p[2].into(), '1'));
+            }
+            b'2' => {
+                let p: Vec<&str> = field.splitn(10, ' ').collect();
+                if p.len() != 10 || p[9].is_empty() || i + 1 >= fields.len() || fields[i].is_empty() {
+                    return Err("malformed rename/copy record");
+                }
+                out.push((p[9].into(), p[2].into(), '2'));
+                i += 1;
+            }
+            b'u' => {
+                let p: Vec<&str> = field.splitn(11, ' ').collect();
+                if p.len() != 11 {
+                    return Err("malformed unmerged record");
+                }
+                out.push((p[10].into(), p[2].into(), 'u'));
+            }
+            _ if field.starts_with("? ") => out.push((field[2..].into(), "N...".into(), '?')),
+            _ if field.starts_with("! ") || field.starts_with("# ") => {}
+            _ => return Err("non-v2 or unknown status record"),
+        }
+    }
+    Ok(out)
+}
+
+/// Seconds since the room's last commit (gen3 _push_age_s), kept on the room's HEAD.
+fn commit_age(repo: &mut Repo, common: &Path, r: &Row, now: f64) -> Option<f64> {
+    let room = Path::new(&r.path);
+    // The commit's time rests on the room's HEAD, never on its files (`kept::head_deps`).
+    let deps = || vcs::gitdir_of(room).map(|g| kept::head_deps(common, &g)).unwrap_or_default();
+    let ran = repo.kept.run(repo.git, room, &["log", "-1", "--format=%ct"], deps, How { read: true, ..How::default() });
+    if !ran.ok() || ran.out.is_empty() {
+        return None;
+    }
+    ran.out.trim().parse::<i64>().ok().map(|ct| now - ct as f64)
+}
+
+/// The lane records of one repository's common config, read once per board (gen3 NativeCustody.lane_record and
+/// lane_records over `git config --file <common>/config`).
+struct Custody {
+    root: String,
+    common: PathBuf,
+    config: Option<Result<HashMap<String, Vec<String>>, String>>,
+}
+
+/// gen3 lane_record: generation, holder, lease, moves, departures.
+struct Record {
+    generation: i64,
+    holder: Option<String>,
+    lease: Option<String>,
+    moves: Vec<Map<String, Value>>,
+}
+
+impl Custody {
+    fn new(root: &Path, common: &Path) -> Custody {
+        Custody { root: root.display().to_string(), common: common.to_path_buf(), config: None }
+    }
+
+    fn values(&mut self, repo: &mut Repo) -> Result<&HashMap<String, Vec<String>>, String> {
+        if self.config.is_none() {
+            let file = self.common.join("config");
+            let file_text = file.display().to_string();
+            let git = repo.git;
+            let common = self.common.clone();
+            let deps = || vec![kept::Dep::Entry(common.clone(), "config".into())];
+            let ran = repo.kept.run(git, &self.common, &["config", "--file", &file_text, "-z", "--list"], deps, How { raw: true, read: true, ..How::default() });
+            self.config = Some(if ran.ok() {
+                let mut held: HashMap<String, Vec<String>> = HashMap::new();
+                for record in ran.out.split('\0').filter(|r| !r.is_empty()) {
+                    let (name, value) = record.split_once('\n').unwrap_or((record, ""));
+                    held.entry(key_fold(name)).or_default().push(value.to_owned());
+                }
+                Ok(held)
+            } else {
+                Err(if ran.err.is_empty() { format!("rc {}", ran.code) } else { ran.err })
+            });
+        }
+        self.config.as_ref().expect("read above").as_ref().map_err(Clone::clone)
+    }
+
+    fn key(lane: &str, key: &str) -> String {
+        format!("branch.lane/{lane}.{key}")
+    }
+
+    fn record(&mut self, repo: &mut Repo, lane: &str) -> Result<Record, String> {
+        let values = self.values(repo).map_err(|why| format!("the lane record {} did not read ({why})", Custody::key(lane, "fabLeaseGeneration")))?;
+        let get = |k: &str| values.get(&Custody::key(lane, k)).cloned().unwrap_or_default();
+        let generation = match get(GEN_KEY).last() {
+            None => 0,
+            Some(g) => g.trim().parse::<i64>().map_err(|_| format!("the lane record {} is not a number", Custody::key(lane, "fabLeaseGeneration")))?.max(0),
+        };
+        let moves = get(MOVE_KEY).iter().filter_map(|m| serde_json::from_str::<Value>(m).ok()).filter_map(|v| v.as_object().cloned()).collect();
+        let _left = get(LEFT_KEY);
+        Ok(Record {
+            generation,
+            holder: get(HOLDER_KEY).last().cloned().filter(|h| !h.is_empty()),
+            lease: get(LEASE_KEY).last().cloned().filter(|l| !l.is_empty()),
+            moves,
+        })
+    }
+
+    /// gen3 lane_records: the task ids bound to a lane whose branch exists.
+    fn tasks(&mut self, repo: &mut Repo, lane: &str) -> Result<Vec<String>, String> {
+        let config = format!("{}/config", self.common.display());
+        let values = self.values(repo).map_err(|why| format!("{config} could not be read ({why})"))?;
+        let mut ids: BTreeSet<String> = BTreeSet::new();
+        for key in ["fabtask", "helmtask"] {
+            for v in values.get(&Custody::key(lane, key)).into_iter().flatten() {
+                ids.insert(v.trim().to_owned());
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let branch = format!("refs/heads/lane/{lane}");
+        let listed = repo.text(&["for-each-ref", "--format=%(refname)", &branch]);
+        if !listed.ok() {
+            return Err(format!("the lane branches could not be listed ({})", if listed.err.is_empty() { format!("rc {}", listed.code) } else { listed.err }));
+        }
+        Ok(if listed.out.lines().any(|l| l == branch) { ids.into_iter().collect() } else { Vec::new() })
+    }
+}
+
+/// git's config key spelling: section and name fold case, a subsection keeps its own.
+fn key_fold(name: &str) -> String {
+    match (name.find('.'), name.rfind('.')) {
+        (Some(first), Some(last)) if first != last => {
+            format!("{}{}{}", name[..first].to_lowercase(), &name[first..last + 1], name[last + 1..].to_lowercase())
+        }
+        _ => name.to_lowercase(),
+    }
+}
+
+/// gen3 _resume_words: a HOLDERLESS row's route.
+fn resume_words(ctx: &mut Ctx, repo: &mut Repo, custody: &mut Custody, root: &Path, r: &Row, registered: &[Worktree]) -> String {
+    let line = format!("resume: fab work claim {}", r.lane);
+    if !r.locked {
+        return line;
+    }
+    let root_text = root.display().to_string();
+    let matches: Vec<&Worktree> = registered.iter().filter(|w| w.path == r.path).collect();
+    let why = if matches.len() == 1 && matches[0].locked { ended_lease_lock(&matches[0].reason, &ctx.grants) } else { Some("native membership UNKNOWN".into()) };
+    if let Some(why) = why {
+        return format!("resume unavailable: {why}; next diagnostic: {}", shlex_join(&["git", "-C", &root_text, "worktree", "list", "--porcelain"]));
+    }
+    let resource = format!("worktree:{}:{}", base(&root_text), r.lane);
+    let ended = ctx.grants.rows.get(&resource).and_then(Value::as_object).cloned();
+    let (holders, owner, task, why_lease) = custodians(ctx, repo, custody, &r.lane, ended.as_ref(), &r.reason);
+    let who = custodian_words(&holders, owner.as_deref(), task.as_deref());
+    if who.is_empty() {
+        return format!(
+            "resume unavailable: {}; {}",
+            why_lease.unwrap_or_else(|| "no unambiguous last lease holder or task owner is on record".into()),
+            recovery_route(repo, custody, &root_text, &r.lane)
+        );
+    }
+    format!("{line} (locked by an ended lease: re-granted to {who}; anyone else's claim names their route)")
+}
+
+/// gen3 _ended_lease_lock: None when the lock is an ended lease's, else why it is not.
+fn ended_lease_lock(reason: &str, grants: &Grants) -> Option<String> {
+    let prefix = reason.strip_prefix("lease:").filter(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let Some(prefix) = prefix else {
+        return Some(format!("the room is locked with reason {}, which is not the lease:<8 hex> form a lease writes, so whoever locked it by hand unlocks it", repr(reason)));
+    };
+    let mut carriers: Vec<&str> = grants
+        .all_live()
+        .filter(|(_, g)| g.get("lease").and_then(Value::as_str).unwrap_or("").starts_with(prefix))
+        .map(|(r, _)| r)
+        .collect();
+    carriers.sort();
+    carriers.first().map(|c| format!("the room's lock {reason} belongs to live grant {c}, so that holder releases or renews it"))
+}
+
+type Custodians = (Vec<String>, Option<String>, Option<String>, Option<String>);
+
+/// gen3 lane_custodians: who this duty's own records say may resume a lane.
+fn custodians(ctx: &mut Ctx, repo: &mut Repo, custody: &mut Custody, lane: &str, ended: Option<&Map<String, Value>>, lock: &str) -> Custodians {
+    let (before, leases) = match prior(repo, custody, lane, ended) {
+        Ok(p) => p,
+        Err(why) => {
+            ctx.err.push(format!("fab work: NOTE — lane {lane}'s prior custody is UNKNOWN ({why}), so its records authorize no own recovery"));
+            return (Vec::new(), None, None, None);
+        }
+    };
+    let mut holders: Vec<String> = before.1.iter().cloned().collect();
+    let mut why_lease = None;
+    if let Some(prefix) = lock.strip_prefix("lease:") {
+        if !holders.is_empty() && !leases.iter().any(|l| l == prefix) && (!leases.is_empty() || !legacy_locked_it(ctx, repo, custody, lane, &before)) {
+            let named = if leases.is_empty() {
+                "none: an older runtime wrote it, and its granting move is not stamped within work.legacy_lock_skew_s of the lock file".to_owned()
+            } else {
+                leases.iter().map(|l| format!("lease:{l}")).collect::<Vec<_>>().join(", ")
+            };
+            why_lease = Some(format!("the room's lock {lock} is not the lease its last holder {}'s record carries ({named}), so that record may predate the lane's last grant and does not reclaim it", before.1.clone().unwrap_or_default()));
+            holders.clear();
+        }
+    }
+    let (mut owner, mut task) = (None, None);
+    match custody.tasks(repo, lane) {
+        Ok(ids) if ids.len() == 1 => match project_of(ctx, &custody.root) {
+            Ok(project) => {
+                let row = ctx.tasks.with_record(|rec| Ok(rec.get(&ids[0]).cloned())).ok().flatten();
+                if let Some(row) = row.filter(|row| crate::record::s(row, "project") == project) {
+                    let who = crate::record::owner_of(&row);
+                    task = Some(ids[0].clone());
+                    owner = (!who.is_empty()).then(|| who.to_owned());
+                }
+            }
+            Err(why) => ctx.err.push(format!("fab work: NOTE — lane {lane}'s task owner did not read ({why}), so only its last lease holder may resume it")),
+        },
+        Ok(_) => {}
+        Err(why) => ctx.err.push(format!("fab work: NOTE — lane {lane}'s task owner did not read ({why}), so only its last lease holder may resume it")),
+    }
+    (holders, owner, task, why_lease)
+}
+
+/// gen3 repo_project: the registered project whose path is exactly this repository.
+fn project_of(ctx: &Ctx, root: &str) -> Result<String, String> {
+    let doc: Value = fleetd_infra::fs::shared_target(&ctx.tasks.root().join("registry.json"))
+        .and_then(|p| fleetd_infra::fs::read_regular(&p))
+        .map_err(|e| crate::text::strerror(&e))
+        .and_then(|b| fleetd_infra::json::decode(&b).map_err(|e| e.to_string()))?;
+    doc.get("projects")
+        .and_then(Value::as_object)
+        .and_then(|p| p.iter().find(|(_, r)| r.get("path").and_then(Value::as_str) == Some(root)))
+        .map(|(k, _)| k.clone())
+        .ok_or_else(|| "canonical repository project custody UNKNOWN".into())
+}
+
+/// gen3 custody: the prior (generation, holder) and the lease prefixes naming it.
+/// (generation, holder) a lane's custody names.
+type Pair = (i64, Option<String>);
+
+fn prior(repo: &mut Repo, custody: &mut Custody, lane: &str, ended: Option<&Map<String, Value>>) -> Result<(Pair, Vec<String>), String> {
+    let rec = custody.record(repo, lane)?;
+    let recorded = (rec.generation, rec.holder.clone());
+    let kept: Vec<String> = rec.lease.iter().cloned().collect();
+    let Some(ended) = ended else { return Ok((recorded, kept)) };
+    let common = custody.common.display().to_string();
+    if ended.get("repo").and_then(Value::as_str) != Some(common.as_str()) {
+        return Ok((recorded, kept));
+    }
+    let generation = match ended.get("generation") {
+        None => Some(0),
+        Some(g) => g.as_i64().filter(|g| *g >= 0),
+    };
+    let holder = ended.get("holder").and_then(Value::as_str).filter(|h| !h.is_empty());
+    let (Some(generation), Some(holder)) = (generation, holder) else {
+        return Err("the repository-bound prior grant has no usable generation/holder".into());
+    };
+    let raw: Vec<String> = ended.get("lease").and_then(Value::as_str).filter(|t| !t.is_empty()).map(|t| t.chars().take(8).collect()).into_iter().collect();
+    if (recorded.0 == 0 && recorded.1.is_none()) || generation > recorded.0 {
+        return Ok(((generation, Some(holder.to_owned())), raw));
+    }
+    if Some(holder) == recorded.1.as_deref() {
+        return Ok((recorded, kept.into_iter().chain(raw).collect()));
+    }
+    if 0 < generation && generation < recorded.0 {
+        return Ok((recorded, kept));
+    }
+    Err("the repository-bound prior grant and lane record disagree about the last holder".into())
+}
+
+/// gen3 _legacy_record_locked_it: an older runtime's record (no lease id) is the grant whose move wrote the room's lock.
+fn legacy_locked_it(ctx: &Ctx, repo: &mut Repo, custody: &mut Custody, lane: &str, before: &Pair) -> bool {
+    let Ok(rec) = custody.record(repo, lane) else { return false };
+    if rec.lease.is_some() || (rec.generation, rec.holder.clone()) != *before {
+        return false;
+    }
+    let stamps: Vec<Option<f64>> = rec
+        .moves
+        .iter()
+        .filter(|m| m.get("generation").and_then(Value::as_i64) == Some(before.0) && m.get("to").and_then(Value::as_str) == before.1.as_deref())
+        .map(|m| m.get("at").and_then(Value::as_str).and_then(crate::clock::parse_stamp))
+        .collect();
+    let room = PathBuf::from(format!("{}-wt/{lane}", custody.root));
+    let Some(gitdir) = vcs::gitdir_of(&room) else { return false };
+    let Ok(meta) = std::fs::symlink_metadata(gitdir.join("locked")) else { return false };
+    let Some(locked) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()) else { return false };
+    matches!(stamps.last(), Some(Some(at)) if (locked - at).abs() <= ctx.st.board.legacy_lock_skew_s)
+}
+
+/// gen3 _custodian_words.
+fn custodian_words(holders: &[String], owner: Option<&str>, task: Option<&str>) -> String {
+    let mut names = Vec::new();
+    if !holders.is_empty() {
+        names.push(format!("its last lease holder {}", holders.join(" or ")));
+    }
+    if let Some(owner) = owner {
+        names.push(format!("the owner of {}, {owner}", task.unwrap_or("")));
+    }
+    names.join(" or ")
+}
+
+/// gen3 _recovery_route with typed recovery named (gen3 production's `recovery_unavailable` answers None).
+fn recovery_route(repo: &mut Repo, custody: &mut Custody, root: &str, lane: &str) -> String {
+    let held_by = custody.record(repo, lane).ok().and_then(|r| r.holder).unwrap_or_else(|| "the lane's last holder".into());
+    format!(
+        "explicit recovery, run by {held_by} or the integrator: {} (it keeps the room, branch and every commit, and unlocks only on fresh evidence: an initial and a final typed observation that no process, session, pane or seat home still writes in the room, with its native lock and claim record unchanged between them), then {}",
+        shlex_join(&["fab", "work", "release", lane, "--stale", "--repo", root]),
+        shlex_join(&["fab", "work", "claim", lane, "--repo", root])
+    )
+}
+
+/// gen3 lane_overlaps: held lanes whose own work touches the same file.
+fn overlaps(ctx: &Ctx, repo: &mut Repo, root: &Path, registered: &[Worktree]) -> Vec<(String, String, Vec<String>)> {
+    let root_text = root.display().to_string();
+    let lanes_dir = format!("{root_text}-wt");
+    let token = base(&root_text);
+    let trunk = repo.trunk_read(false).map(|t| t.0).unwrap_or_default();
+    let order: Vec<(String, String)> = registered
+        .iter()
+        .filter(|w| parent(&w.path) == lanes_dir && !seat_home(&ctx.st.board.home_branch_template, &root_text, w))
+        .filter_map(|w| {
+            let branch = short_branch(w.branch.as_deref())?;
+            ctx.grants.live(&format!("worktree:{token}:{}", base(&w.path))).map(|_| (base(&w.path).to_owned(), branch.to_owned()))
+        })
+        .collect();
+    if order.len() < 2 {
+        return Vec::new();
+    }
+    let mut files: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut own: HashMap<String, Option<BTreeSet<String>>> = HashMap::new();
+    // Compute each branch's own trunk-diff files once (O(N)) before the pair loop: any pair where either side
+    // is known empty or the two sets are disjoint cannot overlap, avoiding O(N^2) merge-base spawns on cold boards.
+    for (_, br) in &order {
+        if !own.contains_key(br) {
+            let authored = authored_files(repo, &trunk, br, &mut files);
+            own.insert(br.clone(), authored);
+        }
+    }
+    let mut out = Vec::new();
+    for (i, (lane_a, br_a)) in order.iter().enumerate() {
+        if own[br_a].as_ref().is_some_and(BTreeSet::is_empty) {
+            continue;
+        }
+        for (lane_b, br_b) in &order[i + 1..] {
+            match (&own[br_a], &own[br_b]) {
+                (_, Some(b)) if b.is_empty() => continue,
+                (Some(a), Some(b)) if a.is_disjoint(b) => continue,
+                _ => {}
+            }
+            let mb = repo.text(&["merge-base", "--end-of-options", br_a, br_b]);
+            if !mb.ok() || mb.out.is_empty() {
+                continue;
+            }
+            for br in [br_a, br_b] {
+                if let std::collections::hash_map::Entry::Vacant(slot) = files.entry((br.clone(), mb.out.clone())) {
+                    let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{}..{br}", mb.out), "--"]);
+                    slot.insert(if diff.ok() { diff.out.split('\n').filter(|l| !l.is_empty()).map(str::to_owned).collect() } else { BTreeSet::new() });
+                }
+            }
+            let a = narrowed(&own[br_a], &files[&(br_a.clone(), mb.out.clone())]);
+            let b = narrowed(&own[br_b], &files[&(br_b.clone(), mb.out.clone())]);
+            let shared: Vec<String> = a.intersection(&b).cloned().collect();
+            if !shared.is_empty() {
+                out.push((lane_a.clone(), lane_b.clone(), shared));
+            }
+        }
+    }
+    out
+}
+
+/// gen3 _authored: files the branch authored since its merge-base with `trunk`, or None when all pair-base files apply.
+fn authored_files(repo: &mut Repo, trunk: &str, branch: &str, files: &mut HashMap<(String, String), BTreeSet<String>>) -> Option<BTreeSet<String>> {
+    if trunk.is_empty() {
+        return None;
+    }
+    let mb = repo.text(&["merge-base", "--end-of-options", branch, trunk]);
+    let base = mb.out.trim();
+    if !mb.ok() || base.is_empty() {
+        return None;
+    }
+    let diff = repo.text(&["diff", "--name-only", "--end-of-options", &format!("{base}..{branch}"), "--"]);
+    if !diff.ok() {
+        return None;
+    }
+    let found: BTreeSet<String> = diff.out.split('\n').filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    files.insert((branch.to_owned(), base.to_owned()), found.clone());
+    if !found.is_empty() || branch_authored(repo, branch) == Some(false) {
+        Some(found)
+    } else {
+        None
+    }
+}
+
+/// gen3 _authored intersected with the pair-base set: None from _authored is every file.
+fn narrowed(own: &Option<BTreeSet<String>>, pair: &BTreeSet<String>) -> BTreeSet<String> {
+    match own {
+        None => pair.clone(),
+        Some(set) => set.intersection(pair).cloned().collect(),
+    }
+}
+
+/// gen3 _branch_authored: the branch's own reflog says it authored (true), only bookkeeping (false), or cannot say.
+fn branch_authored(repo: &mut Repo, branch: &str) -> Option<bool> {
+    let got = repo.text(&["reflog", "show", "--format=%gs", "--end-of-options", branch, "--"]);
+    if !got.ok() {
+        return None;
+    }
+    let actions: Vec<&str> = got.out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if actions.is_empty() || !actions.iter().any(|a| a.starts_with("branch: Created from ")) {
+        return None;
+    }
+    if actions.iter().any(|a| ["commit", "merge ", "merge:", "cherry-pick", "revert", "rebase (pick)"].iter().any(|p| a.starts_with(p))) {
+        return Some(true);
+    }
+    actions.iter().all(|a| ["branch: Created from ", "rebase (start)", "rebase (finish)"].iter().any(|p| a.starts_with(p))).then_some(false)
+}
+
+/// One unguarded Agent/Workflow room (gen3 unguarded_inventory row).
+struct Loose {
+    id: String,
+    path: String,
+    branch: String,
+    locked: bool,
+    occupants: Option<Vec<String>>,
+    status: Status,
+    harness: &'static str,
+    harness_note: String,
+    hard_unknown: Option<String>,
+    unknown: Option<String>,
+}
+
+impl Loose {
+    fn json(&self) -> PyJson {
+        PyJson::Object(vec![
+            ("id".into(), PyJson::Str(self.id.clone())),
+            ("path".into(), PyJson::Str(self.path.clone())),
+            ("branch".into(), PyJson::Str(self.branch.clone())),
+            ("locked".into(), PyJson::Bool(self.locked)),
+            ("occupants".into(), self.occupants.as_ref().map_or(PyJson::Null, |o| PyJson::Array(o.iter().cloned().map(PyJson::Str).collect()))),
+            ("dirty".into(), PyJson::Bool(self.status.dirty)),
+            ("wrote_ago".into(), self.status.wrote_ago.map_or(PyJson::Null, int)),
+            ("clock_skew".into(), PyJson::Bool(self.status.clock_skew)),
+            ("conflicts".into(), int(self.status.conflicts)),
+            ("operation".into(), PyJson::opt(self.status.operation.as_deref())),
+            ("dangling_conflict".into(), PyJson::Bool(self.status.dangling)),
+            ("harness".into(), PyJson::str(self.harness)),
+            ("harness_note".into(), PyJson::Str(self.harness_note.clone())),
+            ("hard_unknown".into(), PyJson::opt(self.hard_unknown.as_deref())),
+            ("unknown".into(), PyJson::opt(self.unknown.as_deref())),
+        ])
+    }
+
+    /// gen3 _list's UNGUARDED (state, evidence).
+    fn verdict(&self) -> (String, String) {
+        let unknown = || self.unknown.clone().unwrap_or_default();
+        match &self.occupants {
+            None => ("UNKNOWN".into(), unknown()),
+            Some(o) if !o.is_empty() => ("OCCUPIED".into(), format!("cwd pid(s) {}", o.join(","))),
+            _ if self.harness == "live" => ("LIVE-HARNESS".into(), self.harness_note.clone()),
+            _ if self.hard_unknown.is_some() => ("UNKNOWN".into(), unknown()),
+            _ if self.status.wrote_ago.is_some_and(|w| w <= RECENT_WRITE_S) => (
+                "RECENT-WRITE".into(),
+                format!("{}s ago{}; advisory, not ownership proof", self.status.wrote_ago.unwrap_or(0), if self.status.clock_skew { " (future mtime/clock skew)" } else { "" }),
+            ),
+            _ if self.status.dirty => (
+                "DIRTY".into(),
+                format!("uncommitted work; last timestamp {}", self.status.wrote_ago.map_or("unknown".into(), |w| format!("{}m ago", w / 60))),
+            ),
+            _ if self.unknown.is_some() => ("UNKNOWN".into(), unknown()),
+            _ => ("CLEAN".into(), "no cwd or live harness evidence; this is not proof that no writer will resume".into()),
+        }
+    }
+}
+
+/// gen3 _AGENT_ROOM_RE and _WORKFLOW_ROOM_RE: (agent, workflow id).
+fn harness_room(room: &str) -> (bool, Option<&str>) {
+    let word = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let agent = room.strip_prefix("agent-").is_some_and(|r| (8..=64).contains(&r.len()) && word(r));
+    let workflow = room.rsplit_once('-').and_then(|(id, n)| {
+        let ok = id.strip_prefix("wf_").is_some_and(|r| (3..=64).contains(&r.len()) && word(r))
+            && !n.is_empty()
+            && !n.starts_with('0')
+            && n.bytes().all(|b| b.is_ascii_digit());
+        ok.then_some(id)
+    });
+    (agent, workflow)
+}
+
+/// gen3 unguarded_inventory: the Claude Agent/Workflow isolation rooms under `<root>/.claude/worktrees/`.
+fn unguarded(ctx: &Ctx, repo: &mut Repo, root: &Path, common: &Path, registered: &[Worktree], registry_error: Option<String>) -> (Vec<Loose>, Vec<String>) {
+    let mut errors: Vec<String> = registry_error.into_iter().collect();
+    let root_text = root.display().to_string();
+    let expected = format!("{root_text}/.claude/worktrees");
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let container_issue = (!real(&expected).starts_with(real(&root_text))).then_some("Agent/Workflow container escapes repository through a symlink");
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    for w in registered {
+        let room = base(&w.path);
+        if parent(&w.path) != expected {
+            continue;
+        }
+        let (agent, workflow) = harness_room(room);
+        if !agent && workflow.is_none() {
+            continue;
+        }
+        if !seen.insert(real(&w.path)) {
+            errors.push(format!("duplicate Agent/Workflow worktree alias: {}", ascii(&w.path)));
+            continue;
+        }
+        let issue = container_issue.map(str::to_owned).or_else(|| checkout_issue(Path::new(&w.path), common));
+        candidates.push((w, issue));
+    }
+    let safe: Vec<&str> = candidates.iter().filter(|(_, i)| i.is_none()).map(|(w, _)| w.path.as_str()).collect();
+    let (occupants, census_ok) = occupants(&safe);
+    let homes = fleetd_seats::home::config_homes(&ctx.st.hook_homes, root_parent(ctx.tasks.root()));
+    let mut sessions: Option<Option<BTreeSet<String>>> = None;
+    let mut rows = Vec::new();
+    for (w, issue) in candidates {
+        let (status, harness, note, occ) = match &issue {
+            Some(i) => (Status::unsafe_room(i), "unknown", "unsafe checkout not inspected".to_owned(), Some(Vec::new())),
+            None => {
+                let status = room_status(repo, common, Path::new(&w.path), ctx.grants.now);
+                let (h, n) = harness_state(&root_text, &w.path, &homes, &mut sessions);
+                (status, h, n, if census_ok { occupants.get(w.path.as_str()).cloned() } else { None })
+            }
+        };
+        let hard: Vec<String> = [issue.clone(), if issue.is_some() { None } else { status.unknown.clone() }, (!census_ok && issue.is_none()).then(|| "cwd census unavailable".to_owned())]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut all = hard.clone();
+        if harness == "unknown" {
+            all.push(note.clone());
+        }
+        let dedup = |v: Vec<String>| {
+            let mut seen = BTreeSet::new();
+            Some(v.into_iter().filter(|x| seen.insert(x.clone())).collect::<Vec<_>>().join("; ")).filter(|s| !s.is_empty())
+        };
+        let branch = w.branch.clone().unwrap_or_default();
+        rows.push(Loose {
+            id: base(&w.path).to_owned(),
+            path: w.path.clone(),
+            branch: branch.strip_prefix("refs/heads/").map(str::to_owned).unwrap_or(branch),
+            locked: w.locked,
+            occupants: occ,
+            status,
+            harness,
+            harness_note: note,
+            hard_unknown: dedup(hard),
+            unknown: dedup(all),
+        });
+    }
+    (rows, errors)
+}
+
+fn root_parent(root: &Path) -> &Path {
+    root.parent().unwrap_or(root)
+}
+
+/// gen3 _checkout_issue: a registered room is inspected only when its `.git` link points back at it.
+pub(crate) fn checkout_issue(path: &Path, common: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok().filter(|m| m.is_dir() && !m.file_type().is_symlink());
+    if meta.is_none() {
+        return Some("checkout path is missing or a symlink".into());
+    }
+    let dot = path.join(".git");
+    match std::fs::symlink_metadata(&dot) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Some("checkout .git is not a regular worktree link".into()),
+        Err(e) => return Some(format!("unreadable worktree metadata: {}", crate::text::strerror(&e))),
+    }
+    let line = match small(&dot) {
+        Ok(l) => l,
+        Err(e) => return Some(format!("unreadable worktree metadata: {e}")),
+    };
+    let Some(named) = line.trim().strip_prefix("gitdir: ") else { return Some("checkout .git link is malformed".into()) };
+    let admin = std::fs::canonicalize(path.join(named)).unwrap_or_else(|_| path.join(named));
+    if admin.parent() != Some(&common.join("worktrees")) {
+        return Some("checkout belongs to another repository".into());
+    }
+    match small(&admin.join("gitdir")) {
+        Ok(back) if Path::new(back.trim()) == dot => None,
+        Ok(_) => Some("stale or aliased worktree metadata".into()),
+        Err(e) => Some(format!("unreadable worktree metadata: {e}")),
+    }
+}
+
+/// gen3 _read_small_nofollow: a small regular file, never through a link.
+fn small(path: &Path) -> Result<String, String> {
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(path, 4096, false).map_err(|e| {
+        if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData) {
+            format!("{} is not a small regular file", path.display())
+        } else {
+            crate::text::strerror(&e)
+        }
+    })?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+/// gen3 _occupants_many: one /proc pass for many rooms; complete when at least one cwd link read.
+pub(crate) fn occupants(paths: &[&str]) -> (HashMap<String, Vec<String>>, bool) {
+    let roots: Vec<(String, String)> = paths
+        .iter()
+        .map(|p| (p.to_string(), std::fs::canonicalize(p).map(|r| r.display().to_string()).unwrap_or_else(|_| p.to_string())))
+        .collect();
+    let mut out: HashMap<String, Vec<String>> = paths.iter().map(|p| (p.to_string(), Vec::new())).collect();
+    let Ok(names) = std::fs::read_dir(PROC) else {
+        return (paths.iter().map(|p| (p.to_string(), vec!["unknown".to_owned()])).collect(), false);
+    };
+    let me = std::process::id().to_string();
+    let (mut read, mut attempted) = (0, 0);
+    for entry in names.flatten() {
+        let pid = entry.file_name().to_string_lossy().into_owned();
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        attempted += 1;
+        let Ok(link) = std::fs::read_link(Path::new(PROC).join(&pid).join("cwd")) else { continue };
+        read += 1;
+        if pid == me {
+            continue;
+        }
+        let cwd = std::fs::canonicalize(&link).unwrap_or(link).display().to_string();
+        let cwd = cwd.trim_end_matches('/');
+        for (path, root) in &roots {
+            if cwd == root || cwd.starts_with(&format!("{root}/")) {
+                out.get_mut(path).expect("seeded").push(pid.clone());
+            }
+        }
+    }
+    if attempted > 0 && read == 0 {
+        return (paths.iter().map(|p| (p.to_string(), vec!["unknown".to_owned()])).collect(), false);
+    }
+    for pids in out.values_mut() {
+        pids.retain(|p| !git_housekeeping(p));
+        pids.sort_by_key(|p| p.parse::<i64>().unwrap_or(-1));
+    }
+    (out, true)
+}
+
+/// gen3 _git_housekeeping: git's own auto-maintenance, nobody's live work.
+fn git_housekeeping(pid: &str) -> bool {
+    let mut hop: i64 = pid.parse().unwrap_or(0);
+    for _ in 0..ANCESTRY_HOPS {
+        if hop <= 1 {
+            return false;
+        }
+        let argv: Vec<String> = std::fs::read(format!("{PROC}/{hop}/cmdline"))
+            .map(|b| b.split(|c| *c == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+            .unwrap_or_default();
+        if argv.first().is_none_or(|a| base(a) != "git") {
+            return false;
+        }
+        if argv.get(1..3) == Some(&["maintenance".to_owned(), "run".to_owned()][..]) || (argv.get(1).map(String::as_str) == Some("gc") && argv[2..].iter().any(|a| a == "--auto")) {
+            return true;
+        }
+        hop = std::fs::read(format!("{PROC}/{hop}/stat"))
+            .ok()
+            .and_then(|b| {
+                let at = b.iter().rposition(|c| *c == b')')?;
+                String::from_utf8_lossy(&b[at + 1..]).split_whitespace().nth(1)?.parse().ok()
+            })
+            .unwrap_or(0);
+    }
+    false
+}
+
+/// gen3 _harness_state: Claude Agent/Workflow metadata, and the parent session's liveness from duty 2's census, which is
+/// walked only when a room's metadata asks it.
+fn harness_state(root: &str, path: &str, homes: &[PathBuf], sessions: &mut Option<Option<BTreeSet<String>>>) -> (&'static str, String) {
+    let room = base(path);
+    let (agent, workflow) = harness_room(room);
+    let slug = root.replace(['/', '.'], "-");
+    let (mut found, mut uncertain) = (false, false);
+    let mut live = |sid: &str| -> Option<bool> {
+        let census = sessions.get_or_insert_with(|| {
+            let census = fleetd_seats::census::walk(&fleetd_seats::census::RealProc::default(), &fleetd_seats::census::WalkOptions::default());
+            census.complete().then(|| census.rows.iter().filter_map(|r| r.session.clone()).collect())
+        });
+        census.as_ref().map(|s| s.contains(sid))
+    };
+    for home in homes {
+        let Ok(entries) = std::fs::read_dir(home.join("projects").join(&slug)) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let sid = entry.file_name().to_string_lossy().into_owned();
+            let short: String = sid.chars().take(8).collect();
+            if agent {
+                let meta = entry.path().join("subagents").join(format!("{room}.meta.json"));
+                if !meta.is_file() {
+                    continue;
+                }
+                found = true;
+                let recorded = small_json(&meta).and_then(|v| v.get("worktreePath").and_then(Value::as_str).map(str::to_owned));
+                let same = recorded.as_deref().filter(|r| !r.is_empty()).is_some_and(|r| std::fs::canonicalize(r).ok() == std::fs::canonicalize(path).ok());
+                if !same {
+                    uncertain = true;
+                    continue;
+                }
+                if last_agent_terminal(&entry.path().join("subagents").join(format!("{room}.jsonl"))) {
+                    continue;
+                }
+                match live(&sid) {
+                    None => return ("unknown", "harness/process census unavailable".into()),
+                    Some(true) => return ("live", format!("direct Agent active in session {short}")),
+                    Some(false) => uncertain = true,
+                }
+            } else if let Some(id) = workflow {
+                let meta = entry.path().join("workflows").join(format!("{id}.json"));
+                if !meta.is_file() {
+                    continue;
+                }
+                found = true;
+                let Some(status) = small_json(&meta).map(|v| v.get("status").map(|s| s.as_str().map(str::to_owned).unwrap_or_else(|| if s.is_null() { String::new() } else { s.to_string() })).unwrap_or_default().to_lowercase()) else {
+                    uncertain = true;
+                    continue;
+                };
+                if TERMINAL.contains(&status.as_str()) {
+                    continue;
+                }
+                if RUNNING.contains(&status.as_str()) {
+                    match live(&sid) {
+                        None => return ("unknown", "harness/process census unavailable".into()),
+                        Some(true) => return ("live", format!("Workflow active in session {short}")),
+                        Some(false) => {}
+                    }
+                }
+                uncertain = true;
+            }
+        }
+    }
+    if found && !uncertain {
+        return ("inactive", "harness metadata terminal".into());
+    }
+    ("unknown", if found { "harness metadata incomplete" } else { "no matching harness metadata" }.into())
+}
+
+fn small_json(path: &Path) -> Option<Value> {
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(path, 2 << 20, false).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// gen3 _last_agent_terminal: a final text end-turn with no newer user turn.
+fn last_agent_terminal(path: &Path) -> bool {
+    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(path, 512 * 1024, true) else {
+        return false;
+    };
+    for raw in bytes.split(|b| *b == b'\n').rev().filter(|l| !l.is_empty()) {
+        let Ok(row) = serde_json::from_slice::<Value>(raw) else { return false };
+        let Some(row) = row.as_object() else { return false };
+        if row.get("type").and_then(Value::as_str) == Some("user") {
+            return false;
+        }
+        let msg = if row.get("type").and_then(Value::as_str) == Some("assistant") { row.get("message").and_then(Value::as_object) } else { None };
+        let Some(msg) = msg else { continue };
+        let text = msg.get("content").and_then(Value::as_array).is_some_and(|c| c.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("text")));
+        return msg.get("stop_reason").and_then(Value::as_str) == Some("end_turn") && text;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_grammar_refuses_as_gen3_does() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(guard(&words(&["--repo"])).map(|g| g.1), Some("fab work list: --repo wants a value".into()));
+        assert_eq!(guard(&words(&["--repo", "a", "--repo", "b"])).map(|g| g.1), Some("fab work list: duplicate --repo".into()));
+        assert!(guard(&words(&["--seat", "x", "--json", "--all"])).is_none());
+        assert_eq!(guard(&words(&["-h"])), Some((0, USAGE.into(), true)));
+    }
+
+    #[test]
+    fn a_seat_home_at_a_lane_path_is_no_lane() {
+        let w = |path: &str, branch: &str| Worktree { path: path.into(), branch: Some(branch.into()), head: None, locked: false, reason: String::new() };
+        assert!(seat_home("seat/{seat}", "/r", &w("/r-wt/codex", "refs/heads/seat/codex")));
+        assert!(!seat_home("seat/{seat}", "/r", &w("/r-wt/codex", "refs/heads/lane/codex")));
+    }
+
+    #[test]
+    fn harness_rooms_are_named_as_gen3_names_them() {
+        assert_eq!(harness_room("agent-abcdefgh12"), (true, None));
+        assert_eq!(harness_room("agent-short"), (false, None));
+        assert_eq!(harness_room("wf_abc-3"), (false, Some("wf_abc")));
+        assert_eq!(harness_room("wf_abc-03"), (false, None));
+    }
+
+    #[test]
+    fn config_keys_fold_as_git_spells_them() {
+        assert_eq!(key_fold("branch.lane/Ended.fabLeaseHolder"), "branch.lane/Ended.fableaseholder");
+        assert_eq!(key_fold("Core.Bare"), "core.bare");
+    }
+
+    #[test]
+    fn fail_open_cure_last_agent_terminal_refuses_symlinked_transcript() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-board-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let real = dir.join("real.jsonl");
+        let link = dir.join("link.jsonl");
+        std::fs::write(
+            &real,
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
+        )
+        .expect("write transcript");
+        std::os::unix::fs::symlink(&real, &link).expect("create symlink");
+        assert!(last_agent_terminal(&real), "regular terminal transcript should read true");
+        assert!(!last_agent_terminal(&link), "symlinked transcript must fail closed to false");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hardening_w3_tests {
+    use super::*;
+
+    #[test]
+    fn last_agent_terminal_refuses_symlink_transcript() {
+        let dir = std::env::temp_dir().join(format!("g5-w3-board-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.jsonl");
+        let link = dir.join("link.jsonl");
+        let row = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "finished"}],
+            },
+        });
+        std::fs::write(&target, format!("{row}\n")).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(last_agent_terminal(&target));
+        assert!(!last_agent_terminal(&link), "last_agent_terminal must refuse symlinks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,788 @@
+//! The console's live reads: the pages gen3 draws from the resident's own ops and products, never from a file the console
+//! invents. Gen3's console reads the task ledger through `console.op("task.list")` (fleetd/console_pages.py:1958 `_tasks`)
+//! and a row through `fab task show ROW --json` (fleetd/ownerforms.py:721 `force_read`), the whisper fire log through
+//! fleetd/hooks/firelog.py (`fleet store whispers` reads the same log, fleetd/hooks/store/whispers.py), and its settings
+//! through the settings product (fleetd/console_pages.py:880 `settings_read`). Here each is a binding the front's
+//! composition gives the console (`Console::with_live`, `DecisionStore::with_ops`): duty 8's and duty 11's own answers.
+
+use crate::backing::{PageData, SourceReport};
+use crate::settings::ConsoleSettings;
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// One op through the front's own router, in process, as the console (gen3 `console.op`): `(op, request) -> data`, Err
+/// naming why. The front refuses every op that writes (crate docs: the console's pages only read).
+pub type LocalOp = Arc<dyn Fn(&str, Map<String, Value>) -> Result<Value, String> + Send + Sync>;
+
+/// The settings product's read for the Settings page (gen3 `settings_read`): `(product, q, rows cap) -> page data`.
+pub type SettingsRead = Arc<dyn Fn(&str, &str, usize) -> Result<Value, String> + Send + Sync>;
+
+/// Maximum staleness multiple of `ttl` before a held capacity board expires and the foreground
+/// draw performs a synchronous read instead of serving stale data.
+const BOARD_STALE_MULTIPLIER: u32 = 3;
+
+#[derive(Clone, Debug)]
+pub(crate) struct BoardRead {
+    pub(crate) doc: Value,
+    /// `Some(age)` when served from the held cache; `None` when read synchronously on this draw.
+    pub(crate) held_age: Option<Duration>,
+}
+
+#[derive(Default)]
+struct BoardCacheState {
+    cached: Option<(Instant, Value)>,
+    filling: bool,
+}
+
+/// Bounded 1-entry stale-while-revalidate cache for `fleet capacity board --json --all`, scoped to
+/// one `LiveSources` / `Console` instance so isolated tests never share state.
+///
+/// Past `BOARD_STALE_MULTIPLIER * ttl` (or when a background refresh fails), the held entry is
+/// discarded and the foreground draw reads synchronously, surfacing `Err(why)` -> `UNKNOWN` rather
+/// than clinging to an arbitrarily old board.
+#[derive(Clone, Default)]
+pub struct BoardCache(Arc<Mutex<BoardCacheState>>);
+
+impl BoardCache {
+    pub(crate) fn get_or_refresh(&self, op: &LocalOp, ttl_s: f64) -> Result<BoardRead, String> {
+        let Ok(ttl) = Duration::try_from_secs_f64(ttl_s) else {
+            return capacity_board_doc(op).map(|doc| BoardRead { doc, held_age: None });
+        };
+        if ttl.is_zero() {
+            return capacity_board_doc(op).map(|doc| BoardRead { doc, held_age: None });
+        }
+        let max_age = ttl.saturating_mul(BOARD_STALE_MULTIPLIER);
+        let mut need_bg = false;
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some((at, doc)) = &guard.cached {
+                let age = at.elapsed();
+                if age < max_age {
+                    let stale = age >= ttl;
+                    let out = doc.clone();
+                    if stale && !guard.filling {
+                        guard.filling = true;
+                        need_bg = true;
+                    }
+                    drop(guard);
+                    if need_bg {
+                        let cache = self.clone();
+                        let op = Arc::clone(op);
+                        let spawned = std::thread::Builder::new()
+                            .name("console-cap-board".into())
+                            .spawn(move || {
+                                struct FillGuard(BoardCache);
+                                impl Drop for FillGuard {
+                                    fn drop(&mut self) {
+                                        if let Ok(mut g) = (self.0).0.lock() {
+                                            g.filling = false;
+                                        }
+                                    }
+                                }
+                                let _guard = FillGuard(cache.clone());
+                                match capacity_board_doc(&op) {
+                                    Ok(fresh) => {
+                                        if let Ok(mut g) = cache.0.lock() {
+                                            g.cached = Some((Instant::now(), fresh));
+                                        }
+                                    }
+                                    Err(_) => {
+                                        // Drop the stale board when refresh fails so the next draw
+                                        // reads synchronously and surfaces UNKNOWN with the reason.
+                                        if let Ok(mut g) = cache.0.lock() {
+                                            g.cached = None;
+                                        }
+                                    }
+                                }
+                            });
+                        if spawned.is_err() {
+                            if let Ok(mut g) = self.0.lock() {
+                                g.filling = false;
+                            }
+                        }
+                    }
+                    return Ok(BoardRead { doc: out, held_age: Some(age) });
+                }
+            }
+        }
+        match capacity_board_doc(op) {
+            Ok(fresh) => {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.cached = Some((Instant::now(), fresh.clone()));
+                }
+                Ok(BoardRead { doc: fresh, held_age: None })
+            }
+            Err(why) => {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.cached = None;
+                }
+                Err(why)
+            }
+        }
+    }
+}
+
+/// One of the owner's own seat verbs, run through the front as him (gen3 ownerops.py `_owner_seat_verb`): its exit code and
+/// what it said, or None when it gave no answer within `owner_web.seat_timeout_s`.
+pub type OwnerVerb = Arc<dyn Fn(&[&str]) -> Option<(i64, String)> + Send + Sync>;
+
+/// What the front's composition binds; an unbound one falls back to the backing store in standalone tests.
+#[derive(Clone, Default)]
+pub struct LiveSources {
+    pub op: Option<LocalOp>,
+    pub settings: Option<SettingsRead>,
+}
+
+impl std::fmt::Debug for LiveSources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveSources")
+            .field("op", &self.op.is_some())
+            .field("settings", &self.settings.is_some())
+            .finish()
+    }
+}
+
+/// An op binding a `Debug` holder can carry (`DecisionStore`): says only whether it is bound.
+#[derive(Clone, Default)]
+pub struct Bound(pub Option<LocalOp>);
+
+impl std::fmt::Debug for Bound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "bound" } else { "unbound" })
+    }
+}
+
+fn unbound(name: &str, binding: &str) -> PageData {
+    failed(name, "<in-process>", format!("{binding} is not bound to this console"))
+}
+
+fn failed(name: &str, what: &str, why: String) -> PageData {
+    PageData::unknown(SourceReport::unknown(name, Path::new(what), true, why))
+}
+
+fn ok(name: &str, what: &str, facts: Map<String, Value>) -> PageData {
+    PageData::ready(vec![SourceReport::ready(name, Path::new(what), true, 0)], facts)
+}
+
+fn json_map(v: Value) -> Map<String, Value> {
+    match v { Value::Object(m) => m, _ => Map::new() }
+}
+
+fn check_exit(exit: i64, stderr: &str) -> Result<(), String> {
+    if exit == 0 { return Ok(()); }
+    let first = stderr.trim().lines().next().unwrap_or_default();
+    Err(if first.is_empty() { format!("exit {exit}") } else { first.to_owned() })
+}
+
+fn str_at<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
+fn nonempty_str<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
+    m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// A duty-8 task verb's `{stdout, stderr, exit}` through the op (gen3 `console.op(...)` / ownerforms `_verb_json`).
+pub struct Verb {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit: i64,
+}
+
+pub fn task_verb(op: &LocalOp, name: &str, args: &[&str]) -> Result<Verb, String> {
+    let got = op(name, json_map(json!({"args": args})))?;
+    Ok(Verb {
+        stdout: str_at(&got, "stdout").unwrap_or_default().to_owned(),
+        stderr: str_at(&got, "stderr").unwrap_or_default().to_owned(),
+        exit: got.get("exit").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+/// gen3 ownerforms `_verb_json`: the verb's stdout as JSON, or why not (its stderr's first line, else its exit).
+pub fn verb_json(verb: &Verb) -> Result<Value, String> {
+    check_exit(verb.exit, &verb.stderr)?;
+    serde_json::from_str(&verb.stdout).map_err(|e| format!("the answer is no JSON: {e}"))
+}
+
+/// gen3 console_pages.py:1906 STAGES.
+const STAGES: &[(&str, &str)] = &[
+    ("building", "Being built"),
+    ("review", "In review"),
+    ("landed", "Landed, waiting for its check"),
+    ("todo", "To do"),
+];
+/// gen3 console_pages.py:1907 WORK_KEYS.
+const WORK_KEYS: &[&str] = &[
+    "id", "title", "status", "owner", "project", "priority", "last_updated", "ts", "labels", "continued_as",
+];
+
+fn priority_rank(row: &Value) -> u32 {
+    str_at(row, "priority").and_then(|p| p.strip_prefix('P')).and_then(|n| n.parse().ok()).unwrap_or(9)
+}
+
+/// gen3 console_pages.py:1982 `_current_ledger`: a native fleet row, `task/<n>` on the fleet project - or on no
+/// project, which is fleet's (the default a fresh task store files under).
+fn current_ledger(row: &Value) -> bool {
+    str_at(row, "id").is_some_and(|id| id.starts_with("task/")) && matches!(str_at(row, "project"), None | Some("fleet"))
+}
+
+fn epoch(stamp: Option<&Value>) -> Option<f64> {
+    UtcTimestamp::parse_iso_utc(stamp?.as_str()?).map(UtcTimestamp::as_unix_f64)
+}
+
+fn now_s() -> f64 {
+    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
+}
+
+/// gen3 console_pages.py:1958 `_tasks`: `fab task list --json --all-projects` through duty 8, kept to the fields a board
+/// draws, with what the list said it left out (`fab task: ...` on stderr).
+pub(crate) fn tasks(op: &LocalOp) -> Result<(Vec<Value>, Vec<String>), String> {
+    let verb = task_verb(op, "task.list", &["--json", "--all-projects"])?;
+    check_exit(verb.exit, &verb.stderr)?;
+    let listed: Vec<Value> = serde_json::from_str(if verb.stdout.trim().is_empty() { "[]" } else { &verb.stdout })
+        .map_err(|e| format!("fab task list --json is no JSON list: {e}"))?;
+    let rows = listed.iter().map(|row| {
+        let mut out: Map<String, Value> = WORK_KEYS.iter()
+            .map(|&k| (k.to_owned(), row.get(k).cloned().unwrap_or(Value::Null))).collect();
+        let stage = row.get("stage").and_then(Value::as_array);
+        out.extend([
+            ("stage".into(), stage.and_then(|s| s.first()).cloned().unwrap_or_else(|| json!("todo"))),
+            ("sub".into(), stage.and_then(|s| s.get(1)).cloned().unwrap_or(Value::Null)),
+            ("updated_at".into(), epoch(row.get("last_updated")).map_or(Value::Null, Value::from)),
+        ]);
+        Value::Object(out)
+    }).collect();
+    let notes = verb.stderr.lines().filter_map(|l| l.strip_prefix("fab task: ")).map(str::to_owned).collect();
+    Ok((rows, notes))
+}
+
+/// gen3 console_pages.py:2066 `work_read`: the current fleet ledger by stage, its P3 exceptions apart, every other ledger
+/// counted as lineage.
+pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
+    let Some(op) = sources.op.as_ref() else { return unbound("task ledger", "duty 8's task.list") };
+    let (rows, notes) = match tasks(op) {
+        Ok(got) => got,
+        Err(why) => return failed("task ledger", "fab task list --json --all-projects", why),
+    };
+    let q_raw = query.get("q").and_then(Value::as_str).unwrap_or_default();
+    let needle = q_raw.to_lowercase();
+    let wanted = query.get("label").and_then(Value::as_str).unwrap_or_default();
+    let lineage_on = query.get("lineage").and_then(Value::as_str) == Some("1");
+    let matches = |row: &Value| {
+        (wanted.is_empty() || row.get("labels").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(wanted))))
+            && (needle.is_empty()
+                || str_at(row, "title").unwrap_or_default().to_lowercase().contains(&needle)
+                || row.get("id").is_some_and(|v| v.to_string().to_lowercase().contains(&needle)))
+    };
+    let (mut current, mut exceptions, mut lineage) = (Vec::new(), Vec::new(), Vec::new());
+    let own = crate::home_work::own_projects_only(&rows);
+    for row in rows.iter().filter(|r| matches(r)) {
+        if !own && !current_ledger(row) { lineage.push(row); }
+        else if str_at(row, "priority") == Some("P3") { exceptions.push(row); }
+        else { current.push(row); }
+    }
+    let cap = settings.work_rows_shown;
+    let shown = if lineage_on { &lineage } else { &current };
+    let at = |r: &Value| r.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
+    let stages: Vec<Value> = STAGES.iter().map(|&(key, label)| {
+        let mut members: Vec<&Value> = shown.iter().copied().filter(|r| str_at(r, "stage") == Some(key)).collect();
+        members.sort_by(|a, b| priority_rank(a).cmp(&priority_rank(b)).then_with(|| at(b).total_cmp(&at(a))));
+        json!({"key": key, "label": label, "count": members.len(), "rows": members.into_iter().take(cap).collect::<Vec<_>>()})
+    }).collect();
+    let facts = json_map(json!({
+        "total": rows.len(), "matched": current.len(), "gate": crate::home_work::gate_open(&rows, settings),
+        "gate_why": Value::Null,
+        "lineage_on": lineage_on, "q": q_raw, "label": wanted, "lineage_n": lineage.len(),
+        "exceptions": exceptions.iter().take(cap).collect::<Vec<_>>(), "exception_n": exceptions.len(),
+        "stages": stages, "rows": &rows, "notes": notes, "read_at": now_s(),
+    }));
+    ok("task ledger", "fab task list --json --all-projects", facts)
+}
+
+fn turn_key(row: &Map<String, Value>) -> String {
+    match row.get("turn") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn flatten_whispers(seat_map: &Map<String, Value>) -> Vec<Value> {
+    let mut checks: BTreeMap<(String, String), [Vec<String>; 3]> = BTreeMap::new();
+    let mut pending = Vec::new();
+    for (seat_key, seat_val) in seat_map {
+        for obj in seat_val.as_array().into_iter().flatten().filter_map(Value::as_object) {
+            let seat = nonempty_str(obj, "seat").unwrap_or(seat_key);
+            if obj.get("kind").and_then(Value::as_str) == Some("check") {
+                let Some(note) = nonempty_str(obj, "note") else { continue };
+                let slot = checks.entry((seat.to_owned(), turn_key(obj))).or_default();
+                slot[0].push(note.to_owned());
+                match obj.get("verdict").and_then(Value::as_str) {
+                    Some("matched") => slot[1].push(note.to_owned()),
+                    Some("not_matched") => slot[2].push(note.to_owned()),
+                    _ => {}
+                }
+            } else {
+                pending.push((seat.to_owned(), obj));
+            }
+        }
+    }
+    pending.into_iter().map(|(seat, obj)| {
+        let mut out = obj.clone();
+        out.insert("seat".into(), Value::String(seat.clone()));
+        if let Some(buckets) = checks.get(&(seat, turn_key(&out))) {
+            for (k, items) in ["checked", "matched", "not_matched"].into_iter().zip(buckets) {
+                if items.is_empty() { continue; }
+                if let Value::Array(arr) = out.entry(k.to_owned()).or_insert_with(|| Value::Array(Vec::new())) {
+                    arr.extend(items.iter().cloned().map(Value::String));
+                }
+            }
+        }
+        Value::Object(out)
+    }).collect()
+}
+
+/// gen3 console_pages.py:765 `whispers_read` over the fire log: `fleet store whispers --hours H [--seat S] --json`
+/// through duty 11's `store.command`, which reads `inject.fire_log_dir` as gen3's firelog.window does.
+pub fn whispers(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
+    let Some(op) = sources.op.as_ref() else { return unbound("whisper fire log", "duty 11's fleet store whispers") };
+    let hours = query.get("hours").and_then(Value::as_str).and_then(|h| h.parse::<u64>().ok())
+        .map_or(settings.whispers_window_h, |h| h.clamp(1, 720));
+    let seat = nonempty_str(query, "seat");
+    let mut args = vec!["whispers".to_owned(), "--hours".into(), hours.to_string()];
+    if let Some(seat) = seat { args.extend(["--seat".into(), seat.to_owned()]); }
+    args.push("--json".into());
+    let what = format!("fleet store {}", args.join(" "));
+    let got = match op("store.command", json_map(json!({"args": args, "cwd": "", "stdin": "", "whole": true}))) {
+        Ok(got) => got,
+        Err(why) => return failed("whisper fire log", &what, why),
+    };
+    let verb = Verb {
+        stdout: str_at(&got, "stdout").unwrap_or_default().to_owned(),
+        stderr: str_at(&got, "stderr").unwrap_or_default().to_owned(),
+        exit: got.get("rc").and_then(Value::as_i64).unwrap_or(0),
+    };
+    let by_seat = match verb_json(&verb) {
+        Ok(v) => v,
+        Err(why) => return failed("whisper fire log", &what, why),
+    };
+    let Some(seat_map) = by_seat.as_object() else {
+        return failed("whisper fire log", &what, "the answer is no seat map".into());
+    };
+    ok("whisper fire log", &what, json_map(json!({"hours": hours, "seat": seat, "rows": flatten_whispers(seat_map)})))
+}
+
+/// The words the Capacity page asks duty 10 (gen3 fleet/web_app/views/capacity.mjs read `fleet capacity board`): every
+/// roster seat, the hidden ones too, since gen3's page (fleetd/console_capacity.py:52 `_read`) leaves out only Retired.
+pub const CAPACITY_WORDS: [&str; 4] = ["capacity", "board", "--json", "--all"];
+
+fn capacity_board_doc(op: &LocalOp) -> Result<Value, String> {
+    let got = op(fleetd_infra::duty::WORDS_OP, json_map(json!({"words": CAPACITY_WORDS})))?;
+    let text = |k: &str| got.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    let (out, notes) = (text("lines"), text("notes"));
+    let rc = got.get("rc").and_then(Value::as_i64).unwrap_or(0);
+    let parsed = serde_json::from_str::<Value>(&out).map_err(|e| format!("the answer is no JSON: {e}"));
+    // A --json refusal answers its reason as `{ok: false, error, detail}` on stdout (capverbs::refuse), else on stderr.
+    let refused = parsed.as_ref().ok().filter(|d| d["ok"] == false).map(|d| str_at(d, "detail").or_else(|| str_at(d, "error")).unwrap_or("refused").to_owned());
+    let said = match refused { Some(why) => Err(why), None => check_exit(rc, if notes.trim().is_empty() { &out } else { &notes }) };
+    said.and(parsed)
+}
+
+fn is_inactive_seat(live: Option<&str>) -> bool {
+    live.is_some_and(|w| w.eq_ignore_ascii_case("retired") || w.eq_ignore_ascii_case("archived") || w.eq_ignore_ascii_case("gone"))
+}
+
+fn summarize_board_lanes(doc: &Value) -> Value {
+    let mut seats = 0u64;
+    let mut free_seats = 0u64;
+    let mut free_lanes = 0u64;
+    let mut seats_unknown = 0u64;
+    let mut families_free = std::collections::BTreeSet::new();
+    for p in doc.get("projects").and_then(Value::as_object).into_iter().flat_map(|m| m.values()) {
+        for s in p.get("seats").and_then(Value::as_array).into_iter().flatten() {
+            if is_inactive_seat(str_at(s, "live")) {
+                continue;
+            }
+            seats += 1;
+            match s.get("available").and_then(Value::as_i64) {
+                Some(avail) => {
+                    if avail > 0 {
+                        free_seats += 1;
+                        free_lanes += avail as u64;
+                        if let Some(fam) = str_at(s, "family").filter(|f| !f.is_empty()) {
+                            families_free.insert(fam.to_owned());
+                        }
+                    }
+                }
+                None => seats_unknown += 1,
+            }
+        }
+    }
+    json!({
+        "state": "ok",
+        "seats": seats,
+        "free_seats": free_seats,
+        "free_lanes": free_lanes,
+        "seats_unknown": seats_unknown,
+        "families_free": families_free.into_iter().collect::<Vec<_>>(),
+        "basis": "fleet capacity board",
+    })
+}
+
+/// gen3 fleetd/console_capacity.py:44 `_read`: each seat's state, live subagents, cap and room. Here they are one answer of
+/// duty 10's board through the front's router, the rows `fleet capacity board` prints: `live` is duty 2's verdict word,
+/// `running` the seat's fresh free-slots memo, `cap` the spawn door's resolver (`capacity::Inputs::resolve`, gen3
+/// `subagent_cap.limit_and_source`) and the room is AVAILABLE, the measured ceiling less what runs. A column that did not
+/// read carries the board's own reason for that seat, never a bare blank.
+pub fn capacity(sources: &LiveSources) -> PageData {
+    const NAME: &str = "capacity board";
+    let Some(op) = sources.op.as_ref() else { return unbound(NAME, "duty 10's fleet capacity board") };
+    let what = format!("fleet {}", CAPACITY_WORDS.join(" "));
+    let doc = match capacity_board_doc(op) {
+        Ok(doc) => doc,
+        Err(why) => return failed(NAME, &what, why),
+    };
+    let Some(projects) = doc.get("projects").and_then(Value::as_object) else {
+        return failed(NAME, &what, "the board answered no projects".into());
+    };
+    let records: Vec<Value> = projects.iter()
+        .flat_map(|(project, p)| p.get("seats").and_then(Value::as_array).into_iter().flatten().map(move |r| (project, r)))
+        .filter(|(_, r)| !str_at(r, "live").is_some_and(|w| w.eq_ignore_ascii_case("retired")))
+        .map(|(project, r)| json!({
+            "seat": r["seat"], "project": str_at(r, "project").unwrap_or(project.as_str()), "family": r["family"],
+            "state": r["live"], "state_why": r["live_why"],
+            "running": r["running"], "running_why": r["running_why"],
+            "cap": r["cap"], "cap_source": r["cap_source"], "cap_why": r["cap_why"],
+            "room": r["available"], "room_why": r["effective_why"], "memo_age_s": r["memo_age_s"],
+        }))
+        .collect();
+    ok(NAME, &what, json_map(json!({"count": records.len(), "records": records, "read_at": doc["at"]})))
+}
+
+/// gen3 console_pages.py:880 `settings_read` through the settings product the front binds.
+pub fn settings_page(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
+    let Some(read) = sources.settings.as_ref() else { return unbound("settings product", "duty 11's settings product") };
+    let product = if query.get("product").and_then(Value::as_str) == Some("fab") { "fab" } else { "fleet" };
+    let q = query.get("q").and_then(Value::as_str).unwrap_or_default();
+    match read(product, q, settings.settings_rows_shown) {
+        Ok(Value::Object(facts)) => ok("settings product", product, facts),
+        Ok(_) => failed("settings product", product, "the product answered no object".into()),
+        Err(why) => failed("settings product", product, why),
+    }
+}
+
+fn adapt_transport(raw: Value) -> Result<(Value, Option<u64>), String> {
+    let Value::Object(mut obj) = raw else {
+        return Err("chat.transport answered no object".into());
+    };
+    let total_rows = obj.get("total_rows").and_then(Value::as_u64);
+    if obj.get("lines").and_then(Value::as_array).is_some() {
+        if let Some(why) = nonempty_str(&obj, "refused") {
+            return Err(why.to_owned());
+        }
+        return Ok((Value::Object(obj), total_rows));
+    }
+    let (Some(rooms), Some(rows)) = (obj.get("rooms").and_then(Value::as_u64), total_rows) else {
+        return Err("chat.transport answered an unrecognized payload".into());
+    };
+    let provider = nonempty_str(&obj, "provider").unwrap_or("chat transport");
+    let availability = nonempty_str(&obj, "availability").unwrap_or("observed");
+    let room_word = if rooms == 1 { "room" } else { "rooms" };
+    let row_word = if rows == 1 { "row" } else { "rows" };
+    let summary = format!("{provider} ({availability}): {rows} {row_word} across {rooms} {room_word}");
+    let mut notes = Vec::new();
+    if let Some(window_s) = obj.get("window_s").and_then(Value::as_u64) {
+        notes.push(Value::String(format!("census window: {window_s}s")));
+    }
+    obj.insert("lines".into(), json!([summary]));
+    obj.insert("notes".into(), Value::Array(notes));
+    Ok((Value::Object(obj), Some(rows)))
+}
+
+/// Merge live `identity.stats` (duty 2) and `chat.transport` (duty 9) reads onto the file-backed Signing page.
+/// Leaves `base` untouched when no `LocalOp` is bound (standalone file-backed tests).
+pub fn signing(mut base: PageData, sources: &LiveSources) -> PageData {
+    let Some(op) = sources.op.as_ref() else { return base; };
+    let identity_ok = match op("identity.stats", Map::new()) {
+        Ok(Value::Object(obj)) => {
+            let ok = obj.get("refused").and_then(Value::as_str).is_none();
+            let rep = if ok {
+                SourceReport::ready("seat identity", Path::new("identity.stats"), true, 0)
+            } else {
+                let why = nonempty_str(&obj, "refused").unwrap_or("identity.stats refused").to_owned();
+                SourceReport::unknown("seat identity", Path::new("identity.stats"), true, why)
+            };
+            base.sources.push(rep);
+            base.facts.insert("identity".into(), Value::Object(obj));
+            ok
+        }
+        Ok(_) => {
+            let why = "identity.stats answered no object".to_owned();
+            base.sources.push(SourceReport::unknown("seat identity", Path::new("identity.stats"), true, why.clone()));
+            base.facts.insert("identity".into(), json!({"refused": why}));
+            false
+        }
+        Err(why) => {
+            base.sources.push(SourceReport::unknown("seat identity", Path::new("identity.stats"), true, why.clone()));
+            base.facts.insert("identity".into(), json!({"refused": why}));
+            false
+        }
+    };
+    let transport_ok = match op("chat.transport", Map::new()).and_then(adapt_transport) {
+        Ok((tr, total_rows)) => {
+            base.sources.push(SourceReport::ready("chat transport", Path::new("chat.transport"), true, 0));
+            base.facts.insert("transport".into(), tr);
+            if let Some(rows) = total_rows {
+                base.facts.insert("chat".into(), json!({"rows": rows}));
+            }
+            true
+        }
+        Err(why) => {
+            base.sources.push(SourceReport::unknown("chat transport", Path::new("chat.transport"), true, why.clone()));
+            base.facts.insert("transport".into(), json!({"refused": why}));
+            false
+        }
+    };
+    if base.state == "unknown" && (identity_ok || transport_ok) {
+        if !base.facts.contains_key("chain") {
+            let (why, path) = base.sources.first().map_or_else(
+                || ("attestation chain did not read".to_owned(), String::new()),
+                |s| (s.why.clone().unwrap_or_else(|| "attestation chain did not read".to_owned()), s.path.clone()),
+            );
+            base.facts.insert("chain".into(), json!({"state": "UNKNOWN", "why": why, "path": path}));
+        }
+        if !base.facts.contains_key("read_at") {
+            base.facts.insert("read_at".into(), json!(now_s()));
+        }
+        base.state = "ok".into();
+    }
+    base
+}
+
+// The planner's BURST_OF group (task/13848). The five-hour view and account rooms are
+// evidence for the same week, not additional budgets. Never match display names or seat suffixes.
+fn gemini_room(p: &Value) -> bool {
+    let group = |k| str_at(p, k).is_some_and(|g| g.eq_ignore_ascii_case("gemini models"));
+    (p["family"] == "antigravity" && group("quota_group")) || group("burst_of")
+}
+
+/// Only the board decides the joint balance, burn and sustainable rate. In particular, the
+/// pane's own left_pct/reset_h can describe a different window than its weekly meter.
+fn weekly_card(read: &BoardRead) -> Option<Value> {
+    let board = &read.doc;
+    let rooms = board["pools"]["rooms"].as_array()?;
+    let accounts = rooms.iter().filter(|r| gemini_room(r) && r["account"].is_string());
+    let mut draw = Vec::new();
+    let mut notes = Vec::new();
+    let mut unread = false;
+    for r in accounts {
+        let name = r["account"].as_str()?;
+        let meter = &r["weekly_meter"];
+        let reset = meter["reset"].as_f64().zip(board["at"].as_f64()).filter(|(t, at)| t > at).map(|(t, at)| (t - at) / 3600.0);
+        if let (Some(left), Some(h)) = (meter["left"].as_f64(), reset) {
+            draw.push(json!({"label":name, "left_pct":left, "pool_pct":left, "reset_h":h}));
+            if let Some(note) = str_at(r, "last_good_note") { notes.push(format!("{name}: {note}")); }
+        } else {
+            unread = true;
+            notes.push(format!("{name} unread"));
+            draw.push(json!({"label":name, "why":str_at(r, "why").unwrap_or("weekly meter unread")}));
+        }
+    }
+    let mode = board["modes"].as_array().into_iter().flatten()
+        .find(|m| m["family"] == "antigravity" && m["pool"] == "gemini models weekly");
+    if draw.len() < 2 && mode.is_none() && !rooms.iter().any(|r| gemini_room(r) && r["weekly_view"] == true) { return None; }
+    let mut card = json!({"name":"Gemini", "family":"antigravity", "scope":"shared", "weekly":true,
+        "state":"UNKNOWN", "accounts":draw.len(), "draw":draw});
+    if let Some(m) = mode.filter(|m| !unread && draw.len() >= 2 && m["capacity_pct"].as_f64() == Some(100.0 * draw.len() as f64)) {
+        card["state"] = m["mode"].clone();
+        card["left_pct"] = m["read_pct"].clone();
+        for key in ["capacity_pct", "burn_pct_h", "pace_pct_h"] { card[key] = m[key].clone(); }
+        let rate = |key: &str| m[key].as_f64().map_or_else(|| "unread".into(), |v| format!("{v:.2}%/h"));
+        notes.push(format!("burn {}, allowed {}", rate("burn_pct_h"), rate("pace_pct_h")));
+        let seats = board["projects"].as_object().into_iter().flat_map(|ps| ps.values())
+            .flat_map(|p| p["seats"].as_array().into_iter().flatten())
+            .filter(|s| s["effective_cap_evidence"]["pool_id"] == m["pool"] && !is_inactive_seat(str_at(s, "live")))
+            .filter_map(|s| Some(format!("{} {}", str_at(s, "seat")?, s["effective_cap"].as_i64()?))).collect::<Vec<_>>();
+        if !seats.is_empty() { notes.push(format!("lane ceilings: {}", seats.join(", "))); }
+    } else {
+        notes.push("combined week unread".into());
+    }
+    if let Some(age) = read.held_age {
+        card["board_age_s"] = json!(age.as_secs());
+        notes.push(format!("board read {} min ago", age.as_secs() / 60));
+    }
+    card["says"] = json!(notes.join("; "));
+    Some(card)
+}
+
+fn replace_weekly(rooms: &mut Vec<Value>, read: Result<&BoardRead, &str>) {
+    let card = read.ok().and_then(weekly_card).or_else(|| {
+        // A failed board read must not resurrect the two even-pace cards as decisions.
+        let board_rooms = read.ok().and_then(|r| r.doc["pools"]["rooms"].as_array());
+        (rooms.iter().filter(|p| gemini_room(p)).count() > 1 && board_rooms.is_none_or(Vec::is_empty))
+            .then(|| json!({"name":"Gemini", "family":"antigravity", "state":"UNKNOWN", "weekly":true,
+                            "says":read.err().unwrap_or("combined week unread")}))
+    });
+    if let Some(card) = card {
+        rooms.retain(|p| !gemini_room(p));
+        rooms.push(card);
+    }
+}
+
+pub fn quota(mut base: PageData, sources: &LiveSources, cache: &BoardCache, ttl_s: f64) -> PageData {
+    let Some(op) = sources.op.as_ref() else { return base };
+    let Some(pools) = base.facts.get_mut("document").and_then(|d| d.get_mut("pools")).and_then(Value::as_array_mut) else { return base };
+    let path = Path::new("fleet capacity board --json --all");
+    match cache.get_or_refresh(op, ttl_s) {
+        Ok(read) => {
+            replace_weekly(pools, Ok(&read));
+            base.sources.push(SourceReport::ready("capacity board", path, true, 0));
+        }
+        Err(why) => {
+            replace_weekly(pools, Err(&why));
+            base.sources.push(SourceReport::unknown("capacity board", path, true, why));
+        }
+    }
+    base
+}
+
+/// Enrich `/pulse` with live free lanes and pool rooms from `fleet capacity board --json --all` when bound.
+/// Uses the `Console`-scoped stale-while-revalidate `board_cache` (under `settings.seats_ttl_s`) so
+/// warm `/pulse` draws never block 200+ ms on `fleet capacity board` while hub vitals stay live.
+pub fn pulse(mut base: PageData, sources: &LiveSources, board_cache: &BoardCache, ttl_s: f64) -> PageData {
+    let Some(op) = sources.op.as_ref() else { return base };
+    if base.state != "ok" {
+        return base;
+    }
+    let snapshot = base.facts.get_mut("rows").and_then(Value::as_array_mut)
+        .and_then(|rs| rs.iter_mut().rev().find(|r| crate::pages_ops_supply::is_pulse_snapshot(r)));
+    let snap = match snapshot {
+        Some(s) => s,
+        None => match base.facts.get_mut("document").filter(|s| crate::pages_ops_supply::is_pulse_snapshot(s)) {
+            Some(s) => s,
+            None => return base,
+        },
+    };
+    let path = Path::new("fleet capacity board --json --all");
+    match board_cache.get_or_refresh(op, ttl_s) {
+        Ok(read) => {
+            let mut lanes = summarize_board_lanes(&read.doc);
+            if let Some(age) = read.held_age { lanes["board_age_s"] = json!(age.as_secs()); }
+            snap["lanes"] = lanes;
+            if let Some(cap) = snap.get_mut("capacity").filter(|v| v.is_object()) {
+                if let Some(rooms) = read.doc["pools"]["rooms"].as_array().filter(|a| !a.is_empty()) {
+                    cap["pools"] = json!({"rooms":rooms});
+                }
+                if let Some(rooms) = cap["pools"]["rooms"].as_array_mut() { replace_weekly(rooms, Ok(&read)); }
+            }
+            base.sources.push(SourceReport::ready("capacity board", path, true, 0));
+        }
+        Err(why) => {
+            snap["lanes"] = json!({"state":"UNKNOWN", "why":why});
+            if let Some(rooms) = snap.pointer_mut("/capacity/pools/rooms").and_then(Value::as_array_mut) {
+                replace_weekly(rooms, Err(&why));
+            }
+            base.sources.push(SourceReport::unknown("capacity board", path, true, why));
+        }
+    }
+    base
+}
+
+/// Short one-line summary for a seat's `Later` column on `/plan`; full per-seat diagnostics live on `/capacity`.
+fn compact_later_why(s: &Value) -> &str {
+    if str_at(s, "live").is_some_and(|w| w.eq_ignore_ascii_case("asleep")) {
+        return "asleep (once woken)";
+    }
+    let Some(raw) = str_at(s, "effective_why").map(str::trim).filter(|w| !w.is_empty()) else {
+        return "0 free lanes now";
+    };
+    let head = raw.split_once(": ").map_or(raw, |(h, _)| h);
+    let head = head.split_once(" (").map_or(head, |(h, _)| h).trim();
+    if head.is_empty() { "0 free lanes now" } else { head }
+}
+
+/// Enrich `/plan` with live free lanes and per-project `now`/`later` seats from `fleet capacity board --json --all`.
+pub fn plan(mut base: PageData, sources: &LiveSources, board_cache: &BoardCache, ttl_s: f64) -> PageData {
+    let Some(op) = sources.op.as_ref() else { return base };
+    if base.state != "ok" {
+        return base;
+    }
+    let read = match board_cache.get_or_refresh(op, ttl_s) {
+        Ok(read) => read,
+        Err(why) => {
+            if let Some(root) = base.facts.get_mut("document").and_then(Value::as_object_mut) {
+                if let Some(res) = root.get_mut("resources").and_then(Value::as_object_mut) {
+                    res.insert("state".into(), json!("UNKNOWN"));
+                    res.insert("why".into(), json!(why));
+                }
+            }
+            base.sources.push(SourceReport::unknown("capacity board", Path::new("fleet capacity board --json --all"), true, why));
+            return base;
+        }
+    };
+    let doc = &read.doc;
+    let mut lanes = summarize_board_lanes(doc);
+    if let Some(age) = read.held_age {
+        if let Some(m) = lanes.as_object_mut() {
+            m.insert("board_age_s".into(), json!(age.as_secs()));
+        }
+    }
+    let mut by_project: BTreeMap<String, (Vec<Value>, Vec<Value>)> = BTreeMap::new();
+    for (proj, p) in doc.get("projects").and_then(Value::as_object).into_iter().flatten() {
+        let entry = by_project.entry(proj.clone()).or_default();
+        for s in p.get("seats").and_then(Value::as_array).into_iter().flatten() {
+            if is_inactive_seat(str_at(s, "live")) {
+                continue;
+            }
+            let Some(seat) = str_at(s, "seat").filter(|x| !x.is_empty()) else { continue };
+            match s.get("available").and_then(Value::as_i64) {
+                Some(avail) if avail > 0 => {
+                    entry.0.push(json!({"seat": seat, "why": format!("{avail} free lane{}", if avail == 1 { "" } else { "s" }), "wake": false}));
+                }
+                _ => {
+                    entry.1.push(json!({"seat": seat, "until": compact_later_why(s)}));
+                }
+            }
+        }
+    }
+    if let Some(root) = base.facts.get_mut("document").and_then(Value::as_object_mut) {
+        if let Some(res) = root.get_mut("resources").and_then(Value::as_object_mut) {
+            if let Some(card) = weekly_card(&read) { res.insert("weekly".into(), card); }
+            if let Some(lm) = lanes.as_object() {
+                for k in ["seats", "free_seats", "free_lanes", "seats_unknown", "families_free", "basis", "board_age_s"] {
+                    if let Some(v) = lm.get(k) {
+                        res.insert(k.into(), v.clone());
+                    }
+                }
+                res.insert("state".into(), json!("ok"));
+            }
+        }
+        if let Some(items) = root.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                if item.contains_key("now") && item.contains_key("later") {
+                    continue;
+                }
+                let proj = item.get("project").and_then(Value::as_str).unwrap_or("");
+                let (now_seats, later_seats) = by_project.get(proj).cloned().unwrap_or_default();
+                item.entry("now".to_owned()).or_insert_with(|| Value::Array(now_seats));
+                item.entry("later".to_owned()).or_insert_with(|| Value::Array(later_seats));
+            }
+        }
+        base.sources.push(SourceReport::ready("capacity board", Path::new("fleet capacity board --json --all"), true, 0));
+    }
+    base
+}
+
+/// The page `key` reads live when its source is bound, else None so standalone file-backed tests keep working.
+pub fn read(key: &str, sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> Option<PageData> {
+    match key {
+        "work" if sources.op.is_some() => Some(work(sources, settings, query)),
+        "whispers" if sources.op.is_some() => Some(whispers(sources, settings, query)),
+        "settings" if sources.settings.is_some() => Some(settings_page(sources, settings, query)),
+        "capacity" if sources.op.is_some() => Some(capacity(sources)),
+        _ => None,
+    }
+}

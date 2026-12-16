@@ -1,0 +1,20 @@
+[package]
+name = "fleetd-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "Gen5 Fleet release door, systemd units, follow/handover, canary, export, and pieces."
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+fleetd-store = { path = "../fleetd-store" }
+# The `Body` trait its `q:pieces` projection implements (fleetd-bones does not depend on this crate).
+fleetd-bones = { path = "../fleetd-bones" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+# The flip's seat-config pass runs in the selected release's own binary (fleetd-front's `tick release follow seat-config`);
+# the follower tests stand that binary in with the same passes.
+fleetd-seats = { path = "../fleetd-seats" }

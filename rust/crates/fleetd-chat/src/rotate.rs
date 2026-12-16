@@ -1,0 +1,1955 @@
+//! Rotated-cursor remap (gen3 `chatread/parts/rotate.py` `_remapped` + `remap_cursors`) and the byte-window retention pass gen5's
+//! `rotate_flush::window_retention` drives. One owner for the two: `remap_cursors` puts every cursor of a room on the new inode
+//! beside the file install in ONE cursor transaction (`cursor::commit_with_finish`), so a reader never sees a cursor naming a
+//! generation the room no longer is.
+//!
+//! gen3 named this `remap_cursors`; the name is kept for the search it answers.
+
+use crate::cursor;
+use crate::error::Result;
+use crate::meld::standing::{self, StandingRow, CARRY_SUFFIX};
+use crate::render::Row;
+use crate::settings::Settings;
+use crate::statkey::Lru;
+use crate::store::{atomic_write, slug, ChatStore, LOCK_FAMILY, ROWHOME_FAMILY};
+use fleetd_infra::fs::LockGuard;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// `_remapped(row, old, cut, new, mapping)`: the row on the new file. `off`/`base` move back by the cut; `ct` is the old
+/// generation's and is dropped; `at` (the [dev, ino, off] witness) moves only when it named the old file at the row's own
+/// offset; `held`/`done` occurrence tokens naming the old file are respelled for the new one, or dropped when they name a
+/// start the cut removed.
+pub fn remapped(
+    row: &Map<String, Value>,
+    old: (u64, u64),
+    cut: u64,
+    new: (u64, u64),
+    mapping: &BTreeMap<u64, String>,
+) -> Map<String, Value> {
+    let mut out = row.clone();
+    out.insert("dev".into(), Value::from(new.0));
+    out.insert("ino".into(), Value::from(new.1));
+    out.remove("ct");
+    let off = row.get("off").and_then(Value::as_u64).unwrap_or(0);
+    out.insert("off".into(), Value::from(off.saturating_sub(cut)));
+    let base = row.get("base").and_then(Value::as_u64).unwrap_or(0);
+    out.insert("base".into(), Value::from(base.saturating_sub(cut)));
+    if let Some(Value::Array(at)) = row.get("at") {
+        let named = at.len() == 3
+            && at[0].as_u64() == Some(old.0)
+            && at[1].as_u64() == Some(old.1)
+            && at[2].as_u64() == Some(off);
+        if named {
+            out.insert("at".into(), json!([new.0, new.1, off.saturating_sub(cut)]));
+        }
+    }
+    for field in ["held", "done"] {
+        let tokens: Vec<String> = row
+            .get(field)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut moved: BTreeSet<String> = BTreeSet::new();
+        for token in tokens {
+            if let Some(parts) = cursor::occurrence_parts(&token) {
+                if (parts.0, parts.1) == old {
+                    if let Some(to) = mapping.get(&parts.2) {
+                        moved.insert(to.clone());
+                    }
+                }
+            }
+        }
+        cursor::set_tokens(&mut out, field, moved);
+    }
+    out
+}
+
+/// `remap_cursors(room, old, cut, new, retained_starts, install)`: every cursor of `room` whose `[dev, ino]` is `old` onto `new`,
+/// and `install` (the file replace), in one cursor transaction. `retained_starts` are the byte offsets of the rows the cut kept;
+/// each occurrence of the old file at a retained start maps to its new offset (`start - cut`). -> (whether the transaction landed,
+/// how many cursors it moved).
+pub fn remap_cursors(
+    store: &ChatStore,
+    room: &str,
+    old: (u64, u64),
+    cut: u64,
+    new: (u64, u64),
+    retained_starts: &[u64],
+    install: &dyn Fn() -> std::io::Result<()>,
+) -> Result<(bool, usize)> {
+    let key = slug(room);
+    let items = cursor::entries(store, &key)?;
+    remap_cursors_items(store, old, cut, new, retained_starts, &items, install)
+}
+
+fn remap_cursors_items(
+    store: &ChatStore,
+    old: (u64, u64),
+    cut: u64,
+    new: (u64, u64),
+    retained_starts: &[u64],
+    items: &[cursor::CursorName],
+    install: &dyn Fn() -> std::io::Result<()>,
+) -> Result<(bool, usize)> {
+    let mut mapping: BTreeMap<u64, String> = BTreeMap::new();
+    for start in retained_starts {
+        mapping.insert(
+            *start,
+            cursor::occurrence(new.0, new.1, start.saturating_sub(cut)),
+        );
+    }
+    let mut updates: BTreeMap<PathBuf, Value> = BTreeMap::new();
+    for name in items {
+        let bytes = match fleetd_infra::fs::read_regular(&name.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let row = serde_json::from_slice::<Value>(&bytes)?;
+        let Some(row) = row.as_object() else {
+            return Err(crate::error::ChatError::UnknownStorage(format!(
+                "cursor {} is not a JSON object",
+                name.path.display()
+            )));
+        };
+        let same = row.get("dev").and_then(Value::as_u64) == Some(old.0)
+            && row.get("ino").and_then(Value::as_u64) == Some(old.1);
+        if same {
+            updates.insert(
+                name.path.clone(),
+                Value::Object(remapped(row, old, cut, new, &mapping)),
+            );
+        }
+    }
+    let moved = updates.len();
+    Ok((cursor::commit_with_finish(store, updates, install), moved))
+}
+
+struct RoomEstateGuard {
+    _txn: cursor::Closure,
+    _guards: Vec<LockGuard>,
+}
+
+fn take_cursor_lock(store: &ChatStore, name: &str, cutoff: Option<Instant>) -> Result<LockGuard> {
+    let path = store.state_path(LOCK_FAMILY, name);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let settings = store.settings();
+    let shared = Instant::now() + fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s").max(0.0));
+    let poll = Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
+    let deadline = cutoff.map_or(shared, |at| at.min(shared));
+    cursor::check_cutoff(cutoff)?;
+    let guard = LockGuard::exclusive_until(&path, deadline, poll)?;
+    cursor::check_cutoff(cutoff)?;
+    Ok(guard)
+}
+
+/// Hold a room's full cursor-estate lock chain in gen3 order: topology -> room -> sorted estates -> room txn.
+fn lock_room_estate_until(
+    store: &ChatStore,
+    room: &str,
+    extra_paths: &[PathBuf],
+    cutoff: Option<Instant>,
+) -> Result<(RoomEstateGuard, Vec<cursor::CursorName>)> {
+    let key = slug(room);
+    let mut guards = Vec::new();
+    guards.push(take_cursor_lock(store, ".cursor-topology.lock", cutoff)?);
+    guards.push(take_cursor_lock(store, &format!(".cursor-room.{key}.lock"), cutoff)?);
+    let items = cursor::entries(store, &key)?;
+    let mut seats: BTreeSet<String> = items.iter().map(|i| i.seat_key.clone()).collect();
+    for p in extra_paths {
+        if let Some(n) = cursor::parse_cursor_path(p) {
+            seats.insert(n.seat_key);
+        }
+    }
+    for seat in &seats {
+        guards.push(take_cursor_lock(store, &format!(".cursor-estate.{seat}.lock"), cutoff)?);
+    }
+    let txn = cursor::lock_room_until(store, &key, cutoff)?;
+    Ok((RoomEstateGuard { _txn: txn, _guards: guards }, items))
+}
+
+fn remap_cursors_bounded(
+    store: &ChatStore,
+    room: &str,
+    files: ((u64, u64), (u64, u64)),
+    cut: u64,
+    retained_starts: &[u64],
+    deadline: Instant,
+    install: &dyn Fn() -> std::io::Result<()>,
+) -> Result<(bool, usize)> {
+    let (_guard, items) = lock_room_estate_until(store, room, &[], Some(deadline))?;
+    remap_cursors_items(store, files.0, cut, files.1, retained_starts, &items, install)
+}
+
+// ---------------------------------------------------------------------------
+// rowhome `.reborn`: cut steps so a cursor stranded on a cut's old inode
+// carries forward instead of regressing to the reboot restore marker
+// (gen3 ba1af5b78f6e + faf5e6d54623 `rowhome.py` `reborn`, `carried_forward`).
+// ---------------------------------------------------------------------------
+
+pub(crate) const REBORN_KEEP: usize = 256;
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+pub(crate) fn reborn_path(store: &ChatStore, room: &str) -> PathBuf {
+    store.state_path(ROWHOME_FAMILY, &format!("{}.reborn", slug(room)))
+}
+
+pub(crate) fn boot_id() -> String {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    let mut fh = match fleetd_infra::fs::open_no_follow(Path::new(BOOT_ID_PATH), &mut opts, false) {
+        Ok(f) => f,
+        Err(_) => return String::new(),
+    };
+    let mut text = String::new();
+    if fh.read_to_string(&mut text).is_ok() { text.trim().to_string() } else { String::new() }
+}
+
+/// `rowhome.reborn`: append one cut step to `state/rowhome/<room>.reborn`, trimming past `2 * REBORN_KEEP`.
+pub(crate) fn record_reborn(store: &ChatStore, room: &str, old: (u64, u64), new: (u64, u64), cut: u64) -> std::io::Result<()> {
+    let path = reborn_path(store, room);
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let mut line = serde_json::to_vec(&json!({"old": [old.0, old.1], "new": [new.0, new.1], "cut": cut}))
+        .map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    let mut append_opts = fs::OpenOptions::new();
+    append_opts.create(true).append(true);
+    let mut fh = fleetd_infra::fs::open_no_follow(&path, &mut append_opts, false)?;
+    if !fh.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "reborn path must be a regular file",
+        ));
+    }
+    fh.write_all(&line)?;
+    let data = fleetd_infra::fs::read_regular(&path)?;
+    let lines: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
+    if lines.len() > 2 * REBORN_KEEP {
+        let mut out = serde_json::to_vec(&json!({"trimmed": boot_id()})).map_err(std::io::Error::other)?;
+        out.push(b'\n');
+        for l in &lines[lines.len().saturating_sub(REBORN_KEEP)..] {
+            let trimmed = serde_json::from_slice::<Value>(l).ok().and_then(|v| v.as_object().map(|m| m.contains_key("trimmed"))).unwrap_or(false);
+            if !trimmed { out.extend_from_slice(l); }
+        }
+        atomic_write(&path, &out).map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
+type RebornSteps = HashMap<(u64, u64), ((u64, u64), u64)>;
+
+fn reborn_steps(store: &ChatStore, room: &str) -> (RebornSteps, Option<String>) {
+    let path = reborn_path(store, room);
+    let data = match fleetd_infra::fs::read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (HashMap::new(), None),
+        Err(_) => return (HashMap::new(), Some(String::new())),
+    };
+    let (mut steps, mut trimmed) = (HashMap::new(), None);
+    for raw in data.split(|&b| b == b'\n') {
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(raw) else { continue };
+        if let Some(t) = map.get("trimmed") {
+            trimmed = Some(t.as_str().unwrap_or("").to_string());
+            continue;
+        }
+        let pair = |k: &str| map.get(k)?.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a[0].as_u64()?, a[1].as_u64()?)));
+        if let (Some(old), Some(new), Some(cut)) = (pair("old"), pair("new"), map.get("cut").and_then(Value::as_u64)) {
+            steps.insert(old, (new, cut));
+        }
+    }
+    (steps, trimmed)
+}
+
+/// `rowhome.carried_forward` (gen3 ba1af5b78f6e + faf5e6d54623).
+pub(crate) fn carried_forward(store: &ChatStore, room: &str, dev: u64, ino: u64, off: u64, current: (u64, u64)) -> (bool, Option<u64>) {
+    let (steps, trimmed) = reborn_steps(store, room);
+    let mut at = (dev, ino);
+    if !steps.contains_key(&at) {
+        if let Some(t) = trimmed {
+            let boot = boot_id();
+            if t.is_empty() || boot.is_empty() || t == boot { return (true, None); }
+        }
+        return (false, None);
+    }
+    let (mut seen, mut cur_off) = (BTreeSet::new(), off);
+    while at != current {
+        if !seen.insert(at) { return (true, None); }
+        let Some(&(next_at, cut)) = steps.get(&at) else { return (true, None) };
+        at = next_at;
+        cur_off = cur_off.saturating_sub(cut);
+    }
+    (true, Some(cur_off))
+}
+
+/// Monotonic + live-inode guard for `cursor::commit` (gen3 bb7f9ce222ea, faf5e6d54623).
+pub(crate) fn cursor_write_allowed(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool, next: &Value) -> bool {
+    let (Some(old), None) = cursor::checked(store, room, seat, session, beacon) else { return true };
+    let (old_pos, new_pos) = (cursor::position(&old), cursor::position(next));
+    if let Some(st) = fs::symlink_metadata(store.room_path(room)).ok().filter(|st| st.file_type().is_file()) {
+        let live = (Some(st.dev()), Some(st.ino()));
+        if cursor::behind(old_pos, new_pos) && (old_pos.0, old_pos.1) == live
+            && st.size() >= old_pos.2.unwrap_or(0) && !cursor::replaced_in_place(&st, &old)
+        {
+            return false;
+        }
+        if (old_pos.0, old_pos.1) == live && new_pos.0.is_some() && new_pos.1.is_some() && (new_pos.0, new_pos.1) != live {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// the offset map and receipt mover a rewrite shares with a rotation (gen3 redactrow._offset_mappers/_remap_cursor,
+// parts/receipts.py): one owner each, so a redact and a retention pass move a cursor the same way.
+// ---------------------------------------------------------------------------
+
+/// Where a byte offset of the old file lands in the rewritten one (redactrow._offset_mappers).
+pub(crate) struct Offsets {
+    pub(crate) old_starts: Vec<u64>,
+    pub(crate) old_ends: Vec<u64>,
+    pub(crate) new_starts: Vec<u64>,
+    pub(crate) new_ends: Vec<u64>,
+    pub(crate) old_size: u64,
+    pub(crate) new_size: u64,
+}
+
+impl Offsets {
+    pub(crate) fn boundary(&self, off: u64) -> Option<u64> {
+        if off == 0 {
+            return Some(0);
+        }
+        if off == self.old_size {
+            return Some(self.new_size);
+        }
+        let s = self
+            .old_starts
+            .binary_search(&off)
+            .ok()
+            .map(|i| self.new_starts[i]);
+        s.or_else(|| {
+            self.old_ends
+                .binary_search(&off)
+                .ok()
+                .map(|i| self.new_ends[i])
+        })
+    }
+
+    pub(crate) fn start(&self, off: u64) -> u64 {
+        // A row's start maps to that row's new start before any boundary rule: the first row of a file the restore moved
+        // down starts at byte 0 of the old file and at the restored rows' end in the new one (boundary(0) answers 0).
+        if let Ok(i) = self.old_starts.binary_search(&off) {
+            return self.new_starts[i];
+        }
+        if let Some(b) = self.boundary(off) {
+            return b;
+        }
+        if off >= self.old_size || self.old_starts.is_empty() {
+            return self.new_size;
+        }
+        let idx = self
+            .old_starts
+            .partition_point(|s| *s <= off)
+            .saturating_sub(1);
+        self.new_starts[idx]
+    }
+
+    pub(crate) fn end(&self, off: u64) -> u64 {
+        if let Some(b) = self.boundary(off) {
+            return b;
+        }
+        if off >= self.old_size || self.old_ends.is_empty() {
+            return self.new_size;
+        }
+        let idx = self.old_ends.partition_point(|e| *e < off);
+        self.new_ends[idx.min(self.new_ends.len() - 1)]
+    }
+}
+
+/// redactrow._remap_cursor.
+pub(crate) fn remap_cursor(row: &Row, old: (u64, u64), new: (u64, u64), map: &Offsets) -> Row {
+    let mut out = row.clone();
+    out.insert("dev".into(), json!(new.0));
+    out.insert("ino".into(), json!(new.1));
+    out.remove("ct");
+    let old_off = row.get("off").and_then(Value::as_u64).unwrap_or(0);
+    let off = map.end(old_off);
+    out.insert("off".into(), json!(off));
+    if row.contains_key("base") {
+        out.insert(
+            "base".into(),
+            json!(map.end(row.get("base").and_then(Value::as_u64).unwrap_or(0))),
+        );
+    }
+    if row.get("at") == Some(&json!([old.0, old.1, old_off])) {
+        out.insert("at".into(), json!([new.0, new.1, off]));
+    }
+    for field in ["held", "done"] {
+        let mut tokens: Vec<String> = row
+            .get(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| cursor::occurrence_parts(&crate::render::py_str(t)))
+            .filter(|(d, i, _)| (*d, *i) == old)
+            .map(|(_, _, s)| cursor::occurrence(new.0, new.1, map.start(s)))
+            .collect();
+        tokens.sort();
+        tokens.dedup();
+        if tokens.is_empty() {
+            out.remove(field);
+        } else {
+            out.insert(field.into(), json!(tokens));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// re-anchoring by row key across a journal restore (12-09). The restore writes a room under a new inode, and after a reboot
+// the file the cursors name is gone with the tmpfs, so no offset map exists. Each cursor names the row it stands after; the
+// end of that row in the file the room now is, is where it stands again. One whose row did not come back stands at the
+// room's start: the earliest place that skips no unread row, as delivery.rs resets a cursor that reaches EOF without its
+// anchor (duplicate replay is accepted, loss is forbidden). One room's cursors move in one transaction beside the room's
+// install (as `remap_cursors` moves them beside a rotation's), so no reader sees a cursor naming a dead inode.
+// ---------------------------------------------------------------------------
+
+/// How one room's cursors were put on the room file a restore wrote.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Reanchored {
+    /// Stood after a row this file holds: now after that row here.
+    pub anchored: usize,
+    /// Stood at the room's start (`row: null`, or no anchor at offset 0): at the start here.
+    pub start: usize,
+    /// Named the live file the restore rewrote: moved down by the restored rows put above it.
+    pub shifted: usize,
+    /// Stood after a row this file does not hold (journaled without its id, older than the restore window, or never
+    /// journaled): at the room's start, so every row the room holds is delivered again rather than one skipped.
+    pub rewound: usize,
+    /// A WAKE cursor (`.beacon-`) whose row did not come back: after this boot's restore marker, so the rows the restore put
+    /// back ring no one again (12-09, Neon: a rewound wake cursor re-rang every old @mention, DM and owner row). Its read
+    /// cursor is rewound, so a read still delivers them.
+    pub wake_at_marker: usize,
+    /// Would not read or parse as a cursor row: left where it was and counted, never taken for absent.
+    pub unreadable: usize,
+}
+
+impl Reanchored {
+    pub fn add(&mut self, other: Reanchored) {
+        self.anchored += other.anchored;
+        self.start += other.start;
+        self.shifted += other.shifted;
+        self.rewound += other.rewound;
+        self.wake_at_marker += other.wake_at_marker;
+        self.unreadable += other.unreadable;
+    }
+
+    pub fn moved(&self) -> usize {
+        self.anchored + self.start + self.shifted + self.rewound + self.wake_at_marker
+    }
+}
+
+impl Offsets {
+    /// The live rows of `old` kept byte for byte `by` bytes further down (the restore puts the journal's rows above them).
+    pub(crate) fn shifted(old: &[u8], by: u64) -> Self {
+        let mut old_starts = Vec::new();
+        let mut old_ends = Vec::new();
+        let mut start = 0usize;
+        while start < old.len() {
+            let end = old[start..].iter().position(|&b| b == b'\n').map_or(old.len(), |i| start + i + 1);
+            old_starts.push(start as u64);
+            old_ends.push(end as u64);
+            start = end;
+        }
+        let pad = u64::from(!old.is_empty() && !old.ends_with(b"\n"));
+        let new_starts = old_starts.iter().map(|s| s + by).collect();
+        let mut new_ends: Vec<u64> = old_ends.iter().map(|e| e + by).collect();
+        if let Some(last) = new_ends.last_mut() {
+            *last += pad;
+        }
+        Offsets { old_starts, old_ends, new_starts, new_ends, old_size: old.len() as u64, new_size: by + old.len() as u64 + pad }
+    }
+}
+
+/// The live file a restore rewrote and where its rows went.
+pub(crate) struct Shift {
+    pub(crate) old: (u64, u64),
+    pub(crate) map: Offsets,
+}
+
+enum Target {
+    Shift,
+    /// The offset and the row key it stands after (`None`: the room's start).
+    At(u64, Option<String>),
+}
+
+/// One room's cursor moves, worked out against the bytes the room will hold, before they are written.
+pub(crate) struct Plan {
+    moves: Vec<(PathBuf, Map<String, Value>, Target)>,
+    pub(crate) counts: Reanchored,
+    /// The cursor files that would not read or parse (`counts.unreadable`), for the restore's report.
+    pub(crate) unreadable: Vec<PathBuf>,
+}
+
+impl Plan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.moves.is_empty()
+    }
+
+    /// The cursor images on the file `new` (`[dev, ino]`), for one `cursor::commit_with_finish`.
+    pub(crate) fn images(&self, new: (u64, u64), shift: Option<&Shift>) -> BTreeMap<PathBuf, Value> {
+        let mut out = BTreeMap::new();
+        for (path, row, target) in &self.moves {
+            let image = match (target, shift) {
+                (Target::Shift, Some(s)) => remap_cursor(row, s.old, new, &s.map),
+                (Target::Shift, None) => continue,
+                (Target::At(off, key), _) => {
+                    let mut img = row.clone();
+                    img.insert("dev".into(), json!(new.0));
+                    img.insert("ino".into(), json!(new.1));
+                    img.insert("off".into(), json!(off));
+                    img.insert("base".into(), json!(0));
+                    img.remove("ct");
+                    let key = key.as_ref().map_or(Value::Null, |k| json!(k));
+                    img.insert("rid".into(), key.clone());
+                    img.insert("v".into(), json!(cursor::CURSOR_VERSION));
+                    img.insert("row".into(), key);
+                    img.insert("at".into(), json!([new.0, new.1, off]));
+                    // held/done name occurrences of the file that is gone: nothing maps them.
+                    cursor::set_tokens(&mut img, "held", BTreeSet::new());
+                    cursor::set_tokens(&mut img, "done", BTreeSet::new());
+                    img
+                }
+            };
+            out.insert(path.clone(), Value::Object(image));
+        }
+        out
+    }
+}
+
+/// Every cursor in the cursor directory by room slug, from one listing (`cursor::entries` lists the whole directory per room:
+/// 72,548 files over 212 rooms at the 12-09 boot).
+pub(crate) fn cursors_by_room(store: &ChatStore) -> Result<HashMap<String, Vec<cursor::CursorName>>> {
+    let mut out: HashMap<String, Vec<cursor::CursorName>> = HashMap::new();
+    let rd = match fs::read_dir(cursor::cursor_dir(store)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    for name in rd.flatten().filter_map(|e| cursor::parse_cursor_path(&e.path())) {
+        out.entry(name.room.clone()).or_default().push(name);
+    }
+    Ok(out)
+}
+
+/// Plan the moves of a room's cursors (`names`) onto a file holding `body`. A cursor already on `here` stands; one on
+/// `shift.old` moves by the shift; one with no position (`dev`/`ino` null) is left to the reader that mints it; any other
+/// is re-anchored by its row key (`cursor_row`, else `rid`, as readop.rs reads it) at that row's end in `body`, and when
+/// `body` holds no such row a read cursor stands at the start (`Reanchored::rewound`), never past a row it may not have read,
+/// and a wake cursor after this boot's restore marker (`Reanchored::wake_at_marker`): the restored rows are delivered on
+/// read, never rung again.
+pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: Option<(u64, u64)>, shift: Option<&Shift>) -> Result<Plan> {
+    let mut ends: HashMap<String, u64> = HashMap::new();
+    let mut start = 0usize;
+    while start < body.len() {
+        let Some(nl) = body[start..].iter().position(|&b| b == b'\n') else { break };
+        let end = start + nl + 1;
+        if let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(&body[start..end - 1]) {
+            ends.insert(crate::delivery::row_key(&row), end as u64);
+        }
+        start = end;
+    }
+    let mut plan = Plan { moves: Vec::new(), counts: Reanchored::default(), unreadable: Vec::new() };
+    // This boot's restore marker closes the rows the restore put back: a wake cursor whose row is gone stands after it.
+    let marker = names.first().map(|n| crate::wake::marker_id(&n.room));
+    let marker_end = marker.as_ref().and_then(|m| ends.get(m).copied());
+    for name in names {
+        let bytes = match fleetd_infra::fs::read_regular(&name.path) {
+            Ok(b) => b,
+            // Gone since the listing (a reader retired it): a proven absence, nothing to move.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                plan.counts.unreadable += 1;
+                plan.unreadable.push(name.path);
+                continue;
+            }
+        };
+        let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(&bytes) else {
+            plan.counts.unreadable += 1;
+            plan.unreadable.push(name.path);
+            continue;
+        };
+        let (Some(dev), Some(ino)) = (row.get("dev").and_then(Value::as_u64), row.get("ino").and_then(Value::as_u64)) else { continue };
+        if Some((dev, ino)) == here {
+            continue;
+        }
+        if shift.is_some_and(|s| s.old == (dev, ino)) {
+            plan.counts.shifted += 1;
+            plan.moves.push((name.path, row, Target::Shift));
+            continue;
+        }
+        let (known, key) = cursor::cursor_row(&Value::Object(row.clone()));
+        let key = if known { key.map(Some) } else { row.get("rid").and_then(Value::as_str).filter(|r| !r.is_empty()).map(|r| Some(r.to_string())) };
+        // A restore marker's id is the room's, every boot (wake::marker_id): the marker this cursor stood after closed the
+        // previous boot's restore, and the rows posted after it then now sit ABOVE this boot's marker, so its key names a
+        // different place here. Nothing in the restored room marks where that marker stood: the start, never past them.
+        let key = key.filter(|k| k.as_deref() != Some(crate::wake::marker_id(&name.room).as_str()));
+        let off = row.get("off").and_then(Value::as_u64).unwrap_or(0);
+        let target = match key {
+            Some(None) => Some(Target::At(0, None)),
+            None if off == 0 => Some(Target::At(0, None)),
+            Some(Some(k)) => ends.get(&k).map(|&end| Target::At(end, Some(k))),
+            None => None,
+        };
+        match target {
+            Some(t) => {
+                if matches!(t, Target::At(0, None)) {
+                    plan.counts.start += 1;
+                } else {
+                    plan.counts.anchored += 1;
+                }
+                plan.moves.push((name.path, row, t));
+            }
+            // Waking is not reading: the wake cursor stands after the marker, the read cursor at the start.
+            None if name.beacon && marker_end.is_some() => {
+                plan.counts.wake_at_marker += 1;
+                plan.moves.push((name.path, row, Target::At(marker_end.unwrap_or(0), marker.clone())));
+            }
+            None => {
+                plan.counts.rewound += 1;
+                plan.moves.push((name.path, row, Target::At(0, None)));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// parts/receipts.py: a delivery receipt follows its row's occurrence through a rewrite.
+pub(crate) struct Receipts<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) room: &'a str,
+}
+
+impl Receipts<'_> {
+    pub(crate) fn hash(parts: &[&str]) -> String {
+        fleetd_infra::crypto::sha256_hex(parts.join("\0").as_bytes())
+    }
+    pub(crate) fn row_dir(&self, id: &str) -> PathBuf {
+        self.root.join(Self::hash(&[&slug(self.room), id]))
+    }
+    pub(crate) fn occ_dir(&self, id: &str, occ: &str) -> PathBuf {
+        self.row_dir(id).join(Self::hash(&[occ]))
+    }
+    pub(crate) fn markers(&self, id: &str, occ: &str) -> std::io::Result<Vec<Row>> {
+        let mut names: Vec<PathBuf> = match fs::read_dir(self.occ_dir(id, occ)) {
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        names.sort();
+        let mut out = Vec::new();
+        for p in names {
+            let mut fh = fleetd_infra::fs::open_no_follow(
+                &p,
+                fs::OpenOptions::new().read(true),
+                true,
+            )?;
+            let meta = fh.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(std::io::Error::other("unsafe receipt marker"));
+            }
+            let mut bytes = Vec::new();
+            fh.read_to_end(&mut bytes)?;
+            let rec: Value = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            let ok = rec.get("row").and_then(Value::as_str) == Some(id)
+                && rec.get("room").and_then(Value::as_str) == Some(slug(self.room).as_str());
+            match rec {
+                Value::Object(m) if ok => out.push(m),
+                _ => return Err(std::io::Error::other("receipt marker identity mismatch")),
+            }
+        }
+        Ok(out)
+    }
+    pub(crate) fn store(&self, rec: &Row, id: &str) -> std::io::Result<()> {
+        let occ = rec
+            .get("occurrence")
+            .and_then(Value::as_str)
+            .unwrap_or("legacy");
+        let dir = self.occ_dir(id, occ);
+        fs::create_dir_all(&dir)?;
+        let key = |k: &str| {
+            rec.get(k)
+                .map(crate::render::py_str)
+                .unwrap_or_else(|| "None".into())
+        };
+        let name = format!("{}.json", Self::hash(&[&key("recipient"), &key("effect")]));
+        let mut rec = rec.clone();
+        rec.insert("room".into(), json!(slug(self.room)));
+        let mut bytes = serde_json::to_vec(&rec).map_err(std::io::Error::other)?;
+        bytes.push(b'\n');
+        match fleetd_infra::fs::open_no_follow(
+            &dir.join(name),
+            fs::OpenOptions::new().write(true).create_new(true),
+            false,
+        ) {
+            Ok(mut fh) => {
+                fh.write_all(&bytes)?;
+                fh.sync_all()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    pub(crate) fn prune(&self, id: &str, occ: &str) -> bool {
+        match fs::remove_dir_all(self.occ_dir(id, occ)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        let _ = fs::remove_dir(self.row_dir(id));
+        true
+    }
+    pub(crate) fn present(&self) -> bool {
+        match fs::read_dir(&self.root) {
+            Ok(mut rd) => rd.next().is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    }
+    pub(crate) fn stage(&self, retained: &[(String, String, String)]) -> bool {
+        let mut staged = Vec::new();
+        for (id, old, new) in retained {
+            let moved = self.markers(id, old).and_then(|markers| {
+                if !self.prune(id, new) {
+                    return Err(std::io::Error::other(
+                        "stale receipt occurrence is not removable",
+                    ));
+                }
+                staged.push((id.clone(), old.clone(), new.clone()));
+                for mut rec in markers {
+                    rec.insert("occurrence".into(), json!(new));
+                    self.store(&rec, id)?;
+                }
+                Ok(())
+            });
+            if moved.is_err() {
+                self.rollback(&staged);
+                return false;
+            }
+        }
+        true
+    }
+    pub(crate) fn rollback(&self, retained: &[(String, String, String)]) {
+        for (id, _, new) in retained {
+            self.prune(id, new);
+        }
+    }
+    pub(crate) fn finish(&self, retained: &[(String, String, String)]) {
+        for (id, old, _) in retained {
+            self.prune(id, old);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Post-time size-cap rotation backstop (gen3 `chatread/parts/rotate.py`
+// `after_post`, `queue`, `settle`, `_drain`, `_cut`, `_cut_held`, `hold_offset`,
+// `parts/pause.py`, `parts/rowhome.py` `remember`/`rooms_of`).
+// ---------------------------------------------------------------------------
+
+const STATE_GUARD_REL: &str = ".proxywatch-state.lock";
+const RECEIPTS_DIR: &str = ".delivery-receipts";
+const NEVER_DARK: [&str; 3] = ["HEALTHY", "DOWN", "TURN-STARVED"];
+const TRIED_MAX: usize = 4096;
+const QUEUE_MAX: usize = 4096;
+
+type RoomKey = (PathBuf, String);
+
+#[derive(Default)]
+struct RotateState {
+    queue: VecDeque<(RoomKey, ChatStore, String)>,
+    queued: HashSet<RoomKey>,
+    tried: Lru<RoomKey, u64>,
+    worker_running: bool,
+}
+
+static ROTATE_STATE: OnceLock<Mutex<RotateState>> = OnceLock::new();
+static ROTATE_SETTLED: OnceLock<Condvar> = OnceLock::new();
+
+fn rotate_state() -> &'static Mutex<RotateState> {
+    ROTATE_STATE.get_or_init(Default::default)
+}
+
+fn rotate_settled() -> &'static Condvar {
+    ROTATE_SETTLED.get_or_init(Condvar::new)
+}
+
+/// Process-wide heap census for post-time rotation's retry throttle and queue.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    let Some(state) = ROTATE_STATE.get() else {
+        return Vec::new();
+    };
+    vec![fleetd_infra::heap::Reading::new(
+        "chat.rotate.after_post",
+        "rotate.rs:ROTATE_STATE",
+        "TRIED_MAX / QUEUE_MAX",
+    )
+    .bound(TRIED_MAX)
+    .read(state, |r, held| {
+        let bytes = held.tried.len() * 96 + held.queue.len() * 128 + held.queued.len() * 80;
+        r.entries(held.tried.len() + held.queue.len())
+            .bytes(bytes as u64)
+    })]
+}
+
+/// Compact parent metadata stored in `state/rowhome/<room>.refs` for rows cut by rotation,
+/// bounded by `chat.row_home_keep_bytes` so replies by exact ID, prefix ID, or timestamp still
+/// resolve after rotation without touching live-hit lookup paths.
+#[derive(Debug, Clone)]
+pub(crate) struct RowRef {
+    pub(crate) id: Option<String>,
+    pub(crate) ts: String,
+    pub(crate) from: String,
+}
+
+fn valid_rowhome_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && !id.chars().any(char::is_whitespace)
+}
+
+fn append_bounded_rowhome(store: &ChatStore, path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let size = {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true).mode(0o600);
+        let mut fh = fleetd_infra::fs::open_no_follow(path, &mut opts, false)?;
+        if !fh.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "rowhome path must be a regular file",
+            ));
+        }
+        fh.write_all(payload)?;
+        fh.metadata()?.len()
+    };
+    let keep = store.settings().usize("chat.row_home_keep_bytes") as u64;
+    if keep > 0 && size > keep {
+        let data = fleetd_infra::fs::read_regular(path)?;
+        let start = data.len().saturating_sub((keep / 2) as usize);
+        let cut = data[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(0, |p| start + p + 1);
+        atomic_write(path, &data[cut..]).map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// `rowhome.remember(room, ids)`: record dropped row IDs under `state/rowhome/<slug>.ids`,
+/// trimming to the newest half once past `chat.row_home_keep_bytes` (gen3 `parts/rowhome.py`).
+pub(crate) fn remember_rowhome(store: &ChatStore, room: &str, ids: &[String]) -> std::io::Result<()> {
+    let mut payload = String::new();
+    for id in ids.iter().map(String::as_str).filter(|id| valid_rowhome_id(id)) {
+        payload.push_str(id);
+        payload.push('\n');
+    }
+    let path = store.state_path(ROWHOME_FAMILY, &format!("{}.ids", slug(room)));
+    append_bounded_rowhome(store, &path, payload.as_bytes())
+}
+
+/// Record dropped non-reaction parent refs (`id`, `ts`, `from`) under `state/rowhome/<slug>.refs`,
+/// bounded by `chat.row_home_keep_bytes`, so replies by exact ID, prefix ID, or timestamp still
+/// resolve after a room rotates.
+pub(crate) fn remember_rowhome_refs(store: &ChatStore, room: &str, refs: &[RowRef]) -> std::io::Result<()> {
+    let mut payload = Vec::new();
+    for entry in refs {
+        let id = entry.id.as_deref().filter(|s| valid_rowhome_id(s));
+        let ts = entry.ts.trim();
+        if id.is_none() && ts.is_empty() {
+            continue;
+        }
+        let mut obj = Map::new();
+        if let Some(id) = id {
+            obj.insert("id".into(), Value::String(id.to_string()));
+        }
+        if !ts.is_empty() {
+            obj.insert("ts".into(), Value::String(ts.to_string()));
+        }
+        let from = entry.from.trim();
+        if !from.is_empty() {
+            obj.insert("from".into(), Value::String(from.to_string()));
+        }
+        if let Ok(line) = serde_json::to_vec(&Value::Object(obj)) {
+            payload.extend_from_slice(&line);
+            payload.push(b'\n');
+        }
+    }
+    let path = store.state_path(ROWHOME_FAMILY, &format!("{}.refs", slug(room)));
+    append_bounded_rowhome(store, &path, &payload)
+}
+
+fn synthetic_rotated_row(id: Option<String>, ts: String, from: String) -> crate::types::ChatRow {
+    let mut row = crate::types::ChatRow::new(ts, from, "");
+    row.id = id;
+    row.text = None;
+    row
+}
+
+/// Fallback reply-target lookup for a row that rotation already cut out of `room`.
+/// Only called after live-room lookup misses (zero extra reads on live hits).
+/// Resolves exact ID, unique ID prefix (>= 4 chars), or exact timestamp; returns `None` if the
+/// room file no longer exists or if a prefix is ambiguous.
+pub(crate) fn find_rotated_reply_target(
+    store: &ChatStore,
+    room: &str,
+    reference: &str,
+) -> Option<crate::types::ChatRow> {
+    let wanted = reference.trim();
+    if wanted.is_empty() || !store.room_path(room).exists() {
+        return None;
+    }
+    let room_slug = slug(room);
+    let prefix = wanted.len() >= 4;
+    let refs_path = store.state_path(ROWHOME_FAMILY, &format!("{room_slug}.refs"));
+    if let Ok(data) = fleetd_infra::fs::read_regular(&refs_path) {
+        let mut exact_hit: Option<crate::types::ChatRow> = None;
+        let mut prefix_hits: BTreeMap<String, crate::types::ChatRow> = BTreeMap::new();
+        for raw in data.split(|&b| b == b'\n') {
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(raw) else {
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let ts = obj
+                .get("ts")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let from = obj
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let is_exact = id.as_deref() == Some(wanted) || (!ts.is_empty() && ts == wanted);
+            if is_exact {
+                exact_hit = Some(synthetic_rotated_row(id, ts, from));
+                continue;
+            }
+            if let Some(rid) = id.filter(|rid| prefix && rid.starts_with(wanted)) {
+                prefix_hits.insert(rid.clone(), synthetic_rotated_row(Some(rid), ts, from));
+            }
+        }
+        if exact_hit.is_some() {
+            return exact_hit;
+        }
+        if prefix_hits.len() == 1 {
+            return prefix_hits.into_values().next();
+        }
+        if prefix_hits.len() > 1 {
+            return None;
+        }
+    }
+    // Legacy fallback: rooms rotated with only `state/rowhome/<slug>.ids`.
+    let ids_path = store.state_path(ROWHOME_FAMILY, &format!("{room_slug}.ids"));
+    let Ok(data) = fleetd_infra::fs::read_regular(&ids_path) else {
+        return None;
+    };
+    let text = String::from_utf8_lossy(&data);
+    if !text.contains(wanted) {
+        return None;
+    }
+    let mut id_prefixes: BTreeSet<String> = BTreeSet::new();
+    for line in text.split('\n') {
+        if line == wanted {
+            return Some(synthetic_rotated_row(
+                Some(line.to_string()),
+                String::new(),
+                String::new(),
+            ));
+        }
+        if prefix && line.starts_with(wanted) {
+            id_prefixes.insert(line.to_string());
+        }
+    }
+    if id_prefixes.len() == 1 {
+        return id_prefixes
+            .into_iter()
+            .next()
+            .map(|rid| synthetic_rotated_row(Some(rid), String::new(), String::new()));
+    }
+    None
+}
+
+/// `rowhome.rooms_of(ref)`: `{id_or_ts -> {room_slug}}` for cut rows remembered in
+/// `state/rowhome/*.ids` (and `*.refs` for timestamp lookups when `.ids` has no hit).
+pub(crate) fn rowhome_rooms_of(store: &ChatStore, reference: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let wanted = reference.trim();
+    if wanted.is_empty() {
+        return BTreeMap::new();
+    }
+    let dir = store.state_family_dir(ROWHOME_FAMILY);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return BTreeMap::new();
+    };
+    let mut id_names: Vec<String> = Vec::new();
+    let mut ref_names: Vec<String> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.ends_with(".ids") {
+            id_names.push(name);
+        } else if name.ends_with(".refs") {
+            ref_names.push(name);
+        }
+    }
+    id_names.sort();
+    ref_names.sort();
+    let prefix = wanted.len() >= 4;
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for name in id_names {
+        let room_slug = &name[..name.len() - 4];
+        let Ok(data) = fleetd_infra::fs::read_regular(&dir.join(&name)) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&data);
+        if !text.contains(wanted) {
+            continue;
+        }
+        for line in text.split('\n') {
+            if line == wanted || (prefix && line.starts_with(wanted)) {
+                found
+                    .entry(line.to_string())
+                    .or_default()
+                    .insert(room_slug.to_string());
+            }
+        }
+    }
+    if !found.is_empty() {
+        return found;
+    }
+    for name in ref_names {
+        let room_slug = &name[..name.len() - 5];
+        let Ok(data) = fleetd_infra::fs::read_regular(&dir.join(&name)) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&data);
+        if !text.contains(wanted) {
+            continue;
+        }
+        for raw in data.split(|&b| b == b'\n') {
+            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(raw) else {
+                continue;
+            };
+            let id = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let ts = obj.get("ts").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let id_match = id.is_some_and(|s| s == wanted || (prefix && s.starts_with(wanted)));
+            let ts_match = ts == Some(wanted);
+            if id_match || ts_match {
+                let key = id.or(ts).unwrap_or(wanted);
+                found
+                    .entry(key.to_string())
+                    .or_default()
+                    .insert(room_slug.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn rested_seats(store: &ChatStore, settings: &Settings, now: f64) -> BTreeSet<String> {
+    use fleetd_seats::lifecycle::{rest_dir_at, REST_DIR_KEY};
+    let setting = settings.foreign(REST_DIR_KEY);
+    let dir = rest_dir_at(store.settings_root(), setting.as_ref().and_then(Value::as_str));
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if crate::look::rest_of(store, stem, now).0 {
+            out.insert(stem.to_lowercase());
+        }
+    }
+    out
+}
+
+fn frozen_seats(store: &ChatStore, settings: &Settings) -> BTreeSet<String> {
+    let dir_name = settings
+        .foreign("proxy.freeze_record_dir")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fleetd_seats::facts::FREEZE_RECORD_DIR.to_owned());
+    let dir = store.fleet_global().join(".state").join(dir_name);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".json") {
+            out.insert(stem.to_lowercase());
+        }
+    }
+    out
+}
+
+fn dark_families(store: &ChatStore) -> BTreeSet<String> {
+    let raw_pw = store.fleet_global().join(".state").join("proxywatch.json");
+    let Ok(pw_path) = fleetd_infra::fs::shared_target(&raw_pw) else {
+        return BTreeSet::new();
+    };
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&pw_path) else {
+        return BTreeSet::new();
+    };
+    let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&bytes) else {
+        return BTreeSet::new();
+    };
+    let Some(Value::Object(upstream)) = doc.get("upstream") else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    for (family, record) in upstream {
+        let Some(rec) = record.as_object() else {
+            continue;
+        };
+        let state = rec.get("state").and_then(Value::as_str);
+        if state.is_some_and(|s| NEVER_DARK.contains(&s)) {
+            continue;
+        }
+        let is_dark = match rec.get("dark") {
+            Some(Value::Bool(b)) => *b,
+            None | Some(Value::Null) => state != Some("UNKNOWN"),
+            _ => false,
+        };
+        if is_dark {
+            out.insert(family.to_lowercase());
+        }
+    }
+    out
+}
+
+fn seat_in_family(seat_lower: &str, row: &Map<String, Value>, dark: &BTreeSet<String>) -> bool {
+    if row.get("runtime_verified") == Some(&Value::Bool(true)) {
+        if let Some(fam) = row
+            .get("runtime")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("family"))
+            .and_then(Value::as_str)
+        {
+            if dark.contains(&fam.to_lowercase()) {
+                return true;
+            }
+        }
+    }
+    dark.iter().any(|fam| {
+        seat_lower == fam
+            || seat_lower
+                .strip_prefix(fam.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
+            || seat_lower
+                .strip_suffix(fam.as_str())
+                .is_some_and(|rest| rest.ends_with('-'))
+    })
+}
+
+/// `pause.paused(rows, now)`: seats on the roster a size-cap rotation must hold rows for.
+fn paused_seats(store: &ChatStore, settings: &Settings, rows: &Map<String, Value>, now: f64) -> Vec<String> {
+    let mut named = rested_seats(store, settings, now);
+    named.extend(frozen_seats(store, settings));
+    let dark = dark_families(store);
+    let mut out = Vec::new();
+    for (seat, val) in rows {
+        let Some(row) = val.as_object() else {
+            continue;
+        };
+        let low = seat.to_lowercase();
+        if named.contains(&low) || seat_in_family(&low, row, &dark) {
+            out.push(seat.clone());
+        }
+    }
+    out
+}
+
+fn sessions_of(val: &Value) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    if let Some(obj) = val.as_object() {
+        if let Some(s) = obj.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if seen.insert(s.to_string()) {
+                out.push(Some(s.to_string()));
+            }
+        }
+        if let Some(arr) = obj.get("sessions").and_then(Value::as_array) {
+            for s in arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+                if seen.insert(s.to_string()) {
+                    out.push(Some(s.to_string()));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(None);
+    }
+    out
+}
+
+/// `rotation_hold_offset` (gen3 `rotate.py:125`): earliest byte offset a size-cap cut must keep,
+/// or `None` when no hold pins the room. `Some(0)` means cut nothing.
+fn hold_offset(
+    store: &ChatStore,
+    settings: &Settings,
+    room: &str,
+    dev: u64,
+    ino: u64,
+    rows: &Map<String, Value>,
+    cutoff: Option<Instant>,
+) -> Result<Option<u64>> {
+    let held_seats = paused_seats(store, settings, rows, crate::look::epoch_now());
+    let mut chains: Vec<Vec<PathBuf>> = Vec::new();
+    let mut chain_paths: Vec<PathBuf> = Vec::new();
+    for seat in &held_seats {
+        let Some(rrow) = rows.get(seat) else {
+            continue;
+        };
+        for session in sessions_of(rrow) {
+            let mut chain = vec![
+                cursor::cursor_path(store, room, seat, session.as_deref(), false),
+                cursor::cursor_path(store, room, seat, session.as_deref(), true),
+            ];
+            if session.is_some() {
+                chain.push(cursor::cursor_path(store, room, seat, None, false));
+            }
+            chain_paths.extend(chain.iter().cloned());
+            chains.push(chain);
+        }
+    }
+    let (_guard, items) = lock_room_estate_until(store, room, &chain_paths, cutoff)?;
+    let mut earliest: Option<u64> = None;
+    for item in items.iter().filter(|i| i.beacon) {
+        let Ok(bytes) = fleetd_infra::fs::read_regular(&item.path) else {
+            return Ok(Some(0));
+        };
+        let Ok(Value::Object(cur)) = serde_json::from_slice::<Value>(&bytes) else {
+            return Ok(Some(0));
+        };
+        if cur.get("off").and_then(Value::as_u64).is_none() {
+            return Ok(Some(0));
+        }
+        if let Some(tokens) = cur.get("held").and_then(Value::as_array) {
+            for token in tokens.iter().filter_map(Value::as_str) {
+                if let Some((d, i, start)) = cursor::occurrence_parts(token) {
+                    if (d, i) == (dev, ino) {
+                        earliest = Some(earliest.map_or(start, |e| e.min(start)));
+                    }
+                }
+            }
+        }
+    }
+    for chain in &chains {
+        let Some(path) = chain.iter().find(|p| fs::symlink_metadata(p).is_ok()) else {
+            continue;
+        };
+        let Ok(bytes) = fleetd_infra::fs::read_regular(path) else {
+            return Ok(Some(0));
+        };
+        let Ok(Value::Object(cur)) = serde_json::from_slice::<Value>(&bytes) else {
+            return Ok(Some(0));
+        };
+        let (Some(cdev), Some(cino), Some(coff)) = (
+            cur.get("dev").and_then(Value::as_u64),
+            cur.get("ino").and_then(Value::as_u64),
+            cur.get("off").and_then(Value::as_u64),
+        ) else {
+            return Ok(Some(0));
+        };
+        if (cdev, cino) != (dev, ino) {
+            return Ok(Some(0));
+        }
+        earliest = Some(earliest.map_or(coff, |e| e.min(coff)));
+    }
+    Ok(earliest)
+}
+
+fn split_records(data: &[u8]) -> Vec<(&[u8], u64)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < data.len() {
+        let end = data[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(data.len(), |i| start + i + 1);
+        out.push((&data[start..end], start as u64));
+        start = end;
+    }
+    out
+}
+
+fn cut_point(offsets: &[u64], size: u64, hold: Option<u64>) -> (usize, u64) {
+    let mut cut = offsets.len() / 2;
+    if let Some(h) = hold {
+        if !offsets.is_empty() {
+            let half_off = offsets.get(cut).copied().unwrap_or(size);
+            let keep = half_off.min(h);
+            cut = offsets
+                .iter()
+                .position(|&off| off >= keep)
+                .unwrap_or(offsets.len());
+        }
+    }
+    let off = offsets.get(cut).copied().unwrap_or(size);
+    (cut, off)
+}
+
+fn parse_record_obj(raw: &[u8]) -> Option<Map<String, Value>> {
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let text = std::str::from_utf8(trimmed).ok()?;
+    match serde_json::from_str::<Value>(text).ok()? {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }
+}
+
+fn standing_row_of(obj: &Map<String, Value>) -> StandingRow {
+    StandingRow {
+        id: obj.get("id").and_then(Value::as_str).map(str::to_string),
+        ts: obj.get("ts").and_then(Value::as_str).map(str::to_string),
+        from: obj
+            .get("from")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        text: obj
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        react: crate::render::truthy(obj.get("react")),
+    }
+}
+
+const STANDING_CARRIES: usize = 4;
+
+fn standing_resume_index(rows: &[StandingRow], carries: &[Value], head: &str) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    for (idx, point) in carries.iter().enumerate().rev() {
+        let Value::Object(map) = point else { continue };
+        let is_int = |k: &str| map.get(k).is_some_and(|v| v.is_i64() || v.is_u64());
+        let is_list = |k: &str| map.get(k).is_some_and(Value::is_array);
+        if map.get("head").and_then(Value::as_str) == Some(head)
+            && is_int("base")
+            && is_list("pair")
+            && is_list("members")
+            && is_list("guests")
+            && map.get("admitted").is_some_and(Value::is_object)
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn standing_carry(dropped: &[StandingRow], head: &str, carries: &[Value]) -> Vec<Value> {
+    let dropped_head = dropped
+        .first()
+        .map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
+    let got = standing::fold(dropped, Some(carries), dropped_head.as_deref());
+    let point = json!({
+        "pair": got.pair,
+        "members": got.members,
+        "guests": got.guests,
+        "admitted": got.admitted,
+        "head": head,
+        "base": got.base + dropped.len() as i64,
+    });
+    let resume_idx = dropped_head
+        .as_deref()
+        .and_then(|h| standing_resume_index(dropped, carries, h));
+    let older: Vec<Value> = carries
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            c.is_object()
+                && Some(*i) != resume_idx
+                && c.get("head").and_then(Value::as_str) != Some(head)
+        })
+        .map(|(_, c)| c.clone())
+        .collect();
+    let keep: Vec<Value> = resume_idx
+        .and_then(|i| carries.get(i))
+        .filter(|c| c.get("head").and_then(Value::as_str) != Some(head))
+        .cloned()
+        .into_iter()
+        .collect();
+    let room_left = STANDING_CARRIES.saturating_sub(1 + keep.len());
+    let mut out = if room_left > 0 && older.len() > room_left {
+        older[older.len() - room_left..].to_vec()
+    } else if room_left > 0 {
+        older
+    } else {
+        Vec::new()
+    };
+    out.extend(keep);
+    out.push(point);
+    out
+}
+
+fn carry_standing(store: &ChatStore, room: &str, records: &[(&[u8], u64)], cut: usize) -> bool {
+    let Some(head_obj) = records[cut..].iter().find_map(|(raw, _)| parse_record_obj(raw)) else {
+        return false;
+    };
+    let head_row = standing_row_of(&head_obj);
+    let head = standing::tkey(
+        head_row.id.as_deref(),
+        head_row.ts.as_deref(),
+        &head_row.from,
+        &head_row.text,
+    );
+    let path = store.chat_dir.join(format!("{}{CARRY_SUFFIX}", slug(room)));
+    let carries: Vec<Value> = match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Array(arr)) => arr,
+            _ => return false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return false,
+    };
+    let dropped: Vec<StandingRow> = records[..cut]
+        .iter()
+        .filter_map(|(raw, _)| parse_record_obj(raw).map(|m| standing_row_of(&m)))
+        .collect();
+    let next = standing_carry(&dropped, &head, &carries);
+    let Ok(bytes) = serde_json::to_vec(&next) else {
+        return false;
+    };
+    atomic_write(&path, &bytes).is_ok()
+}
+
+fn dropped_meta(records: &[(&[u8], u64)]) -> (Vec<String>, Vec<RowRef>) {
+    let mut ids = Vec::new();
+    let mut refs = Vec::new();
+    for &(raw, _) in records {
+        let Some(obj) = parse_record_obj(raw) else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref rid) = id {
+            ids.push(rid.clone());
+        }
+        if !crate::render::truthy(obj.get("react")) {
+            let ts = obj
+                .get("ts")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let from = obj
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if id.is_some() || !ts.is_empty() {
+                refs.push(RowRef { id, ts, from });
+            }
+        }
+    }
+    (ids, refs)
+}
+
+type SortedReceipts = (Vec<(String, String, String)>, Vec<(String, String)>, BTreeSet<String>);
+
+fn sorted_out(
+    records: &[(&[u8], u64)],
+    old: (u64, u64),
+    cut_offset: u64,
+    new: (u64, u64),
+) -> SortedReceipts {
+    let mut retained = Vec::new();
+    let mut dropped = Vec::new();
+    let mut kept = BTreeSet::new();
+    for &(raw, start) in records {
+        let Some(obj) = parse_record_obj(raw) else {
+            continue;
+        };
+        if start >= cut_offset {
+            kept.insert(crate::delivery::row_key(&obj));
+        }
+        if let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let old_occ = cursor::occurrence(old.0, old.1, start);
+            if start < cut_offset {
+                dropped.push((id.to_string(), old_occ));
+            } else {
+                retained.push((
+                    id.to_string(),
+                    old_occ,
+                    cursor::occurrence(new.0, new.1, start.saturating_sub(cut_offset)),
+                ));
+            }
+        }
+    }
+    (retained, dropped, kept)
+}
+
+fn prune_acks(store: &ChatStore, room: &str, keep: &BTreeSet<String>) {
+    let path = store.ack_path(room);
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else {
+        return;
+    };
+    let mut acks: Vec<Map<String, Value>> = Vec::new();
+    for raw in bytes.split(|&b| b == b'\n') {
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
+        if !map.get("row").is_some_and(Value::is_string) {
+            return;
+        }
+        acks.push(map);
+    }
+    let left: Vec<&Map<String, Value>> = acks
+        .iter()
+        .filter(|rec| {
+            let rows = rec.get("rows").and_then(Value::as_array);
+            match rows {
+                Some(arr) if !arr.is_empty() => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|r| keep.contains(r)),
+                _ => rec
+                    .get("row")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| keep.contains(r)),
+            }
+        })
+        .collect();
+    if left.len() != acks.len() {
+        let mut out = Vec::new();
+        for rec in left {
+            if let Ok(line) = serde_json::to_vec(rec) {
+                out.extend_from_slice(&line);
+                out.push(b'\n');
+            }
+        }
+        let _ = atomic_write(&path, &out);
+    }
+}
+
+struct TempGuard(PathBuf);
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn cut_held(
+    store: &ChatStore,
+    room: &str,
+    path: &Path,
+    expected_old: (u64, u64),
+    hold: Option<u64>,
+    bound: Duration,
+) -> bool {
+    let Ok(now_st) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !now_st.file_type().is_file() || (now_st.dev(), now_st.ino()) != expected_old {
+        return false;
+    }
+    let old = (now_st.dev(), now_st.ino());
+    let Ok(data) = fleetd_infra::fs::read_regular(path) else {
+        return false;
+    };
+    let records = split_records(&data);
+    let offsets: Vec<u64> = records.iter().map(|&(_, s)| s).collect();
+    let (cut, cut_offset) = cut_point(&offsets, data.len() as u64, hold);
+    if cut_offset == 0 || cut >= records.len() {
+        return false;
+    }
+    if standing::is_standing_room(&slug(room)) && !carry_standing(store, room, &records, cut) {
+        return false;
+    }
+    let tmp_dir = path.parent().unwrap_or(&store.chat_dir);
+    let tmp = tmp_dir.join(format!(".rotation.{}.next", slug(room)));
+    let _ = fs::remove_file(&tmp);
+    let _cleanup = TempGuard(tmp.clone());
+    let new = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        let Ok(mut fh) = fleetd_infra::fs::open_no_follow(&tmp, &mut opts, false) else {
+            return false;
+        };
+        for &(raw, _) in &records[cut..] {
+            if fh.write_all(raw).is_err() {
+                return false;
+            }
+        }
+        if fh.sync_all().is_err() {
+            return false;
+        }
+        let Ok(st) = fh.metadata() else {
+            return false;
+        };
+        (st.dev(), st.ino())
+    };
+    let (cut_ids, cut_refs) = dropped_meta(&records[..cut]);
+    let _ = remember_rowhome(store, room, &cut_ids);
+    let _ = remember_rowhome_refs(store, room, &cut_refs);
+    let receipts = Receipts {
+        root: store.chat_dir.join(RECEIPTS_DIR),
+        room,
+    };
+    let marked = receipts.present();
+    let acted = fs::symlink_metadata(store.ack_path(room)).is_ok();
+    let (retained, dropped, kept) = if marked || acted {
+        sorted_out(&records, old, cut_offset, new)
+    } else {
+        (Vec::new(), Vec::new(), BTreeSet::new())
+    };
+    if marked && !receipts.stage(&retained) {
+        return false;
+    }
+    let dir = path.parent().map(Path::to_path_buf);
+    let install = || -> std::io::Result<()> {
+        fs::rename(&tmp, path)?;
+        if let Some(d) = dir.as_deref() {
+            let _ = fleetd_infra::fs::sync_dir(d);
+        }
+        let _ = record_reborn(store, room, old, new, cut_offset);
+        Ok(())
+    };
+    let committed = match remap_cursors_bounded(
+        store,
+        room,
+        (old, new),
+        cut_offset,
+        &offsets[cut..],
+        Instant::now() + bound,
+        &install,
+    ) {
+        Ok((c, _)) => c,
+        Err(_) => {
+            if marked {
+                receipts.rollback(&retained);
+            }
+            return false;
+        }
+    };
+    let live = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| (m.dev(), m.ino()));
+    if !committed && live != Some(new) {
+        if marked {
+            receipts.rollback(&retained);
+        }
+        return false;
+    }
+    if marked {
+        receipts.finish(&retained);
+        for (id, occ) in &dropped {
+            receipts.prune(id, occ);
+        }
+    }
+    if acted {
+        prune_acks(store, room, &kept);
+    }
+    committed
+}
+
+fn cut_room(
+    store: &ChatStore,
+    settings: &Settings,
+    room: &str,
+    path: &Path,
+    cap: u64,
+    retry_bytes: u64,
+    bound: Duration,
+) -> bool {
+    let Ok(st) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !st.file_type().is_file() || st.len() <= cap {
+        return false;
+    }
+    let (rows, failed) = crate::roster::roster_checked_shared(store);
+    if failed {
+        return false;
+    }
+    let hold = match hold_offset(
+        store,
+        settings,
+        room,
+        st.dev(),
+        st.ino(),
+        &rows,
+        Some(Instant::now() + bound),
+    ) {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+    if hold.is_some_and(|h| h < retry_bytes) {
+        return false;
+    }
+    let Ok(_room_lock) = store.room_lock_until(room, Instant::now() + bound) else {
+        return false;
+    };
+    cut_held(store, room, path, (st.dev(), st.ino()), hold, bound)
+}
+
+/// Gen3 `rotate.after_post(room)`: size-cap backstop rotation on a room that grew past
+/// `chat.room_size_cap_bytes`. Respects `chat.rotation_retry_bytes` throttle,
+/// `chat.rotation_lock_wait_s` non-blocking lock bound, and paused/held cursor offsets.
+/// Returns `true` when this call rotated `room`; any fault or busy lock leaves the room whole.
+pub fn after_post(store: &ChatStore, room: &str) -> bool {
+    let settings = store.settings();
+    let cap = settings.usize("chat.room_size_cap_bytes") as u64;
+    if cap == 0 {
+        return false;
+    }
+    let again = settings.usize("chat.rotation_retry_bytes") as u64;
+    let Ok(resolved) = store.resolve_dm_target(room) else {
+        return false;
+    };
+    let path = store.room_path(&resolved);
+    let size = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m.len(),
+        _ => return false,
+    };
+    let key = (store.chat_dir.clone(), slug(&resolved));
+    {
+        let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());
+        if size <= cap
+            || st
+                .tried
+                .get_mut(&key)
+                .is_some_and(|prev| size < prev.saturating_add(again))
+        {
+            return false;
+        }
+    }
+    let bound = fleetd_infra::time::safe_duration_secs(settings.number("chat.rotation_lock_wait_s").max(0.01));
+    let poll = Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
+    let raw_guard = store.fleet_global().join(".state").join(STATE_GUARD_REL);
+    let done = match fleetd_infra::fs::shared_target(&raw_guard) {
+        Ok(guard_path) => {
+            if let Some(parent) = guard_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match LockGuard::exclusive_until(&guard_path, Instant::now() + bound, poll) {
+                Ok(_guard) => cut_room(store, &settings, &resolved, &path, cap, again, bound),
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+    let left = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map_or(0, |m| m.len());
+    {
+        let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());
+        if left > cap {
+            st.tried.insert(key, left, TRIED_MAX);
+        } else {
+            st.tried.remove(&key);
+        }
+    }
+    done
+}
+
+fn drain_queue() {
+    loop {
+        let next = {
+            let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());
+            match st.queue.pop_front() {
+                Some((key, store, room)) => {
+                    st.queued.remove(&key);
+                    Some((store, room))
+                }
+                None => {
+                    st.worker_running = false;
+                    rotate_settled().notify_all();
+                    None
+                }
+            }
+        };
+        let Some((store, room)) = next else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = after_post(&store, &room);
+        }));
+    }
+}
+
+/// Gen3 `rotate.queue(room)`: non-blocking post-time hook. Fast-paths out on one stat when
+/// `size <= chat.room_size_cap_bytes` or throttled by `chat.rotation_retry_bytes`, otherwise
+/// enqueues onto the single background `chat-rotate` thread so `chat post` never stalls on rotation.
+pub fn queue(store: &ChatStore, room: &str) {
+    let settings = store.settings();
+    let cap = settings.usize("chat.room_size_cap_bytes") as u64;
+    if cap == 0 {
+        return;
+    }
+    let Ok(resolved) = store.resolve_dm_target(room) else {
+        return;
+    };
+    let path = store.room_path(&resolved);
+    let size = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m.len(),
+        _ => return,
+    };
+    if size <= cap {
+        return;
+    }
+    let again = settings.usize("chat.rotation_retry_bytes") as u64;
+    let key = (store.chat_dir.clone(), slug(&resolved));
+    let spawn = {
+        let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .tried
+            .get_mut(&key)
+            .is_some_and(|prev| size < prev.saturating_add(again))
+        {
+            return;
+        }
+        if st.queued.contains(&key) || st.queue.len() >= QUEUE_MAX {
+            return;
+        }
+        st.queued.insert(key.clone());
+        st.queue.push_back((key.clone(), store.clone(), resolved));
+        if st.worker_running {
+            false
+        } else {
+            st.worker_running = true;
+            true
+        }
+    };
+    if spawn
+        && std::thread::Builder::new()
+            .name("chat-rotate".into())
+            .spawn(drain_queue)
+            .is_err()
+    {
+        let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.worker_running = false;
+        st.queued.remove(&key);
+        st.queue.retain(|(k, _, _)| k != &key);
+        rotate_settled().notify_all();
+    }
+}
+
+/// Gen3 `rotate.settle()`: wait until the background rotation queue is empty.
+pub fn settle() {
+    let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());
+    while st.worker_running || !st.queue.is_empty() {
+        st = rotate_settled()
+            .wait(st)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn a_remap_moves_the_offset_back_by_the_cut_and_keeps_an_unrelated_field() {
+        let old = (7, 11);
+        let new = (7, 12);
+        let mut mapping = BTreeMap::new();
+        mapping.insert(100u64, cursor::occurrence(new.0, new.1, 40));
+        let got = remapped(
+            &row(
+                json!({"dev": 7, "ino": 11, "off": 140, "base": 120, "rid": "abcd", "ct": 99, "zz_extra": "kept",
+                        "at": [7, 11, 140], "held": ["7:11:100", "7:11:50"]}),
+            ),
+            old,
+            100,
+            new,
+            &mapping,
+        );
+        assert_eq!(got.get("off").and_then(Value::as_u64), Some(40));
+        assert_eq!(got.get("base").and_then(Value::as_u64), Some(20));
+        assert_eq!(got.get("dev").and_then(Value::as_u64), Some(7));
+        assert_eq!(got.get("ino").and_then(Value::as_u64), Some(12));
+        assert!(
+            got.get("ct").is_none(),
+            "the old generation's ctime is dropped"
+        );
+        assert_eq!(got.get("zz_extra").and_then(Value::as_str), Some("kept"));
+        assert_eq!(got.get("at").unwrap(), &json!([7, 12, 40]));
+        assert_eq!(
+            got.get("held").unwrap(),
+            &json!(["7:12:40"]),
+            "only the retained start's token moves; the cut one goes"
+        );
+    }
+
+    #[test]
+    fn an_anchor_naming_another_offset_of_the_old_file_is_left_alone() {
+        let got = remapped(
+            &row(json!({"dev": 7, "ino": 11, "off": 140, "base": 0, "at": [7, 11, 999]})),
+            (7, 11),
+            100,
+            (7, 12),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            got.get("at").unwrap(),
+            &json!([7, 11, 999]),
+            "an `at` that named another offset proves nothing here"
+        );
+    }
+}

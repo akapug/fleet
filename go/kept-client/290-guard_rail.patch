@@ -1,0 +1,380 @@
+The rail profile through install-guard: --profile rail passes to fleetd's rail conversion. A declared rail is armed
+only when the four refusing native doors (pre-commit, pre-merge-commit, commit-msg, pre-push) verify on the live fleetd.
+Read and report the advisory post-commit hook separately: missing note coverage does not change armed status. A named
+profile the installer refuses still fails the call even over an armed chain. This edits files from 245-guard_native.patch.
+diff --git a/cmd/fleet/gen5_guardverify.go b/cmd/fleet/gen5_guardverify.go
+--- a/cmd/fleet/gen5_guardverify.go
++++ b/cmd/fleet/gen5_guardverify.go
+@@ -18,6 +18,11 @@
+ // release-pinned path), resolves inside this fleet home's artifacts (<fleet home>/_global/artifacts/fleet/) and is an
+ // executable file: a hook naming a gone binary, a pinned release or a binary outside the fleet home is not armed.
+ //
++// THE RAIL. A repository that declares the rail (fab.guard.profile, else helm.guard.profile, = rail) is armed by the rail
++// profile's refusing doors (pre-commit, pre-merge-commit, commit-msg and pre-push), each the sealed native rail guard on
++// the live fleetd. The effective post-commit note hook uses the same checks but its coverage is advisory: it does not
++// refuse commits and does not decide armed status. Every other repository is read as the leak profile's.
++//
+ // FAIL CLOSED. A read that fails (git, a stat, a file read, the fleet home) is unknown, and unknown is never armed.
+ 
+ import (
+@@ -49,11 +54,14 @@
+ 	Door, Runs, Chained, Release string
+ }
+ 
+-// guardVerdict is the chain's state; Reason names the first door that decided it (empty when armed); Hooks are the doors read.
++// guardVerdict is the refusing chain's state; Reason names the first door that decided it (empty when armed).
++// NoteState and NoteReason separately report the rail's advisory post-commit readback, when available.
+ type guardVerdict struct {
+-	State  guardState
+-	Reason string
+-	Hooks  []guardHook
++	State      guardState
++	Reason     string
++	Hooks      []guardHook
++	NoteState  guardState
++	NoteReason string
+ }
+ 
+ func (v guardVerdict) armed() bool { return v.State == guardArmed }
+@@ -61,14 +69,19 @@
+ // guardDoors are the leak profile's refusing doors (post-commit only records a note, so it decides nothing).
+ var guardDoors = []string{"pre-commit", "pre-merge-commit", "commit-msg", "pre-push"}
+ 
++// guardRailDoors are the rail profile's refusing native doors (fleetd-gates commitguard install.rs RAIL_RUNGS).
++var guardRailDoors = []string{"pre-commit", "pre-merge-commit", "commit-msg", "pre-push"}
++
+ const (
+-	guardDigest       = "# native guard body-sha256: "
+-	guardManaged      = "# fab work managed hook: "
++	guardDigest  = "# native guard body-sha256: "
++	guardManaged = "# fab work managed hook: "
+ 	// guardMark is the native guard's marker line (fleetd-gates commitguard hooks.rs MARK).
+ 	guardMark = "# native leak guard v2 (fleetd)"
++	// guardRailMark is the native rail guard's marker line (fleetd-gates commitguard hooks.rs RAIL_MARK).
++	guardRailMark = "# native rail guard v1 (fleetd)"
+ 	// guardLive is the tail every armed native_fleetd ends on: the estate's live link, never releases/<sha>.
+-	guardLive = "/live/bin/fleetd"
+-	landDoorHeader    = "# scripts/land-door-hook: the client half of fleet-gen5's land door."
++	guardLive      = "/live/bin/fleetd"
++	landDoorHeader = "# scripts/land-door-hook: the client half of fleet-gen5's land door."
+ )
+ 
+ // landDoorChains are the land door hook's lines that hand every door to the clone's own hook; without both it is a hook that
+@@ -146,9 +159,26 @@
+ 	if err != nil {
+ 		return guardUnread("the fleet home's guard releases are UNKNOWN: "+err.Error(), nil)
+ 	}
++	profile, err := guardProfile(repo, env)
++	if err != nil {
++		return guardUnread("the repository's guard profile is UNKNOWN: "+err.Error(), nil)
++	}
++	doors, mark := guardDoors, guardMark
++	if profile == "rail" {
++		doors, mark = guardRailDoors, guardRailMark
++	}
+ 	own := filepath.Join(common, "hooks")
++	verdict := verifyGuardDoors(doors, hooksDir, own, releases, mark)
++	if profile == "rail" {
++		note := verifyGuardDoors([]string{"post-commit"}, hooksDir, own, releases, mark)
++		verdict.NoteState, verdict.NoteReason = note.State, note.Reason
++	}
++	return verdict
++}
++
++func verifyGuardDoors(doors []string, hooksDir, own, releases, mark string) guardVerdict {
+ 	var hooks []guardHook
+-	for _, door := range guardDoors {
++	for _, door := range doors {
+ 		hook := guardHook{Door: door, Runs: filepath.Join(hooksDir, door)}
+ 		text, state, why := readRunnableHook(hook.Runs)
+ 		if state != guardArmed {
+@@ -166,7 +196,7 @@
+ 				return guardVerdict{State: state, Reason: door + " (chained from the land door hook): " + why, Hooks: append(hooks, hook)}
+ 			}
+ 		}
+-		release, why, unknown := sealedGuard(text, door, releases)
++		release, why, unknown := sealedGuard(text, door, releases, mark)
+ 		hook.Release = release
+ 		hooks = append(hooks, hook)
+ 		if why != "" {
+@@ -177,6 +207,33 @@
+ 		}
+ 	}
+ 	return guardVerdict{State: guardArmed, Hooks: hooks}
++}
++
++// guardProfile is the guard profile the repository declares (fab.guard.profile, else the older helm.guard.profile): "rail",
++// "leak", or "" for none. Two declarations that disagree, or one git cannot read, are an error.
++func guardProfile(repo string, env []string) (string, error) {
++	seen := ""
++	for _, key := range []string{"fab.guard.profile", "helm.guard.profile"} {
++		cmd := exec.Command("git", "-C", repo, "config", "--get", key)
++		cmd.Env = env
++		out, err := cmd.Output()
++		var exit *exec.ExitError
++		if errors.As(err, &exit) && exit.ExitCode() == 1 && len(out) == 0 {
++			continue
++		}
++		if err != nil {
++			return "", fmt.Errorf("git config --get %s: %v", key, err)
++		}
++		value := strings.TrimSpace(string(out))
++		if value != "leak" && value != "rail" {
++			return "", fmt.Errorf("%s declares %q, which is neither leak nor rail", key, value)
++		}
++		if seen != "" && seen != value {
++			return "", fmt.Errorf("fab.guard.profile and helm.guard.profile disagree (%s, %s)", seen, value)
++		}
++		seen = value
++	}
++	return seen, nil
+ }
+ 
+ // readRunnableHook is the text git would run at path: armed (meaning: runnable and read), not_armed when git runs nothing
+@@ -245,16 +302,21 @@
+ 	return head
+ }
+ 
+-// sealedGuard is the release a sealed guard for door names, or why it is not one (unknown: a read failed).
+-func sealedGuard(text, door, releases string) (release, why string, unknown bool) {
++// sealedGuard is the release a sealed guard for door names, or why it is not one (unknown: a read failed); mark is the
++// profile's marker line (guardMark, guardRailMark).
++func sealedGuard(text, door, releases, mark string) (release, why string, unknown bool) {
+ 	head := guardHead(text, 8)
+ 	marked, managed := false, false
+ 	for _, line := range head {
+-		marked = marked || line == guardMark
++		marked = marked || line == mark
+ 		managed = managed || strings.HasPrefix(line, guardManaged+door+" ")
+ 	}
+ 	if !marked || !managed {
+-		return "", "not the fleet's native leak guard for " + door + " (its marker or managed line is missing from its first eight lines)", false
++		kind := "leak"
++		if mark == guardRailMark {
++			kind = "rail"
++		}
++		return "", "not the fleet's native " + kind + " guard for " + door + " (its marker or managed line is missing from its first eight lines)", false
+ 	}
+ 	var body strings.Builder
+ 	var stamps []string
+diff --git a/cmd/fleet/gen5_guardverify_test.go b/cmd/fleet/gen5_guardverify_test.go
+--- a/cmd/fleet/gen5_guardverify_test.go
++++ b/cmd/fleet/gen5_guardverify_test.go
+@@ -67,6 +67,27 @@
+ 	}
+ }
+ 
++// sealedRail is hooks.rs seal over a rail guard body for door naming fleetd.
++func sealedRail(door, fleetd, rest string) string {
++	text := "#!/bin/sh\n" + guardManaged + door + " rail-profile native v1\n" + guardRailMark + "\nnative_fleetd=" + fleetd + "\n" + rest
++	sum := sha256.Sum256([]byte(text))
++	return strings.Replace(text, "\n", "\n"+guardDigest+hex.EncodeToString(sum[:])+"\n", 1)
++}
++
++// armRail is fleetd's rail conversion as the reader sees it: the rail declaration and the sealed rail doors.
++func (f *guardFixture) armRail(dir, fleetd string) {
++	f.t.Helper()
++	cmd := exec.Command("git", "-C", f.repo, "config", "--local", "fab.guard.profile", "rail")
++	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
++	if out, err := cmd.CombinedOutput(); err != nil {
++		f.t.Fatalf("git config: %v %s", err, out)
++	}
++	// Keep the fixture independent of the list under test.
++	for _, door := range []string{"pre-commit", "pre-merge-commit", "commit-msg", "pre-push", "post-commit"} {
++		f.put(filepath.Join(dir, door), sealedRail(door, fleetd, "\"$native_fleetd\" commit-guard rungs\n"), 0o755)
++	}
++}
++
+ func (f *guardFixture) own() string { return filepath.Join(f.repo, ".git", "hooks") }
+ 
+ func wantGuard(t *testing.T, got guardVerdict, state guardState, reason string) {
+diff --git a/cmd/fleet/gen5_installguard.go b/cmd/fleet/gen5_installguard.go
+--- a/cmd/fleet/gen5_installguard.go
++++ b/cmd/fleet/gen5_installguard.go
+@@ -5,7 +5,7 @@
+ // whose hooks ran gen3's Python scanners on every commit; no gen5 release ships either (12-11).
+ //
+ //	fab work install-guard [--repo DIR]...                   what fleetd would write for each repository, and its chain read back
+-//	fab work install-guard [--repo DIR]... --apply [--profile leak]
++//	fab work install-guard [--repo DIR]... --apply [--profile leak|rail]
+ //	fab work install-guard --registered [--repos-from FILE] [--apply]
+ //	                                                          the sweep: every registered checkout (and each line of FILE);
+ //	                                                          its dry run lists every repository x hook it would rewrite
+@@ -18,8 +18,12 @@
+ // (verifyGuardChain, gen5_guardverify.go): exit 0 only when every door is the sealed native guard; not_armed and unknown exit
+ // 1 with the reason.
+ //
+-// REFUSED BY NAME: --restore (it removes hooks; this client deletes nothing it did not create in this call), a rail
+-// profile (its original owner's), and any word this verb does not take.
++// THE RAIL PROFILE (--profile rail) is passed to fleetd's rail conversion (fleetd-gates commitguard install.rs install_rail),
++// which converts a declared or installed gen3 rail rung by rung, or refuses: it never births one or downgrades one. A rail is
++// read back by its rail doors (gen5_guardverify.go).
++//
++// REFUSED BY NAME: --restore (it removes hooks; this client deletes nothing it did not create in this call), a profile
++// other than leak or rail, and any word this verb does not take.
+ 
+ import (
+ 	"bytes"
+@@ -31,7 +35,7 @@
+ 	"strings"
+ )
+ 
+-const installGuardUsage = "usage: fab work install-guard [--repo DIR]... [--registered] [--repos-from FILE] [--apply [--profile leak]]"
++const installGuardUsage = "usage: fab work install-guard [--repo DIR]... [--registered] [--repos-from FILE] [--apply [--profile leak|rail]]"
+ 
+ // guardFleetd is the estate's live fleetd, the guard's installer and the binary every hook it writes runs; a test plants its own.
+ var guardFleetd = func() (string, error) {
+@@ -101,8 +105,8 @@
+ 			return 2
+ 		}
+ 	}
+-	if profile != "" && (profile != "leak" || !apply) {
+-		fmt.Fprintf(errw, "fab work install-guard: --profile takes leak (a rail is its original owner's), with --apply (%s)\n", installGuardUsage)
++	if profile != "" && ((profile != "leak" && profile != "rail") || !apply) {
++		fmt.Fprintf(errw, "fab work install-guard: --profile takes leak, or rail (fleetd converts a rail repository's gen3 chain, never births one), with --apply (%s)\n", installGuardUsage)
+ 		return 2
+ 	}
+ 	if len(repos) == 0 && len(sweep) == 0 {
+@@ -143,19 +147,29 @@
+ 			run = append(run, "--profile", profile)
+ 		}
+ 	}
+-	if code := guardInstallRun(run, out, errw); code != 0 {
++	code := guardInstallRun(run, out, errw)
++	if code != 0 {
+ 		fmt.Fprintf(errw, "fab work install-guard: the guard installer exited %d; each chain is read back below\n", code)
+ 	}
+ 	rc := 0
++	// A profile the caller named and fleetd refused is a failed call, whatever the chain reads back: a rail kept armed by
++	// its own guard after a refused --profile leak, or a rail conversion fleetd refused over a chain armed before it.
++	if apply && profile != "" && code != 0 {
++		fmt.Fprintf(errw, "fab work install-guard: the %s profile was REFUSED by the guard installer (exit %d); nothing it would have written is armed by this call\n", profile, code)
++		rc = 1
++	}
+ 	for _, repo := range repos {
+ 		verdict := verifyGuardChain(repo)
+ 		switch {
+ 		case verdict.armed():
+-			fleetdOf := ""
++			fleetdOf, doors := "", []string{}
++			for _, hook := range verdict.Hooks {
++				doors = append(doors, hook.Door)
++			}
+ 			if len(verdict.Hooks) > 0 {
+ 				fleetdOf = verdict.Hooks[0].Release
+ 			}
+-			fmt.Fprintf(out, "fab work install-guard: %s: armed (%s, guard %s)\n", repo, strings.Join(guardDoors, ", "), fleetdOf)
++			fmt.Fprintf(out, "fab work install-guard: %s: armed (%s, guard %s)\n", repo, strings.Join(doors, ", "), fleetdOf)
+ 		case apply:
+ 			fmt.Fprintf(errw, "fab work install-guard: %s: %s after the install: %s\n", repo, strings.ToUpper(string(verdict.State)), verdict.Reason)
+ 			rc = 1
+@@ -165,6 +179,12 @@
+ 		default:
+ 			fmt.Fprintf(out, "fab work install-guard: %s: NOT ARMED: %s; dry run, nothing written: --apply arms it\n", repo, verdict.Reason)
+ 		}
++		switch verdict.NoteState {
++		case guardArmed:
++			fmt.Fprintf(out, "fab work install-guard: %s: advisory post-commit hook verified\n", repo)
++		case guardNotArmed, guardUnknown:
++			fmt.Fprintf(errw, "fab work install-guard: %s: advisory post-commit hook not verified: %s\n", repo, verdict.NoteReason)
++		}
+ 	}
+ 	return rc
+ }
+diff --git a/cmd/fleet/gen5_installguard_test.go b/cmd/fleet/gen5_installguard_test.go
+--- a/cmd/fleet/gen5_installguard_test.go
++++ b/cmd/fleet/gen5_installguard_test.go
+@@ -50,13 +50,22 @@
+ 		}
+ 		return 3
+ 	})
+-	rc, out, errw := runInstallGuard("--apply", "--repo", f.repo, "--profile", "leak")
+-	want := []string{f.fleetd, "commit-guard", "install", "--repo", f.repo, "--apply", "--profile", "leak"}
++	rc, out, errw := runInstallGuard("--apply", "--repo", f.repo)
++	want := []string{f.fleetd, "commit-guard", "install", "--repo", f.repo, "--apply"}
+ 	if len(*calls) != 1 || !reflect.DeepEqual((*calls)[0], want) {
+ 		t.Fatalf("installer argv %v, want %v", *calls, want)
+ 	}
+ 	if rc != 0 || !strings.Contains(out, "armed") || !strings.Contains(errw, "installer exited 3") {
+ 		t.Fatalf("an installer exit is not the verdict: rc %d out %s err %s", rc, out, errw)
++	}
++	// A profile the caller named that the installer refused is a failed call, named, even over an armed chain.
++	rc, out, errw = runInstallGuard("--apply", "--repo", f.repo, "--profile", "leak")
++	want = []string{f.fleetd, "commit-guard", "install", "--repo", f.repo, "--apply", "--profile", "leak"}
++	if len(*calls) != 2 || !reflect.DeepEqual((*calls)[1], want) {
++		t.Fatalf("installer argv %v, want %v", *calls, want)
++	}
++	if rc != 1 || !strings.Contains(out, "armed") || !strings.Contains(errw, "the leak profile was REFUSED by the guard installer (exit 3)") {
++		t.Fatalf("a refused profile: rc %d out %s err %s", rc, out, errw)
+ 	}
+ 	other := filepath.Join(filepath.Dir(f.repo), "other")
+ 	writes = false
+@@ -96,7 +105,7 @@
+ 
+ func TestInstallGuardRefusesByNameAndFailsClosed(t *testing.T) {
+ 	f, calls := installGuardFixture(t, func([]string, io.Writer) int { return 0 })
+-	for _, argv := range [][]string{{"--restore", "--repo", f.repo}, {"--bogus"}, {"--profile", "leak"}, {"--apply", "--profile", "rail"}} {
++	for _, argv := range [][]string{{"--restore", "--repo", f.repo}, {"--bogus"}, {"--profile", "leak"}, {"--profile", "rail"}, {"--apply", "--profile", "loose"}} {
+ 		if rc, _, errw := runInstallGuard(argv...); rc != 2 || errw == "" {
+ 			t.Errorf("%v: rc %d %s", argv, rc, errw)
+ 		}
+@@ -107,3 +116,59 @@
+ 		t.Fatalf("no live fleetd: rc %d %s calls %v", rc, errw, *calls)
+ 	}
+ }
++
++// A rail passes through to fleetd's rail conversion, and the rail it writes (fab.guard.profile=rail, the sealed rail doors) is
++// read back armed by its own doors; the leak guard's doors in a rail repository are not.
++func TestInstallGuardRailPassesThroughAndReadsTheRailBackArmed(t *testing.T) {
++	var f *guardFixture
++	refused := false
++	f, calls := installGuardFixture(t, func([]string, io.Writer) int {
++		if refused {
++			return 1
++		}
++		f.armRail(f.own(), f.fleetd)
++		return 0
++	})
++	rc, out, errw := runInstallGuard("--apply", "--repo", f.repo, "--profile", "rail")
++	want := []string{f.fleetd, "commit-guard", "install", "--repo", f.repo, "--apply", "--profile", "rail"}
++	if len(*calls) != 1 || !reflect.DeepEqual((*calls)[0], want) {
++		t.Fatalf("installer argv %v, want %v", *calls, want)
++	}
++	if rc != 0 || !strings.Contains(out, ": armed (pre-commit, pre-merge-commit, commit-msg, pre-push, guard ") ||
++		!strings.Contains(out, "advisory post-commit hook verified") || errw != "" {
++		t.Fatalf("a converted rail reads armed with a verified note hook: rc %d out %s err %s", rc, out, errw)
++	}
++	// fleetd refusing the rail conversion fails the call and names the profile, though the rail armed before still reads armed.
++	refused = true
++	rc, out, errw = runInstallGuard("--apply", "--repo", f.repo, "--profile", "rail")
++	if rc != 1 || !strings.Contains(out, ": armed (") || !strings.Contains(errw, "the rail profile was REFUSED by the guard installer (exit 1)") {
++		t.Fatalf("a refused rail: rc %d out %s err %s", rc, out, errw)
++	}
++	f.arm(f.own(), f.fleetd)
++	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "not the fleet's native rail guard for pre-commit")
++}
++
++func TestInstallGuardRailReportsRefusingAndAdvisoryDoorsSeparately(t *testing.T) {
++	f, _ := installGuardFixture(t, func([]string, io.Writer) int { return 0 })
++	f.armRail(f.own(), f.fleetd)
++	msg := filepath.Join(f.own(), "commit-msg")
++	if err := os.Remove(msg); err != nil {
++		t.Fatal(err)
++	}
++	rc, out, errw := runInstallGuard("--apply", "--repo", f.repo, "--profile", "rail")
++	if rc != 1 || strings.Contains(out, ": armed (") || !strings.Contains(errw, "NOT_ARMED after the install: commit-msg: no hook at") {
++		t.Fatalf("missing refusing door: rc %d out %s err %s", rc, out, errw)
++	}
++
++	f.put(msg, sealedRail("commit-msg", f.fleetd, "exit 0\n")+"# changed since sealing\n", 0o755)
++	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "commit-msg: the guard's body changed")
++	f.armRail(f.own(), f.fleetd)
++	if err := os.Remove(filepath.Join(f.own(), "post-commit")); err != nil {
++		t.Fatal(err)
++	}
++	rc, out, errw = runInstallGuard("--apply", "--repo", f.repo, "--profile", "rail")
++	if rc != 0 || !strings.Contains(out, ": armed (pre-commit, pre-merge-commit, commit-msg, pre-push, guard ") ||
++		strings.Contains(out, "advisory post-commit hook verified") || !strings.Contains(errw, "advisory post-commit hook not verified: post-commit: no hook at") {
++		t.Fatalf("missing advisory door must warn, not refuse: rc %d out %s err %s", rc, out, errw)
++	}
++}

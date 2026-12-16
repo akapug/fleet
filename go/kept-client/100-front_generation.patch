@@ -1,0 +1,510 @@
+Tie an unanswered hook to the generation in its terminal peer's hello (task/13545).
+
+diff --git a/cmd/fleet/gen5_front_generation_test.go b/cmd/fleet/gen5_front_generation_test.go
+new file mode 100644
+index 0000000..f6387b2
+--- /dev/null
++++ b/cmd/fleet/gen5_front_generation_test.go
+@@ -0,0 +1,205 @@
++package main
++
++import (
++	"encoding/json"
++	"fmt"
++	"net"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++	"github.com/akapug/fleet/client/internal/sock"
++)
++
++const generationEvent = "PreToolUse"
++
++type generationExchange struct {
++	generation string          // raw hello extension members, independent of the client's decoder
++	reply      *proto.Response // nil to drop the connection after reading the hook
++}
++
++func listenGenerationFront(t *testing.T, path string, exchanges []generationExchange) func() {
++	t.Helper()
++	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	done := make(chan error, 1)
++	go func() {
++		for i, exchange := range exchanges {
++			_ = ln.SetDeadline(time.Now().Add(3 * time.Second))
++			conn, err := ln.AcceptUnix()
++			if err != nil {
++				done <- err
++				return
++			}
++			if i == len(exchanges)-1 {
++				_ = ln.Close() // no further dials can succeed, but this connection stays open
++			}
++			err = func() error {
++				defer conn.Close()
++				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
++				var hello, req map[string]any
++				if err := proto.ReadFrame(conn, &hello); err != nil {
++					return err
++				}
++				ack := json.RawMessage(`{"ok":true,"proto":1,"server":"fixture","min_proto":1,"max_proto":1` + exchange.generation + `}`)
++				if err := proto.WriteFrame(conn, ack); err != nil {
++					return err
++				}
++				if err := proto.ReadFrame(conn, &req); err != nil {
++					return err
++				}
++				if hello["op"] != "hello" || req["op"] != "hook" || req["event"] != generationEvent || req["auth"] != nil {
++					return fmt.Errorf("expected hello and an unsigned %s hook, got ops %v and %v, event %v, auth present %t", generationEvent, hello["op"], req["op"], req["event"], req["auth"] != nil)
++				}
++				if exchange.reply != nil {
++					return proto.WriteFrame(conn, exchange.reply)
++				}
++				return nil
++			}()
++			if err != nil {
++				done <- err
++				return
++			}
++		}
++		done <- nil
++	}()
++	return func() {
++		t.Helper()
++		if err := <-done; err != nil {
++			t.Fatalf("fixture %s: %v", path, err)
++		}
++	}
++}
++
++func TestGen5HookMissUsesTerminalFrontGeneration(t *testing.T) {
++	const old = `,"release":"r-old","instance_id":"i-old"`
++	const next = `,"release":"r-new","instance_id":"i-new"`
++	const legacy = `,"instance_id":"legacy-instance"`
++	const malformed = `,"release":{},"instance_id":"legacy-instance"`
++	deadline := &proto.Response{Error: "hook_deadline", Detail: "fixture deadline"}
++	handback := &proto.Response{Error: "hook_unavailable", Detail: "not_moved:fixture"}
++	unsupported := &proto.Response{Error: "unsupported_field"}
++	unready := &proto.Response{Error: "hook_unavailable", Detail: "front_unready:fixture"}
++	broken := &proto.Response{Error: "hook_failed", Detail: "fixture body crashed"}
++	denyExit := 2
++	deny := &proto.Response{OK: true, Exit: &denyExit, Stderr: "fixture denial\n"}
++	for _, tc := range []struct {
++		name             string
++		native, primary  []generationExchange
++		why, release, id string
++		detailPrefix     string
++	}{
++		{name: "native-deadline", native: []generationExchange{{old, deadline}}, why: "hook_deadline", release: "r-old", id: "i-old"},
++		{name: "native-lost-reply", native: []generationExchange{{old, nil}}, why: "transport_failed", release: "r-old", id: "i-old"},
++		{name: "primary-loud-miss", primary: []generationExchange{{old, broken}}, why: "hook_failed", release: "r-old", id: "i-old"},
++		{name: "primary-is-terminal", native: []generationExchange{{old, handback}}, primary: []generationExchange{{next, deadline}}, why: "hook_deadline", release: "r-new", id: "i-new"},
++		{name: "legacy-primary-clears-native", native: []generationExchange{{old, handback}}, primary: []generationExchange{{legacy, deadline}}, why: "hook_deadline"},
++		{name: "no-primary-clears-native", native: []generationExchange{{old, handback}}, why: "dial_failed"},
++		{name: "unsupported-field-redial", primary: []generationExchange{{old, unsupported}, {next, deadline}}, why: "hook_deadline", release: "r-new", id: "i-new"},
++		{name: "unsupported-field-redial-fails", primary: []generationExchange{{old, unsupported}}, why: "call_failed"},
++		{name: "unready-retains-last-call-if-redial-fails", native: []generationExchange{{old, unready}}, why: "hook_unavailable", release: "r-old", id: "i-old"},
++		{
++			name: "unready-lost-retry-keeps-last-answer", native: []generationExchange{{old, unready}, {next, nil}},
++			why: "hook_unavailable", release: "r-old", id: "i-old", detailPrefix: "front_unready:fixture; waited ",
++		},
++		{name: "unready-new-call-replaces-old", native: []generationExchange{{old, unready}, {next, deadline}}, why: "hook_deadline", release: "r-new", id: "i-new"},
++		{name: "legacy", primary: []generationExchange{{legacy, deadline}}, why: "hook_deadline"},
++		{name: "malformed-optional-metadata", primary: []generationExchange{{malformed, deadline}}, why: "hook_deadline"},
++		{name: "no-connection", why: "dial_failed"},
++		{name: "denial-is-an-answer", primary: []generationExchange{{old, deny}}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			state, err := os.MkdirTemp("", "fg-") // stay below Unix socket's path limit
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() { _ = os.RemoveAll(state) })
++			primary := filepath.Join(state, "run", "fleetd.sock")
++			if err := os.MkdirAll(filepath.Dir(primary), 0o700); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.WriteFile(filepath.Join(state, holdsFile), []byte(`{"format":"`+holdsFormat+`","holds":[]}`), 0o600); err != nil {
++				t.Fatal(err)
++			}
++			native := filepath.Join(state, "run", "fleetd-native.sock")
++			var fixtures []func()
++			if len(tc.native) != 0 {
++				setRouteWords(t, primary, "ops", "hook")
++				setRouteWords(t, primary, "events", generationEvent)
++				fixtures = append(fixtures, listenGenerationFront(t, native, tc.native))
++			}
++			if len(tc.primary) != 0 {
++				fixtures = append(fixtures, listenGenerationFront(t, primary, tc.primary))
++			}
++			out, stderr, rc := runCLIEnv(t, []string{
++				sock.EnvNativeSock + "=" + native, sock.EnvSeatName + "=fixture-seat",
++				"FLEET_HOOK_RESTART_WAIT_MS=0", "FLEET_HOOK_UNREADY_STEP_MS=40",
++			}, `{"hook_event_name":"PreToolUse","tool_name":"Bash"}`, "hook", "--sock", primary, "--timeout", "600", "--hello", "300")
++			for _, check := range fixtures {
++				check()
++			}
++			ledger := filepath.Join(state, "hooks-unanswered.jsonl")
++			if tc.why == "" {
++				if _, err := os.Stat(ledger); !os.IsNotExist(err) || rc != 2 || out != "" || stderr != deny.Stderr {
++					t.Fatalf("answered denial: rc=%d stdout=%q stderr=%q ledger stat=%v", rc, out, stderr, err)
++				}
++				return
++			}
++			switch tc.why {
++			case "dial_failed", "hook_failed":
++				prefix := "fleetc: dial "
++				if tc.why == "hook_failed" {
++					prefix = "fleetc: hook_failed\n"
++				}
++				if rc != 1 || out != "" || !strings.HasPrefix(stderr, prefix) || strings.Count(stderr, "\n") != 1 {
++					t.Fatalf("loud miss: rc=%d stdout=%q stderr=%q", rc, out, stderr)
++				}
++			default:
++				if !isUnread(generationEvent, out, stderr, rc) {
++					t.Fatalf("unread: rc=%d stdout=%q stderr=%q", rc, out, stderr)
++				}
++			}
++			rows := counterRows(t, state)
++			if len(rows) != 1 || rows[0]["why"] != tc.why || rows[0]["event"] != generationEvent {
++				t.Fatalf("want one %s row, got %v", tc.why, rows)
++			}
++			row := rows[0]
++			if tc.detailPrefix != "" {
++				detail, _ := row["detail"].(string)
++				if !strings.HasPrefix(detail, tc.detailPrefix) {
++					t.Fatalf("detail %q does not start with %q", detail, tc.detailPrefix)
++				}
++			}
++			if _, ok := row["handback_reason"]; ok {
++				t.Fatalf("zero-effect routing refusal is not a recorded handback: %v", row)
++			}
++			if tc.release != "" {
++				want := map[string]any{"release": tc.release, "instance_id": tc.id}
++				if !reflect.DeepEqual(row["front_generation"], want) {
++					t.Fatalf("terminal front_generation: got %v, want %v (row %v)", row["front_generation"], want, row)
++				}
++			} else {
++				// Compare the original wire bytes (including key order and newline),
++				// filling only the dynamic times from the actual legacy-shaped row.
++				detail := ""
++				if tc.why == "hook_deadline" {
++					detail = `,"detail":"fixture deadline"`
++				} else if tc.why == "call_failed" {
++					detail = fmt.Sprintf(",\"detail\":%q", "dial "+primary+": dial unix "+primary+": connect: no such file or directory")
++				}
++				want := fmt.Sprintf(`{"event":"PreToolUse","ts":%.0f,"why":%q%s,"seat":"fixture-seat","tool":"Bash","waited_ms":%.0f}`+"\n", row["ts"], tc.why, detail, row["waited_ms"])
++				raw, err := os.ReadFile(ledger)
++				if err != nil || string(raw) != want {
++					t.Fatalf("unbound row changed bytes: got %q (%v), want %q", raw, err, want)
++				}
++			}
++		})
++	}
++}
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index eae324f..0caf660 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -43,6 +43,7 @@ import (
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
++	"sync/atomic"
+ 	"syscall"
+ 	"time"
+ 
+@@ -228,13 +229,18 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 	if json.Unmarshal(payload, &toolHead) == nil {
+ 		hookcount.Tool(toolHead.Tool)
+ 	}
++	// Only a call, not a dial, associates the peer. The signal path can count the miss while a call is still in flight.
++	var terminal atomic.Pointer[sock.Client]
++	unreadHook := func(why, detail string) {
++		unread(path, event, payload, why, detail, began, terminal.Load().FrontGeneration())
++	}
+ 	// A caller that gives up first (the harness's own hook timeout signals the client) still leaves its row: the call
+ 	// had no answer, and without this the client died with nothing counted.
+ 	killed := make(chan os.Signal, 1)
+ 	signal.Notify(killed, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+ 	go func() {
+ 		s := <-killed
+-		hookcount.AppendDetail(path, event, "killed", "the caller stopped the call with "+s.String())
++		hookcount.AppendFromFront(path, event, "killed", "the caller stopped the call with "+s.String(), terminal.Load().FrontGeneration())
+ 		fmt.Fprintf(os.Stderr, "fleetc: stopped by %s after %d ms with no answer; counted unanswered\n", s, time.Since(began).Milliseconds())
+ 		os.Exit(1)
+ 	}()
+@@ -271,7 +277,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 			}
+ 			detail += note
+ 		}
+-		hookcount.AppendDetail(path, event, why, detail)
++		hookcount.AppendFromFront(path, event, why, detail, terminal.Load().FrontGeneration())
+ 		if held != nil {
+ 			refuse(event, held.Stderr)
+ 		}
+@@ -351,7 +357,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		// inside the hello deadline (a cold front that already said ready
+ 		// included), is a front whose state this call could not read.
+ 		if sock.Restarting(path, err) || errors.Is(err, os.ErrDeadlineExceeded) {
+-			unread(path, event, payload, "dial_failed", "", began)
++			unreadHook("dial_failed", "")
+ 		}
+ 		miss("dial_failed", "", err.Error(), true)
+ 	}
+@@ -363,7 +369,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		// send, and a zero deadline here would be no deadline at all.
+ 		c.Close()
+ 		markDown(path)
+-		unread(path, event, payload, "dial_failed", "waited out --timeout for the front's start", began)
++		unreadHook("dial_failed", "waited out --timeout for the front's start")
+ 	}
+ 	nativeCallAttempted := c.IsNative()
+ 	// One attempt id per hook invocation, carried unchanged on every retry of this call (the native refusal's primary
+@@ -372,8 +378,9 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 	if raw := make([]byte, 16); func() bool { _, rerr := rand.Read(raw); return rerr == nil }() {
+ 		attemptFields = map[string]any{"attempt": hex.EncodeToString(raw)}
+ 	}
+-	hookRequest := func() proto.Request {
+-		return proto.Request{Op: "hook", Event: event, Payload: payload, Fields: attemptFields}
++	callHook := func(peer *sock.Client, within time.Duration) (proto.Response, error) {
++		terminal.Store(peer)
++		return peer.Call(proto.Request{Op: "hook", Event: event, Payload: payload, Fields: attemptFields}, within)
+ 	}
+ 	// An older front refuses `attempt` (unsupported_field) before any rung runs. A connection carries exactly one
+ 	// request (sock.Client.Call), so the call is asked once more without the field on a FRESH dial of the same front.
+@@ -386,6 +393,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		if within <= 0 {
+ 			return resp, err
+ 		}
++		terminal.Store(nil) // the refused request is being replaced, not answered by a failed redial
+ 		c.Close()
+ 		c3, _, _, derr := redial(within)
+ 		if derr != nil {
+@@ -395,9 +403,9 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		if within = timeout - time.Since(began); within <= 0 {
+ 			return resp, os.ErrDeadlineExceeded
+ 		}
+-		return c.Call(hookRequest(), within)
++		return callHook(c, within)
+ 	}
+-	resp, err := c.Call(hookRequest(), left)
++	resp, err := callHook(c, left)
+ 	resp, err = dropAttempt(resp, err, func(within time.Duration) (*sock.Client, time.Duration, int, error) {
+ 		return sock.DialWaitForHook(path, event, fullHello, within, dialStep(), mayWait)
+ 	})
+@@ -439,7 +447,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 				err = os.ErrDeadlineExceeded
+ 				break
+ 			}
+-			resp, err = c.Call(hookRequest(), callLeft)
++			resp, err = callHook(c, callLeft)
+ 			if err == nil || !(sock.IsTransportDrop(err) || errors.Is(err, os.ErrDeadlineExceeded)) {
+ 				break
+ 			}
+@@ -476,12 +484,14 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 				break
+ 			}
+ 			last := resp
+-			resp, err = c.Call(hookRequest(), callLeft)
++			lastPeer := terminal.Load()
++			resp, err = callHook(c, callLeft)
+ 			if err != nil {
+ 				// A retry that brought no answer changes nothing: the front's last word, front_unready, stands, and the
+ 				// call is unread as that, with its wait (12-03: a front answering slower than the last window turned a
+ 				// run of front_unready answers into transport_failed). Nothing is handed on either way.
+ 				resp, err = last, nil
++				terminal.Store(lastPeer) // the restored response belongs to the previous peer
+ 				break
+ 			}
+ 			if resp.OK || !sock.IsFrontUnready(resp.Error, resp.Detail) {
+@@ -497,11 +507,12 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		// Typed zero-side-effect refusal from the native endpoint (e.g. op_not_native
+ 		// or hook_unavailable not_moved:*): retry the exact same hook request ONCE on
+ 		// primarySock so the caller's own FD and SO_PEERCRED reach Python's guard.
++		terminal.Store(nil) // the native refusal is not the peer of the primary attempt
+ 		c.Close()
+ 		retryLeft := timeout - time.Since(began)
+ 		if retryLeft <= 0 {
+ 			markDown(path)
+-			unread(path, event, payload, "dial_failed", "waited out --timeout after native refusal", began)
++			unreadHook("dial_failed", "waited out --timeout after native refusal")
+ 		}
+ 		retryPatience := patience
+ 		if retryLeft < retryPatience {
+@@ -524,7 +535,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 				markDown(path)
+ 			}
+ 			if sock.Restarting(path, derr) || errors.Is(derr, os.ErrDeadlineExceeded) {
+-				unread(path, event, payload, "dial_failed", "", began)
++				unreadHook("dial_failed", "")
+ 			}
+ 			miss("dial_failed", "", derr.Error(), true)
+ 		}
+@@ -533,10 +544,10 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		if callLeft <= 0 {
+ 			c2.Close()
+ 			markDown(path)
+-			unread(path, event, payload, "dial_failed", "waited out --timeout for the front's start", began)
++			unreadHook("dial_failed", "waited out --timeout for the front's start")
+ 		}
+ 		c = c2
+-		resp, err = c.Call(hookRequest(), callLeft)
++		resp, err = callHook(c, callLeft)
+ 		resp, err = dropAttempt(resp, err, func(within time.Duration) (*sock.Client, time.Duration, int, error) {
+ 			return sock.DialWait(path, fullHello, within, dialStep(), mayWait)
+ 		})
+@@ -553,11 +564,11 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		// not_moved answer proved it did not move, and that path retried above); it is counted transport_failed. A
+ 		// primary call with a rendered wrapper behind `--` still lets that wrapper speak for it (miss resumes it).
+ 		if replayBlocked {
+-			unread(path, event, payload, "transport_failed", fmt.Sprintf("native call attempted, nothing handed on, after %d ms: %v",
+-				time.Since(began).Milliseconds(), err), began)
++			unreadHook("transport_failed", fmt.Sprintf("native call attempted, nothing handed on, after %d ms: %v",
++				time.Since(began).Milliseconds(), err))
+ 		}
+ 		if len(tail) == 0 {
+-			unread(path, event, payload, "call_failed", err.Error(), began)
++			unreadHook("call_failed", err.Error())
+ 		}
+ 		miss("call_failed", "", err.Error(), true)
+ 	}
+@@ -581,9 +592,9 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		// A rendered wrapper behind `--` still takes a call the front had no
+ 		// room for (resume.go); a deadline never starts it, it is spent.
+ 		if coldNoAnswer[msg] && (len(tail) == 0 || msg == "hook_deadline" || msg == "handler_deadline") {
+-			unread(path, event, payload, resp.Error, resp.Detail, began)
++			unreadHook(resp.Error, resp.Detail)
+ 		}
+-		miss(resp.Error, resp.Detail, msg, !replayBlocked) // hookcount.AppendDetail counts the code and keeps the detail; the line stays code-only
++		miss(resp.Error, resp.Detail, msg, !replayBlocked) // the counter keeps the detail; the line stays code-only
+ 	}
+ 	// ok:true is an ANSWER — action verbatim on stdout, the body's own
+ 	// stderr when it wrote any, and the body's exit status when the
+@@ -633,7 +644,7 @@ var contextEvents = map[string]bool{"UserPromptSubmit": true}
+ // code; the counter keeps it. A published hold still exits 2 with the hold's
+ // own stderr; corrupt/unreadable holds.json also fails closed (exit 2) so
+ // holds cannot be bypassed via malformed data.
+-func unread(path, event string, payload []byte, why, detail string, began time.Time) {
++func unread(path, event string, payload []byte, why, detail string, began time.Time, front *sock.FrontGeneration) {
+ 	carry, fold, owed := carryOnMiss(path, event, payload)
+ 	detail = joinDetail(detail, fold)
+ 	if owed {
+@@ -645,7 +656,7 @@ func unread(path, event string, payload []byte, why, detail string, began time.T
+ 			detail += "; "
+ 		}
+ 		detail += "held:" + held.Name
+-		hookcount.AppendDetail(path, event, why, detail)
++		hookcount.AppendFromFront(path, event, why, detail, front)
+ 		refuse(event, held.Stderr)
+ 	}
+ 	if note != "" {
+@@ -654,7 +665,7 @@ func unread(path, event string, payload []byte, why, detail string, began time.T
+ 		}
+ 		detail += note
+ 	}
+-	hookcount.AppendDetail(path, event, why, detail)
++	hookcount.AppendFromFront(path, event, why, detail, front)
+ 	if corrupt {
+ 		if corruptHoldBlocks(event, payload) {
+ 			refuse(event, fmt.Sprintf("[fleet holds] BLOCKED: %s\n", note))
+diff --git a/internal/hookcount/hookcount.go b/internal/hookcount/hookcount.go
+index 0a36391..eb6fd07 100644
+--- a/internal/hookcount/hookcount.go
++++ b/internal/hookcount/hookcount.go
+@@ -80,6 +80,8 @@ type record struct {
+ 	// WaitedMs is how long the call had run when it was counted (Begin), so a row says whether the call was let
+ 	// through at once or after the caller's whole patience. Absent where the process never said when it began.
+ 	WaitedMs *int64 `json:"waited_ms,omitempty"`
++	// FrontGeneration is the terminal call's peer; dial misses and older peers may have none.
++	FrontGeneration *sock.FrontGeneration `json:"front_generation,omitempty"`
+ }
+ 
+ // tool is the tool this process's hook call gates (Tool); empty, rows carry none.
+@@ -115,19 +117,20 @@ func seatName() string {
+ // swallowed and a panic is recovered — the hook contract's exit/stdout/
+ // stderr bytes belong to the caller, not to this file.
+ func Append(sockPath, event, why string) {
+-	write(sockPath, event, why, "")
++	AppendDetail(sockPath, event, why, "")
+ }
+ 
+ // AppendDetail is Append plus the ok:false response's detail member —
+ // recorded verbatim when the server sent one. An empty detail writes
+ // the same row Append would.
+ func AppendDetail(sockPath, event, why, detail string) {
+-	write(sockPath, event, why, detail)
++	AppendFromFront(sockPath, event, why, detail, nil)
+ }
+ 
+-func write(sockPath, event, why, detail string) {
++// AppendFromFront records a miss with optional attribution to the connected peer.
++func AppendFromFront(sockPath, event, why, detail string, front *sock.FrontGeneration) {
+ 	defer func() { _ = recover() }()
+-	rec := record{Event: event, TS: time.Now().UnixMilli(), Why: why, Detail: detail, Seat: seatName(), Tool: tool}
++	rec := record{Event: event, TS: time.Now().UnixMilli(), Why: why, Detail: detail, Seat: seatName(), Tool: tool, FrontGeneration: front}
+ 	if !began.IsZero() {
+ 		ms := time.Since(began).Milliseconds()
+ 		rec.WaitedMs = &ms
+diff --git a/internal/proto/proto.go b/internal/proto/proto.go
+index 5d2d72a..ec068db 100644
+--- a/internal/proto/proto.go
++++ b/internal/proto/proto.go
+@@ -37,6 +37,9 @@ type HelloAck struct {
+ 	// DomainID and Challenge are what a proof signs: this domain, this connection.
+ 	DomainID  string `json:"domain_id,omitempty"`
+ 	Challenge string `json:"challenge,omitempty"`
++	// Observational only: missing or ill-typed metadata must not turn a usable hello into a refusal.
++	Release    json.RawMessage `json:"release,omitempty"`
++	InstanceID json.RawMessage `json:"instance_id,omitempty"`
+ }
+ 
+ // Auth is a request's proof (fleetd/seatauth.py): the caller's public key and
+diff --git a/internal/sock/sock.go b/internal/sock/sock.go
+index 68a1b7e..81e24af 100644
+--- a/internal/sock/sock.go
++++ b/internal/sock/sock.go
+@@ -8,6 +8,7 @@
+ package sock
+ 
+ import (
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -133,6 +134,26 @@ func (c *Client) handshake(timeout time.Duration) error {
+ 	return nil
+ }
+ 
++// FrontGeneration identifies the release and instance on a single handshaken connection.
++type FrontGeneration struct {
++	Release    string `json:"release"`
++	InstanceID string `json:"instance_id"`
++}
++
++// FrontGeneration reads the connected peer's hello, never the install on disk.
++// A nil client or a hello without both nonempty strings gives no attribution.
++func (c *Client) FrontGeneration() *FrontGeneration {
++	if c == nil || len(c.ack.Release) == 0 || len(c.ack.InstanceID) == 0 {
++		return nil
++	}
++	var generation FrontGeneration
++	if json.Unmarshal(c.ack.Release, &generation.Release) != nil || generation.Release == "" ||
++		json.Unmarshal(c.ack.InstanceID, &generation.InstanceID) != nil || generation.InstanceID == "" {
++		return nil
++	}
++	return &generation
++}
++
+ // Call sends one request and reads its response. The deadline covers the
+ // whole round trip; callers pick it (hook budget ~50ms target, backstop
+ // seconds). A connection carries the handshake and exactly ONE request —

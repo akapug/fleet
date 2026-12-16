@@ -1,0 +1,85 @@
+Gen3 19b3e36705 + 7e09db45dd: update `fleet seat names` local usage text to the <project>-<family> naming canon
+(including Morph model-family mapping and off-canon refusal), replacing the retired <provider>-<account short>-<model>
+help text. Local `--help` answers in the kept client before any RPC.
+
+diff --git a/cmd/fleet/commandusage.go b/cmd/fleet/commandusage.go
+index 9faf2d3..1a6faf6 100644
+--- a/cmd/fleet/commandusage.go
++++ b/cmd/fleet/commandusage.go
+@@ -103,7 +103,7 @@ func localUsage(verb string) (usage string) {
+ 	case "fleet seat model":
+ 		usage = "usage: fleet seat model [<seat> [<model>]] [--dry-run] [--json]\nBare, each seat's recorded launch model beside the model its transcript says it runs; a mismatch is flagged. With a seat and a model, the model is recorded as the seat's launch model, so relaunch, rehome and wake resume on it, and applied live when the window it moves to holds the session's tokens, else at the session's next compact boundary. Nothing is changed by help."
+ 	case "fleet seat names":
+-		usage = "usage: fleet seat names [--check] [--json]\nEvery seat beside the canonical <provider>-<account short>-<model> name the account table proposes for it. --check prints only the drift and exits 1 when any exists, so a seat with no account binding fails it: an unbound seat is UNKNOWN, never CANONICAL. Help reads nothing."
++		usage = "usage: fleet seat names [--check] [--json]\nEvery seat beside its canonical <project>-<family> name, read from its record (project, and the model-family word seats.name_families gives its model, upstream model, family, provider or harness: a Morph seat on morph-kimik31 is <project>-kimi, since Morph is a provider and the provider, account and exact model stay on the record), with -2, -3 only for a second seat of one family in a project. --check prints only the drift, <current> -> <canonical> (rename at next relaunch), and a seat whose canonical cannot be built as <current> -> UNKNOWN (<why>); it exits 1 when any exists. fleet seat add, a seat's first fleet seat spawn and fleet chat seat rename refuse a new name off the canon. Help reads nothing."
+ 	case "fleet chat council", "fleet chat council-abort", "fleet chat council-status", "fleet chat verdict", "fleet chat reveal":
+ 		usage = "usage: fleet chat council    (consolidated into `fleet chat meld`)\n" +
+ 			"The sealed vote this command carried is gone (owner, 11-06), and the spellings that served it -- council, council-abort, council-status, verdict, reveal -- all answer the same fold refusal. A team that meets as a council sets meeting.style=council in its project settings, and the meld runs it: `fleet chat meld standing PEER` opens the pair's room, `fleet chat meld invite SEATS TOPIC --tip SHA` invites several. The old vote's records are kept unchanged in <global>/councils/<room>.jsonl; nothing removes them. See docs/meld-first.md and docs/meetings.md. Help is local."
+diff --git a/cmd/fleet/gen5_seat_naming_usage_test.go b/cmd/fleet/gen5_seat_naming_usage_test.go
+new file mode 100644
+index 0000000..71c6f0e
+--- /dev/null
++++ b/cmd/fleet/gen5_seat_naming_usage_test.go
+@@ -0,0 +1,62 @@
++package main
++
++import (
++	"io"
++	"os"
++	"strings"
++	"testing"
++)
++
++// Gen3 19b3e36705 + 7e09db45dd: local `--help` for `fleet seat names` runs before any RPC, so it must describe
++// the <project>-<family> canon (including Morph model-family mapping and off-canon refusal) rather than the
++// retired <provider>-<account short>-<model> proposal.
++func TestSeatNamesLocalUsageDescribesProjectFamilyCanon(t *testing.T) {
++	usage := localUsage("fleet seat names")
++	for _, want := range []string{
++		"usage: fleet seat names [--check] [--json]",
++		"<project>-<family>",
++		"seats.name_families",
++		"morph-kimik31 is <project>-kimi",
++		"<current> -> <canonical> (rename at next relaunch)",
++		"<current> -> UNKNOWN (<why>)",
++		"fleet seat add, a seat's first fleet seat spawn and fleet chat seat rename refuse a new name off the canon",
++	} {
++		if !strings.Contains(usage, want) {
++			t.Errorf("localUsage(\"fleet seat names\") missing %q:\n%s", want, usage)
++		}
++	}
++	for _, retired := range []string{
++		"<provider>-<account short>-<model>",
++		"account table proposes",
++		"unbound seat is UNKNOWN",
++	} {
++		if strings.Contains(usage, retired) {
++			t.Errorf("localUsage(\"fleet seat names\") still mentions retired text %q:\n%s", retired, usage)
++		}
++	}
++
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	orig := os.Stdout
++	os.Stdout = w
++	ok := commandUsage("fleet seat names", []string{"--help"})
++	_ = w.Close()
++	os.Stdout = orig
++	out, err := io.ReadAll(r)
++	_ = r.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !ok {
++		t.Fatal("commandUsage(\"fleet seat names\", [\"--help\"]) returned false, want true")
++	}
++	rendered := string(out)
++	if !strings.Contains(rendered, "<project>-<family>") || !strings.Contains(rendered, "morph-kimik31") {
++		t.Errorf("rendered --help output missing updated canon:\n%s", rendered)
++	}
++	if strings.Contains(rendered, "<provider>-<account short>-<model>") {
++		t.Errorf("rendered --help output still contains retired account-short canon:\n%s", rendered)
++	}
++}

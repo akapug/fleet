@@ -1,0 +1,192 @@
+{
+ "keys": {
+  "proxyaddr.enabled": {
+   "type": "bool",
+   "default": true,
+   "node": false,
+   "doc": "Whether fleetd's resident watches this node's addresses and restarts a seat proxy that held an upstream socket on one that left (fleetd/proxyaddr.py). Off, nothing is watched: a proxy keeps its socket on a removed address and the next request waits on a TCP timeout, which is minutes (the owner's wired-to-wifi move hung a morph-proxy seat about 15 minutes). Read when fleetd starts."
+  },
+  "proxyaddr.sweep_s": {
+   "type": "number",
+   "default": 300,
+   "min": 0.5,
+   "max": 3600,
+   "doc": "Seconds between resident-owned address/TCP snapshots across all proxies (fleetd/proxyaddr.py), the backstop to native NEWADDR/DELADDR and overflow reconciliation. Detection lag bound = sweep_s for a lost final deletion notification, when address/custody reads succeed; UNKNOWN never authorizes a restart. One address dump per sweep, never a process per proxy; only stale binds need one shared owner walk. Final per-act address/custody rechecks remain mandatory. ae526aad2d31 documented this key but did not implement it; manager decision 9cd26595 supplies the policy."
+  },
+  "proxyaddr.retry_max": {
+   "type": "int",
+   "default": 3,
+   "min": 1,
+   "max": 20,
+   "doc": "Maximum restart attempts (including the first) per stale proxy PID-incarnation episode (fleetd/proxyaddr.py). Failed attempts back off geometrically within proxyaddr.sweep_s; event traffic never bypasses backoff, nor delays first detection of a known lost deletion. Exhaustion emits one CRASHED-style seat event and latches without more restarts until the stale bind disappears or custody changes. Also caps expedited UNKNOWN snapshot retries; ordinary sweeps can observe recovery, but UNKNOWN never acts. A refused restart or unreadable snapshot cannot promise successful recovery within the detection lag bound."
+  },
+  "proxyaddr.units": {
+   "type": "words",
+   "empty_ok": true,
+   "default": [
+    "fleet-proxy-%s.service"
+   ],
+   "doc": "The unit templates a seat proxy runs as, `%s` the seat's name: a pid whose cgroup unit matches one is that seat's proxy, and the watcher restarts that unit when the address under its socket goes (fleetd/proxyaddr.py). A start names a template's instance only when the `-config` on that unit's own ExecStart is the seat's config.yaml (fleetd/seats/proxy.py serves): the user manager reads every instance of a loaded template as loaded, so LoadState is no answer. Empty: no unit-backed proxy is recognised."
+  },
+  "proxyanswers.enabled": {
+   "type": "bool",
+   "default": true,
+   "node": false,
+   "doc": "Whether the address watcher's thread (fleetd/proxyaddr.py) also follows each seat proxy's own log (fleetd/proxyanswers.py) and restarts a proxy whose answers turned to upstream transit failures with almost no successes, then re-probes and tells the seat's lead once when the restart does not hold.: a lead seat's proxy refused every request for four minutes with no address change, until a hand restart. Off, nothing is followed. Read when fleetd starts; it rides proxyaddr.enabled."
+  },
+  "proxyanswers.window_s": {
+   "type": "number",
+   "default": 90,
+   "min": 10,
+   "max": 3600,
+   "doc": "The sliding window of a proxy's /v1/messages answers that is judged (fleetd/proxyanswers.py). 90 s fires on both bad windows in a replay of that day's log and on no clean hour and no rate-limit minute."
+  },
+  "proxyanswers.min_failures": {
+   "type": "int",
+   "default": 10,
+   "min": 1,
+   "max": 10000,
+   "doc": "The fewest failures (transit failures on a held connection, plus the local 'unavailable' refusals they cause) the window must hold before a restart (fleetd/proxyanswers.py). A 429, a 'cooling down' refusal, a dial or DNS failure and a client cancel are never failures here."
+  },
+  "proxyanswers.max_success_share": {
+   "type": "number",
+   "default": 0.2,
+   "min": 0,
+   "max": 1,
+   "doc": "The largest share of successes among the window's answers that still reads as a dead upstream (fleetd/proxyanswers.py): a proxy still answering more than this share is degraded, not dead, and a restart would cut its live requests."
+  },
+  "proxyanswers.restarts_per_hour": {
+   "type": "int",
+   "default": 2,
+   "min": 0,
+   "max": 20,
+   "doc": "The most restarts fleetd makes of one seat's proxy for its answers in any hour (fleetd/proxyanswers.py). A fire past it restarts nothing and tells the seat's lead once. 0: notice and tell, never restart."
+  },
+  "proxyanswers.reprobe_s": {
+   "type": "number",
+   "default": 180,
+   "min": 10,
+   "max": 3600,
+   "doc": "Seconds after a restart before its answers are judged (fleetd/proxyanswers.py): more successes than failures since the restart closes the episode; otherwise the seat's lead is told once with every step tried.: a hand restart at 2:26:49pm did not hold (the fresh process's streams were reset again from 2:28:25pm)."
+  },
+  "proxyanswers.batch_s": {
+   "type": "number",
+   "default": 2,
+   "min": 0.1,
+   "max": 60,
+   "doc": "The shortest interval between two reads of the proxy logs that changed (fleetd/proxyanswers.py): a busy log wakes the follower once per batch, never once per line."
+  },
+  "proxyanswers.read_max_bytes": {
+   "type": "int",
+   "default": 1048576,
+   "min": 4096,
+   "max": 67108864,
+   "doc": "The most bytes one batch reads of one proxy log from its cursor (fleetd/proxyanswers.py); the rest is read on the next batch, so a burst never stalls the address watcher's thread."
+  },
+  "proxyanswers.log_name": {
+   "type": "text",
+   "default": "proxy.log",
+   "doc": "The file in `<global>/seats/<seat>/` a seat proxy's unit appends its answers to (fleetd/proxyanswers.py)."
+  },
+  "proxy429.window_min": {"type": "int", "default": 3, "min": 1, "max": 120, "doc": "The trailing minutes `fleet capacity board` counts a seat's reached-seat 429s over (fleetd/proxy429.py, the lead's `scripts/burndown.py flash_ceiling` reader ported). The owner's window, PT: \"why not the last 1-3 minutes? things change quickly\". A reading always prints this window and its request count beside the 429 count, because 13 of 180 is a different fleet from 13 of 13."},
+  "proxy429.journal": {"type": "bool", "default": true, "doc": "Whether the board's reached-seat 429 reading and key budget (fleetd/proxy429.py `reading`, `budget`) read each proxy's unit journal (fleet-proxy-<proxy folder>.service) beside its proxy.log, through the same `answer` classifier, one journalctl call per read. Proxies built from helm46 on write only to the journal (a codex seat's proxy.log last written while its journal carried 169 answers in 30 min), so with this off their 429 column reads a false measured 0."},
+  "proxy429.tail_bytes": {"type": "int", "default": 4194304, "min": 65536, "max": 67108864, "doc": "The most bytes of a seat's `proxy.log` one board read scans backwards from its end (fleetd/proxy429.py). When the scanned tail begins after the window did, the window is not fully read and the reading is UNKNOWN with that reason, never a partial count printed as the whole."},
+  "proxyaddr.processes": {
+   "type": "words",
+   "empty_ok": true,
+   "default": [
+    "cli-proxy-api",
+    "cli-proxy-api-devin"
+   ],
+   "doc": "The comm names of a seat proxy started as a bare process rather than a unit: one whose `-config` path is `<seats>/<seat>/config.yaml` is that seat's proxy (fleetd/proxyaddr.py). A bare process has no restart, so the watcher names it `unrestartable` and never signals it. Empty: only unit-backed proxies are recognised."
+  },
+  "proxyaddr.upstream_idle_conn_timeout": {
+   "type": "text",
+   "default": "30s",
+   "doc": "The longest `connection-pool.idle-conn-timeout` a seat proxy's config.yaml may carry and still read bounded (fleetd/proxyaddr.py `configs`): a pooled upstream socket idle longer than this is closed and the next request dials afresh, so a socket on a dead address is noticed in seconds rather than minutes. The proxy's own default is 300s. This module never writes a config: fleetd/seats/proxyconfig.py renders it at a seat's start and carries a hand-set connection-pool block, so a value here is a finding for it."
+  },
+  "proxyaddr.upstream_tls_handshake_timeout_s": {
+   "type": "int",
+   "default": 10,
+   "min": 1,
+   "max": 600,
+   "doc": "The `tls-handshake-timeout-seconds` a seat proxy's config.yaml should carry, and the value a config is judged against (fleetd/proxyaddr.py `configs`): the proxy's own default is 0, which means no bound at all, so a peer that accepts the connection and never answers the ClientHello blocks the request until the kernel gives up. A config with 0 or no line reads unbounded."
+  },
+  "offpeak.vendors": {
+   "type": "text",
+   "default": "{\"deepseek\": {\"vendor\": \"deepseek\", \"peak_days\": [0, 1, 2, 3, 4], \"peak\": [[\"01:00\", \"04:00\"], [\"06:00\", \"10:00\"]], \"guard_lead_s\": 300, \"guard_lag_s\": 300, \"clock_max_skew_s\": 30, \"offpeak_dates\": [], \"peak_dates\": []}}",
+   "doc": "The paid providers' billing windows, a JSON object keyed by vendor: each row names peak_days (weekday indexes, Monday 0), peak ([[HH:MM, HH:MM], ...] in the vendor's UTC day), guard_lead_s and guard_lag_s (close early, open late), clock_max_skew_s, and the optional offpeak_dates/peak_dates UTC dates that override the weekday rule (a holiday left unnamed counts as PEAK: a missing table never spends at the peak price). Read by fleetd/offpeakverb.py; a vendor that moves its hours is a settings write, not a land."
+  },
+  "offpeak.providers": {
+   "type": "text",
+   "default": "{\"deepseek-direct\": \"deepseek\"}",
+   "doc": "Which seat-proxy `openai-compatibility` provider blocks are gated by which vendor window (offpeak.vendors), a JSON object of provider block name to vendor. A block whose name is not here is never touched by `fleet offpeak --apply`. Read by fleetd/offpeakverb.py."
+  },
+  "offpeak.argv": {
+   "type": "words",
+   "default": [
+    "{release}/bin/fleetd",
+    "tick",
+    "offpeak",
+    "--apply",
+    "--state-root",
+    "{fleet_home}/_global"
+   ],
+   "doc": "The off-peak gate pass's command line, the ExecStart the door renders into fleet-offpeak-gate.service from routes.json's timers row (the release door): one `--apply` over every gated seat proxy config, its clock proof asked only where a block is about to open. Gen5 runs the pass in its own binary, `{release}/bin/fleetd tick offpeak` with the words gen3's fleetd/offpeakverb.py took (fleetd_front:tick): no timer runs Python."
+  },
+  "offpeak.every": {
+   "type": "text",
+   "default": "1min",
+   "doc": "How often the off-peak gate pass runs (systemd OnUnitActiveSec): the door renders fleet-offpeak-gate.timer from routes.json's timers row (the release door). Gen 1's timer ran every minute and on four UTC edges; a pass that finds every config already right rewrites nothing and asks no vendor clock."
+  },
+  "offpeak.timeout_s": {
+   "type": "int",
+   "default": 120,
+   "min": 1,
+   "max": 3600,
+   "doc": "Seconds a gate pass may run before systemd ends it (TimeoutStartSec in fleet-offpeak-gate.service, rendered from routes.json's timers row): a pass reads a few small config files and, where a block is about to open, one HTTPS HEAD whose own bound is offpeak.clock_timeout_s."
+  },
+  "offpeak.clock_timeout_s": {
+   "type": "int",
+   "default": 5,
+   "min": 1,
+   "max": 600,
+   "doc": "The bound, in seconds, on the one credentialless HEAD that reads a vendor's clock Date when a gate is about to open (fleetd-planner offpeak.rs `Clock::from_settings`, `vendor_date`): gen3's module constant `CLOCK_TIMEOUT_S = 5` (fleetd/offpeakverb.py:50), the bound of `urlopen(request, timeout=CLOCK_TIMEOUT_S)` (:164); declared here so a deployment can widen or tighten it as a settings write, not a land. This is the per-HEAD bound; offpeak.timeout_s is the whole pass' systemd wall."
+  },
+  "proxyanswers.qualification_window_s": {
+   "type": "number",
+   "default": 1200,
+   "min": 60,
+   "max": 86400,
+   "doc": "S5 qualification controller: trailing seconds of final /v1/messages answers in the seat's own proxy log. policy: 13:20-13:39 had 35 reached-seat 429s, 13:40-14:10 had zero across about 1100 requests; an hour held width on stale errors. The existing incremental proxyanswers follower owns this read; no new watcher or per-prompt log scan. Empty, unreadable, incomplete coverage or zero calls is UNKNOWN, never evidence to raise."
+  },
+  "proxyanswers.qualification_step_s": {
+   "type": "number",
+   "default": 60,
+   "min": 1,
+   "max": 86400,
+   "doc": "Minimum seconds between S5 seat-width adjustments using new final-response evidence; repeated reads of one sample never change width. The qualified allocation is the floor; REST/PARKED and PROBATION do not grow."
+  },
+  "proxyanswers.qualification_raise_by": {
+   "type": "int",
+   "default": 1,
+   "min": 1,
+   "max": 64,
+   "doc": "Lanes added on a fresh positive-request sample with zero reached-seat 429s in qualification_window_s. policy: raise while recent 429s are zero."
+  },
+  "proxyanswers.qualification_drop_by": {
+   "type": "int",
+   "default": 1,
+   "min": 1,
+   "max": 64,
+   "doc": "Lanes removed when new reached-seat 429s repeat in the short window, never below the declared qualified floor; no worker is killed and replacements above the new cap refuse. policy: drop one lane when they repeat."
+  },
+  "proxyanswers.qualification_repeat_429s": {
+   "type": "int",
+   "default": 2,
+   "min": 2,
+   "max": 1000000,
+   "doc": "Reached-seat 429 count that constitutes repetition for S5's one-lane drop. A single isolated 429 holds, zero with positive requests can raise, and no requests is UNKNOWN. A consumed error cannot cause another drop on a clean request or a reread."
+  }
+ }
+}

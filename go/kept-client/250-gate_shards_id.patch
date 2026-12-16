@@ -1,0 +1,15 @@
+diff --git a/cmd/fabc/gateread.go b/cmd/fabc/gateread.go
+index a90c502..24f38c5 100644
+--- a/cmd/fabc/gateread.go
++++ b/cmd/fabc/gateread.go
+@@ -187,6 +187,10 @@ func gateIdentity(row *pyval.Obj) string {
+ 	if row.Get("quarantine") != nil {
+ 		parts = append(parts, "quarantine-v1", dump(row.Get("quarantine")))
+ 	}
++	// gen5's named-shard block (fleetd-gates gate_shards.rs): each shard's key and its legs' exits, inside the id.
++	if row.Has("shards") {
++		parts = append(parts, "gate-shards-v1", dump(row.Get("shards")))
++	}
+ 	if gateHas(row, "failure_record") {
+ 		parts = append(parts, "failure-record-v8", row.Get("failure_total"), row.Get("failure_diagnostics_omitted"),
+ 			dump(row.Get("failure_chunks")))

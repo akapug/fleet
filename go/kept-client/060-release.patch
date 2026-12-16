@@ -1,0 +1,53 @@
+fab release goes to the front's cli.run "release" (duty 7), where gen3's fabc ran Python releaseverb.py.
+
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -249,6 +249,10 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fab work gc":            serveWorkVerb("gc"),
+ 	"fab work reap":          serveWorkVerb("reap"),
+ 	"fab work":               serveWorkBare,
++	"fab release":                         serveCLI("release"),
++	"fab release nightly status":          serveCLI("release", "nightly", "status"),
++	"fab release nightly run":             serveCLI("release", "nightly", "run"),
++	"fab release nightly --install-timer": serveCLI("release", "nightly", "--install-timer"),
+ 	"fab work install-guard": serveScript,
+ 	"fab work clone":         serveScript,
+ 	"fab test split":         serveScript,
+diff --git a/cmd/fleet/gen5_release_test.go b/cmd/fleet/gen5_release_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_release_test.go
+@@ -0,0 +1,32 @@
++package main
++
++import (
++	"testing"
++	"time"
++)
++
++// gen5 serves `fab release ...` on its front (cli.run "release", duty 7), where gen3's fabc ran fabd/releaseverb.py
++// in Python: the kept client sends the words over cli.run with the caller's seat proof and zero Python.
++func TestReleaseIsAskedOfTheFrontViaCliRun(t *testing.T) {
++	answer := map[string]any{"ok": true, "data": map[string]any{"lines": []string{"channel=staging current=<none> front=<none>"}, "notes": []string{}, "rc": 0}}
++	path, requests := attemptFront(t, []map[string]any{answer})
++	t.Setenv("FLEETD_KEY_FILE", writeSeatKey(t))
++	handler := routeHandlers["fab release"]
++	if handler == nil {
++		t.Fatal("fab release has no handler, so fabc-client runs Python releaseverb.py")
++	}
++	out := handler([]string{"door", "status", "--channel", "staging"}, routeCall{socket: path, timeout: 5 * time.Second, verb: "fab release"})
++	if !out.served || out.exit != 0 || out.miss != nil {
++		t.Fatalf("release was not served: %+v", out)
++	}
++	req := <-requests
++	words, _ := req["words"].([]any)
++	if req["op"] != "cli.run" || len(words) != 5 || words[0] != "release" || words[1] != "door" || words[2] != "status" || words[3] != "--channel" || words[4] != "staging" {
++		t.Fatalf("the front was asked %v", req)
++	}
++	for _, verb := range []string{"fab release nightly status", "fab release nightly run", "fab release nightly --install-timer"} {
++		if routeHandlers[verb] == nil {
++			t.Fatalf("%s has no handler", verb)
++		}
++	}
++}

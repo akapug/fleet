@@ -1,0 +1,525 @@
+//! Does this row need an ACT from this seat? gen3 `fleetd/chatread/needs_act.py`, the one classifier a wake and a delivery read.
+//!
+//! Unclassifiable is ACT: every arm that cannot prove a row inert answers `true`. Nothing here consumes, parks or drops a row;
+//! FYI means "delivered at the next wake". The urgency and ask word lists are settings (`needs_act.urgent_words`,
+//! `needs_act.urgent_over_fyi_words`, `chat.dm_ask_words`); a list that does not read answers ACT, never "no urgency".
+
+use crate::address::{broadcast, declared_act, has_tag, lead_tokens, strip_code_spans, FYI_LEAD};
+use crate::names::names_match;
+use crate::render::{py_str, truthy};
+use crate::settings::Settings;
+use crate::store::is_machine;
+use crate::wordre::{AskWords, WordList};
+use serde_json::{Map, Value};
+use std::sync::{Mutex, OnceLock};
+
+/// fleet/seatevents.py's sender (`SEAT_EVENTS`).
+pub const SEAT_EVENTS: &str = "seat-events";
+/// The recovery notice's tag (`_FYI_TAG` is any `[FYI...]`; this is the stale-bot sweep's).
+const STALEBOT: &str = "stale-bot";
+const STALEBOT_TAG: &str = "[stale-bot]";
+
+/// What a sealed row is to a reader, by its form (gen3's RING / FILE / LEAVE).
+pub const RING: &str = "ring";
+pub const FILE: &str = "file";
+pub const LEAVE: &str = "leave";
+
+/// A chat row: the JSON object the door and the readers pass around (`needs_act.py` rows are dicts).
+pub type Row = crate::render::Row;
+
+/// What the classifier reads besides the row: the settings and the owner's names (machine.owner_names, read once a pass).
+/// The argument bundle the meld door and the rapid wait pass through their readers; each method delegates to this module's
+/// free functions so there is one classifier, not a second copy behind the type.
+pub struct Law<'a> {
+    pub settings: &'a Settings,
+    pub owners: Vec<String>,
+}
+
+impl Law<'_> {
+    /// Read the owner names once; every method below uses the bundle rather than re-reading the setting.
+    pub fn of(settings: &Settings) -> Law<'_> { Law { settings, owners: owner_names(settings) } }
+    /// `machine.owner_rail`: a row the owner posted through one of his own doors.
+    pub fn owner_rail(&self, row: &Row) -> bool { owner_rail(row, self.settings) }
+    /// Does this row need an ACT from the seat whose names are given?
+    pub fn needs_act(&self, row: &Row, names: &[String]) -> bool { needs_act(self.settings, row, names) }
+}
+
+fn from_str(row: &Row) -> String { py_str(row.get("from").unwrap_or(&Value::Null)) }
+fn sender_key(row: &Row) -> String { from_str(row).trim().to_lowercase() }
+fn body_after_lead(text: &str) -> &str { &text[lead_tokens(text).len()..] }
+fn is_word_char(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+fn is_ident_char(c: char) -> bool { c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') }
+
+fn addr_resolved(a: &Map<String, Value>, trim: bool) -> bool {
+    !truthy(a.get("error"))
+        && a.get("membership").and_then(Value::as_str) == Some("JOINED")
+        && a.get("canonical").and_then(Value::as_str).is_some_and(|c| !(if trim { c.trim() } else { c }).is_empty())
+}
+
+fn addr_matches(a: &Map<String, Value>, names: &[String]) -> bool {
+    ["canonical", "raw"].iter().any(|k| names_match(&py_str(a.get(*k).unwrap_or(&Value::Null)), names.iter()))
+}
+
+fn rfrom_matches(row: &Row, names: &[String]) -> bool {
+    row.get("rfrom").is_some_and(|v| names_match(&py_str(v), names.iter()))
+}
+
+fn is_broadcast(settings: &Settings, row: &Row, text: &str) -> bool {
+    broadcast(text, settings.flag("wake.broadcast_lead_only"), owner_rail(row, settings))
+}
+
+/// The `addressees` stamp is one the classifier can read: every entry a JOINED, resolved, named seat.
+pub fn stamp_resolved(row: &Row) -> bool {
+    match row.get("addressees") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(caps)) => caps.iter().all(|a| a.as_object().is_some_and(|a| addr_resolved(a, true))),
+        Some(_) => false,
+    }
+}
+
+/// `machine.owner_rail(row)`: a row the owner posted through one of his own doors.
+pub fn owner_rail(row: &Row, settings: &Settings) -> bool {
+    if row.get("foreign").is_some_and(|v| !v.is_null()) { return false; }
+    let origin = row.get("origin").and_then(Value::as_str).unwrap_or_default();
+    ["web", "tui", "telegram"].contains(&origin) && owner_names(settings).iter().any(|n| *n == from_str(row).to_lowercase())
+}
+
+/// `machine.owner_names()`: `chat.owner_names`, then the login, then `owner`.
+pub fn owner_names(settings: &Settings) -> Vec<String> {
+    let configured: Vec<String> = settings.words("chat.owner_names").iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
+    if !configured.is_empty() { return configured; }
+    for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
+        if let Some(v) = std::env::var(var).ok().filter(|v| !v.is_empty()) { return vec![v.to_lowercase()]; }
+    }
+    vec!["owner".into()]
+}
+
+/// `classify._text(row)`: the row's text when it is a string, `None` otherwise. An EMPTY string is text.
+pub fn text_of(row: &Row) -> Option<&str> { row.get("text").and_then(Value::as_str) }
+
+/// `_known_names(names)`: a reader identity is a populated list of usable seat names.
+pub fn known_names(names: &[String]) -> bool {
+    !names.is_empty() && names.iter().all(|n| !n.trim().is_empty() && n.trim() == n)
+}
+
+fn setting_words(settings: &Settings, key: &str) -> Option<Vec<String>> {
+    let words = settings.words(key);
+    (!words.is_empty() && words.iter().all(|w| !w.trim().is_empty())).then_some(words)
+}
+
+/// Each urgency list's compiled alternation by its text, cleared whole past 64 (read by the heap census, crate::heap_census).
+pub(crate) static COMPILED: OnceLock<Mutex<std::collections::HashMap<String, Option<WordList>>>> = OnceLock::new();
+
+/// The compiled urgency alternation for `key`, cached by its text (gen3 `_urgency_re`): an override is live at the next read,
+/// so the list's own text is the key. `None` when the list does not read or does not compile (the caller answers ACT then).
+fn urgency_re(settings: &Settings, key: &str) -> Option<WordList> {
+    let words = setting_words(settings, key)?;
+    let mut held = COMPILED.get_or_init(Default::default).lock().ok()?;
+    if held.len() > 64 { held.clear(); }
+    held.entry(words.join("|")).or_insert_with(|| WordList::compile(&words)).clone()
+}
+
+fn urgent_key(settings: &Settings, row: &Row, key: &str) -> bool {
+    let Some(text) = text_of(row).filter(|t| !t.is_empty()) else { return false };
+    urgency_re(settings, key).is_none_or(|list| list.hits(text))
+}
+
+/// `needs_act.urgent_words`: a deadline or a failure.
+pub fn urgent(settings: &Settings, row: &Row) -> bool { urgent_key(settings, row, "needs_act.urgent_words") }
+
+/// `needs_act.urgent_over_fyi_words`: the narrower list a poster's own typed FYI still answers to.
+pub fn urgent_over_fyi(settings: &Settings, row: &Row) -> bool { urgent_key(settings, row, "needs_act.urgent_over_fyi_words") }
+
+/// `stalebot_sweep`: from stale-bot and tagged `[stale-bot]`.
+pub fn stalebot_sweep(row: &Row) -> bool {
+    text_of(row).is_some_and(|t| t.contains(STALEBOT_TAG)) && sender_key(row) == STALEBOT
+}
+
+/// `declared_fyi`: the poster TYPED it FYI past its leading mentions/tags.
+pub fn declared_fyi(row: &Row) -> bool {
+    let Some(text) = text_of(row) else { return false };
+    let lead = lead_tokens(text);
+    has_tag(&lead, "FYI") || text[lead.len()..].starts_with(FYI_LEAD)
+}
+
+/// `own_fyi_declaration`: the poster's OWN `[FYI]` tag, not a pasted lead.
+pub fn own_fyi_declaration(row: &Row) -> bool {
+    let Some(text) = text_of(row) else { return false };
+    let lead = lead_tokens(text);
+    has_tag(&lead, "FYI") || text[lead.len()..].strip_prefix(FYI_LEAD).is_some_and(|after| has_tag(&lead_tokens(after), "FYI"))
+}
+
+/// `machine_typed_fyi`: the canonical FYI lead from a declared machine producer.
+pub fn machine_typed_fyi(row: &Row) -> bool {
+    let who = sender_key(row);
+    let Some(text) = text_of(row).filter(|t| !t.is_empty()) else { return false };
+    who != SEAT_EVENTS && is_machine(&who) && body_after_lead(text).starts_with(FYI_LEAD)
+}
+
+/// `_owner_named(low)`: the owner is named as a word, not inside a path or an address.
+fn owner_named(low: &str, owners: &[String]) -> bool {
+    let t: Vec<char> = low.chars().collect();
+    owners.iter().filter(|n| !n.is_empty()).any(|n| {
+        let want: Vec<char> = format!("@{n}").chars().collect();
+        let bare: Vec<char> = n.chars().collect();
+        [bare, want].into_iter().any(|pat| {
+            (0..t.len().saturating_sub(pat.len() - 1)).any(|i| {
+                t.len() >= i + pat.len()
+                    && t[i..i + pat.len()] == pat[..]
+                    && (i == 0 || !(is_word_char(t[i - 1]) || "/@.-".contains(t[i - 1])))
+                    && t.get(i + pat.len()).is_none_or(|c| !(is_word_char(*c) || "/@-".contains(*c)))
+            })
+        })
+    })
+}
+
+/// `asks(text)`: THE ONE ASK HEURISTIC. Unreadable words, or no text, answer true.
+pub fn asks(settings: &Settings, text: &str) -> bool {
+    let Some(words) = setting_words(settings, "chat.dm_ask_words").and_then(|w| AskWords::compile(&w)) else { return true };
+    if text.contains('?') { return true; }
+    let low = text.to_lowercase();
+    if words.loose_hit(&low) || owner_named(&low, &owner_names(settings)) { return true; }
+    for sentence in split_sentences(body_after_lead(text)) {
+        let sentence = strip_enumerator(sentence.trim());
+        let first: String = body_after_lead(&sentence).chars().take_while(|c| c.is_ascii_alphabetic() || *c == '\'' || *c == '-').collect();
+        if !first.is_empty() && words.verb(&first.to_lowercase()) { return true; }
+    }
+    false
+}
+
+/// `_SENTENCES.split`: at `.` `!` `;` `:` or a newline, or at a spaced dash (en/em dash, `--`, `-`).
+fn split_sentences(text: &str) -> Vec<String> {
+    let t: Vec<char> = text.chars().collect();
+    let (mut out, mut start, mut i) = (Vec::new(), 0, 0);
+    while i < t.len() {
+        let terminator = matches!(t[i], '.' | '!' | ';' | ':' | '\n');
+        let dash = !terminator && i > 0 && t[i - 1].is_whitespace()
+            && (matches!(t[i], '\u{2014}' | '\u{2013}') || (t[i] == '-' && t.get(i + 1).is_some_and(|c| c.is_whitespace() || *c == '-')));
+        if !terminator && !dash { i += 1; continue; }
+        if i > start { out.push(t[start..i].iter().collect()); }
+        if terminator {
+            i += 1;
+        } else {
+            while i < t.len() && (t[i].is_whitespace() || t[i] == '-') { i += 1; }
+            while i < t.len() && !t[i].is_alphabetic() { i += 1; }
+        }
+        start = i;
+    }
+    if start < t.len() { out.push(t[start..].iter().collect()); }
+    out
+}
+
+/// `_ENUM`: a leading enumerator `(a)`, `1)`, `2.`, `-`, `*`, with its decoration.
+fn strip_enumerator(sentence: &str) -> String {
+    let t: Vec<char> = sentence.chars().collect();
+    let mut i = t.iter().take_while(|c| !c.is_alphanumeric() && **c != '(').count();
+    if t.get(i) == Some(&'(') { i += 1; }
+    let start = i;
+    while i < t.len() && t[i].is_ascii_alphanumeric() { i += 1; }
+    if i - start <= 2 && t.get(i).is_some_and(|c| matches!(c, ')' | '.')) {
+        i += 1;
+        while i < t.len() && !t[i].is_alphabetic() { i += 1; }
+        return t[i..].iter().collect();
+    }
+    sentence.to_string()
+}
+
+/// `friction_report`: `None` unless the row is a friction-autopilot report; else whether this reader must act.
+pub fn friction_report(row: &Row, names: &[String]) -> Option<bool> {
+    if sender_key(row) != SEAT_EVENTS { return None; }
+    let text = text_of(row).unwrap_or_default();
+    let lead = lead_tokens(text);
+    let body = text[lead.len()..].strip_prefix(FYI_LEAD)?;
+    if !friction_body(body) { return None; }
+    if let Some(owner) = owner_of(body) { return Some(names_match(&owner, names.iter())); }
+    Some(lead.is_empty() || mentions_any(text, names))
+}
+
+/// `_FRICTION` (`(?:fleet friction|seat pain): .*\btask/\d+`, DOTALL): the pilot's report body.
+fn friction_body(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let Some(at) = lower.find("fleet friction").or_else(|| lower.find("seat pain")) else { return false };
+    let Some((_, rest)) = body[at..].split_once(':') else { return false };
+    if !rest.starts_with(' ') { return false; }
+    // `.*\btask/\d+` with DOTALL: the nearest `task/<digits>` anywhere after the colon.
+    let mut from = 0;
+    while let Some(pos) = rest[from..].find("task/") {
+        let at = from + pos;
+        let boundary = at == 0 || !is_word_char(rest[..at].chars().next_back().unwrap_or(' '));
+        if boundary && rest[at + 5..].chars().next().is_some_and(|c| c.is_ascii_digit()) { return true; }
+        from = at + 5;
+    }
+    false
+}
+
+/// `_OWNER` (`\bOwner: @([A-Za-z0-9._-]+)`): the owner a report names.
+fn owner_of(body: &str) -> Option<String> {
+    let at = body.find("Owner: @")?;
+    if at > 0 && is_word_char(body[..at].chars().next_back().unwrap_or(' ')) { return None; }
+    let name: String = body[at + "Owner: @".len()..].chars().take_while(|c| is_ident_char(*c)).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// `machine.is_machine` on a row's sender (gen3 stringifies, then casefolds).
+pub fn sender_is_machine(row: &Row) -> bool { is_machine(&sender_key(row)) }
+
+/// `service_fyi`: routine service FYI under `wake.service_fyi_quiet`, readable but never a wake.
+pub fn service_fyi(settings: &Settings, row: &Row) -> bool {
+    if !settings.flag("wake.service_fyi_quiet") || owner_rail(row, settings) || declared_act(text_of(row).unwrap_or_default()) {
+        return false;
+    }
+    let who = sender_key(row);
+    if who.is_empty() || who == SEAT_EVENTS || !is_machine(&who) || !(own_fyi_declaration(row) || machine_typed_fyi(row)) {
+        return false;
+    }
+    text_of(row).is_some_and(|text| !asks(settings, text) && !urgent_over_fyi(settings, row))
+}
+
+/// `seat_event_recovery`: a `#seats` recovery notice from seat-events.
+pub fn seat_event_recovery(row: &Row) -> bool {
+    sender_key(row) == SEAT_EVENTS && text_of(row).is_some_and(|t| body_after_lead(t).starts_with(FYI_LEAD))
+}
+
+/// `addressed_elsewhere`: PROVABLY addressed to other seats and not this one.
+pub fn addressed_elsewhere(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    if !known_names(names) { return false; }
+    let (Some(addrs), Some(text)) = (row.get("addressees").and_then(Value::as_array), text_of(row)) else { return false };
+    if addrs.is_empty() || truthy(row.get("dm")) || truthy(row.get("react")) || is_broadcast(settings, row, text)
+        || owner_rail(row, settings) || urgent(settings, row) || declared_act(text) || rfrom_matches(row, names)
+    {
+        return false;
+    }
+    addrs.iter().all(|a| a.as_object().is_some_and(|a| addr_resolved(a, false) && !addr_matches(a, names)))
+        && !mentions_any(text, names)
+}
+
+/// `mentions_any(text, names)`: does the text @-name one of `names`, outside code spans?
+pub fn mentions_any(text: &str, names: &[String]) -> bool {
+    if text.is_empty() || names.is_empty() { return false; }
+    let clean = strip_code_spans(text);
+    names.iter().any(|n| !n.is_empty() && mentions(&clean, n))
+}
+
+/// `mentions(text, name)`: the canonical answer, boundary-aware and case-insensitive (gen3 `_mention_re`).
+pub fn mentions(clean: &str, seat: &str) -> bool {
+    if clean.is_empty() || seat.is_empty() { return false; }
+    let t: Vec<char> = clean.chars().collect();
+    let seat_low = seat.to_lowercase();
+    let want_len = seat_low.chars().count();
+    let child = !seat.contains('/');
+    (0..t.len()).any(|i| {
+        if t[i] != '@' || t.len() < i + 1 + want_len { return false; }
+        if t[i + 1..i + 1 + want_len].iter().collect::<String>().to_lowercase() != seat_low { return false; }
+        let mut end = i + 1 + want_len;
+        // `(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?`: a child address is the same seat's.
+        if child && t.get(end) == Some(&'/') && t.get(end + 1).is_some_and(char::is_ascii_alphanumeric) {
+            end += 1;
+            while t.get(end).is_some_and(|c| is_ident_char(*c)) { end += 1; }
+        }
+        // `(?![A-Za-z0-9_/`-]|\.[A-Za-z0-9_`-])`: a full stop ends a sentence, not a name.
+        match t.get(end) {
+            None => true,
+            Some(&c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '\u{60}' | '-') => false,
+            Some('.') => !t.get(end + 1).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\u{60}' | '-')),
+            _ => true,
+        }
+    })
+}
+
+/// `addresses`: does the row ADDRESS this seat? A DM to it, a reply, a reaction, an @mention, an @all, an addressee stamp.
+pub fn addresses(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    if !known_names(names) { return true; }
+    if let Some(dm) = row.get("dm").filter(|v| truthy(Some(v))) {
+        return dm.as_str().filter(|d| !d.trim().is_empty()).is_none_or(|dm| names_match(dm, names.iter()));
+    }
+    let Some(text) = text_of(row) else { return true };
+    if truthy(row.get("react")) || rfrom_matches(row, names) || is_broadcast(settings, row, text) { return true; }
+    for a in row.get("addressees").and_then(Value::as_array).into_iter().flatten() {
+        let Some(a) = a.as_object() else { return true };
+        if addr_matches(a, names) { return true; }
+    }
+    mentions_any(text, names)
+}
+
+/// `sealed_form`: RING, FILE or LEAVE for a row whose door sealed its form; `None` for every other row.
+pub fn sealed_form(settings: &Settings, row: &Row, names: &[String]) -> Option<&'static str> {
+    let field = crate::tags::form(row)?;
+    if !known_names(names) { return None; }
+    let addressed = addresses(settings, row, names);
+    if truthy(row.get("dm")) && !addressed { return Some(LEAVE); }
+    let mut loud = LEAVE;
+    for item in field {
+        let Some(tag) = item.get("tag").and_then(Value::as_str) else { continue };
+        let of = item.get("attrs").and_then(Value::as_object).and_then(|a| a.get("of")).and_then(Value::as_str).unwrap_or_default();
+        if tag == "ask" && names_match(of.strip_prefix("seat:").unwrap_or(of), names.iter()) { return Some(RING); }
+        if matches!(tag, "say" | "verdict" | "finding") {
+            if addressed { return Some(RING); }
+            loud = FILE;
+        } else if addressed {
+            loud = FILE;
+        }
+    }
+    Some(loud)
+}
+
+/// `needs_act(row, names)`: does this row need an ACT from the seat whose names are given?
+pub fn needs_act(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    if !known_names(names) { return true; }
+    let from = from_str(row);
+    if from.trim().is_empty() || !stamp_resolved(row) || owner_rail(row, settings) { return true; }
+    if let Some(sealed) = sealed_form(settings, row, names) { return sealed == RING; }
+    if declared_act(text_of(row).unwrap_or_default()) { return true; }
+    let Some(text) = text_of(row).filter(|t| !t.trim().is_empty()) else { return true };
+    if stalebot_sweep(row) || machine_typed_fyi(row) { return false; }
+    if settings.flag("wake.service_fyi_quiet") && sender_is_machine(row) && addresses(settings, row, names) && asks(settings, text) {
+        return true;
+    }
+    if service_fyi(settings, row) || (settings.flag("chat.lean") && friction_report(row, names).is_some()) { return false; }
+    if own_fyi_declaration(row) && !is_machine(&from.trim().to_lowercase()) { return urgent_over_fyi(settings, row); }
+    if urgent(settings, row) { return true; }
+    if let Some(owned) = friction_report(row, names) { return owned; }
+    if seat_event_recovery(row) { return urgent(settings, row); }
+    if declared_fyi(row) { return false; }
+    urgent(settings, row) || !addressed_elsewhere(settings, row, names)
+}
+
+/// `post.report_lead`: the failure-report precedence word a text leads with past its mentions, or `None`.
+pub fn report_lead(settings: &Settings, text: &str) -> Option<String> {
+    if text.trim().is_empty() { return None; }
+    let low = body_after_lead(text).to_lowercase();
+    setting_words(settings, "chat.report_leads")?.into_iter().find(|word| {
+        let lead = word.to_lowercase();
+        low.starts_with(&lead) && low.chars().nth(lead.chars().count()).is_none_or(|c| !(is_word_char(c) || c == '-'))
+    })
+}
+
+/// `lead_mention`: `text` led by this seat's @mention when the delivery line would cut every mention of it.
+pub fn lead_mention(text: &str, names: &[String], cap: usize) -> String {
+    if text.len() <= cap { return text.to_string(); }
+    let clean = strip_code_spans(text);
+    let hits: Vec<(&String, usize)> = names.iter().filter(|n| !n.is_empty()).filter_map(|n| mention_at(&clean, n).map(|at| (n, at))).collect();
+    let shown = crate::names::clip(&crate::render::launder(text), cap);
+    if hits.is_empty() || hits.iter().any(|(n, _)| mention_in(&shown, n)) { return text.to_string(); }
+    let lead: String = clean.chars().skip(hits[0].1).take_while(|c| *c != ' ' && *c != '\n').collect();
+    format!("{lead}, named past the cut: {text}")
+}
+
+fn mention_at(clean: &str, seat: &str) -> Option<usize> {
+    let (t, want): (Vec<char>, String) = (clean.chars().collect(), format!("@{seat}").to_lowercase());
+    let wlen = want.chars().count();
+    (0..t.len()).find(|&i| t.len() >= i + wlen && t[i..i + wlen].iter().collect::<String>().to_lowercase() == want)
+}
+
+fn mention_in(shown: &str, seat: &str) -> bool {
+    let (t, w): (Vec<char>, Vec<char>) = (shown.to_lowercase().chars().collect(), format!("@{}", seat.to_lowercase()).chars().collect());
+    (0..t.len()).any(|i| t.len() >= i + w.len() && t[i..i + w.len()] == w[..] && t.get(i + w.len()).is_none_or(|c| !is_ident_char(*c)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::Row;
+    use serde_json::json;
+    use std::path::Path;
+
+    fn settings() -> Settings {
+        Settings::new(Path::new("/nonexistent-store-for-tests"))
+    }
+
+    fn row(v: serde_json::Value) -> Row {
+        v.as_object().cloned().unwrap()
+    }
+
+    fn names() -> Vec<String> {
+        vec!["seat-b".to_string()]
+    }
+
+    #[test]
+    fn an_ask_leads_with_a_question_and_a_typed_fyi_does_not() {
+        let s = settings();
+        let ask = row(json!({"from": "seat-a", "text": "can you land this?"}));
+        assert!(needs_act(&s, &ask, &names()));
+        let fyi = row(json!({"from": "seat-a", "text": "@seat-b [FYI] the build is green"}));
+        assert!(
+            !needs_act(&s, &fyi, &names()),
+            "a typed [FYI] with no ask word is not an ACT"
+        );
+        let urgent_fyi =
+            row(json!({"from": "seat-a", "text": "@seat-b [FYI] the deadline moved up"}));
+        assert!(
+            needs_act(&s, &urgent_fyi, &names()),
+            "a deadline outranks the poster's own FYI"
+        );
+        let unreadable = row(json!({"from": "", "text": "hi"}));
+        assert!(
+            needs_act(&s, &unreadable, &names()),
+            "no sender is unclassifiable: ACT"
+        );
+    }
+
+    #[test]
+    fn a_sealed_ask_rings_only_the_seat_it_is_of() {
+        let s = settings();
+        // `of="seat:b"` names the bare token `b`; the seat here is spelled `seat-b`, which `names_match` never folds to `b`
+        // (gen3 run 2026-12-03: sealed_form(row, ["seat-b"]) == "leave", sealed_form(row, ["b"]) == "ring"). So the ask rings
+        // only the seat whose name IS `b`.
+        let ask = row(json!({
+            "from": "seat-a",
+            "text": "<ask of=\"seat:b\" wants=\"verdict:tip:abc\">go</ask>",
+            "tagged": [{"tag": "ask", "attrs": {"of": "seat:b", "wants": "verdict:tip:abc"}}],
+        }));
+        assert_eq!(
+            sealed_form(&s, &ask, &names()),
+            Some(LEAVE),
+            "seat:b is token b, not seat-b"
+        );
+        assert!(!needs_act(&s, &ask, &names()));
+        let of_b = vec!["b".to_string()];
+        assert_eq!(
+            sealed_form(&s, &ask, &of_b),
+            Some(RING),
+            "the seat named b is the one the ask is of"
+        );
+        assert!(needs_act(&s, &ask, &of_b));
+        let other = vec!["seat-c".to_string()];
+        assert_eq!(
+            sealed_form(&s, &ask, &other),
+            Some(LEAVE),
+            "a DM-less ask of another seat is left for it"
+        );
+        assert!(!needs_act(&s, &ask, &other));
+        let fact = row(json!({
+            "from": "seat-a",
+            "text": "@seat-b <fact kind=\"landed\" about=\"tip:abc\"/>",
+            "tagged": [{"tag": "fact", "attrs": {"kind": "landed", "about": "tip:abc"}}],
+        }));
+        assert_eq!(
+            sealed_form(&s, &fact, &names()),
+            Some(FILE),
+            "a fact is filed for the seat it addresses"
+        );
+        assert!(!needs_act(&s, &fact, &names()));
+    }
+
+    #[test]
+    fn a_mention_is_a_whole_name() {
+        assert!(mentions("@seat-b go", "seat-b"));
+        assert!(
+            !mentions("@seat-b2 go", "seat-b"),
+            "a longer name is another seat"
+        );
+        assert!(!mentions("@seat-b-extra go", "seat-b"));
+        assert!(
+            mentions("tell @seat-b. now", "seat-b"),
+            "a full stop ends a sentence, not a name"
+        );
+        assert!(
+            !mentions("tell @seat-b.keeper now", "seat-b"),
+            "a dotted child is another name"
+        );
+        assert!(
+            mentions("@seat-b/child go", "seat-b"),
+            "a child address is the canonical parent's"
+        );
+    }
+}

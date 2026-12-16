@@ -1,0 +1,8 @@
+# Process-wide state a test binary's sibling tests share: a test that sets PATH while another spawns by it fails ENOENT
+# (12-08, job_6c9d94038f44394f29898047). Pass a child its environment (Command::env/env_clear) or take it through the
+# code's own seam; a site that must still mutate this process's environment says why with an explicit allow, and its test's
+# first line is `alone!()` (rust/testsupport/alone.rs): the test runs in a child copy of its suite binary, never beside a sibling.
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "process-wide: give a child its env (Command::env) or use a seam" },
+    { path = "std::env::remove_var", reason = "process-wide: give a child its env (Command::env_clear/env_remove) or use a seam" },
+]

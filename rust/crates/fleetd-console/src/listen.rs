@@ -1,0 +1,649 @@
+//! Network admission, loopback/tailnet validation, connection bounds, and local IPC binding.
+//!
+//! Loopback checks accept IPv4 `127.0.0.0/8`, IPv6 `::1`, and IPv4-mapped IPv6
+//! `::ffff:127.0.0.0/104`. Tailnet validation enforces Tailscale's CGNAT (`100.64.0.0/10`)
+//! and ULA (`fd7a:115c:a1e0::/48`) ranges and refuses startup when `console.tailnet_bind` is
+//! set without non-empty `console.tailnet_peers` (`fleetd/console.py:213-238`).
+
+use crate::door::OwnerDoor;
+use crate::http::{write_http_response, Console, HttpResponse};
+use fleetd_infra::accept::{AcceptLimits, Acceptor};
+use std::collections::{BTreeSet, VecDeque};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListenerKind { Loopback, Tailnet, Lan }
+
+/// Validated tailnet listener binding and allowed peer set (always includes the bind IP itself).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TailnetDoor {
+    pub bind_ip: IpAddr,
+    pub bind_host: String,
+    pub allowed_peers: BTreeSet<IpAddr>,
+}
+
+/// True when `ip` is in Tailscale's IPv4 CGNAT (`100.64.0.0/10`) or IPv6 ULA
+/// (`fd7a:115c:a1e0::/48`) range (`fleetd/console.py:62`).
+pub fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => { let [a, b, _, _] = v4.octets(); a == 100 && (b & 0xC0) == 64 }
+        IpAddr::V6(v6) => matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+    }
+}
+
+fn strip_brackets(s: &str) -> &str { s.trim_start_matches('[').trim_end_matches(']') }
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
+
+/// Validate `console.tailnet_bind` and `console.tailnet_peers` at startup (`fleetd/console.py:213`).
+/// Returns `Ok(None)` when `bind` is empty; refuses non-tailnet addresses or empty peer sets.
+pub fn validate_tailnet_door(bind: &str, peers: &BTreeSet<IpAddr>) -> Result<Option<TailnetDoor>, String> {
+    let clean = bind.trim();
+    if clean.is_empty() { return Ok(None); }
+    let bind_ip = strip_brackets(clean).parse::<IpAddr>().ok().filter(|&ip| is_tailnet_ip(ip))
+        .ok_or_else(|| format!("console.tailnet_bind {clean:?} is not a tailnet address"))?;
+    if peers.is_empty() {
+        return Err("console.tailnet_bind is set and console.tailnet_peers names no device".to_owned());
+    }
+    let mut allowed_peers = BTreeSet::new();
+    for &peer in peers {
+        if !is_tailnet_ip(peer) { return Err(format!("console.tailnet_peers {peer} is not a tailnet address")); }
+        allowed_peers.insert(normalize_ip(peer));
+    }
+    let norm_bind = normalize_ip(bind_ip);
+    allowed_peers.insert(norm_bind);
+    Ok(Some(TailnetDoor { bind_ip: norm_bind, bind_host: norm_bind.to_string(), allowed_peers }))
+}
+
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their IPv4 form.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// True only when `ip` is a loopback address, including IPv4-mapped IPv6 loopback
+/// (`::ffff:127.0.0.1`, `fleetd/console.py:176-185`).
+pub fn is_loopback_peer(ip: IpAddr) -> bool { normalize_ip(ip).is_loopback() }
+
+/// True when `name` (without brackets or port) names a loopback host.
+pub fn is_loopback_name(name: &str) -> bool {
+    let lower = strip_brackets(name.trim()).to_ascii_lowercase();
+    lower == "localhost" || lower.parse::<IpAddr>().is_ok_and(is_loopback_peer)
+}
+
+/// Split an HTTP `Host` header into `(lowercase_host_without_brackets, Option<port>)`.
+pub fn split_host(host: &str) -> Option<(String, Option<u16>)> {
+    let raw = host.trim();
+    if raw.is_empty() || raw.bytes().any(|b| matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n')) {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let (name, tail) = (rest[..end].to_ascii_lowercase(), &rest[end + 1..]);
+        let port = if tail.is_empty() { None } else { Some(tail.strip_prefix(':')?.parse::<u16>().ok()?) };
+        return Some((name, port));
+    }
+    if raw.matches(':').count() == 1 {
+        let (name, port) = raw.rsplit_once(':')?;
+        return (!name.is_empty()).then_some((name.to_ascii_lowercase(), Some(port.parse::<u16>().ok()?)));
+    }
+    Some((raw.to_ascii_lowercase(), None))
+}
+
+/// Format a host name for URL/Origin comparison (wrapping IPv6 literals in `[...]`).
+pub fn host_printable(name: &str) -> String {
+    let clean = strip_brackets(name);
+    if clean.contains(':') { format!("[{clean}]") } else { clean.to_owned() }
+}
+
+/// The console's own name, `console.host_name`: `fleet-{hostname}.localhost` by default. A browser resolves every
+/// `*.localhost` name to loopback itself, with no DNS and no /etc/hosts (RFC 6761 section 6.3), so the name reaches
+/// the loopback listener and stays private to this machine.
+pub const DEFAULT_HOST_NAME: &str = "fleet-{hostname}.localhost";
+
+/// The suffix `console.host_name` must carry: a name only loopback answers.
+pub const HOST_NAME_SUFFIX: &str = ".localhost";
+
+/// The suffix `console.lan_name` must carry: a multicast DNS name the LAN resolves (RFC 6762).
+pub const LAN_NAME_SUFFIX: &str = ".local";
+
+/// Public MagicDNS suffix only, built as in fleetd-release's export::scrub::has_tailnet_hit.
+pub const TAILNET_NAME_SUFFIX: &str = concat!(".ts", ".net");
+
+/// This machine's short host name as one DNS label: the kernel's node name up to its first dot, lowercased, every
+/// character outside `[a-z0-9-]` dropped. Empty when the name cannot be read.
+pub fn machine_short_hostname() -> String {
+    ["/proc/sys/kernel/hostname", "/etc/hostname"].into_iter()
+        .find_map(|path| String::from_utf8(fleetd_infra::fs::read_regular(path.as_ref()).ok()?).ok())
+        .map_or_else(String::new, |raw| short_label(&raw))
+}
+
+fn short_label(raw: &str) -> String {
+    let first = raw.trim().split('.').next().unwrap_or("");
+    let label: String = first
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .collect();
+    label.trim_matches('-').to_owned()
+}
+
+/// Expand a name template's `{hostname}` with `hostname` (made one DNS label, `host` when nothing is left), trimmed
+/// and lowercased. An empty template stays empty: that name is off.
+pub fn expand_name(template: &str, hostname: &str) -> String {
+    let template = template.trim();
+    if template.is_empty() {
+        return String::new();
+    }
+    let mut label = short_label(hostname);
+    if label.is_empty() {
+        label = "host".to_owned();
+    }
+    template.replace("{hostname}", &label).to_ascii_lowercase()
+}
+
+/// Refuse a name that is not a DNS name ending in `suffix` (labels of 1-63 letters, digits or hyphens, no hyphen at
+/// either end, 253 characters at most). `setting` names the key in the refusal.
+pub fn validate_name(setting: &str, name: &str, suffix: &str) -> Result<(), String> {
+    let bad = || format!("{setting} {name:?} is not a DNS name ending in {suffix}");
+    let Some(stem) = name.strip_suffix(suffix) else {
+        return Err(bad());
+    };
+    if stem.is_empty() || name.len() > 253 {
+        return Err(bad());
+    }
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if name.split('.').all(label_ok) {
+        Ok(())
+    } else {
+        Err(bad())
+    }
+}
+
+/// True when `host_header` is exactly `name` with this listener's `port` spelled (a name is never matched without
+/// its port, as the bound-address rule below requires one). An empty `name` matches nothing.
+pub fn host_is_name(host_header: &str, name: &str, port: u16) -> bool {
+    if name.is_empty() || host_header.trim().starts_with('[') {
+        return false;
+    }
+    matches!(split_host(host_header), Some((got, Some(p))) if p == port && got == name)
+}
+
+/// True when `name` (a Host's lowercase name) is a loopback spelling or the console's own `host_name`.
+pub fn is_local_name(name: &str, host_name: &str) -> bool {
+    is_loopback_name(name) || (!host_name.is_empty() && name == host_name)
+}
+
+/// True when the request is a browser's top-level navigation (Fetch Metadata `Sec-Fetch-Mode: navigate`), the one
+/// kind of request that carries the owner's cookie and so must land on the one canonical name.
+pub fn is_navigation(sec_fetch_mode: Option<&str>) -> bool {
+    sec_fetch_mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("navigate"))
+}
+
+/// True when `ip` is a private LAN address: RFC 1918 IPv4, IPv4 link-local, IPv6 unique-local (`fc00::/7`) or
+/// link-local (`fe80::/10`). Loopback, the tailnet's ranges and every public address are not.
+pub fn is_lan_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments()[0];
+            !is_tailnet_ip(ip) && ((s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// The LAN address this machine's default route leaves from: a UDP socket connected to a documentation address
+/// (RFC 5737; connect sends nothing) names the source address the kernel would use. Refused when there is no route or
+/// the address is not a LAN one (`is_lan_ip`), so a public or tailnet address is never published on the LAN.
+pub fn lan_address() -> Result<IpAddr, String> {
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("no LAN address: {e}"))?;
+    sock.connect((Ipv4Addr::new(192, 0, 2, 1), 9))
+        .map_err(|e| format!("no LAN address: no default route ({e})"))?;
+    let ip = sock.local_addr().map_err(|e| format!("no LAN address: {e}"))?.ip();
+    if is_lan_ip(ip) {
+        Ok(normalize_ip(ip))
+    } else {
+        Err(format!("no LAN address: the default route leaves from {ip}, which is not a private LAN address"))
+    }
+}
+
+/// One mDNS name this process publishes through avahi (`avahi-publish -a -R NAME ADDRESS`), withdrawn when dropped.
+pub struct MdnsName {
+    child: std::process::Child,
+}
+
+impl MdnsName {
+    /// Publish `name` -> `ip` with `program` (avahi-publish). `Err` when the program is absent or will not start:
+    /// the name is then not on the LAN, and the caller says so.
+    pub fn publish(program: &str, name: &str, ip: IpAddr) -> io::Result<Self> {
+        let child = std::process::Command::new(program)
+            .args(["-a", "-R", name, &ip.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(Self { child })
+    }
+}
+
+impl Drop for MdnsName {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// DNS-rebinding defence matching Gen3 `fleetd/console.py:194-210`.
+pub fn host_allowed(host_header: &str, bound: &str, port: u16) -> bool {
+    let Some((name, Some(got_port))) = split_host(host_header) else { return false; };
+    if got_port != port { return false; }
+    let bound_clean = bound.trim();
+    let wildcard = matches!(bound_clean, "" | "0.0.0.0" | "::");
+    if is_loopback_name(&name) { wildcard || is_loopback_name(bound_clean) }
+    else if wildcard { name.parse::<IpAddr>().is_ok() }
+    else { name == strip_brackets(bound_clean).to_ascii_lowercase() }
+}
+
+/// Atomic admission counter enforcing `console.max_connections` and SSE stream reservations.
+pub struct ConnectionLimiter { open: AtomicUsize, streams: AtomicUsize }
+/// RAII guard releasing a connection slot on drop.
+pub struct ConnGuard { limiter: Arc<ConnectionLimiter> }
+/// RAII guard releasing an SSE stream slot on drop.
+pub struct StreamGuard { limiter: Arc<ConnectionLimiter> }
+
+impl Drop for ConnGuard { fn drop(&mut self) { self.limiter.open.fetch_sub(1, Ordering::SeqCst); } }
+impl Drop for StreamGuard { fn drop(&mut self) { self.limiter.streams.fetch_sub(1, Ordering::SeqCst); } }
+
+fn try_inc(counter: &AtomicUsize, limit: usize) -> bool {
+    if counter.fetch_add(1, Ordering::SeqCst) >= limit { counter.fetch_sub(1, Ordering::SeqCst); return false; }
+    true
+}
+
+impl ConnectionLimiter {
+    pub fn new() -> Arc<Self> { Arc::new(Self { open: AtomicUsize::new(0), streams: AtomicUsize::new(0) }) }
+    pub fn try_admit_connection(self: &Arc<Self>, max_connections: usize) -> Option<ConnGuard> {
+        try_inc(&self.open, max_connections).then(|| ConnGuard { limiter: Arc::clone(self) })
+    }
+    pub fn try_admit_stream(self: &Arc<Self>, max_streams: usize) -> Option<StreamGuard> {
+        try_inc(&self.streams, max_streams).then(|| StreamGuard { limiter: Arc::clone(self) })
+    }
+}
+
+/// Bind a local Unix IPC socket through the shared `fleetd_infra::accept::Acceptor`
+/// (`DECISIONS.md` (plan home) 12-03 1:55am PT: one connection model for every gen5 Unix socket).
+pub fn bind_local_ipc(socket: &Path, limits: AcceptLimits) -> Result<Arc<Acceptor>, String> {
+    Acceptor::bind(socket.to_path_buf(), limits)
+}
+
+/// Running TCP HTTP listener handle with clean shutdown on `stop()` or `Drop`.
+pub struct HttpServerHandle { addr: SocketAddr, stop: Arc<AtomicBool>, join: Mutex<Option<JoinHandle<()>>> }
+
+impl HttpServerHandle {
+    pub fn addr(&self) -> SocketAddr { self.addr }
+    pub fn stop(&self) {
+        if self.stop.swap(true, Ordering::SeqCst) { return; }
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(handle) = lock_unpoison(&self.join).take() { let _ = handle.join(); }
+    }
+}
+impl Drop for HttpServerHandle { fn drop(&mut self) { self.stop(); } }
+
+const ACCEPT_ERR_BACKOFF_MIN_MS: u64 = 5;
+const ACCEPT_ERR_BACKOFF_MAX_MS: u64 = 50;
+const DOOR_MAX_WORKERS: usize = 16;
+
+fn accept_backoff(err: &io::Error, streak: &mut u32) -> Duration {
+    if err.kind() == io::ErrorKind::Interrupted { return Duration::ZERO; }
+    let shift = (*streak).min(4);
+    *streak = streak.saturating_add(1);
+    Duration::from_millis(ACCEPT_ERR_BACKOFF_MIN_MS.saturating_mul(1u64 << shift).min(ACCEPT_ERR_BACKOFF_MAX_MS))
+}
+
+struct PoolState {
+    jobs: VecDeque<(TcpStream, IpAddr)>,
+    idle: usize,
+    workers: usize,
+    closed: bool,
+}
+
+struct WorkerGuard { queue: Arc<(Mutex<PoolState>, Condvar)> }
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut st = lock_unpoison(&self.queue.0);
+        st.workers = st.workers.saturating_sub(1);
+        self.queue.1.notify_all();
+    }
+}
+
+/// Serve one TCP listener through a bounded worker pool. The accept loop backs off repeated accept errors instead of
+/// busy-spinning; at most `max_workers` request threads exist, at most twice that many accepted connections wait in the
+/// queue, and a connection beyond both bounds is handed to `refuse` (which answers it in the listener's own protocol —
+/// never a bare close) before the stream drops. A panicking request never takes its worker's slot with it.
+fn serve_tcp_pool<F, R>(
+    listener: TcpListener,
+    accept_name: &'static str,
+    worker_name: &'static str,
+    max_workers: usize,
+    timeout: Duration,
+    handle_conn: F,
+    refuse: R,
+) -> io::Result<HttpServerHandle>
+where
+    F: Fn(&mut TcpStream, IpAddr) + Send + Sync + 'static,
+    R: Fn(&mut TcpStream, IpAddr) + Send + 'static,
+{
+    let (addr, stop) = (listener.local_addr()?, Arc::new(AtomicBool::new(false)));
+    let stop_flag = Arc::clone(&stop);
+    let max_workers = max_workers.max(1);
+    let max_queued = max_workers.saturating_mul(2).max(16);
+    let queue = Arc::new((Mutex::new(PoolState { jobs: VecDeque::new(), idle: 0, workers: 0, closed: false }), Condvar::new()));
+    let handle_conn = Arc::new(handle_conn);
+    let handle = thread::Builder::new().name(accept_name.into()).spawn(move || {
+        let mut workers = Vec::new();
+        let mut err_streak = 0u32;
+        loop {
+            if stop_flag.load(Ordering::SeqCst) { break; }
+            let (mut stream, peer) = match listener.accept() {
+                Ok((stream, peer)) => { err_streak = 0; (stream, peer) }
+                Err(err) => {
+                    if stop_flag.load(Ordering::SeqCst) { break; }
+                    let delay = accept_backoff(&err, &mut err_streak);
+                    if !delay.is_zero() { thread::sleep(delay); }
+                    continue;
+                }
+            };
+            if stop_flag.load(Ordering::SeqCst) { break; }
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            let spawn_worker = {
+                let mut st = lock_unpoison(&queue.0);
+                if st.jobs.len() >= max_queued {
+                    // The queue guard drops BEFORE the refusal write: a slow client must never
+                    // hold the pool's lock (task/13855 — this used to be a bare `drop(stream)`).
+                    drop(st);
+                    refuse(&mut stream, peer.ip());
+                    false
+                } else {
+                    st.jobs.push_back((stream, peer.ip()));
+                    let need = st.idle == 0 && st.workers < max_workers;
+                    if need { st.workers += 1; }
+                    queue.1.notify_one();
+                    need
+                }
+            };
+            if spawn_worker {
+                let (q, handler) = (Arc::clone(&queue), Arc::clone(&handle_conn));
+                match thread::Builder::new().name(worker_name.into()).spawn(move || {
+                    let _guard = WorkerGuard { queue: Arc::clone(&q) };
+                    loop {
+                        let job = {
+                            let mut st = lock_unpoison(&q.0);
+                            loop {
+                                if let Some(item) = st.jobs.pop_front() { break Some(item); }
+                                if st.closed { break None; }
+                                st.idle += 1;
+                                st = q.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                                st.idle = st.idle.saturating_sub(1);
+                            }
+                        };
+                        let Some((mut s, ip)) = job else { break; };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&mut s, ip)));
+                    }
+                }) {
+                    Ok(wh) => workers.push(wh),
+                    Err(_) => { let mut st = lock_unpoison(&queue.0); st.workers = st.workers.saturating_sub(1); }
+                }
+            }
+        }
+        {
+            let mut st = lock_unpoison(&queue.0);
+            st.closed = true;
+            st.jobs.clear();
+            queue.1.notify_all();
+        }
+        for wh in workers { let _ = wh.join(); }
+    })?;
+    Ok(HttpServerHandle { addr, stop, join: Mutex::new(Some(handle)) })
+}
+
+/// Start serving `console` on an already-bound `TcpListener` (so port 0 can be resolved before
+/// constructing `Console`). Stops cleanly when the returned handle is stopped or dropped.
+pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: ListenerKind) -> io::Result<HttpServerHandle> {
+    let (timeout, max_workers) = (console.settings().request_timeout(), console.settings().max_connections.saturating_add(4).max(4));
+    if kind == ListenerKind::Loopback { console.warm_on_start(); }
+    let metrics = Arc::clone(console.metrics());
+    serve_tcp_pool(listener, "fleetd-console-http", "fleetd-console-req", max_workers, timeout,
+        move |s, ip| { let _ = console.handle_stream(s, ip, kind); },
+        move |s, _ip| {
+            metrics.note_listener_refusal();
+            let _ = write_http_response(s, HttpResponse::plain(503, "too many connections waiting; retry shortly"), false);
+        })
+}
+
+/// Start serving `door` on an already-bound `TcpListener`. Stops cleanly when the returned handle
+/// is stopped or dropped.
+pub fn start_door_http(listener: TcpListener, door: Arc<OwnerDoor>) -> io::Result<HttpServerHandle> {
+    let timeout = Duration::from_secs(door.settings().read_timeout_s.max(1));
+    serve_tcp_pool(listener, "fleetd-door-http", "fleetd-door-req", DOOR_MAX_WORKERS, timeout,
+        move |s, ip| { let _ = door.handle_stream(s, ip); },
+        move |s, _ip| {
+            // The door speaks HTTP only (handle_stream reads an HTTP head); its 503 status line is also the
+            // refusal line a raw client on this socket reads (task/13855).
+            let _ = write_http_response(s, HttpResponse::plain(503, "owner door busy: too many connections waiting; retry shortly"), true);
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::door::{BackendOutcome, OwnerDoorBackend};
+    use crate::http::{DomainWrite, OwnerAuthority, WriteError, WriteOutcome};
+    use crate::settings::{ConsoleSettings, OwnerDoorSettings};
+    use serde_json::Value;
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::sync::Mutex as StdMutex;
+
+    static SERIAL: StdMutex<()> = StdMutex::new(());
+
+    struct NoAuth;
+    impl OwnerAuthority for NoAuth {
+        fn valid_owner_session(&self, _token: &str) -> bool { false }
+    }
+
+    struct NoWrite;
+    impl DomainWrite for NoWrite {
+        fn write(&self, _path: &str, _payload: Value) -> Result<WriteOutcome, WriteError> { Err(WriteError::unknown("test")) }
+    }
+
+    struct NoDoorBackend;
+    impl OwnerDoorBackend for NoDoorBackend {
+        fn read_api(&self, _path: &str, _param: &str) -> Result<Value, (u16, String)> { Ok(Value::Null) }
+        fn write_api(&self, _path: &str, _payload: Value) -> BackendOutcome { BackendOutcome::Unknown("test".into()) }
+    }
+
+    fn count_threads_named(comm_name: &str) -> usize {
+        let Ok(entries) = std::fs::read_dir("/proc/self/task") else { return 0 };
+        entries.flatten().filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == comm_name)).count()
+    }
+
+    fn thread_cpu_for_comm(comm_name: &str) -> Duration {
+        let Ok(entries) = std::fs::read_dir("/proc/self/task") else { return Duration::ZERO };
+        let mut total = Duration::ZERO;
+        for entry in entries.flatten() {
+            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else { continue };
+            if comm.trim() == comm_name {
+                if let Ok(tid) = entry.file_name().to_string_lossy().parse::<u32>() {
+                    if let Some(cpu) = fleetd_infra::proc::task_cpu(tid) { total += cpu; }
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn accept_error_loops_do_not_busy_spin_on_console_and_door() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("g5-listen-spin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let settings = ConsoleSettings { port, warm_on_start: false, request_timeout_s: 1.0, ..Default::default() };
+        let console = Arc::new(Console::try_new(PathBuf::from(&dir), settings, Some("tok".into()), Arc::new(NoAuth), Arc::new(NoWrite)).unwrap());
+        let console_srv = start_console_http(listener, console, ListenerKind::Loopback).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let c0 = thread_cpu_for_comm("fleetd-console-");
+        thread::sleep(Duration::from_millis(300));
+        let c1 = thread_cpu_for_comm("fleetd-console-");
+        console_srv.stop();
+        let console_cpu = c1.saturating_sub(c0);
+
+        let door_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let door_port = door_listener.local_addr().unwrap().port();
+        door_listener.set_nonblocking(true).unwrap();
+        let door = Arc::new(OwnerDoor::new_unpublished(OwnerDoorSettings { port: door_port, read_timeout_s: 1, ..Default::default() }, Arc::new(NoDoorBackend)).unwrap());
+        let door_srv = start_door_http(door_listener, door).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let d0 = thread_cpu_for_comm("fleetd-door-htt");
+        thread::sleep(Duration::from_millis(300));
+        let d1 = thread_cpu_for_comm("fleetd-door-htt");
+        door_srv.stop();
+        let door_cpu = d1.saturating_sub(d0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(console_cpu < Duration::from_millis(50), "console accept loop busy-spun on accept errors: {console_cpu:?} CPU in 300ms wall");
+        assert!(door_cpu < Duration::from_millis(50), "door accept loop busy-spun on accept errors: {door_cpu:?} CPU in 300ms wall");
+    }
+
+    #[test]
+    fn start_door_http_caps_concurrent_request_threads() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let door = Arc::new(OwnerDoor::new_unpublished(OwnerDoorSettings { port, read_timeout_s: 3, ..Default::default() }, Arc::new(NoDoorBackend)).unwrap());
+        let srv = start_door_http(listener, door).unwrap();
+        let mut conns = Vec::with_capacity(48);
+        for _ in 0..48 { conns.push(TcpStream::connect(srv.addr()).unwrap()); }
+        thread::sleep(Duration::from_millis(200));
+        let spawned = count_threads_named("fleetd-door-req");
+        drop(conns);
+        srv.stop();
+        assert!(spawned <= 32, "start_door_http spawned {spawned} unbounded request threads for 48 connections");
+    }
+
+    #[test]
+    fn listener_queue_overflow_answers_503_and_counts_the_refusal() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("g5-listen-503-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings = ConsoleSettings { port, max_connections: 1, request_timeout_s: 3.0, warm_on_start: false, ..Default::default() };
+        let console = Arc::new(Console::try_new(PathBuf::from(&dir), settings, Some("tok".into()), Arc::new(NoAuth), Arc::new(NoWrite)).unwrap());
+        let metrics = Arc::clone(console.metrics());
+        let srv = start_console_http(listener, console, ListenerKind::Loopback).unwrap();
+        let before = metrics.listener_refusals();
+        // 5 workers + a 16-connection queue: connections 22..40 of 40 silent dials are refused.
+        let mut conns = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let s = TcpStream::connect(srv.addr()).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
+            conns.push(s);
+        }
+        thread::sleep(Duration::from_millis(300));
+        let mut refused = 0usize;
+        let mut buf = [0u8; 64];
+        for s in &mut conns {
+            if let Ok(n) = s.read(&mut buf) {
+                if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") { refused += 1; }
+            }
+        }
+        drop(conns);
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused > 0, "a connection past the bounded queue must be answered 503, not closed silently (0 of 40)");
+        assert!(metrics.listener_refusals() >= before + refused as u64,
+            "every 503 refusal must count on the health page's metrics (before {before}, refused {refused}, now {})",
+            metrics.listener_refusals());
+    }
+
+    #[test]
+    fn door_listener_queue_overflow_answers_503() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let door = Arc::new(OwnerDoor::new_unpublished(OwnerDoorSettings { port, read_timeout_s: 3, ..Default::default() }, Arc::new(NoDoorBackend)).unwrap());
+        let srv = start_door_http(listener, door).unwrap();
+        // 16 workers + a 32-connection queue: connections 49..60 of 60 silent dials are refused.
+        let mut conns = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let s = TcpStream::connect(srv.addr()).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
+            conns.push(s);
+        }
+        thread::sleep(Duration::from_millis(300));
+        let mut refused = 0usize;
+        let mut buf = [0u8; 64];
+        for s in &mut conns {
+            if let Ok(n) = s.read(&mut buf) {
+                if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") { refused += 1; }
+            }
+        }
+        drop(conns);
+        srv.stop();
+        assert!(refused > 0, "a door connection past the bounded queue must be answered 503, not closed silently (0 of 60)");
+    }
+
+    #[test]
+    fn start_console_http_bounds_queued_connections_when_workers_saturated() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("g5-listen-qcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings = ConsoleSettings { port, max_connections: 1, request_timeout_s: 3.0, warm_on_start: false, ..Default::default() };
+        let console = Arc::new(Console::try_new(PathBuf::from(&dir), settings, Some("tok".into()), Arc::new(NoAuth), Arc::new(NoWrite)).unwrap());
+        let srv = start_console_http(listener, console, ListenerKind::Loopback).unwrap();
+        let mut conns = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let s = TcpStream::connect(srv.addr()).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+            conns.push(s);
+        }
+        thread::sleep(Duration::from_millis(200));
+        let mut closed = 0usize;
+        let mut buf = [0u8; 64];
+        for s in &mut conns {
+            match s.read(&mut buf) {
+                // task/13855: a refused connection is answered 503 before the close, never a bare drop.
+                Ok(n) if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") => closed += 1,
+                Ok(0) => closed += 1,
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => closed += 1,
+                _ => {}
+            }
+        }
+        drop(conns);
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(closed > 0, "start_console_http hoarded all 40 saturated connections in an unbounded queue (0 closed or refused)");
+    }
+}

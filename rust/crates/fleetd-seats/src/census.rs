@@ -1,0 +1,2210 @@
+//! `census` — B7 process census and liveness (MAP.md section 4, budget 1,400).
+//!
+//! Owns: one census over base `procfs`, a harness classifier that sees *seatless* harnesses, session
+//! binding by the process's own word, the node census leg, and waiter identification.
+//!
+//! ## What is ported, with citations (gen3 `f9c8d4cf97`)
+//!
+//! - **classifier** — `fleetd/seats/procs.py` `harness_kind` (295-320), `_is_claude` (284-292),
+//!   `_vendor_opaque` (323-343), and the constants at 20-42 (`vendor_comm`, 50-86, is crate::recipe's).
+//! - **env/home** — `resolve_home` (346-356), `SESSION_ID` (360), `remote_node` (535-538).
+//! - **headless** — `Census._headless` (821-837), with the cmdline scan and the stdin test kept apart
+//!   so the classification is testable without a filesystem.
+//! - **node leg** — `_node_pass` (547-582): only a whole, self-attributed resident pass proves absence.
+//! - **waiters** — `fleetd/waiters.py` `words` (39-49), `parse` (73-102), `seat` (105-112),
+//!   `follower` (127-130), `beacon` (133-135), and the flag grammar at 26-36.
+//! - **walk** — the shape `Census._walk` returns (719-806): `rows`, `by_seat`, `waiters`,
+//!   `listing_failed`, `unclassified`, `complete`; `_ancestry` (918-932); the hook word
+//!   (`sessions::hook_session`, 414-427, its unread file a named `HookSession` UNKNOWN); `_row` (851-903); `read_environ` (257-275); `_read_stat` (103-121).
+//!
+//! ## What this module does NOT cover (named, so a caller is not lied to)
+//!
+//! - the incremental cache (`_judged`, `_envs`) and the TTL hold (`Census.read`/`kept`) are the front's
+//!   memo, not the census's answer; [`walk`] reads once per call.
+//! - Codex's open-rollout fd (`codex_session`, 519-532) belongs to the `sessions` module; this module reads
+//!   Claude's hook word first (`sessions::hook_session`) and falls back to `sessions::harness_session` when absent.
+//! - the keeper rename (`recut.as_keeper`, procs.py:784-788) is not read here; [`walk`] names each waiter by
+//!   `Census._waiter` (839-849) with its sink gate `waiters.wakes` (171-184) and records its main incarnation in
+//!   [`Census::waiter_lineage`] (`waiter_lineage`, procs.py:130-167).
+//! - the row's token `provider`, `account` and `session_candidates` (procs.py:887-890, 905-916) are read by the one
+//!   verb that prints them (`fleet who`, crate::who), never on every walk; a vendor's home and own-session word need
+//!   the seat's record (procs.py:856-866, 891), so a vendor row here carries no home and no session.
+//! - the node transport (`nodecensus.py` `Reader`, 49-105) is a subprocess seam; this module validates
+//!   the payload a resident answers with ([`node_pass`]) and leaves SSH to the caller.
+//! - the base crate's `procfs`/argv modules (MAP.md section 3) are not built yet, so [`RealProc`] and
+//!   the compact word splitter live here for now; they move when `fleetd-infra` posts those APIs.
+//!
+//! ## The rule of the whole night: UNREADABLE is not EMPTY
+//!
+//! Every source is a [`Source`] with a [`SourceState`]. A source that was read and held nothing is
+//! [`SourceState::Read`] with no rows; a source that would not read is [`SourceState::Unreadable`] with
+//! its reason. [`Census::seats`] answers a [`Seats`] so a caller holding no seats from a clean read can
+//! never confuse that with no seats from a read that dropped a source. [`crate::identity::Grant`] models
+//! the same three-way distinction one level down; this is that shape, for a census.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+/// A process's kind, as the classifier names it (gen3 `harness_kind`, procs.py:295).
+///
+/// `Other` is a decided "not a harness"; `Unread` is a decision that could not be made because an exe
+/// that decides it would not read. `Unread` is never `Other` — an unreadable exe proves nothing about
+/// the process, and a census that folded it into `Other` would report a live harness as absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// Claude Code, by its comm or its exe (procs.py:284-292).
+    Anthropic,
+    /// Codex, by its comm (procs.py:313).
+    Codex,
+    /// A registered vendor CLI, by its comm, or by an opaque runtime's argv[0]/exe (procs.py:302-316).
+    Vendor,
+    /// A decided non-harness (procs.py:292, 320).
+    Other,
+    /// An exe that decides the kind would not read (gen3 `UNREAD`, procs.py:100, 291).
+    Unread,
+}
+
+impl Kind {
+    /// The word gen3's `harness_kind` returns: `Some("anthropic")`, `None` for `Other`, and the sentinel
+    /// [`UNREAD`] for `Unread`. The fixture diffs this against the real function.
+    pub fn as_word(&self) -> Option<&'static str> {
+        match self {
+            Kind::Anthropic => Some("anthropic"),
+            Kind::Codex => Some("codex"),
+            Kind::Vendor => Some("vendor"),
+            Kind::Other => None,
+            Kind::Unread => Some(UNREAD),
+        }
+    }
+}
+
+/// gen3's word for a stat/exe that would not read: no answer, never the process's absence (procs.py:99).
+pub const UNREAD: &str = "unread";
+
+/// Generic shell/wrapper comms that must never be added to the vendor census from `agent_cmd`
+/// (procs.py:37); duty 2's restore-launch reads a process whose program is one of these as a wrapper, never a harness.
+pub const SHELL_COMMS: [&str; 12] = [
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "env", "exec", "timeout", "nohup", "nice", "cd",
+];
+
+/// Comms that name a RUNTIME, never the agent: a wrapped CLI wears them (procs.py:42).
+const OPAQUE_COMMS: [&str; 6] = ["MainThread", "node", "nodejs", "bun", "deno", "electron"];
+
+/// The fleet's own vendor install as a path segment ([`crate::harnessver::VENDOR_DIR`]): a vendor CLI fleet launched runs
+/// from `<home>/.local/libexec/fleet-vendor/<name>`, so its executable path names it a harness with no register binding.
+const VENDOR_INSTALL_SEGMENT: &str = "/.local/libexec/fleet-vendor/";
+
+/// The comms a waiter can run under; no other comm is read for one (procs.py:30, 761).
+const WAITER_COMMS: [&str; 5] = ["fleet", "fleetc", "python3", "python3.14", "python"];
+
+/// The setting naming the commands a waiter runs under (`seats.waiter_wrappers`, gen3 move_seat.py `waiter_wrappers`,
+/// shipped by fleetd-store's catalog): a process whose argv reads as a waiter, whose child is a waiter too, and whose
+/// argv[0] or executable is one of these names is no waiter of its own — the census reads through it to its child.
+/// Read per census from the fleet host's `settings.json` ([`crate::duty::read_settings_map`]), the way every seat-domain
+/// setting is; a key that is absent, or no list of command names (non-empty, no `/`), reads as no wrappers.
+pub const WAITER_WRAPPERS_KEY: &str = "seats.waiter_wrappers";
+
+/// The environ name Orca gives every process it starts in a pane (procs.py:33).
+const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
+
+/// The environ name a launch stamps the token family into (`FLEET_MODEL_FAMILY`, tokensource.py:10); a reader folds it
+/// to a provider word through `capacity.provider_families`, the same way a seat record's `family` folds.
+const FAMILY_ENV: &str = "FLEET_MODEL_FAMILY";
+
+/// How many non-harness parents the lineage walk crosses before it calls the row unclassified (procs.py:24).
+const ANCESTOR_HOPS: usize = 25;
+
+/// The comms a Claude Code process reports by name (procs.py:22).
+const CLAUDE_NAMES: [&str; 2] = ["claude", "claude.exe"];
+
+/// The environ key and default suffix each provider's config home is read from (procs.py:25).
+const HOME_KEYS: [(&str, &str, &str); 2] = [
+    ("anthropic", "CLAUDE_CONFIG_DIR", ".claude"),
+    ("codex", "CODEX_HOME", ".codex"),
+];
+
+/// A reader that answered, or could not.
+///
+/// The whole point: `Read` with nothing is an answer; `Unreadable` is not. A caller may treat an absent
+/// fact as absent only when its source says `Read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceState {
+    /// The source was read. It may have held nothing; that is a measured zero.
+    Read,
+    /// The source would not read. The reason is carried; the answer is UNKNOWN.
+    Unreadable(String),
+    /// The source was never asked, for a named reason (no remote seat, no node bound).
+    NotApplicable(String),
+}
+
+impl SourceState {
+    /// Did this source answer? Only then may its emptiness be believed.
+    pub fn answered(&self) -> bool {
+        matches!(self, SourceState::Read)
+    }
+}
+
+/// One source the census reads, so a caller names *which* read failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    /// `listdir(/proc)` (procs.py:726-729).
+    ProcListing,
+    /// `/proc/<pid>/stat` — comm, ppid, starttime, session (procs.py:103-121).
+    Stat,
+    /// `/proc/<pid>/exe` — what the classifier decides on (procs.py:278-292).
+    Exe,
+    /// `/proc/<pid>/environ` — the seat name and config home (procs.py:257-275).
+    Environ,
+    /// `/proc/<pid>/cwd` (procs.py:874-878).
+    Cwd,
+    /// `<state>/harness-sessions/<pid>.json` — the harness's own hook word (procs.py:414-427).
+    HookSession,
+    /// `<home>/sessions/<pid>.json` — Claude Code's own session file (procs.py:447-472).
+    HarnessSession,
+}
+
+/// A read the census refused to complete, named with how much it left out (a census that bounds its
+/// walk says what it skipped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    /// What was left out.
+    pub what: String,
+    /// How many entries were not read.
+    pub count: usize,
+    /// Why the bound stopped the read.
+    pub why: String,
+}
+
+/// The seats a census knows, or the reason it cannot say.
+///
+/// `Known` may be empty: a clean read of a host with no seats. `Unknown` never equals `Known(vec![])`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seats<'a> {
+    /// The listing was read; these are the seats it held (possibly none).
+    Known(Vec<&'a str>),
+    /// The listing would not read; the seat set is UNKNOWN, carrying the reason.
+    Unknown(&'a str),
+}
+
+/// One live process's census row (gen3 `_row`, procs.py:851-903, and later annotations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub pid: i32,
+    pub ppid: i32,
+    pub starttime: u64,
+    pub comm: String,
+    pub kind: Kind,
+    /// The harness word gen3 spells `cli`: claude / codex / vendor (procs.py:28, 898).
+    pub cli: &'static str,
+    /// The seat the process's own environ names (procs.py:902).
+    pub seat: Option<String>,
+    /// The config home its provider resolves to (procs.py:868).
+    pub home: Option<String>,
+    /// How `home` was resolved (procs.py:877-879): `"env"` (the provider's own config-dir key),
+    /// `"default"` (the HOME fallback), `"home-unproven"` (no home and none of a vendor's), `"environ-unreadable"`
+    /// (the environ would not read), or `"n/a"` (a vendor with no home). `fleet who` prints `[ENVIRON-UNREADABLE]`.
+    pub attribution: &'static str,
+    /// The session the harness's own hook filed for this process (procs.py:414-427, 884-897), after the
+    /// nested and shared rules (procs.py:933-982).
+    pub session: Option<String>,
+    /// How `session` was read: `"harness"` (the process's own hook word), or None (procs.py:883-897).
+    pub session_via: Option<&'static str>,
+    /// The token family its launch stamped (`FLEET_MODEL_FAMILY`, tokensource.py:10, read by `_source` 911-916): a
+    /// census fact a reader folds to a provider word, never printed raw. None when unset.
+    pub family_env: Option<String>,
+    /// Another independent row holds this session too; only the oldest keeps it (procs.py:966-980).
+    pub session_shared: bool,
+    /// The innermost interactive harness whose session an outer row names (procs.py:961).
+    pub harness_pid: Option<i32>,
+    pub cwd: Option<String>,
+    /// The pane handle Orca gives every process it starts (`ORCA_TERMINAL_HANDLE`, procs.py:33, 903).
+    pub pane: Option<String>,
+    /// The pid leading this process's session, from the same stat (procs.py:170-180, 903).
+    pub leader: Option<i32>,
+    /// The nearest harness row above this one (procs.py:924, 964).
+    pub parent_pid: Option<i32>,
+    /// Print mode: `-p`, or a stdin proven not a terminal (procs.py:821-837).
+    pub headless: bool,
+    /// A harness started under another harness row (procs.py:918-932).
+    pub child: bool,
+}
+
+/// One seat waiter's proven ancestry in a census pass (gen3 `procs.waiter_lineage`, procs.py:130-167):
+/// its own `starttime` and the nearest non-child harness main above it (`None` when init was reached
+/// without meeting a main). Waiters with broken or too-deep ancestry are omitted from [`Census::waiter_lineage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaiterLineage {
+    pub starttime: u64,
+    pub main: Option<(i32, u64)>,
+}
+
+/// What one census pass found, and how much of it actually read (gen3 `_walk`, procs.py:719-806).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Census {
+    pub rows: Vec<Row>,
+    /// Non-headless row pids per seat: a main by its own seat, a child by its direct parent main's (procs.py:796-800).
+    /// A consumer that wants mains alone filters `rows[].child`, as gen3's do.
+    pub by_seat: BTreeMap<String, Vec<i32>>,
+    /// Each seat's waiter pids (procs.py:839-849).
+    pub waiters: BTreeMap<String, Vec<i32>>,
+    /// Each seat's waiters whose wake sink would not read, with the reason: UNKNOWN, neither covered (`waiters`) nor
+    /// DEAF (absent). A pty waiter whose seat's `/dev/ptmx` masters could not be listed lands here.
+    pub waiters_unproven: BTreeMap<String, Vec<(i32, String)>>,
+    /// Which non-child main incarnation each seat waiter was armed under (procs.py:130-167, 802).
+    pub waiter_lineage: BTreeMap<i32, WaiterLineage>,
+    /// Per-source readability: how many sources read is answered here, not by a count of rows.
+    pub sources: BTreeMap<Source, SourceState>,
+    /// Reads this pass bounded or refused, named (never silently dropped).
+    pub skipped: Vec<Skip>,
+    /// pids whose classification a failed read left unresolved (gen3 `unclassified`, procs.py:803).
+    pub unclassified: Vec<i32>,
+}
+
+impl Default for Census {
+    fn default() -> Self {
+        let sources = [
+            Source::ProcListing,
+            Source::Stat,
+            Source::Exe,
+            Source::Environ,
+            Source::Cwd,
+            Source::HookSession,
+            Source::HarnessSession,
+        ]
+            .into_iter().map(|s| (s, SourceState::Read)).collect();
+        Self { rows: Vec::new(), by_seat: BTreeMap::new(), waiters: BTreeMap::new(), waiters_unproven: BTreeMap::new(), waiter_lineage: BTreeMap::new(), sources, skipped: Vec::new(), unclassified: Vec::new() }
+    }
+}
+
+impl Census {
+    /// The seats this pass knows, or the reason it cannot say.
+    ///
+    /// An unreadable or unasked `ProcListing` is [`Seats::Unknown`]; a clean listing is [`Seats::Known`]
+    /// even when empty. A per-pid source that dropped shows in [`Census::complete`], not here.
+    pub fn seats(&self) -> Seats<'_> {
+        match self.sources.get(&Source::ProcListing) {
+            Some(SourceState::Read) => {
+                Seats::Known(self.by_seat.keys().map(String::as_str).collect())
+            }
+            Some(SourceState::Unreadable(why)) | Some(SourceState::NotApplicable(why)) => {
+                Seats::Unknown(why)
+            }
+            None => Seats::Unknown("the proc listing was never read"),
+        }
+    }
+
+    /// Every source read and nothing skipped. The one predicate a capacity decision may trust to mean
+    /// "this seat set is whole".
+    pub fn complete(&self) -> bool {
+        self.skipped.is_empty()
+            && self.unclassified.is_empty()
+            && self.sources.values().all(SourceState::answered)
+    }
+
+    /// Every source that did not answer, with its reason. Empty means a clean pass.
+    pub fn unreadable(&self) -> Vec<(Source, &str)> {
+        self.sources
+            .iter()
+            .filter_map(|(source, state)| match state {
+                SourceState::Unreadable(why) | SourceState::NotApplicable(why) => {
+                    Some((*source, why.as_str()))
+                }
+                SourceState::Read => None,
+            })
+            .collect()
+    }
+
+    /// Mark a source unreadable, keeping the first reason a pass gives it.
+    fn fail(&mut self, source: Source, why: impl Into<String>) {
+        if matches!(self.sources.get(&source), Some(SourceState::Read) | None) {
+            self.sources
+                .insert(source, SourceState::Unreadable(why.into()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The classifier (procs.py:284-343). Pure over the bytes a reader already gathered.
+// ---------------------------------------------------------------------------------------------
+
+/// `_opaque_comm` (procs.py:45-47): a comm that could be any wrapped agent's.
+fn opaque_comm(comm: &str) -> bool {
+    OPAQUE_COMMS.contains(&comm) || comm.starts_with("python") || comm.starts_with("node-")
+}
+
+/// How many bytes of `\d+(\.\d+)+` lead `text`, or 0 when none do: the regex's longest match at the start.
+fn version_prefix(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let digits = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let mut end = digits(0);
+    if end == 0 {
+        return 0;
+    }
+    let mut groups = 0;
+    while bytes.get(end) == Some(&b'.') && digits(end + 1) > 0 {
+        end += 1 + digits(end + 1);
+        groups += 1;
+    }
+    if groups == 0 {
+        0
+    } else {
+        end
+    }
+}
+
+/// `VERSION_COMM` (`^\d+(\.\d+)+`, procs.py:21): a LEADING dotted version, so `2.1.` and `2.1.x` match as
+/// `re.match` does (gen3 answers UNREAD for either when its exe will not read).
+fn version_comm(comm: &str) -> bool {
+    version_prefix(comm) > 0
+}
+
+/// `VERSIONED_EXE` (`/claude/versions/\d+(\.\d+)+/?$`, procs.py:20).
+fn versioned_exe(path: &str) -> bool {
+    let needle = "/claude/versions/";
+    let Some(at) = path.rfind(needle) else {
+        return false;
+    };
+    let tail = &path[at + needle.len()..];
+    let tail = tail.strip_suffix('/').unwrap_or(tail);
+    !tail.is_empty() && version_prefix(tail) == tail.len()
+}
+
+/// `os.path.basename`.
+fn basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, tail)| tail)
+}
+
+/// `_exe_path`'s DELETED suffix strip (procs.py:278-281).
+fn strip_deleted(exe: &str) -> &str {
+    exe.strip_suffix(" (deleted)").unwrap_or(exe)
+}
+
+/// `_is_claude` (procs.py:284-292) as a tri-state: `Some(true)`, `Some(false)`, or `None` (unread).
+fn is_claude(comm: &str, exe: Option<&str>) -> Option<bool> {
+    if CLAUDE_NAMES.contains(&comm.trim()) {
+        return Some(true);
+    }
+    match exe {
+        Some(path) => {
+            let path = strip_deleted(path);
+            Some(CLAUDE_NAMES.contains(&basename(path)) || versioned_exe(path))
+        }
+        // An exe that would not read: a versioned comm cannot be told, and that makes the walk incomplete.
+        None if version_comm(comm.trim()) => None,
+        None => Some(false),
+    }
+}
+
+/// `_vendor_opaque` (procs.py:323-343): the registered vendor word behind an opaque comm.
+fn vendor_opaque(exe: Option<&str>, argv0: Option<&str>, vendored: &BTreeSet<String>) -> bool {
+    let mut words: BTreeSet<&str> = BTreeSet::new();
+    if let Some(first) = argv0 {
+        if !first.is_empty() {
+            words.insert(basename(first));
+        }
+    }
+    if let Some(path) = exe.map(strip_deleted) {
+        words.insert(basename(path));
+        words.extend(path.split('/').filter(|part| !part.is_empty()));
+    }
+    vendored.iter().any(|word| words.contains(word.as_str()))
+}
+
+/// THE ONE CLASSIFIER OF A HARNESS PROCESS (procs.py:295-320), by program and never by environ.
+///
+/// `exe` is the readlink of `/proc/<pid>/exe` when it read, `None` when it did not; `argv0` the first
+/// cmdline word. It answers [`Kind::Unread`] exactly where an exe that decides the kind would not read,
+/// never [`Kind::Other`].
+pub fn classify(
+    comm: &str,
+    exe: Option<&str>,
+    argv0: Option<&str>,
+    vendored: &BTreeSet<String>,
+) -> Kind {
+    if vendored.contains(comm) {
+        return Kind::Vendor;
+    }
+    // A vendor CLI fleet installed runs from its own wrapper under `~/.local/libexec/fleet-vendor/<name>`
+    // ([`crate::harnessver::VENDOR_DIR`]), and that path names it a harness whatever comm it wears. The register
+    // binding above is the older source and stays: a record written before 12-13 carries `cli`, and a vendor seat
+    // that runs from anywhere else still needs it. But an Orca-launched seat's record carries no `cli` at all (12-13:
+    // every seat record in the fleet's two seat dirs, none names one), so a vendored set built from records is empty,
+    // an agy main read Other, `by_seat` held no pids, and its LIVE pty waiter proved DEAF — the false "No beacon armed"
+    // Stop hold (fleet-rebuild-neon 12-13 08:37Z).
+    if exe.map(strip_deleted).is_some_and(|path| path.contains(VENDOR_INSTALL_SEGMENT)) {
+        return Kind::Vendor;
+    }
+    // Native Devin is not Claude Code; its own binary decides, and an unread exe is UNREAD.
+    if comm == "devin" {
+        return match exe {
+            Some(path) if basename(strip_deleted(path)) == "devin" => Kind::Vendor,
+            Some(_) => Kind::Other,
+            None => Kind::Unread,
+        };
+    }
+    if comm == "codex" {
+        return Kind::Codex;
+    }
+    if opaque_comm(comm) && vendor_opaque(exe, argv0, vendored) {
+        return Kind::Vendor;
+    }
+    match is_claude(comm, exe) {
+        Some(true) => Kind::Anthropic,
+        Some(false) => Kind::Other,
+        None => Kind::Unread,
+    }
+}
+
+/// Every process name `record`'s vendor CLI may run under: [`crate::recipe::vendor_comm`] and the other names its family's CLI goes by.
+/// Whoever looks for the seat's process asks this; none when the record names no program.
+pub fn vendor_names(record: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    crate::recipe::vendor_comm(record).map(|comm| names_of(&comm)).unwrap_or_default()
+}
+
+/// `comm`, then the other names the CLI it names runs under.
+pub fn names_of(comm: &str) -> Vec<String> {
+    let mut names = vec![comm.to_owned()];
+    if let Some(row) = crate::recipe::FAMILIES.iter().find(|row| row.comms.contains(&basename(comm))) {
+        names.extend(row.comms.iter().filter(|name| **name != comm).map(|name| (*name).to_owned()));
+    }
+    names
+}
+
+/// The provider's config home from a process environ (procs.py:346-356): `(home, source)`.
+pub fn resolve_home(
+    provider: &str,
+    env: &BTreeMap<String, String>,
+) -> (Option<String>, Option<String>) {
+    let Some(&(_, key, suffix)) = HOME_KEYS.iter().find(|(name, _, _)| *name == provider) else {
+        return (None, None);
+    };
+    let (raw, source): (Option<String>, Option<&str>) = match env.get(key) {
+        Some(value) => (Some(value.clone()), Some(key)),
+        None => match env.get("HOME") {
+            Some(home) if !home.is_empty() => (Some(format!("{home}/{suffix}")), Some("HOME")),
+            _ => (None, None),
+        },
+    };
+    match raw {
+        Some(value) if !value.is_empty() && !value.contains('\0') && value.starts_with('/') => {
+            (Some(value), source.map(str::to_owned))
+        }
+        _ => (None, None),
+    }
+}
+
+/// The newest three transcripts under the cwd's project folder, newest first (procs.py:504-518 `claude_sessions`):
+/// CANDIDATES for a reader to show, never a process's session. `fleet who` reads them per row it prints (crate::who); the
+/// walk does not, so the walks the seat facts, the beacon census and the health tick run list no project folder. A folder that will not list is no candidates (gen3's
+/// `except OSError: return []`), and only a `NAME.jsonl` whose name is 42 bytes (a UUID plus the suffix) counts.
+pub(crate) fn claude_sessions(home: &str, cwd: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(claude_project(home, cwd)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        // `len(name) == 42` (36-byte UUID + ".jsonl") and a `.jsonl` suffix (procs.py:513).
+        if name.len() == 42 && name.ends_with(".jsonl") && !name.starts_with("agent-") {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mtime) = meta.modified() {
+                    found.push((mtime, name[..36].to_owned()));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    found.into_iter().take(3).map(|(_, session)| session).collect()
+}
+
+/// A Claude Code session id, as its harness names it (procs.py:360).
+pub use crate::sessions::is_valid_session_id as valid_session_id;
+
+/// The harness's project folder for a session run in `cwd` under config home `home` (gen3 `claude_project`,
+/// procs.py: Claude Code's sanitizePath). Every UTF-16 unit that is not an ASCII letter or digit becomes `-`; past 200
+/// units the slug is cut to 200 and a signed 31-polynomial hash of the units, in base 36, is appended. The 200 and
+/// the hash are the harness's format constants (2.1.322), not a fleet path-length policy.
+pub fn claude_project(home: &str, cwd: &str) -> String {
+    const HARNESS_SLUG_UNITS: usize = 200;
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let units: Vec<u16> = cwd.encode_utf16().collect();
+    let mut slug: String = units
+        .iter()
+        .map(|unit| match u8::try_from(*unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte),
+            _ => '-',
+        })
+        .collect();
+    if units.len() > HARNESS_SLUG_UNITS {
+        let mut value: u32 = 0;
+        for unit in &units {
+            value = value.wrapping_mul(31).wrapping_add(u32::from(*unit));
+        }
+        // The harness reads the 32-bit value as signed and takes its magnitude.
+        let mut magnitude = i64::from(value as i32).unsigned_abs();
+        let mut suffix = Vec::new();
+        while magnitude > 0 {
+            suffix.push(DIGITS[(magnitude % 36) as usize]);
+            magnitude /= 36;
+        }
+        if suffix.is_empty() {
+            suffix.push(b'0');
+        }
+        suffix.reverse();
+        slug.truncate(HARNESS_SLUG_UNITS);
+        slug.push('-');
+        slug.push_str(&String::from_utf8_lossy(&suffix));
+    }
+    std::path::Path::new(home).join("projects").join(slug).to_string_lossy().into_owned()
+}
+
+/// `remote_node` (procs.py:535-538): the process namespace a record owns, or None for hub/local.
+/// The (store root, conversation) of the top-level agy conversation process `pid` runs, from the presence lock agy keeps
+/// open for it, `<root>/presence/<id>.lock` (gen3 hooks/subagents.py `agy_session`, `_AGY_PRESENCE`): one fd listing,
+/// each lock whose `<root>/brain/<id>/.system_generated/logs/transcript.jsonl` is a file. A lock another held lock in
+/// the same root lists as its subagent (`brain/<parent>/.system_generated/subagents/<id>.json`) is that parent's child.
+/// One top-level conversation is the answer; none or several is Err, never a guess.
+pub fn agy_presence(proc_root: &std::path::Path, pid: i32) -> Result<(String, String), String> {
+    let fds = std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")).map_err(|e| format!("pid {pid}'s fds did not read ({e})"))?;
+    let lock_id = |name: &str| name.strip_suffix(".lock").filter(|id| (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).map(str::to_owned);
+    let mut held: BTreeSet<(std::path::PathBuf, String)> = BTreeSet::new();
+    for target in fds.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()) {
+        let (Some(id), Some(dir)) = (target.file_name().and_then(|n| n.to_str()).and_then(lock_id), target.parent()) else { continue };
+        let Some(root) = dir.parent().filter(|_| dir.file_name().is_some_and(|n| n == "presence")) else { continue };
+        if root.join("brain").join(&id).join(".system_generated/logs/transcript.jsonl").is_file() {
+            held.insert((root.to_path_buf(), id));
+        }
+    }
+    let child = |root: &std::path::Path, id: &str| held.iter().any(|(r, parent)| r == root && parent != id
+        && root.join("brain").join(parent).join(".system_generated/subagents").join(format!("{id}.json")).is_file());
+    let top: Vec<&(std::path::PathBuf, String)> = held.iter().filter(|(r, id)| !child(r, id)).collect();
+    match top.as_slice() {
+        [(root, id)] => Ok((root.display().to_string(), id.clone())),
+        [] => Err(format!("pid {pid} holds no agy presence lock")),
+        many => Err(format!("pid {pid} holds {} top-level agy conversations", many.len())),
+    }
+}
+
+pub fn remote_node(record: &serde_json::Value) -> Option<String> {
+    let node = record.as_object()?.get("node")?.as_str()?;
+    if node.is_empty() || node == "hub" || node == "local" {
+        None
+    } else {
+        Some(node.to_owned())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// headless (procs.py:821-837).
+// ---------------------------------------------------------------------------------------------
+
+/// `Census._headless` over already-read bytes: the cmdline words and the `fd/0` target when it read.
+///
+/// `stdin` is `None` when the readlink failed, which gen3 answers `False` for. Pure, so print mode is
+/// testable without a filesystem.
+pub fn headless(cmdline: &[String], stdin: Option<&str>) -> bool {
+    for word in cmdline {
+        if word == "--" {
+            break;
+        }
+        let bytes = word.as_bytes();
+        if word == "-p"
+            || word == "--print"
+            || bytes.starts_with(b"-p=")
+            || bytes.starts_with(b"--print=")
+        {
+            return true;
+        }
+    }
+    let Some(target) = stdin else {
+        return false;
+    };
+    !(target.starts_with("/dev/pts/")
+        || target.starts_with("/dev/tty")
+        || target == "/dev/console"
+        || target == "/dev/ptmx")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The node leg (procs.py:547-582). Pure over the parsed payload a resident answers with.
+// ---------------------------------------------------------------------------------------------
+
+/// The fields a node census row may cross the resident boundary with — metadata only, never an account,
+/// environment or transcript field (procs.py:35).
+pub const NODE_FIELDS: [&str; 8] = [
+    "seat",
+    "pid",
+    "starttime",
+    "session",
+    "home",
+    "session_via",
+    "child",
+    "headless",
+];
+
+/// A node census leg's answer (gen3 `_node_pass`, procs.py:547-582).
+///
+/// `complete` is true only for a whole, self-attributed pass: the node named itself, the scan listed and
+/// classified everything, and every row is clear. Anything less leaves `complete == false` and `error`
+/// set — a node that could not answer is UNKNOWN, never an empty node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCensus {
+    pub node: String,
+    pub rows: Vec<serde_json::Map<String, serde_json::Value>>,
+    pub by_seat: BTreeMap<String, Vec<i32>>,
+    pub complete: bool,
+    pub listing_failed: bool,
+    pub unclassified: Vec<i64>,
+    pub error: Option<String>,
+}
+
+/// `_node_pass` (procs.py:547-582): validate a resident's payload into a [`NodeCensus`].
+pub fn node_pass(
+    node: &str,
+    payload: Option<&serde_json::Value>,
+    why: &str,
+    rows_max: usize,
+) -> NodeCensus {
+    let mut out = NodeCensus {
+        node: node.to_owned(),
+        rows: Vec::new(),
+        by_seat: BTreeMap::new(),
+        complete: false,
+        listing_failed: false,
+        unclassified: Vec::new(),
+        error: Some(why.to_owned()),
+    };
+    let Some(got) = payload.and_then(serde_json::Value::as_object) else {
+        return out;
+    };
+    if got.get("node").and_then(serde_json::Value::as_str) != Some(node) {
+        return out;
+    }
+    // `scan = got.get("scan", got)`: the resident's own pass, or the front door's wrapper around it.
+    // A `scan` that is present must be an object; only an absent one falls back to the payload (procs.py:553-554).
+    let scan = match got.get("scan") {
+        None => got,
+        Some(scan) => match scan.as_object() {
+            Some(scan) => scan,
+            None => return out,
+        },
+    };
+    let listing_read = scan.get("listing_failed") == Some(&serde_json::Value::Bool(false));
+    out.listing_failed = scan
+        .get("listing_failed")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let list_ok = scan.get("complete").and_then(serde_json::Value::as_bool) == Some(true);
+    let unclassified_empty = scan
+        .get("unclassified")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let Some(rows) = got.get("rows").and_then(serde_json::Value::as_array) else {
+        return out;
+    };
+    // `listing_failed is not False`: a pass that does not say its listing read proves nothing (procs.py:554).
+    if !list_ok || !listing_read || !unclassified_empty || rows.len() > rows_max {
+        return out;
+    }
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
+    if !rows.iter().all(|row| {
+        row.as_object()
+            .is_some_and(|row| node_row_clear(row, &mut seen))
+    }) {
+        return out;
+    }
+    for row in rows {
+        let source = row.as_object().expect("validated above");
+        let mut clean = serde_json::Map::new();
+        for field in NODE_FIELDS {
+            if let Some(value) = source.get(field) {
+                clean.insert(field.to_owned(), value.clone());
+            }
+        }
+        let starttime = clean
+            .get("starttime")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        clean.insert(
+            "node".to_owned(),
+            serde_json::Value::String(node.to_owned()),
+        );
+        clean.insert(
+            "session_candidates".to_owned(),
+            serde_json::Value::Array(Vec::new()),
+        );
+        clean.insert("session_shared".to_owned(), serde_json::Value::Bool(false));
+        clean.insert("pane".to_owned(), serde_json::Value::Null);
+        clean.insert(
+            "session_pid_identity".to_owned(),
+            serde_json::Value::String(format!("proc:{starttime}")),
+        );
+        // A session only stands on the harness's own word or Codex's rollout (procs.py:576-577).
+        let via = clean.get("session_via").and_then(serde_json::Value::as_str);
+        if !matches!(via, Some("harness" | "rollout")) {
+            clean.insert("session".to_owned(), serde_json::Value::Null);
+        }
+        let pid = clean
+            .get("pid")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0) as i32;
+        let seat = clean
+            .get("seat")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let headless = clean.get("headless").and_then(serde_json::Value::as_bool) == Some(true);
+        out.rows.push(clean);
+        if let Some(seat) = seat {
+            if !headless {
+                out.by_seat.entry(seat).or_default().push(pid);
+            }
+        }
+    }
+    out.complete = true;
+    out.error = None;
+    out
+}
+
+/// One node row's validation (procs.py:561-570): pid, start, seat name, booleans, session grammar,
+/// session_via word, home type. Any doubt leaves the whole pass unproven.
+///
+/// A field whose value is JSON `null` is ABSENT, as Python's `row.get(x) is not None` reads it; only a
+/// present, wrongly-typed field fails the row.
+fn node_row_clear(
+    row: &serde_json::Map<String, serde_json::Value>,
+    seen: &mut BTreeSet<i64>,
+) -> bool {
+    let (Some(pid), Some(start)) = (
+        row.get("pid").and_then(serde_json::Value::as_i64),
+        row.get("starttime").and_then(serde_json::Value::as_i64),
+    ) else {
+        return false;
+    };
+    if pid <= 0 || start <= 0 || !seen.insert(pid) {
+        return false;
+    }
+    let present = |field: &str| match row.get(field) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value),
+    };
+    if let Some(seat) = present("seat") {
+        if !seat.as_str().is_some_and(crate::record::valid_name) {
+            return false;
+        }
+    }
+    if !["child", "headless"]
+        .iter()
+        .all(|field| row.get(*field).is_some_and(serde_json::Value::is_boolean))
+    {
+        return false;
+    }
+    if let Some(session) = present("session") {
+        if !session.as_str().is_some_and(crate::sessions::is_valid_session_id) {
+            return false;
+        }
+    }
+    if let Some(via) = present("session_via") {
+        if !via
+            .as_str()
+            .is_some_and(|word| matches!(word, "harness" | "rollout" | "transcript"))
+        {
+            return false;
+        }
+    }
+    if let Some(home) = present("home") {
+        if home.as_str().is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// The walk. The thin reader, over a [`ProcFs`] so classification is testable without /proc.
+// ---------------------------------------------------------------------------------------------
+
+/// The stat facts one pid's `/proc/<pid>/stat` carries (procs.py:103-121).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stat {
+    pub comm: String,
+    pub ppid: i32,
+    pub starttime: u64,
+    pub session: i32,
+}
+
+/// An fd's kind, as the wake test reads it (waiters.py:171-184).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdKind {
+    Fifo,
+    Socket,
+    Regular,
+    Char,
+    Other,
+}
+
+/// The process facts the census reads. A real implementation reads `/proc`; a test one answers from
+/// memory, so every classification is proven without touching a filesystem.
+pub trait ProcFs {
+    /// `/proc`'s entries, or the reason the listing failed.
+    fn list(&self) -> io::Result<Vec<String>>;
+    /// `(comm, ppid, starttime, session)`, or `Ok(None)` once the pid is PROVEN gone (no entry, or a
+    /// zombie only its parent's wait keeps), or `Err` when the stat would not read (procs.py:103-121).
+    fn stat(&self, pid: i32) -> io::Result<Option<Stat>>;
+    /// `readlink(/proc/<pid>/<name>)` — `exe`, `cwd`, `fd/0`.
+    fn link(&self, pid: i32, name: &str) -> io::Result<String>;
+    /// `read(/proc/<pid>/<name>)` — `cmdline`, `environ`.
+    fn file(&self, pid: i32, name: &str) -> io::Result<Vec<u8>>;
+    /// The kind of `/proc/<pid>/fd/<fd>`, for the waiter sink proof.
+    fn fd_kind(&self, pid: i32, fd: u32) -> io::Result<FdKind>;
+    /// Does `/proc/<pid>` still exist? (waiters.py:184).
+    fn exists(&self, pid: i32) -> bool;
+    /// Is `/proc/<pid>` this census's own user's (`st_uid == geteuid()`, procs.py:755)? `Err` with
+    /// `NotFound` once the pid is gone; any other `Err` is an ownership that could not be told.
+    fn owned(&self, pid: i32) -> io::Result<bool>;
+    /// Whether `pid` holds the `/dev/ptmx` master fd for `pts` (`/dev/pts/<N>`), via `/proc/<pid>/fd` + `fdinfo`.
+    /// `Err` when the fd listing (or a master's fdinfo) would not read: no answer, never a held or unheld master.
+    /// A reader that cannot look (a test double, a source with no fd table) answers `Unsupported`: UNKNOWN, never false.
+    fn holds_pty_master(&self, _pid: i32, _pts: &str) -> io::Result<bool> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// The procfs root this reader inspects, when backed by a real `/proc` tree, so sibling callers
+    /// share the same positive waiter PID hint scope while synthetic test doubles stay isolated.
+    fn root_hint(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+
+/// Whether a process whose `/proc/<pid>/environ` returned `PermissionDenied` (Linux `PR_SET_DUMPABLE=0`,
+/// e.g. `systemd --user`, `(sd-pam)`, `ssh-agent`, `sshd-session`, `zypak-sandbox`) is proven not to be a
+/// harness, shell, opaque runtime, waiter, or known family CLI. Any error reading `stat` or any matching
+/// comm fails closed so an unreadable harness or tool environ is never silently skipped.
+fn skip_nondumpable_environ(proc: &dyn ProcFs, pid: i32, options: &WalkOptions) -> Result<bool, String> {
+    let stat = match proc.stat(pid) {
+        Ok(Some(stat)) => stat,
+        Ok(None) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => return Ok(true),
+        Err(e) => return Err(format!("pid {pid}'s stat would not read ({})", e.kind())),
+    };
+    let cmdline_words = read_words(proc.file(pid, "cmdline").ok());
+    let exe = proc.link(pid, "exe").ok();
+    let kind = classify(&stat.comm, exe.as_deref(), cmdline_words.first().map(String::as_str), &options.vendored);
+    let comm = stat.comm.as_str();
+    let known_family = crate::recipe::FAMILIES.iter().filter_map(|f| f.cli).any(|c| c == comm);
+    Ok(kind == Kind::Other
+        && !SHELL_COMMS.contains(&comm)
+        && !opaque_comm(comm)
+        && !WAITER_COMMS.contains(&comm)
+        && !known_family)
+}
+
+/// Hard cap on [`NamedEnvCache`] entries (matches `WalkOptions::default().max_pids`).
+pub const NAMED_ENV_CACHE_CAP: usize = 16_384;
+
+/// Bounded per-process cache of `FLEET_CHAT_NAME` from `/proc/<pid>/environ`, keyed by `(pid, starttime, comm)`.
+/// Revalidated via `/proc/<pid>/stat` (~150 B vs 7-25 KiB `environ`) and pruned to live PIDs on every pass.
+#[derive(Debug, Default, Clone)]
+pub struct NamedEnvCache {
+    entries: BTreeMap<i32, (u64, String, Option<String>)>,
+}
+
+impl NamedEnvCache {
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    pub fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
+        let bytes: u64 = self.entries.values()
+            .map(|(_, comm, name)| 64 + comm.capacity() as u64 + name.as_ref().map_or(0, |s| s.capacity() as u64))
+            .sum();
+        reading.entries(self.entries.len()).bytes(bytes).estimate()
+    }
+}
+
+/// [`named_processes`] backed by a bounded [`NamedEnvCache`]: skips re-reading `/proc/<pid>/environ` when a live
+/// owned process's `(pid, starttime, comm)` from `/proc/<pid>/stat` is unchanged since the prior pass. Fails closed
+/// on every listing, ownership, stat, bound, or non-daemon environ error, and prunes exited PIDs at pass end.
+pub fn named_processes_cached(
+    proc: &dyn ProcFs,
+    names: &BTreeSet<String>,
+    options: &WalkOptions,
+    cache: &mut NamedEnvCache,
+) -> Result<BTreeMap<String, Vec<i32>>, String> {
+    let mut out: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(out);
+    }
+    let listed = proc.list().map_err(|e| format!("the process listing would not read ({})", e.kind()))?;
+    let mut pids: Vec<i32> = listed.iter().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).filter_map(|n| n.parse().ok()).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.len() > options.max_pids {
+        return Err(format!("the process name read exceeds the census bound: {} pids, more than {} pids in one pass", pids.len(), options.max_pids));
+    }
+    let mut next: BTreeMap<i32, (u64, String, Option<String>)> = BTreeMap::new();
+    for pid in pids {
+        match proc.owned(pid) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => continue,
+            Err(e) => return Err(format!("pid {pid}'s owner would not read ({})", e.kind())),
+        }
+        let stat = match proc.stat(pid) {
+            Ok(Some(st)) => st,
+            Ok(None) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => continue,
+            Err(e) => return Err(format!("pid {pid}'s stat would not read ({})", e.kind())),
+        };
+        let found = if let Some((st_ticks, comm, cached_name)) = cache.entries.get(&pid)
+            .filter(|(st_ticks, comm, _)| *st_ticks == stat.starttime && *comm == stat.comm)
+        {
+            let hit = cached_name.clone();
+            if next.len() < NAMED_ENV_CACHE_CAP {
+                next.insert(pid, (*st_ticks, comm.clone(), hit.clone()));
+            }
+            hit
+        } else {
+            let name = match proc.file(pid, "environ") {
+                Ok(raw) => crate::wake::waiters::env_of(&raw).get("FLEET_CHAT_NAME").cloned(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => continue,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    if skip_nondumpable_environ(proc, pid, options)? {
+                        None
+                    } else {
+                        return Err(format!("pid {pid}'s environ would not read ({})", e.kind()));
+                    }
+                }
+                Err(e) => return Err(format!("pid {pid}'s environ would not read ({})", e.kind())),
+            };
+            if next.len() < NAMED_ENV_CACHE_CAP {
+                next.insert(pid, (stat.starttime, stat.comm, name.clone()));
+            }
+            name
+        };
+        if let Some(name) = found.filter(|n| names.contains(n)) {
+            out.entry(name).or_default().push(pid);
+        }
+    }
+    cache.entries = next;
+    Ok(out)
+}
+
+/// The pids whose own environ names one of `names` as its seat (`FLEET_CHAT_NAME`), whatever the walk would class them.
+/// The walk reads a process's environ only after classing it a harness, so an agy whose comm no seat record registers is
+/// Other and never a row, though it names itself (fleet-codex on 12-09, row ff5e3fb2). A name no register records has no
+/// comm, session or home to find its process by, so this read is the only way it can prove itself running. It is no row
+/// and no `by_seat` entry: every tool a seat spawns inherits its name, and a dead recorded seat must still read gone. Err
+/// when the listing or a candidate process's environ would not read, or the walk's pid bound is exceeded, since no absence
+/// is claimed from a source that did not answer in full. Non-dumpable non-harness system daemons (`PR_SET_DUMPABLE=0`,
+/// `EACCES` on `environ`) are skipped only once `stat`/`cmdline` prove they are neither a harness, shell, runtime, waiter,
+/// nor known family CLI.
+pub fn named_processes(proc: &dyn ProcFs, names: &BTreeSet<String>, options: &WalkOptions) -> Result<BTreeMap<String, Vec<i32>>, String> {
+    let mut out: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(out);
+    }
+    let listed = proc.list().map_err(|e| format!("the process listing would not read ({})", e.kind()))?;
+    let mut pids: Vec<i32> = listed.iter().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).filter_map(|n| n.parse().ok()).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.len() > options.max_pids {
+        return Err(format!("the process name read exceeds the census bound: {} pids, more than {} pids in one pass", pids.len(), options.max_pids));
+    }
+    for pid in pids {
+        match proc.owned(pid) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => continue,
+            Err(e) => return Err(format!("pid {pid}'s owner would not read ({})", e.kind())),
+        }
+        let raw = match proc.file(pid, "environ") {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => continue,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                if skip_nondumpable_environ(proc, pid, options)? {
+                    continue;
+                }
+                return Err(format!("pid {pid}'s environ would not read ({})", e.kind()));
+            }
+            Err(e) => return Err(format!("pid {pid}'s environ would not read ({})", e.kind())),
+        };
+        if let Some(name) = crate::wake::waiters::env_of(&raw).get("FLEET_CHAT_NAME").filter(|n| names.contains(*n)) {
+            out.entry(name.clone()).or_default().push(pid);
+        }
+    }
+    Ok(out)
+}
+
+/// The bounds and bindings one walk uses. Every bound is a value, so a runaway `/proc` is a named skip,
+/// never a silent truncation and never a slow call.
+#[derive(Debug, Clone)]
+pub struct WalkOptions {
+    /// The registered vendor comms (procs.py:89-96).
+    pub vendored: BTreeSet<String>,
+    /// The state dir holding the harness's own hook word (procs.py:388-392), or None to skip it.
+    pub state_dir: Option<std::path::PathBuf>,
+    /// The fleet host's global dir, read for [`WAITER_WRAPPERS_KEY`] per census (gen3 reads the setting per census and
+    /// per move), or None to read no wrappers.
+    pub global_dir: Option<std::path::PathBuf>,
+    /// The most pids one pass reads. Past it, the rest are a named skip.
+    pub max_pids: usize,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            vendored: BTreeSet::new(),
+            state_dir: None,
+            global_dir: None,
+            max_pids: 100_000,
+        }
+    }
+}
+
+/// The wrapper names [`WAITER_WRAPPERS_KEY`] holds (gen3 move_seat.py `waiter_wrappers`: a list of command names, each
+/// non-empty and carrying no `/`), read from the fleet host's settings.json. Absent, unreadable, or no such list: no
+/// wrappers, so the census counts every waiter it proves.
+fn waiter_wrappers(global_dir: Option<&std::path::Path>) -> Vec<String> {
+    let Some(dir) = global_dir else { return Vec::new() };
+    crate::duty::read_settings_map(dir)
+        .ok()
+        .and_then(|map| map.get(WAITER_WRAPPERS_KEY).cloned())
+        .and_then(|value| value.as_array().map(|items| items.iter().filter_map(serde_json::Value::as_str).filter(|word| !word.is_empty() && !word.contains('/')).map(str::to_owned).collect()))
+        .unwrap_or_default()
+}
+
+/// One census pass over `proc` (gen3 `Census._walk`, procs.py:719-806), bounded and honest.
+pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
+    let mut census = Census::default();
+    let names = match proc.list() {
+        Ok(names) => names,
+        Err(err) => {
+            census.sources.insert(Source::ProcListing, SourceState::Unreadable(format!("the process table could not be listed: {err}")));
+            return census;
+        }
+    };
+    let mut pids: Vec<i32> = names.iter().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).filter_map(|n| n.parse().ok()).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.len() > options.max_pids {
+        let dropped = pids.len() - options.max_pids;
+        pids.truncate(options.max_pids);
+        census.skipped.push(Skip { what: "processes past the read bound".to_owned(), count: dropped, why: format!("more than {} pids in one pass", options.max_pids) });
+    }
+
+    let mut failed: BTreeSet<i32> = BTreeSet::new();
+    // Every pid whose stat read, ours or not: (ppid, starttime) for lineage walks across non-harness parents (procs.py:747, 926).
+    let mut stats: BTreeMap<i32, (i32, u64)> = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut pending_waiters: Vec<(i32, String, bool, i32)> = Vec::new();
+    // Processes whose cmdline was already read (harnesses, opaque runtimes, waiter comms) plus deferred
+    // non-harness owned processes whose cmdline is only needed if they are direct children of a pending waiter
+    // while `seats.waiter_wrappers` is non-empty (avoids reading multi-MB `/proc/<pid>/cmdline` of unrelated
+    // processes like `ssh` on every walk).
+    let mut proc_rows: Vec<(i32, i32, Vec<String>, Option<String>)> = Vec::new();
+    let mut deferred_children: Vec<(i32, i32, Option<String>)> = Vec::new();
+    let session_config = crate::sessions::SessionConfig::default();
+    for &pid in &pids {
+        let stat = match proc.stat(pid) {
+            Ok(Some(stat)) => stat,
+            Ok(None) => continue, // proven gone: an answer, not an error.
+            Err(err) => {
+                census.fail(Source::Stat, format!("pid {pid} stat would not read: {err}"));
+                failed.insert(pid);
+                continue;
+            }
+        };
+        stats.insert(pid, (stat.ppid, stat.starttime));
+        // Another user's process is not this census's (procs.py:755-759): never a row, never unread.
+        match proc.owned(pid) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => continue,
+            Err(err) => {
+                census.fail(
+                    Source::Stat,
+                    format!("pid {pid} owner would not read: {err}"),
+                );
+                failed.insert(pid);
+                continue;
+            }
+        }
+        let exe = proc.link(pid, "exe").ok();
+        let mut cmdline_words: Option<Vec<String>> = if opaque_comm(&stat.comm) {
+            Some(read_words(proc.file(pid, "cmdline").ok()))
+        } else {
+            None
+        };
+        let kind = classify(
+            &stat.comm,
+            exe.as_deref(),
+            cmdline_words.as_deref().and_then(|w| w.first().map(String::as_str)),
+            &options.vendored,
+        );
+        match kind {
+            Kind::Unread => {
+                census.fail(Source::Exe, format!("pid {pid} exe would not read"));
+                failed.insert(pid);
+                continue;
+            }
+            Kind::Other => {
+                if WAITER_COMMS.contains(&stat.comm.as_str()) {
+                    let words = cmdline_words.take().unwrap_or_else(|| read_words(proc.file(pid, "cmdline").ok()));
+                    if let Some((seat, follower)) = waiter_candidate(proc, pid, &words) {
+                        pending_waiters.push((pid, seat, follower, stat.session));
+                    }
+                    proc_rows.push((pid, stat.ppid, words, exe));
+                } else if let Some(words) = cmdline_words {
+                    proc_rows.push((pid, stat.ppid, words, exe));
+                } else {
+                    deferred_children.push((pid, stat.ppid, exe));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let cmdline_words = cmdline_words.unwrap_or_else(|| read_words(proc.file(pid, "cmdline").ok()));
+        proc_rows.push((pid, stat.ppid, cmdline_words.clone(), exe));
+        let mut env = BTreeMap::new();
+        let (seat, home, attribution) = match proc.file(pid, "environ") {
+            Ok(raw) if !raw.is_empty() => {
+                env = crate::wake::waiters::env_of(&raw);
+                let provider = if kind == Kind::Codex {
+                    "codex"
+                } else {
+                    "anthropic"
+                };
+                let seat = env.get("FLEET_CHAT_NAME").cloned();
+                let (home, source) = if kind == Kind::Vendor {
+                    (None, None)
+                } else {
+                    resolve_home(provider, &env)
+                };
+                // A harness whose home will not resolve is unattributed, not home-less (procs.py:869-870).
+                if home.is_none() && kind != Kind::Vendor {
+                    census.fail(Source::Environ, format!("pid {pid} home unproven"));
+                    failed.insert(pid);
+                }
+                // procs.py:877-879: which key named the home, so a reader can tell a config-dir env from a HOME fallback.
+                let attribution = if kind == Kind::Vendor {
+                    "n/a"
+                } else {
+                    match source.as_deref() {
+                        Some(key) if key == HOME_KEYS.iter().find(|(p, _, _)| *p == provider).map(|(_, k, _)| *k).unwrap_or("") => "env",
+                        Some("HOME") => "default",
+                        _ => "home-unproven",
+                    }
+                };
+                (seat, home, attribution)
+            }
+            // An empty environ is the exec window, not an absent seat: re-read next pass, UNKNOWN now.
+            Ok(_) => {
+                census.fail(Source::Environ, format!("pid {pid} environ was empty"));
+                failed.insert(pid);
+                (None, None, "environ-unreadable")
+            }
+            Err(err) => {
+                census.fail(
+                    Source::Environ,
+                    format!("pid {pid} environ would not read: {err}"),
+                );
+                failed.insert(pid);
+                (None, None, "environ-unreadable")
+            }
+        };
+        let cwd = match proc.link(pid, "cwd") {
+            Ok(cwd) => Some(cwd),
+            Err(err) => {
+                census.fail(Source::Cwd, format!("pid {pid} cwd would not read: {err}"));
+                failed.insert(pid);
+                None
+            }
+        };
+        let stdin = proc.link(pid, "fd/0").ok();
+        // Claude Code's own word, only with a home and a cwd (procs.py:887-890): hook file first, falling back to
+        // `<home>/sessions/<own_pid>.json` (`harness_session`) when no hook word exists for this process. Codex's
+        // rollout is the sessions module's; a vendor family's own_session needs its record, which this walk does not
+        // hold (procs.py:891). An unreadable hook or harness session file is UNKNOWN, never "no session": fail closed.
+        let session = match (&kind, &home, &cwd) {
+            (Kind::Anthropic, Some(home_dir), Some(_)) => {
+                use crate::sessions::SessionLookup;
+                let start = stat.starttime.to_string();
+                let hook = options.state_dir.as_deref().map(|dir| {
+                    crate::sessions::hook_session(dir, pid.unsigned_abs(), &start, &session_config)
+                });
+                match hook {
+                    Some(SessionLookup::Found(info)) => Some(info.session_id),
+                    Some(SessionLookup::Unreadable(why)) => {
+                        census.fail(Source::HookSession, format!("pid {pid} hook session would not read: {why}"));
+                        None
+                    }
+                    None | Some(SessionLookup::Absent | SessionLookup::Empty) => {
+                        let own = own_pid_from_proc(proc, pid, &session_config);
+                        match crate::sessions::harness_session_with_own_pid(
+                            std::path::Path::new(home_dir),
+                            &own,
+                            &start,
+                            &session_config,
+                        ) {
+                            SessionLookup::Found(info) => Some(info.session_id),
+                            SessionLookup::Absent | SessionLookup::Empty => None,
+                            SessionLookup::Unreadable(why) => {
+                                census.fail(Source::HarnessSession, format!("pid {pid} harness session would not read: {why}"));
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
+        rows.push(Row {
+            pid,
+            ppid: stat.ppid,
+            starttime: stat.starttime,
+            comm: stat.comm,
+            cli: cli_word(&kind),
+            kind,
+            seat,
+            home,
+            attribution,
+            session_via: session.as_ref().map(|_| "harness"),
+            session,
+            family_env: env.get(FAMILY_ENV).filter(|f| !f.is_empty()).cloned(),
+            session_shared: false,
+            harness_pid: None,
+            cwd,
+            pane: env.get(PANE_ENV).filter(|pane| !pane.is_empty()).cloned(),
+            leader: (stat.session > 0).then_some(stat.session),
+            parent_pid: None,
+            headless: headless(&cmdline_words, stdin.as_deref()),
+            child: false,
+        });
+    }
+    ancestry(&mut rows, &stats, &mut failed);
+    nested(&mut rows);
+    shared(&mut rows);
+    let main_seat: BTreeMap<i32, String> = rows.iter().filter(|r| !r.child).filter_map(|r| Some((r.pid, r.seat.clone()?))).collect();
+    for row in &rows {
+        let seat = if row.child { main_seat.get(&row.ppid) } else { row.seat.as_ref() };
+        if let Some(seat) = seat.filter(|s| !s.is_empty()) {
+            if !row.headless { census.by_seat.entry(seat.clone()).or_default().push(row.pid); }
+        }
+    }
+    for pids in census.by_seat.values_mut() { pids.sort_unstable(); }
+    // gen3 move_seat.py `read_seat`/`gen1_readers`: a wrapper that only wraps a waiter is no waiter of its own; the
+    // census reads through it to its child. The names are `seats.waiter_wrappers`, read per census.
+    if !pending_waiters.is_empty() {
+        let wrappers = waiter_wrappers(options.global_dir.as_deref());
+        if !wrappers.is_empty() {
+            let waiter_pids: BTreeSet<i32> = pending_waiters.iter().map(|&(pid, ..)| pid).collect();
+            for (pid, ppid, exe) in deferred_children {
+                if waiter_pids.contains(&ppid) {
+                    let words = read_words(proc.file(pid, "cmdline").ok());
+                    proc_rows.push((pid, ppid, words, exe));
+                }
+            }
+            let wrapped: BTreeSet<i32> =
+                crate::wake::waiters::wrapping(&proc_rows, &wrappers).into_iter().collect();
+            // move_seat.py:447 `continue`: a pid the setting names as a wrapper of a waiter is no waiter of its own — the census
+            // drops it from the waiters it proves and reads through it to its child.
+            pending_waiters.retain(|&(pid, ..)| !wrapped.contains(&pid));
+        }
+    }
+    let beacon_pids: Vec<i32> = pending_waiters.iter().map(|&(pid, ..)| pid).collect();
+    for (pid, seat, follower, session) in pending_waiters {
+        let seat_pids = census.by_seat.iter().find(|(k, _)| k.eq_ignore_ascii_case(&seat)).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+        match waiter_sink(proc, pid, follower, session, seat_pids) {
+            Sink::Wakes => census.waiters.entry(seat).or_default().push(pid),
+            Sink::Unknown(why) => census.waiters_unproven.entry(seat).or_default().push((pid, why)),
+            Sink::Deaf => {}
+        }
+    }
+    census.waiter_lineage = waiter_lineage(&beacon_pids, &stats, &rows);
+    census.rows = rows;
+    census.unclassified = failed.into_iter().collect();
+    census
+}
+
+/// Resolve `(inner_pid, namespace)` through `proc` so `census::walk` respects custom `RealProc::root` and never
+/// touches host `/proc` under an in-memory `ProcFs` double.
+fn own_pid_from_proc(
+    proc: &dyn ProcFs,
+    pid: i32,
+    config: &crate::sessions::SessionConfig,
+) -> crate::sessions::OwnPid {
+    let pid_u32 = pid.unsigned_abs();
+    let gone = crate::sessions::OwnPid { pid: pid_u32, namespace: None };
+    let Ok(raw) = proc.file(pid, &config.proc_status_file) else {
+        return gone;
+    };
+    let Some(inner) = crate::sessions::inner_nspid(pid_u32, &raw, &config.nspid_prefix) else {
+        return gone;
+    };
+    let namespace = proc.link(pid, &config.proc_ns_pid_rel).unwrap_or_default();
+    crate::sessions::OwnPid { pid: inner, namespace: Some(namespace) }
+}
+
+/// The `cli` word gen3 spells on a row (procs.py:28).
+fn cli_word(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Anthropic => "claude",
+        Kind::Codex => "codex",
+        _ => "vendor",
+    }
+}
+
+/// A cmdline's words (`\0`-separated, empty dropped), as `waiters.argv_of` reads them (waiters.py:138-144).
+fn read_words(raw: Option<Vec<u8>>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(|byte| *byte == 0)
+        .filter(|word| !word.is_empty())
+        .map(|word| String::from_utf8_lossy(word).into_owned())
+        .collect()
+}
+
+/// `Census._waiter` (procs.py:839-849): the seat and follower flag a beacon waiter names by its `--seat`,
+/// else by its own environment (waiters.py:105-112). The wake sink proof runs after `by_seat` is built
+/// so a waiter on its seat's own pty (task/13593) can verify session ownership against the seat's process.
+fn waiter_candidate(proc: &dyn ProcFs, pid: i32, argv: &[String]) -> Option<(String, bool)> {
+    use crate::wake::waiters::{self, Flag};
+    let words = waiters::words(argv)?;
+    if !waiters::beacon(&words) {
+        return None;
+    }
+    let named =
+        matches!(waiters::parse(&words).0.get("seat"), Some(Flag::Word(seat)) if !seat.is_empty());
+    let env = if named {
+        BTreeMap::new()
+    } else {
+        proc.file(pid, "environ").map(|raw| waiters::env_of(&raw)).unwrap_or_default()
+    };
+    let seat = waiters::seat(&words, &env)?;
+    Some((seat, waiters::follower(&words)))
+}
+
+/// The seat's live waiter as `(pid, starttime)`, the one whose output reaches a reader, else None (gen3
+/// stopguard.rs `waiter`/`scan_waiters` over waiters.py `prove` + `wakes`). One listing and one stat a process; the
+/// cmdline only for a process of a waiter's comm, the environ only for a waiter that names no seat, and a second stat
+/// so a pid another process took is no waiter. A waiter printing to a terminal is judged against the seat's own
+/// processes (`waiter_sink`), which a whole walk finds, and only when such a waiter is the seat's.
+pub fn seat_waiter(proc: &dyn ProcFs, seat: &str) -> io::Result<Option<(i32, u64)>> {
+    seat_waiter_with_options(proc, seat, &WalkOptions::default())
+}
+
+/// `seat_waiter` with the walk's own bindings ([`WalkOptions::vendored`]): a vendor-cli seat's main (agy, devin) is a
+/// row only when the walk is told the registered vendor comms, so without them `by_seat` is empty, [`waiter_sink`] reads
+/// the terminal waiter DEAF, and a LIVE waiter answers as none — a false "No beacon armed" Stop hold (fleet-rebuild-neon
+/// 12-13 08:37Z). A caller that holds the register passes [`crate::record::Register::walk_options`]; the default-options
+/// [`seat_waiter`] stays for a caller with no register to read.
+pub fn seat_waiter_with_options(proc: &dyn ProcFs, seat: &str, options: &WalkOptions) -> io::Result<Option<(i32, u64)>> {
+    seat_waiter_inner(proc, seat, None, || std::borrow::Cow::Borrowed(options))
+}
+
+/// Like [`seat_waiter_with_options`], evaluating `options` lazily only when a candidate waiter
+/// prints to a terminal (`FdKind::Char`) and actually requires a census walk for its pty sink proof.
+pub fn seat_waiter_with_lazy_options<F>(
+    proc: &dyn ProcFs,
+    seat: &str,
+    options: F,
+) -> io::Result<Option<(i32, u64)>>
+where
+    F: FnOnce() -> WalkOptions,
+{
+    seat_waiter_inner(proc, seat, None, || std::borrow::Cow::Owned(options()))
+}
+
+const WAITER_HINT_CACHE_MAX: usize = 256;
+
+#[derive(Clone)]
+struct WaiterHint {
+    pid: i32,
+    starttime: u64,
+    /// For pty (`FdKind::Char`) waiters, the verified seat main `(pid, starttime, comm)` tuples;
+    /// empty for direct `waiter_wakes` (pipe/socket/regular) waiters.
+    mains: Vec<(i32, u64, String)>,
+}
+
+#[derive(Default)]
+struct WaiterHintCache {
+    tick: u64,
+    entries: std::collections::HashMap<(std::path::PathBuf, String), (u64, WaiterHint)>,
+    order: BTreeMap<u64, (std::path::PathBuf, String)>,
+}
+
+#[derive(Default)]
+struct WaiterNegCache {
+    entries: std::collections::HashMap<(std::path::PathBuf, String), std::time::Instant>,
+}
+
+static WAITER_HINT_CACHE: std::sync::OnceLock<std::sync::Mutex<WaiterHintCache>> =
+    std::sync::OnceLock::new();
+static WAITER_NEG_CACHE: std::sync::OnceLock<std::sync::Mutex<WaiterNegCache>> =
+    std::sync::OnceLock::new();
+
+fn waiter_hint_cache() -> &'static std::sync::Mutex<WaiterHintCache> {
+    WAITER_HINT_CACHE.get_or_init(Default::default)
+}
+
+fn waiter_neg_cache() -> &'static std::sync::Mutex<WaiterNegCache> {
+    WAITER_NEG_CACHE.get_or_init(Default::default)
+}
+
+/// Process-wide heap census readings for the waiter PID hint and short-TTL advisory negative-miss caches.
+pub fn waiter_hint_census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::{bytes_of, shallow_hash, shallow_tree, Reading};
+    let mut out = Vec::new();
+    if let Some(cache) = WAITER_HINT_CACHE.get() {
+        out.push(
+            Reading::new(
+                "seats.census.waiter_hints",
+                "census.rs:WAITER_HINT_CACHE",
+                "WAITER_HINT_CACHE_MAX",
+            )
+            .bound(WAITER_HINT_CACHE_MAX)
+            .read(cache, |r, held| {
+                let bytes: usize = shallow_hash(&held.entries)
+                    + shallow_tree(&held.order)
+                    + held
+                        .entries
+                        .iter()
+                        .map(|((p, s), (_, h))| {
+                            bytes_of(p) as usize
+                                + s.capacity()
+                                + h.mains
+                                    .iter()
+                                    .map(|(_, _, c)| 16 + c.capacity())
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>();
+                r.entries(held.entries.len()).bytes(bytes as u64)
+            }),
+        );
+    }
+    if let Some(cache) = WAITER_NEG_CACHE.get() {
+        out.push(
+            Reading::new(
+                "seats.census.waiter_neg",
+                "census.rs:WAITER_NEG_CACHE",
+                "WAITER_HINT_CACHE_MAX",
+            )
+            .bound(WAITER_HINT_CACHE_MAX)
+            .read(cache, |r, held| {
+                let bytes: usize = shallow_hash(&held.entries)
+                    + held
+                        .entries
+                        .keys()
+                        .map(|(p, s)| bytes_of(p) as usize + s.capacity())
+                        .sum::<usize>();
+                r.entries(held.entries.len()).bytes(bytes as u64)
+            }),
+        );
+    }
+    out
+}
+
+fn verify_waiter_hint(proc: &dyn ProcFs, seat: &str, hint: &WaiterHint) -> bool {
+    let Ok(Some(stat)) = proc.stat(hint.pid) else {
+        return false;
+    };
+    if stat.starttime != hint.starttime
+        || !WAITER_COMMS.contains(&stat.comm.as_str())
+        || !matches!(proc.owned(hint.pid), Ok(true))
+    {
+        return false;
+    }
+    let argv = read_words(proc.file(hint.pid, "cmdline").ok());
+    let Some((named, follower)) = waiter_candidate(proc, hint.pid, &argv) else {
+        return false;
+    };
+    if !named.eq_ignore_ascii_case(seat)
+        || proc.stat(hint.pid).ok().flatten().map(|s| s.starttime) != Some(stat.starttime)
+    {
+        return false;
+    }
+    if hint.mains.is_empty() {
+        return waiter_wakes(proc, hint.pid, follower, stat.session);
+    }
+    let mut mpids = Vec::with_capacity(hint.mains.len());
+    for (mpid, mstart, mcomm) in &hint.mains {
+        let Ok(Some(mstat)) = proc.stat(*mpid) else {
+            return false;
+        };
+        if mstat.starttime != *mstart || mstat.comm != *mcomm {
+            return false;
+        }
+        mpids.push(*mpid);
+    }
+    waiter_sink(proc, hint.pid, follower, stat.session, &mpids) == Sink::Wakes
+}
+
+fn store_waiter_hint(key: (std::path::PathBuf, String), hint: WaiterHint) {
+    let Ok(mut guard) = waiter_hint_cache().lock() else {
+        return;
+    };
+    if let Some((old_tick, _)) = guard.entries.remove(&key) {
+        guard.order.remove(&old_tick);
+    }
+    while guard.entries.len() >= WAITER_HINT_CACHE_MAX {
+        let Some((_, oldest)) = guard.order.pop_first() else {
+            break;
+        };
+        guard.entries.remove(&oldest);
+    }
+    guard.tick = guard.tick.wrapping_add(1);
+    let tick = guard.tick;
+    guard.order.insert(tick, key.clone());
+    guard.entries.insert(key, (tick, hint));
+}
+
+fn remove_waiter_hint(key: &(std::path::PathBuf, String)) {
+    let Ok(mut guard) = waiter_hint_cache().lock() else {
+        return;
+    };
+    if let Some((old_tick, _)) = guard.entries.remove(key) {
+        guard.order.remove(&old_tick);
+    }
+}
+
+/// Live-verified waiter lookup that:
+/// 1. Checks the previously discovered positive PID hint (4 single-PID reads).
+/// 2. Live-verifies any caller-supplied `candidate_pids` (e.g. from `.state/beacons/` registry)
+///    before touching `/proc` directory listing.
+/// 3. When `neg_ttl` is non-zero (advisory callers only; `Stop` gates MUST pass `Duration::ZERO`),
+///    reuses a bounded short-TTL negative-miss memo instead of walking all of `/proc` on every hook
+///    while a seat has no waiter.
+pub fn seat_waiter_with_hints<F>(
+    proc: &dyn ProcFs,
+    scope_root: &std::path::Path,
+    seat: &str,
+    candidate_pids: &[(i32, u64)],
+    neg_ttl: std::time::Duration,
+    options: F,
+) -> io::Result<Option<(i32, u64)>>
+where
+    F: FnOnce() -> WalkOptions,
+{
+    let key = (scope_root.to_path_buf(), seat.to_ascii_lowercase());
+    let cached = waiter_hint_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.entries.get(&key).map(|(_, h)| h.clone()));
+    if let Some(hint) = cached {
+        if verify_waiter_hint(proc, seat, &hint) {
+            return Ok(Some((hint.pid, hint.starttime)));
+        }
+        remove_waiter_hint(&key);
+    }
+    for &(pid, starttime) in candidate_pids {
+        let hint = WaiterHint { pid, starttime, mains: Vec::new() };
+        if verify_waiter_hint(proc, seat, &hint) {
+            store_waiter_hint(key.clone(), hint);
+            if let Ok(mut neg) = waiter_neg_cache().lock() {
+                neg.entries.remove(&key);
+            }
+            return Ok(Some((pid, starttime)));
+        }
+    }
+    if !neg_ttl.is_zero() {
+        let now = std::time::Instant::now();
+        if let Ok(neg) = waiter_neg_cache().lock() {
+            if let Some(&at) = neg.entries.get(&key) {
+                if now.saturating_duration_since(at) < neg_ttl {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let res = seat_waiter_inner(proc, seat, Some(key.clone()), || std::borrow::Cow::Owned(options()))?;
+    if !neg_ttl.is_zero() {
+        if let Ok(mut neg) = waiter_neg_cache().lock() {
+            if res.is_some() {
+                neg.entries.remove(&key);
+            } else {
+                if neg.entries.len() >= WAITER_HINT_CACHE_MAX && !neg.entries.contains_key(&key) {
+                    neg.entries.clear();
+                }
+                neg.entries.insert(key, std::time::Instant::now());
+            }
+        }
+    } else if res.is_some() {
+        if let Ok(mut neg) = waiter_neg_cache().lock() {
+            neg.entries.remove(&key);
+        }
+    }
+    Ok(res)
+}
+
+fn seat_waiter_inner<'a, F>(
+    proc: &dyn ProcFs,
+    seat: &str,
+    cache_key: Option<(std::path::PathBuf, String)>,
+    options: F,
+) -> io::Result<Option<(i32, u64)>>
+where
+    F: FnOnce() -> std::borrow::Cow<'a, WalkOptions>,
+{
+    let mut on_tty: Vec<(i32, bool, i32, u64)> = Vec::new();
+    for name in proc.list()? {
+        let Ok(pid) = name.parse::<i32>() else { continue };
+        let Ok(Some(stat)) = proc.stat(pid) else { continue };
+        if !WAITER_COMMS.contains(&stat.comm.as_str()) || !matches!(proc.owned(pid), Ok(true)) {
+            continue;
+        }
+        let argv = read_words(proc.file(pid, "cmdline").ok());
+        let Some((named, follower)) = waiter_candidate(proc, pid, &argv) else { continue };
+        if !named.eq_ignore_ascii_case(seat) || proc.stat(pid).ok().flatten().map(|s| s.starttime) != Some(stat.starttime) {
+            continue;
+        }
+        if waiter_wakes(proc, pid, follower, stat.session) {
+            if let Some(key) = cache_key {
+                store_waiter_hint(key, WaiterHint { pid, starttime: stat.starttime, mains: Vec::new() });
+            }
+            return Ok(Some((pid, stat.starttime)));
+        }
+        if matches!(proc.fd_kind(pid, 1), Ok(FdKind::Char)) {
+            on_tty.push((pid, follower, stat.session, stat.starttime));
+        }
+    }
+    if on_tty.is_empty() {
+        return Ok(None);
+    }
+    let opts = options();
+    let census = walk(proc, opts.as_ref());
+    let mains = census.by_seat.iter().find(|(k, _)| k.eq_ignore_ascii_case(seat)).map(|(_, v)| v.clone()).unwrap_or_default();
+    // A terminal waiter whose sink proof would not answer is no "no waiter": it is the caller's UNKNOWN, never a verdict.
+    let mut unknown: Option<String> = None;
+    for (pid, follower, session, start) in on_tty {
+        match waiter_sink(proc, pid, follower, session, &mains) {
+            Sink::Wakes => {
+                if let Some(key) = cache_key {
+                    let verified_mains: Vec<(i32, u64, String)> = census
+                        .rows
+                        .iter()
+                        .filter(|r| mains.contains(&r.pid))
+                        .map(|r| (r.pid, r.starttime, r.comm.clone()))
+                        .collect();
+                    if !verified_mains.is_empty() {
+                        store_waiter_hint(key, WaiterHint { pid, starttime: start, mains: verified_mains });
+                    }
+                }
+                return Ok(Some((pid, start)));
+            }
+            Sink::Unknown(why) => unknown = unknown.or(Some(format!("waiter pid {pid}: {why}"))),
+            Sink::Deaf => {}
+        }
+    }
+    match unknown {
+        Some(why) => Err(io::Error::other(why)),
+        None => Ok(None),
+    }
+}
+
+/// What a waiter's fd 1 reaches, as the wake-sink proof reads it: a reader, proven no reader, or a read that would not
+/// answer. `Unknown` carries its reason and is neither of the others: a census never turns it into covered or DEAF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sink {
+    /// The output reaches a reader: the waiter covers its seat.
+    Wakes,
+    /// Proven to reach no reader (DEAF).
+    Deaf,
+    /// A read the proof stands on would not answer; the reason is carried.
+    Unknown(String),
+}
+
+/// `waiters.wakes` (waiters.py:171-184): fd 1 a pipe or a socket wakes; a regular file wakes a one-shot whose
+/// session leader still lives; anything else, or an fd that will not stat, wakes nobody. With no seat pids the pty arm
+/// never runs, so this never meets an UNKNOWN sink.
+pub fn waiter_wakes(proc: &dyn ProcFs, pid: i32, follower: bool, session: i32) -> bool {
+    waiter_sink(proc, pid, follower, session, &[]) == Sink::Wakes
+}
+
+/// `waiter_wakes` extended for task/13593: also accepts a pseudo-terminal (`/dev/pts/*`) whose session
+/// leader is one of the seat's own recorded/main processes (or descends from one, as agy's per-command
+/// pty does on Linux). A foreign pty or non-pty char device (`/dev/null`) still reads DEAF, and a read the pty proof
+/// needs that would not answer reads UNKNOWN (gen3 has no master read: `waiters.wakes` takes any terminal).
+pub fn waiter_sink(proc: &dyn ProcFs, pid: i32, follower: bool, session: i32, seat_pids: &[i32]) -> Sink {
+    let proven = |wakes: bool| if wakes { Sink::Wakes } else { Sink::Deaf };
+    match proc.fd_kind(pid, 1) {
+        Ok(FdKind::Fifo | FdKind::Socket) => Sink::Wakes,
+        Ok(FdKind::Regular) if !follower => proven(session != 0 && (session == pid || proc.exists(session))),
+        Ok(FdKind::Char) => {
+            if session <= 0 || seat_pids.is_empty() {
+                return Sink::Deaf;
+            }
+            match proc.link(pid, "fd/1") {
+                Ok(target) if target.starts_with("/dev/pts/") => pty_session_owned_by_seat(proc, pid, session, seat_pids, &target),
+                _ => Sink::Deaf,
+            }
+        }
+        _ => Sink::Deaf,
+    }
+}
+
+/// A link a proof reads, where a closed fd (`NotFound`) is a measured "none" and any other failure is UNKNOWN.
+fn fd_link(proc: &dyn ProcFs, pid: i32, fd: &str) -> Result<Option<String>, String> {
+    match proc.link(pid, fd) {
+        Ok(target) => Ok(Some(target)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("/proc/{pid}/{fd} would not read: {err}")),
+    }
+}
+
+/// Whether the waiter's session leader is, or descends from, one of the seat's processes, walked up through LIVE
+/// pids only: an orphaned waiter keeps its dead seat's session id and a seat record outlives its process, so a hop
+/// that no longer lives proves nothing (a dead seat read covered is a silent DEAF). The seat's OWN terminal (its
+/// fd 0/1/2, the pane tty whose master the pane host holds) is never a wake sink: a line there reaches the screen,
+/// not the model. A waiter that redirects stdout to another pty (different from its own controlling pty fd/0, or a
+/// pty whose `/dev/ptmx` master the seat does not hold) also reads DEAF. An fd link or master listing that would not
+/// read is UNKNOWN with its reason, never covered.
+fn pty_session_owned_by_seat(proc: &dyn ProcFs, pid: i32, session: i32, seat_pids: &[i32], target: &str) -> Sink {
+    match fd_link(proc, pid, "fd/0") {
+        Err(why) => return Sink::Unknown(why),
+        Ok(Some(fd0)) if fd0.starts_with("/dev/pts/") && fd0 != target => return Sink::Deaf,
+        Ok(_) => {}
+    }
+    let mut cur = session;
+    let mut seen = BTreeSet::new();
+    for _ in 0..=ANCESTOR_HOPS {
+        let Ok(Some(st)) = proc.stat(cur) else {
+            return Sink::Deaf;
+        };
+        if seat_pids.contains(&cur) {
+            for fd in ["fd/0", "fd/1", "fd/2"] {
+                match fd_link(proc, cur, fd) {
+                    Err(why) => return Sink::Unknown(why),
+                    Ok(Some(t)) if t == target => return Sink::Deaf,
+                    Ok(_) => {}
+                }
+            }
+            return match proc.holds_pty_master(cur, target) {
+                Ok(true) => Sink::Wakes,
+                Ok(false) => Sink::Deaf,
+                Err(err) => Sink::Unknown(format!("the seat's /dev/ptmx masters (pid {cur}) would not read: {err}")),
+            };
+        }
+        if cur <= 1 || !seen.insert(cur) {
+            return Sink::Deaf;
+        }
+        cur = st.ppid;
+    }
+    Sink::Deaf
+}
+
+/// Whether the live process `pid` is `ancestor` or descends from it, walked up through live pids only (gen3
+/// devinsessions `_descends`). A pid that is gone or does not read, and a chain past [`ANCESTOR_HOPS`], prove nothing.
+pub(crate) fn descends(proc: &dyn ProcFs, pid: i32, ancestor: i32) -> bool {
+    let mut cur = pid;
+    for _ in 0..=ANCESTOR_HOPS {
+        if cur <= 1 { return false; }
+        let Ok(Some(stat)) = proc.stat(cur) else { return false };
+        if cur == ancestor { return true; }
+        cur = stat.ppid;
+    }
+    false
+}
+
+/// `Census._ancestry` (procs.py:918-932): a row is a child when a harness row is among its ancestors, walked
+/// through every pid the pass read (a shell between two harnesses is crossed). A chain past [`ANCESTOR_HOPS`] is
+/// unclassified, never guessed.
+fn ancestry(rows: &mut [Row], stats: &BTreeMap<i32, (i32, u64)>, failed: &mut BTreeSet<i32>) {
+    let pids: BTreeSet<i32> = rows.iter().map(|row| row.pid).collect();
+    for row in rows.iter_mut() {
+        let (mut parent, mut hops) = (row.ppid, 0);
+        while parent > 1 && hops <= ANCESTOR_HOPS {
+            if pids.contains(&parent) {
+                row.child = true;
+                row.parent_pid = Some(parent);
+                break;
+            }
+            match stats.get(&parent) {
+                Some(&(up, _)) => (parent, hops) = (up, hops + 1),
+                None => break,
+            }
+        }
+        if hops > ANCESTOR_HOPS { failed.insert(row.pid); }
+    }
+}
+
+/// `procs.waiter_lineage` (procs.py:130-167): nearest non-child harness main above each seat waiter, verified on
+/// every edge by `up_start <= born` (PID reuse guard) and `row.starttime == up_start`. Reaching init (`parent <= 1`)
+/// records `main: None` (proven orphan -> GHOST); a missing/younger parent or chain past [`ANCESTOR_HOPS`] is
+/// omitted (UNKNOWN, never guessed).
+fn waiter_lineage(waiters: &[i32], stats: &BTreeMap<i32, (i32, u64)>, rows: &[Row]) -> BTreeMap<i32, WaiterLineage> {
+    let by_pid: BTreeMap<i32, (bool, u64)> = rows.iter().map(|r| (r.pid, (r.child, r.starttime))).collect();
+    let mut out = BTreeMap::new();
+    for &pid in waiters {
+        let Some(&(mut parent, mut born)) = stats.get(&pid) else { continue };
+        let (starttime, mut hops) = (born, 0);
+        loop {
+            if parent <= 1 {
+                out.insert(pid, WaiterLineage { starttime, main: None });
+                break;
+            }
+            let Some(&(up_ppid, up_start)) = stats.get(&parent) else { break };
+            if up_start > born { break; }
+            if let Some(&(child, row_start)) = by_pid.get(&parent) {
+                if !child {
+                    if row_start == up_start { out.insert(pid, WaiterLineage { starttime, main: Some((parent, row_start)) }); }
+                    break;
+                }
+            }
+            hops += 1;
+            if hops > ANCESTOR_HOPS { break; }
+            (parent, born) = (up_ppid, up_start);
+        }
+    }
+    out
+}
+
+/// `Census._nested` (procs.py:933-964): an outer interactive main names its single innermost harness's session
+/// (same cli, same home), or no session when that does not hold; never its own.
+fn nested(rows: &mut [Row]) {
+    let at: BTreeMap<i32, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.pid, i))
+        .collect();
+    let mut inner: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(&up) = row.parent_pid.and_then(|pid| at.get(&pid)) else {
+            continue;
+        };
+        let up = &rows[up];
+        if row.child
+            && !row.headless
+            && up.cli == row.cli
+            && (row.seat.is_none() || row.seat == up.seat)
+        {
+            inner.entry(up.pid).or_default().push(i);
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].child || rows[i].headless {
+            continue;
+        }
+        let Some(first) = inner.get(&rows[i].pid) else {
+            continue;
+        };
+        let (mut leaves, mut walk) = (Vec::new(), first.clone());
+        while let Some(below) = walk.pop() {
+            match inner.get(&rows[below].pid) {
+                Some(deeper) => walk.extend(deeper),
+                None => leaves.push(below),
+            }
+        }
+        let leaf = match leaves[..] {
+            [leaf] if rows[leaf].home == rows[i].home => Some(leaf),
+            _ => None,
+        };
+        let (session, via, pid) = match leaf {
+            Some(leaf) => (
+                rows[leaf].session.clone(),
+                rows[leaf].session_via,
+                Some(rows[leaf].pid),
+            ),
+            None => (None, None, None),
+        };
+        (rows[i].session, rows[i].session_via, rows[i].harness_pid) = (session, via, pid);
+    }
+}
+
+/// `Census._shared` (procs.py:966-980): two independent rows on one session; the oldest keeps it.
+fn shared(rows: &mut [Row]) {
+    let mut groups: BTreeMap<(&'static str, String), Vec<usize>> = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let (false, Some(session)) = (row.child, &row.session) {
+            groups
+                .entry((row.cli, session.clone()))
+                .or_default()
+                .push(i);
+        }
+    }
+    for group in groups.values().filter(|group| group.len() > 1) {
+        let owner = *group
+            .iter()
+            .min_by_key(|&&i| (rows[i].starttime, rows[i].pid))
+            .expect("non-empty");
+        for &i in group {
+            rows[i].session_shared = true;
+            if i != owner {
+                (rows[i].session, rows[i].session_via) = (None, None);
+            }
+        }
+    }
+}
+
+/// The session the harness's own hook filed for this process (procs.py:414-427):
+/// `<state>/harness-sessions/<pid>.json`, and None when the file is absent, unreadable, or names another
+/// pid or start. One port: [`crate::sessions::hook_session`] reads it.
+pub fn hook_session(state_dir: &std::path::Path, pid: i32, starttime: u64) -> Option<String> {
+    let config = crate::sessions::SessionConfig::default();
+    match crate::sessions::hook_session(state_dir, u32::try_from(pid).ok()?, &starttime.to_string(), &config) {
+        crate::sessions::SessionLookup::Found(info) => Some(info.session_id),
+        _ => None,
+    }
+}
+
+/// The real `/proc` reader. Every method maps a failed read to `Err`, so the walk marks its source
+/// unreadable rather than folding a failure into an absence.
+#[derive(Debug, Clone)]
+pub struct RealProc {
+    pub root: std::path::PathBuf,
+}
+
+/// When a process whose `/proc/<pid>/stat` names `starttime` (clock ticks after boot) started, as an epoch: the root's
+/// `stat` `btime` plus the ticks over the kernel's clock rate (gen3 vendorctx `started_at`, devinsessions `_born`).
+/// None when the boot time or the clock rate does not read.
+pub fn started_at(proc_root: &std::path::Path, starttime: u64) -> Option<f64> {
+    // fail-open-allow: gen3 vendorctx.started_at / devinsessions._born: an unread boot time proves no start (None), never a guess
+    let stat = std::fs::read(proc_root.join("stat")).ok()?;
+    let btime: f64 = String::from_utf8_lossy(&stat).lines().find_map(|l| l.strip_prefix("btime ").and_then(|v| v.trim().parse().ok()))?;
+    let ticks = fleetd_infra::proc::clock_ticks()? as f64;
+    Some(btime + starttime as f64 / ticks)
+}
+
+impl Default for RealProc {
+    fn default() -> Self {
+        Self {
+            root: std::path::PathBuf::from("/proc"),
+        }
+    }
+}
+
+/// The most one `/proc/<pid>/<name>` read takes. The kernel caps argv plus environ at 6 MiB (3/4 of _STK_LIM), so a
+/// longer read is no proc file and errs, never a silent prefix.
+const PROC_READ_MAX_BYTES: u64 = 8 << 20;
+
+impl RealProc {
+    fn path(&self, pid: i32, name: &str) -> std::path::PathBuf {
+        self.root.join(pid.to_string()).join(name)
+    }
+
+    /// One proc file's bytes through fleetd-infra's bounded no-follow read: a link, FIFO or directory in its place
+    /// is an error, never a read of something else.
+    fn read(&self, pid: i32, name: &str) -> io::Result<Vec<u8>> {
+        fleetd_infra::fs::read_no_follow(&self.path(pid, name), PROC_READ_MAX_BYTES, false).map(|(bytes, _)| bytes)
+    }
+}
+
+impl ProcFs for RealProc {
+    fn root_hint(&self) -> Option<&std::path::Path> {
+        Some(&self.root)
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        Ok(names)
+    }
+
+    fn stat(&self, pid: i32) -> io::Result<Option<Stat>> {
+        let raw = match self.read(pid, "stat") {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        read_stat(&raw)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat would not parse"))
+    }
+
+    fn link(&self, pid: i32, name: &str) -> io::Result<String> {
+        Ok(std::fs::read_link(self.path(pid, name))?
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    fn file(&self, pid: i32, name: &str) -> io::Result<Vec<u8>> {
+        self.read(pid, name)
+    }
+
+    fn fd_kind(&self, pid: i32, fd: u32) -> io::Result<FdKind> {
+        use std::os::unix::fs::FileTypeExt;
+        let file_type = std::fs::metadata(self.path(pid, &format!("fd/{fd}")))?.file_type();
+        Ok(if file_type.is_fifo() {
+            FdKind::Fifo
+        } else if file_type.is_socket() {
+            FdKind::Socket
+        } else if file_type.is_char_device() {
+            FdKind::Char
+        } else if file_type.is_file() {
+            FdKind::Regular
+        } else {
+            FdKind::Other
+        })
+    }
+
+    fn exists(&self, pid: i32) -> bool {
+        self.root.join(pid.to_string()).exists()
+    }
+
+    fn owned(&self, pid: i32) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(self.root.join(pid.to_string()))?.uid();
+        Ok(uid == fleetd_infra::peer::effective_uid())
+    }
+
+    fn holds_pty_master(&self, pid: i32, pts: &str) -> io::Result<bool> {
+        let Some(idx) = pts.strip_prefix("/dev/pts/").filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())) else {
+            return Ok(false);
+        };
+        // A fd that closed between the listing and its read is gone (NotFound), a measured "not this one"; any other
+        // failure is remembered, and answers Err unless a held master is found anyway.
+        let mut unread = None;
+        for entry in std::fs::read_dir(self.path(pid, "fd"))? {
+            let entry = entry?;
+            match std::fs::read_link(entry.path()) {
+                Ok(link) if link.as_os_str() == "/dev/ptmx" => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    unread = Some(err);
+                    continue;
+                }
+            }
+            match self.file(pid, &format!("fdinfo/{}", entry.file_name().to_string_lossy())) {
+                Ok(raw) if String::from_utf8_lossy(&raw).lines().any(|l| l.strip_prefix("tty-index:").is_some_and(|v| v.trim() == idx)) => {
+                    return Ok(true);
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => unread = Some(err),
+            }
+        }
+        unread.map_or(Ok(false), Err)
+    }
+}
+
+/// Parse `/proc/<pid>/stat`'s comm/ppid/starttime/session (procs.py:114-121): `Some(None)` for a zombie (gone,
+/// procs.py:117), `None` for a stat that will not parse (UNREAD, procs.py:120-121), never a panic.
+pub fn read_stat(raw: &[u8]) -> Option<Option<Stat>> {
+    let left = raw.iter().position(|byte| *byte == b'(')?;
+    let right = raw.iter().rposition(|byte| *byte == b')')?;
+    let comm = String::from_utf8_lossy(raw.get(left + 1..right)?).into_owned();
+    let rest: Vec<&[u8]> = raw
+        .get(right + 2..)?
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty())
+        .collect();
+    if rest.first() == Some(&&b"Z"[..]) {
+        return Some(None);
+    }
+    let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<i64>().ok();
+    Some(Some(Stat {
+        comm,
+        ppid: number(rest.get(1)?)? as i32,
+        session: number(rest.get(3)?)? as i32,
+        starttime: number(rest.get(19)?)? as u64,
+    }))
+}
+
+
+/// Claim-holder liveness from the seat census and the holder's own seat verdict — NEVER from a
+/// holder-name `/proc` argv scan (gen3 `workread_liveness.py::_seat_liveness`, commit 5c9aeff10c4e).
+pub fn holder_liveness(census: &Census, holder: &str, session: Option<&str>, verdict: &mut dyn FnMut(&str) -> Result<Option<crate::state::Facts>, String>) -> Result<&'static str, String> {
+    let session = session.filter(|s| !s.is_empty());
+    let is_main = |row: &Row| !row.child && !row.headless;
+    if let Some(sid) = session {
+        if census.rows.iter().any(|row| is_main(row) && row.session.as_deref() == Some(sid)) { return Ok("live"); }
+    }
+    if !holder.is_empty() {
+        if let Some(facts) = verdict(holder)? {
+            if matches!(&facts.program, crate::Fact::Word(w) if w == crate::state::RUNNING) { return Ok("live"); }
+            if matches!(&facts.program, crate::Fact::Word(w) if w == crate::state::NOT_RUNNING) || facts.retired == crate::Fact::Bool(true) || facts.park.truthy() { return Ok("stale"); }
+            return Ok("unknown");
+        }
+    }
+    if session.is_some() {
+        if census.complete() {
+            let unattributed = census.rows.iter().any(|row| is_main(row) && row.seat.as_deref().is_none_or(str::is_empty));
+            return Ok(if unattributed { "unknown" } else { "stale" });
+        }
+        return Ok("unknown");
+    }
+    Ok("unknown")
+}
+
+/// gen3 `claims_view.py::LIVENESS` / `cli_chat_read.rs::liveness_mark` (5c9aeff10c4e).
+pub fn liveness_mark(liveness: &str, resource: &str) -> String {
+    match liveness {
+        "stale" => format!("  STALE \u{2014} holder is dead; `fab work release {resource} --stale`"),
+        "unknown" => "  UNKNOWN \u{2014} liveness unprovable; NOT releasable".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Evaluate liveness for `(resource, holder, session)` claims over ONE census, reading each holder's
+/// verdict at most once per board; any unreadable verdict defers the board.
+pub fn holder_liveness_board(census: &Census, claims: &[(String, String, Option<String>)], mut verdict: impl FnMut(&str) -> Result<Option<crate::state::Facts>, String>) -> Result<Vec<(String, &'static str, String)>, String> {
+    let mut cache: BTreeMap<String, Option<crate::state::Facts>> = BTreeMap::new();
+    let mut cached = |holder: &str| -> Result<Option<crate::state::Facts>, String> {
+        if let Some(hit) = cache.get(holder) { return Ok(hit.clone()); }
+        let got = verdict(holder)?;
+        cache.insert(holder.to_owned(), got.clone());
+        Ok(got)
+    };
+    let mut out = Vec::with_capacity(claims.len());
+    for (resource, holder, session) in claims {
+        let word = holder_liveness(census, holder, session.as_deref(), &mut cached)?;
+        out.push((resource.clone(), word, format!("  {resource} -> {holder}{}", liveness_mark(word, resource))));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod subagent_transcript_tests {
+    use super::*;
+
+    /// Gen3 hotfix 98ddbbe44dd2: newest transcript fallback (`claude_sessions`) must never bind
+    /// a subagent transcript (`agent-*.jsonl`), whether short or 42-byte padded.
+    #[test]
+    fn gen3_hotfix_98ddbbe44d_claude_sessions_never_binds_a_subagent_transcript() {
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-seats-98ddbbe44d-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = "/work/demo-worktree";
+        let proj = std::path::PathBuf::from(claude_project(&root.to_string_lossy(), cwd));
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let real_id = "5f8c2614-d7aa-4c1e-9b0e-0123456789ab";
+        let real_file = proj.join(format!("{real_id}.jsonl"));
+        std::fs::write(&real_file, b"{}\n").unwrap();
+        let base_t = std::fs::metadata(&real_file).unwrap().modified().unwrap();
+
+        // Both a short subagent transcript and a 42-byte `agent-*` transcript newer than the real one.
+        let sub_short = proj.join("agent-a2f4c1.jsonl");
+        std::fs::write(&sub_short, b"{}\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sub_short)
+            .unwrap()
+            .set_modified(base_t + std::time::Duration::from_secs(5))
+            .unwrap();
+        let sub_42 = proj.join("agent-00000000-0000-0000-0000-000000.jsonl");
+        assert_eq!(sub_42.file_name().unwrap().len(), 42);
+        std::fs::write(&sub_42, b"{}\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sub_42)
+            .unwrap()
+            .set_modified(base_t + std::time::Duration::from_secs(10))
+            .unwrap();
+
+        let found = claude_sessions(&root.to_string_lossy(), cwd);
+        assert_eq!(found, vec![real_id.to_owned()], "must skip subagent transcripts: {found:?}");
+
+        std::fs::remove_file(&real_file).unwrap();
+        let only_sub = claude_sessions(&root.to_string_lossy(), cwd);
+        assert!(only_sub.is_empty(), "subagent-only dir must yield no session: {only_sub:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

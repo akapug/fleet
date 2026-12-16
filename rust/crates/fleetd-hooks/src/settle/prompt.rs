@@ -1,0 +1,1547 @@
+//! What an answered `UserPromptSubmit` leaves once its answer has left (gen3 rust/crates/fleetd-hooks/src/
+//! settle_inject_ledgers.rs `record_ups_ledgers`, called from policy.rs `ledger_native_prompt`; the Python twin is
+//! fleetd/hooks/inject/_whisper.py, _ledger.py, moments.py and momentledger.py):
+//!
+//! 1. `<global>/.state/inject-ledger.jsonl`: one row per answered prompt (`_ledger._ledger_finish`), rotated to `.1`
+//!    past `inject.ledger_max_bytes`. The fire census and self-healing read it (gen3 calibrate.py, bones/heal.py).
+//! 2. `<inject.seen_dir>/<slug>.json`: the session's injected set and its turn (`_ledger._seen_save`), with the
+//!    stale-sibling sweep.
+//! 3. `<global>/.state/moment-ledger.jsonl`: one row per moment the arrival names (`momentledger.record`).
+//! 4. `<global>/.state/prompt-census.json`: word-form document frequencies for non-empty prompt substance
+//!    (`promptcensus.record`), never for empty harness envelopes.
+//!
+//! The rendered sample comes from the answer's own `whisper_after` effect (gen3 `judge.native_after_writes_batch5`):
+//! the lanes' bytes as the prompt chain rendered them, and the harness words of the caller's environment. The row is
+//! written after the answer has left, never before (gen3's review of 2e9c0caf: a row ahead of the commit would stand for
+//! an answer that was never delivered). Everything here is fail-open: a write that cannot land costs only itself.
+//!
+//! Not ported: gen3's `writerstamp` (its own replay bookkeeping of who wrote a file), and the row's `wall_ms`, which
+//! gen3 filled with the answering process's age: a resident has no per-call process whose age means anything.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use fleetd_infra::fs::{open_no_follow, LockGuard};
+use fleetd_infra::pyjson;
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{json, Map, Value};
+
+use super::record::Env;
+use super::{blocks, read, write, Settlement};
+use crate::effects::ValidatedEffect;
+
+/// The effect a prompt's answer carries its rendered sample in (gen3 `whisper_after`); settlement writes it itself
+/// ([`super::owns`]), with the call in hand.
+pub const WHISPER_AFTER: &str = "whisper_after";
+
+/// The caller environment words the row's context reads (gen3 `sample_context`, `whisper::enabled`). They are kept
+/// for the ledger only, never shown to hosted code.
+pub const HARNESS_WORDS: &[&str] = &[
+    "FLEET_AGENT_HARNESS",
+    "PI_CODING_AGENT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "PI_CODING_AGENT_DIR",
+    "FLEET_MODEL_FAMILY",
+];
+
+const LEDGER_MAX_KEY: &str = "inject.ledger_max_bytes";
+const INJECT_ENABLED_KEY: &str = "inject.enabled";
+const SEEN_TTL: Duration = Duration::from_secs(7 * 86400);
+const REPEAT_WINDOW_TURNS: i64 = 8;
+const SUBS_KEEP: usize = 16;
+const REPLAY_AGE_S: f64 = 3600.0;
+const MOMENT_LEDGER_MAX: u64 = 5 * 1024 * 1024;
+const LEDGER_PROTOCOL: i64 = 1;
+const LEDGER_WRITER: &str = "fleetd";
+/// gen3's lock wait on the ledger's writer lock (`pk.flock_ex(timeout=5.0)`) and the seen file's.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_STEP: Duration = Duration::from_millis(5);
+
+const NOTICE_OPEN: &str = "<task-notification>";
+const NOTICE_CLOSE: &str = "</task-notification>";
+const HANDBACK_OPEN: &str = "<agent-message";
+const MONITOR_EXPIRED: &str = "monitor-expired";
+const FRAME_MARKER: &str = "[Subagent hand-back]";
+
+const TYPED: &str = "typed";
+const PEER: &str = "peer-wake";
+const AGENT_MSG: &str = "agent-message";
+const HANDBACK: &str = "handback";
+const BG_RESULT: &str = "bg-result";
+const MACHINE: &str = "machine-broadcast";
+const EXPIRED: &str = "monitor-expired";
+const EMPTY: &str = "empty";
+const DUPLICATE: &str = "duplicate";
+const REPLAY: &str = "replay";
+
+const HOOK_KNOWN_KEYS: &[&str] = &[
+    "session_id",
+    "transcript_path",
+    "cwd",
+    "prompt_id",
+    "permission_mode",
+    "hook_event_name",
+    "prompt",
+    "effort",
+];
+
+const EPOCH_VOUCHES: &[&str] = &["vouched", "unvouched", "unknown", "precompact"];
+
+/// Subsystem senders (`fleetd/chatread/machine.py:SENDERS`).
+const MACHINE_AUTHORS: &[&str] = &[
+    "auto-land", "auto-meld", "actuator-review", "queue-refill", "recut", "interrupts", "override", "dispatches",
+    "room-relay", "ask-close", "decisions", "autocompact", "agentmint-bridge", "beacons", "capacity-roster", "chat-durability",
+    "chat-signing", "ci", "checkout-watch", "costprobe", "tuning", "faucet-watch", "gate-canary", "goal-steps",
+    "fab-alarm", "fleet-rearm", "idle-dispatch", "incident-watch", "idle-offer", "meetings", "bones", "land-meter",
+    "error-idle", "autofold", "goal-rearm", "maintguard", "morning-report", "notify", "p0-autoroute", "owed-bot",
+    "plan-prompt", "precompute", "preread", "pressure-watch", "prompt-stall", "proxy-fork-watch", "proxywatch", "remote-relay",
+    "resume-turn", "resume-turn/recovery", "resume-turn/wake", "seat-events", "stale-bot", "status-bot", "watchdog", "land-bot",
+    "quota-watch", "rate-watch", "fleetd", "fab", "fleet",
+];
+
+fn is_notice(prompt: &str) -> bool {
+    prompt.trim_start().starts_with(NOTICE_OPEN)
+}
+
+fn is_handback(prompt: &str) -> bool {
+    prompt.trim_start().starts_with(HANDBACK_OPEN)
+}
+
+fn envelopes(prompt: &str) -> (Vec<&str>, &str) {
+    let mut bodies = Vec::new();
+    let mut rest = prompt;
+    loop {
+        let trimmed = rest.trim_start();
+        let Some(after_open) = trimmed.strip_prefix(NOTICE_OPEN) else {
+            break;
+        };
+        if let Some(end) = after_open.find(NOTICE_CLOSE) {
+            bodies.push(&after_open[..end]);
+            rest = &after_open[end + NOTICE_CLOSE.len()..];
+        } else {
+            bodies.push(after_open);
+            rest = "";
+        }
+    }
+    (bodies, rest)
+}
+
+fn native_handback(prompt: &str) -> bool {
+    if !is_notice(prompt) {
+        return false;
+    }
+    for body in envelopes(prompt).0 {
+        let Some((header, after_res)) = body.split_once("<result>") else {
+            continue;
+        };
+        let report = after_res.split_once("</result>").map(|(r, _)| r).unwrap_or(after_res);
+        if report.trim().is_empty() {
+            continue;
+        }
+        let has_completed = header
+            .split_once("<status>")
+            .and_then(|(_, r)| r.split_once("</status>"))
+            .is_some_and(|(st, _)| st.trim() == "completed");
+        if !has_completed {
+            continue;
+        }
+        let has_agent_summary = header
+            .split_once("<summary>")
+            .and_then(|(_, r)| r.split_once("</summary>"))
+            .is_some_and(|(sm, _)| {
+                let t = sm.trim();
+                t.starts_with("Agent \"")
+                    && (t.ends_with("\" finished") || t.ends_with("\" completed"))
+                    && !t.contains('\n')
+            });
+        if has_agent_summary {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_fixed_event_line(line: &str) -> bool {
+    line.starts_with("[fleet chat] ")
+        || line.starts_with("[fab chat] ")
+        || line.starts_with("[Monitor expired after ")
+        || (line.starts_with('[') && line.contains(" suppressed — "))
+}
+
+fn is_fixed_result_line(line: &str) -> bool {
+    line.starts_with("This agent's report was delivered to you as a message from ")
+        || line.starts_with("This agent has not reported yet: ")
+}
+
+fn strip_wake_head(line: &str) -> &str {
+    if !(line.starts_with("[fleet chat") || line.starts_with("[fab chat")) {
+        return line;
+    }
+    if let Some(close) = line.find(']') {
+        if line[..close].contains('→') {
+            return line[close + 1..].trim_start();
+        }
+    }
+    line
+}
+
+fn strip_wake_tail(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_end();
+        if !trimmed.ends_with(')') {
+            return trimmed;
+        }
+        let Some(open) = trimmed.rfind("(+") else {
+            return trimmed;
+        };
+        let tail = &trimmed[open..];
+        if (tail.contains(" waiting — ") || tail.contains(" broadcast row"))
+            && (tail.contains("fleet chat read") || tail.contains("fab chat read"))
+        {
+            line = trimmed[..open].trim_end();
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn extract_tag_bodies(body: &str) -> Vec<(&'static str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let r_idx = rest.find("<result>");
+        let e_idx = rest.find("<event>");
+        let (tag, start, open_len, close_tag) = match (r_idx, e_idx) {
+            (Some(ri), Some(ei)) if ri <= ei => ("result", ri, 8, "</result>"),
+            (Some(_), Some(ei)) => ("event", ei, 7, "</event>"),
+            (Some(ri), None) => ("result", ri, 8, "</result>"),
+            (None, Some(ei)) => ("event", ei, 7, "</event>"),
+            (None, None) => break,
+        };
+        let after = &rest[start + open_len..];
+        if let Some(end) = after.find(close_tag) {
+            out.push((tag, &after[..end]));
+            rest = &after[end + close_tag.len()..];
+        } else {
+            out.push((tag, after));
+            break;
+        }
+    }
+    out
+}
+
+fn notice_kinds(prompt: &str) -> BTreeSet<String> {
+    let mut kinds = BTreeSet::new();
+    if !is_notice(prompt) {
+        return kinds;
+    }
+    for body in envelopes(prompt).0 {
+        for (tag, inner) in extract_tag_bodies(body) {
+            if tag == "event"
+                && inner
+                    .lines()
+                    .any(|l| l.starts_with("[Monitor expired after "))
+            {
+                kinds.insert(MONITOR_EXPIRED.to_string());
+            }
+        }
+    }
+    kinds
+}
+
+fn prompt_substance(prompt: &str) -> String {
+    if is_handback(prompt) {
+        let trimmed = prompt.trim_start();
+        let Some(gt) = trimmed.find('>') else {
+            return prompt.to_string();
+        };
+        let after = &trimmed[gt + 1..];
+        let (mut body, rest) = if let Some(end) = after.find("</agent-message>") {
+            (&after[..end], &after[end + "</agent-message>".len()..])
+        } else {
+            (after, "")
+        };
+        if let Some(pos) = body.find("The report follows:") {
+            let after_hdr = &body[pos..];
+            if let Some(nl) = after_hdr.find('\n') {
+                body = &after_hdr[nl + 1..];
+            } else {
+                body = "";
+            }
+        }
+        let rest_clean = rest.trim_start_matches(['\r', '\n']);
+        let mut parts = Vec::new();
+        if !body.trim().is_empty() {
+            parts.push(body.trim());
+        }
+        if !rest_clean.trim().is_empty() {
+            parts.push(rest_clean);
+        }
+        return parts.join("\n");
+    }
+    if !is_notice(prompt) {
+        return prompt.to_string();
+    }
+    let (bodies, rest) = envelopes(prompt);
+    let mut parts: Vec<String> = Vec::new();
+    for body in bodies {
+        let mut sub_parts: Vec<String> = Vec::new();
+        for (tag, inner) in extract_tag_bodies(body) {
+            let text = if tag == "result" {
+                let kept: Vec<&str> = inner
+                    .split('\n')
+                    .filter(|l| !is_fixed_result_line(l))
+                    .collect();
+                kept.join("\n")
+            } else {
+                let kept: Vec<&str> = inner
+                    .lines()
+                    .filter(|l| !is_fixed_event_line(l))
+                    .map(|l| strip_wake_tail(strip_wake_head(l)))
+                    .filter(|l| !l.trim().is_empty())
+                    .collect();
+                kept.join("\n")
+            };
+            if !text.trim().is_empty() {
+                sub_parts.push(text.trim().to_string());
+            }
+        }
+        let joined = sub_parts.join("\n");
+        if !joined.is_empty() {
+            parts.push(joined);
+        }
+    }
+    let rest_clean = rest.trim_start_matches(['\r', '\n']);
+    if !rest_clean.trim().is_empty() {
+        parts.push(rest_clean.to_string());
+    }
+    parts.join("\n")
+}
+
+fn parse_wake_line(line: &str) -> Option<(Option<String>, String)> {
+    if !(line.starts_with("[fleet chat") || line.starts_with("[fab chat")) {
+        return None;
+    }
+    let close = line.find(']')?;
+    let head = &line[..close];
+    if !head.contains('→') {
+        return None;
+    }
+    let ts = head
+        .rsplit_once(" @")
+        .map(|(_, t)| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let after = line[close + 1..].trim_start();
+    let (author, _) = after.split_once(':')?;
+    let author = author.trim();
+    if author.is_empty() || author.len() > 80 || author.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((ts, author.to_string()))
+}
+
+fn has_waiting_tail(prompt: &str) -> bool {
+    let mut rest = prompt;
+    while let Some(pos) = rest.find("(+") {
+        let tail = &rest[pos + 2..];
+        let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let num: u64 = tail[..digits_len].parse().unwrap_or(0);
+            if num > 0 && tail[digits_len..].starts_with(" waiting — ") {
+                let after = &tail[digits_len + " waiting — ".len()..];
+                if after.starts_with("fleet chat read") || after.starts_with("fab chat read") {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[pos + 2..];
+    }
+    false
+}
+
+fn wake_rows(prompt: &str) -> (Vec<String>, Vec<Option<String>>, usize, bool) {
+    let mut authors = Vec::new();
+    let mut stamps = Vec::new();
+    let mut other = 0usize;
+    for (tag, inner) in extract_tag_bodies(prompt) {
+        if tag != "event" {
+            continue;
+        }
+        for raw_line in inner.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || is_fixed_event_line(line) {
+                continue;
+            }
+            if let Some((ts, author)) = parse_wake_line(line) {
+                authors.push(author);
+                stamps.push(ts);
+            } else {
+                other += 1;
+            }
+        }
+    }
+    (authors, stamps, other, has_waiting_tail(prompt))
+}
+
+fn bg_failed(prompt: &str) -> bool {
+    if let Some((_, rest)) = prompt.split_once("<status>") {
+        if let Some((st, _)) = rest.split_once("</status>") {
+            let s = st.trim();
+            if s != "completed" && s != "running" {
+                return true;
+            }
+        }
+    }
+    if let Some((_, rest)) = prompt.split_once("(exit code ") {
+        if let Some((code, _)) = rest.split_once(')') {
+            if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) && code != "0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// gen3 moments.py `_iso_ts` (and its Rust twin settle_inject_ledgers.rs, which trimmed first):
+/// `calendar.timegm(time.strptime(str(value).rstrip("Z").split(".")[0], "%Y-%m-%dT%H:%M:%S"))`.
+fn parse_iso_utc_epoch(raw: &str) -> Option<f64> {
+    fleetd_infra::time::strptime_epoch(raw.trim().trim_end_matches('Z').split('.').next()?).map(|s| s as f64)
+}
+
+fn is_stale(stamps: &[Option<String>], now: f64) -> bool {
+    for s in stamps {
+        let Some(raw) = s.as_deref() else {
+            return false;
+        };
+        let Some(t) = parse_iso_utc_epoch(raw) else {
+            return false;
+        };
+        if now - t <= REPLAY_AGE_S {
+            return false;
+        }
+    }
+    true
+}
+
+fn fingerprint(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex = fleetd_infra::crypto::sha256_hex(trimmed.as_bytes());
+    Some(hex[..16].to_string())
+}
+
+fn policy_has_contract(kind: &str) -> bool {
+    matches!(kind, TYPED | PEER | AGENT_MSG | HANDBACK | BG_RESULT)
+}
+
+fn is_fast_path_kind(kind: &str) -> bool {
+    matches!(kind, EMPTY | DUPLICATE | REPLAY)
+}
+
+struct Arrival {
+    kind: &'static str,
+    kinds: BTreeSet<String>,
+    substance: String,
+    fingerprint: Option<String>,
+    first_context: bool,
+}
+
+fn classify_arrival(prompt: &str, seen: Option<&SeenState>, now: f64) -> Arrival {
+    let sub = prompt_substance(prompt);
+    let kinds = notice_kinds(prompt);
+    let mut stamps: Vec<Option<String>> = Vec::new();
+    let mut kind = if is_handback(prompt) {
+        let prefix: String = prompt.chars().take(600).collect();
+        if prefix.contains(FRAME_MARKER) {
+            HANDBACK
+        } else {
+            AGENT_MSG
+        }
+    } else if is_notice(prompt) {
+        let (authors, st, other, waiting) = wake_rows(prompt);
+        stamps = st;
+        if native_handback(prompt) {
+            HANDBACK
+        } else if kinds.contains(MONITOR_EXPIRED) {
+            EXPIRED
+        } else if !authors.is_empty() {
+            let all_machine = authors
+                .iter()
+                .all(|a| MACHINE_AUTHORS.contains(&a.as_str()));
+            if !all_machine {
+                PEER
+            } else if waiting || other > 0 {
+                if waiting { PEER } else { BG_RESULT }
+            } else {
+                MACHINE
+            }
+        } else if !sub.trim().is_empty() || bg_failed(prompt) {
+            BG_RESULT
+        } else {
+            EMPTY
+        }
+    } else {
+        TYPED
+    };
+
+    let fp = if kind != TYPED {
+        fingerprint(&sub)
+    } else {
+        None
+    };
+
+    if matches!(kind, PEER | AGENT_MSG | HANDBACK | BG_RESULT | MACHINE) {
+        if let (Some(ref f), Some(s)) = (&fp, seen) {
+            if s.subs.iter().any(|x| x == f) {
+                kind = DUPLICATE;
+            }
+        }
+    }
+    if matches!(kind, PEER | MACHINE) && !stamps.is_empty() && is_stale(&stamps, now) {
+        kind = REPLAY;
+    }
+
+    let first_context = seen.is_none_or(|s| s.pinned.is_none());
+    Arrival {
+        kind,
+        kinds,
+        substance: sub,
+        fingerprint: fp,
+        first_context,
+    }
+}
+
+fn detect_moments(arrival: &Arrival) -> Vec<String> {
+    let mut out = Vec::new();
+    if arrival.first_context && policy_has_contract(arrival.kind) {
+        out.push("arrival.first-context".to_string());
+    }
+    out.push(format!("arrival.{}", arrival.kind));
+    for k in &arrival.kinds {
+        let rid = format!("arrival.{k}");
+        if !out.iter().any(|x| x == &rid) {
+            out.push(rid);
+        }
+    }
+    out
+}
+
+fn sig_handback(prompt: &str) -> bool {
+    let mut rest = prompt.trim_start();
+    if rest.starts_with(HANDBACK_OPEN) {
+        let prefix: String = prompt.chars().take(600).collect();
+        return prefix.contains(FRAME_MARKER);
+    }
+    while let Some(after_open) = rest.strip_prefix(NOTICE_OPEN) {
+        let (body, next_rest) = if let Some(end) = after_open.find(NOTICE_CLOSE) {
+            (&after_open[..end], Some(after_open[end + NOTICE_CLOSE.len()..].trim_start()))
+        } else {
+            (after_open, None)
+        };
+        if let Some((header, _)) = body.split_once("<result>") {
+            if header.contains("<status>completed</status>")
+                && header.contains("<summary>Agent \"")
+                && (header.contains("\" finished</summary>")
+                    || header.contains("\" completed</summary>"))
+            {
+                return true;
+            }
+        }
+        match next_rest {
+            Some(n) => rest = n,
+            None => break,
+        }
+    }
+    false
+}
+
+fn sig_machine(prompt: &str) -> bool {
+    if prompt.contains("[Monitor expired after ") || has_waiting_tail(prompt) {
+        return false;
+    }
+    let mut names = Vec::new();
+    for line in prompt.lines() {
+        let mut slice = line;
+        while let Some(pos) = slice.find("[fleet chat").or_else(|| slice.find("[fab chat")) {
+            let sub = &slice[pos..];
+            if let Some(close) = sub.find(']') {
+                let after = sub[close + 1..].trim_start();
+                if let Some((author, _)) = after.split_once(':') {
+                    let a = author.trim();
+                    if !a.is_empty() && !a.chars().any(char::is_whitespace) {
+                        names.push(a);
+                    }
+                }
+                slice = &sub[close + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    !names.is_empty() && names.iter().all(|n| MACHINE_AUTHORS.contains(n))
+}
+
+fn signatures(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if prompt.contains("[Monitor expired after ") {
+        out.push("arrival.monitor-expired".to_string());
+    }
+    if sig_handback(prompt) {
+        out.push("arrival.handback".to_string());
+    }
+    if sig_machine(prompt) {
+        out.push("arrival.machine-broadcast".to_string());
+    }
+    if !prompt.trim_start().starts_with('<') {
+        out.push("arrival.typed".to_string());
+    }
+    out
+}
+
+
+
+// ---------- the seen state ----------
+
+/// One session's injected set (gen3 `SeenState`, `_ledger._seen_load`): the fields it validates and writes back.
+struct SeenState {
+    turn: i64,
+    fired: Map<String, Value>,
+    fps: Map<String, Value>,
+    pinned: Option<String>,
+    pinned_lines: Vec<String>,
+    nudges: Map<String, Value>,
+    lines: BTreeMap<String, (i64, i64)>,
+    epoch: Option<(String, String)>,
+    who: Option<String>,
+    subs: Vec<String>,
+    posture: Option<Map<String, Value>>,
+    fleet_phase: Option<Value>,
+    pace5h: Option<String>,
+    pace7dhomed: Option<String>,
+    pacecoach: Option<String>,
+}
+
+impl SeenState {
+    fn fresh() -> Self {
+        Self {
+            turn: 0,
+            fired: Map::new(),
+            fps: Map::new(),
+            pinned: None,
+            pinned_lines: Vec::new(),
+            nudges: Map::new(),
+            lines: BTreeMap::new(),
+            epoch: None,
+            who: None,
+            subs: Vec::new(),
+            posture: None,
+            fleet_phase: None,
+            pace5h: None,
+            pace7dhomed: None,
+            pacecoach: None,
+        }
+    }
+}
+
+/// A state document as JSON, read without following a final symlink; None for a missing, unreadable or malformed one.
+fn read_doc(path: &Path) -> Option<Value> {
+    let doc = read(path)?;
+    serde_json::from_str(&pyjson::dumps(&doc)).ok()
+}
+
+fn str_entries(m: Option<&Value>) -> Map<String, Value> {
+    m.and_then(Value::as_object)
+        .map(|m| m.iter().filter(|(_, v)| v.is_string()).map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn text(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::to_string)
+}
+
+/// `<slug>.json.epoch`, beside the seen file (never inside it): the context boundary SessionStart recorded.
+fn load_epoch(seen_dir: &Path, slug: &str) -> Option<(String, String)> {
+    let doc = read_doc(&seen_dir.join(format!("{slug}.json.epoch")))?;
+    let source = doc.get("source")?.as_str()?.to_string();
+    let vouch = doc.get("vouch")?.as_str()?;
+    EPOCH_VOUCHES.contains(&vouch).then(|| (source, vouch.to_string()))
+}
+
+fn lock(path: &Path) -> Option<LockGuard> {
+    LockGuard::exclusive_until(path, Instant::now() + LOCK_WAIT, LOCK_STEP).ok()
+}
+
+fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
+    let slug = super::pk_slug(session);
+    let path = seen_dir.join(format!("{slug}.json"));
+    if fs::symlink_metadata(&path).is_err() {
+        let mut s = SeenState::fresh();
+        s.epoch = load_epoch(seen_dir, &slug);
+        return s;
+    }
+    let _held = lock(&seen_dir.join(format!("{slug}.json.lock")));
+    let Some(Value::Object(d)) = read_doc(&path) else {
+        return SeenState::fresh();
+    };
+    let Some(turn) = d.get("turn").and_then(Value::as_i64).filter(|t| *t >= 0) else {
+        return SeenState::fresh();
+    };
+    let Some(raw_fired) = d.get("fired").and_then(Value::as_object) else {
+        return SeenState::fresh();
+    };
+    let fired = raw_fired
+        .iter()
+        .filter(|(_, v)| {
+            v.as_array().is_some_and(|a| a.len() == 2 && a[0].is_i64() && (a[1].is_i64() || a[1].is_f64()))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let lines = d
+        .get("lines")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| match v.as_array().map(Vec::as_slice) {
+                    Some([a, b]) => Some((k.clone(), (a.as_i64()?, b.as_i64()?))),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let posture = d.get("posture").and_then(Value::as_object).and_then(|raw| {
+        let out: Map<String, Value> = ["away", "notice", "ending"]
+            .into_iter()
+            .filter_map(|key| {
+                let arr = raw.get(key)?.as_array()?;
+                (arr.len() == 2 && arr.iter().all(|x| x.is_null() || x.is_string()))
+                    .then(|| (key.to_string(), Value::Array(arr.clone())))
+            })
+            .collect();
+        (!out.is_empty()).then_some(out)
+    });
+    let fleet_phase = d.get("fleet_phase").and_then(Value::as_array).and_then(|a| {
+        (a.len() == 4
+            && a[0].is_string()
+            && (a[1].is_null() || a[1].is_string())
+            && (a[2].is_null() || a[2].is_i64())
+            && (a[3].is_null() || a[3].is_string()))
+            .then(|| Value::Array(a.clone()))
+    });
+    SeenState {
+        turn,
+        fired,
+        fps: str_entries(d.get("fps")),
+        pinned: text(d.get("pinned")),
+        pinned_lines: strings(d.get("pinned_lines")),
+        nudges: str_entries(d.get("nudges")),
+        lines,
+        epoch: None,
+        who: text(d.get("who")),
+        subs: strings(d.get("subs")),
+        posture,
+        fleet_phase,
+        pace5h: text(d.get("pace5h")),
+        pace7dhomed: text(d.get("pace7dhomed")),
+        pacecoach: text(d.get("pacecoach")),
+    }
+}
+
+/// A posture memo pair: `[kind, fingerprint]`, each a string or null (gen3 `_ledger._posture_memo`).
+fn ending_pair(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|x| x.is_null() || x.is_string()))
+}
+
+/// The posture memo's `ending` pair this session's context last heard, for the prompt chain's posture lane: one small
+/// file under `inject.seen_dir`, read without its lock and without any ledger, so a call costs one open and one parse.
+/// Ok(None): no seen file (a fresh context; the SessionStart boundary drops it) or no pair in it yet. Err: a seen file
+/// that is there but does not read, which the lane answers by saying its line (never by staying silent).
+pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Value>, String> {
+    let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    let Some(Value::Object(d)) = read_doc(&path) else {
+        return Err(format!("{} does not read as a seen document", path.display()));
+    };
+    Ok(d.get("posture").and_then(|p| p.get("ending")).filter(|v| ending_pair(v)).cloned())
+}
+
+fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
+    let lines: Map<String, Value> = seen
+        .lines
+        .iter()
+        .filter(|(_, (_, b))| seen.turn.saturating_sub(*b) < REPEAT_WINDOW_TURNS)
+        .map(|(fp, (a, b))| (fp.clone(), json!([a, b])))
+        .collect();
+    let subs: Vec<&String> = seen.subs.iter().skip(seen.subs.len().saturating_sub(SUBS_KEEP)).collect();
+    let mut out = json!({
+        "v": 1,
+        "ts": ts,
+        "turn": seen.turn,
+        "pinned": seen.pinned,
+        "pinned_lines": seen.pinned_lines,
+        "nudges": seen.nudges,
+        "fired": seen.fired,
+        "fps": seen.fps,
+        "lines": lines,
+        "who": seen.who,
+        "subs": subs,
+        "posture": seen.posture,
+        "fleet_phase": seen.fleet_phase,
+    });
+    for (key, value) in [("pace5h", &seen.pace5h), ("pace7dhomed", &seen.pace7dhomed), ("pacecoach", &seen.pacecoach)] {
+        if let Some(v) = value {
+            out[key] = Value::String(v.clone());
+        }
+    }
+    let Some(doc) = pyjson::loads(&out.to_string()) else {
+        return;
+    };
+    let slug = super::pk_slug(session);
+    let target = seen_dir.join(format!("{slug}.json"));
+    if target.is_dir() || fs::create_dir_all(seen_dir).is_err() {
+        return;
+    }
+    {
+        let Some(_held) = lock(&seen_dir.join(format!("{slug}.json.lock"))) else {
+            return;
+        };
+        write(&target, &doc);
+    }
+    // The stale-sibling sweep: a seen file untouched past its TTL goes, unless its own writer holds it.
+    let now = SystemTime::now();
+    let Ok(dir) = fs::read_dir(seen_dir) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let p = entry.path();
+        if p == target || p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(_held) = LockGuard::try_exclusive(&PathBuf::from(format!("{}.lock", p.display()))) else {
+            continue;
+        };
+        let stale = fs::symlink_metadata(&p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| now.duration_since(m).unwrap_or_default() > SEEN_TTL);
+        if stale {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+// ---------- the row's context ----------
+
+/// gen3 `realpath_lossy`: `~/` through this process's home, then the canonical path, else the expanded text.
+fn realpath_lossy(raw: &str, home: Option<&str>) -> String {
+    let expanded = match (raw.strip_prefix("~/"), home.filter(|h| !h.is_empty())) {
+        (Some(rest), Some(h)) => format!("{}/{rest}", h.trim_end_matches('/')),
+        _ => raw.to_string(),
+    };
+    fs::canonicalize(&expanded).map(|p| p.to_string_lossy().into_owned()).unwrap_or(expanded)
+}
+
+/// gen3 `sample_context`: -> (row version, context, its sources, why it is unavailable).
+fn sample_context(
+    session: &str,
+    cwd: Option<&str>,
+    home: Option<&str>,
+    words: &BTreeMap<String, String>,
+) -> (i64, Map<String, Value>, Map<String, Value>, Option<&'static str>) {
+    let word = |k: &str| words.get(k).map(|s| s.trim()).unwrap_or("");
+    let explicit = word("FLEET_AGENT_HARNESS").to_ascii_lowercase();
+    let (harness, source) = if !explicit.is_empty() {
+        let ok = explicit.len() <= 64 && explicit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if ok {
+            (Some(explicit), Some("FLEET_AGENT_HARNESS"))
+        } else {
+            (None, None)
+        }
+    } else if words.get("PI_CODING_AGENT").is_some_and(|s| s.eq_ignore_ascii_case("true")) {
+        (Some("pi".to_string()), Some("PI_CODING_AGENT"))
+    } else if !word("CLAUDE_CODE_SESSION_ID").is_empty() || !word("CLAUDECODE").is_empty() {
+        (Some("claude".to_string()), Some("claude-runtime"))
+    } else {
+        (None, None)
+    };
+    if source == Some("claude-runtime") {
+        return (3, Map::new(), Map::new(), Some("agent-runtime-unavailable"));
+    }
+    let mut context = Map::new();
+    let mut sources = Map::new();
+    if !session.is_empty() {
+        context.insert("session".into(), json!(session));
+        sources.insert("session".into(), json!("hook-json"));
+    }
+    if let Some(c) = cwd.filter(|c| Path::new(c).is_absolute()) {
+        context.insert("cwd".into(), json!(realpath_lossy(c, home)));
+        sources.insert("cwd".into(), json!("hook-json"));
+    }
+    if let (Some(h), Some(src)) = (harness, source) {
+        let home_key = match h.as_str() {
+            "codex" => Some("CODEX_HOME"),
+            "pi" => Some("PI_CODING_AGENT_DIR"),
+            _ => None,
+        };
+        context.insert("harness".into(), json!(h));
+        sources.insert("harness".into(), json!(src));
+        if let Some(key) = home_key.filter(|k| !word(k).is_empty()) {
+            context.insert("config_home".into(), json!(realpath_lossy(word(key), home)));
+            sources.insert("config_home".into(), json!(key));
+        }
+    }
+    (2, context, sources, None)
+}
+
+/// gen3 `hook_probe`: the payload's `source` (32 chars) and up to 12 keys the hook does not know, sorted.
+fn hook_probe(payload: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut out = Map::new();
+    if let Some(v) = payload.get("source") {
+        let s = match v {
+            Value::String(s) => s.clone(),
+            Value::Null => "None".to_string(),
+            other => other.to_string(),
+        };
+        out.insert("source".into(), json!(s.chars().take(32).collect::<String>()));
+    }
+    let mut extra: Vec<&String> =
+        payload.keys().filter(|k| k.as_str() != "source" && !HOOK_KNOWN_KEYS.contains(&k.as_str())).collect();
+    extra.sort();
+    extra.truncate(12);
+    if !extra.is_empty() {
+        out.insert("extra".into(), json!(extra));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// gen3 `whisper::is_local_sub_32b`: a model family word naming fewer than 32B parameters (`-7b`, `_14.5b`).
+pub(crate) fn local_sub_32b(family: &str) -> bool {
+    let low = family.to_ascii_lowercase();
+    let b = low.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if (i == 0 || matches!(b[i - 1], b'-' | b'_')) && b[i].is_ascii_digit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'.' {
+                i += 1;
+                let frac = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == frac {
+                    continue;
+                }
+            }
+            let end = i;
+            if i < b.len()
+                && b[i] == b'b'
+                && (i + 1 == b.len() || matches!(b[i + 1], b'-' | b'_'))
+                && low[start..end].parse::<f64>().is_ok_and(|n| n < 32.0)
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// gen3 `whisper::is_bg_result`: a task notification that is neither a monitor expiry, a subagent's finished
+/// report, nor a peer's chat wake.
+pub(crate) fn bg_result(prompt: &str) -> bool {
+    let t = prompt.trim_start();
+    if !t.starts_with(NOTICE_OPEN) || t.contains("[Monitor expired after ") {
+        return false;
+    }
+    if t.contains("<status>completed</status>")
+        && t.contains("<summary>Agent \"")
+        && (t.contains("\" finished</summary>") || t.contains("\" completed</summary>"))
+        && t.contains("<result>")
+    {
+        return false;
+    }
+    if let Some(start) = t.find("<event>") {
+        let rest = &t[start + 7..];
+        let body = rest.find("</event>").map_or(rest, |end| &rest[..end]);
+        if body.lines().map(str::trim).any(|l| (l.starts_with("[fleet chat") || l.starts_with("[fab chat")) && l.contains('→')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// gen3 `whisper::enabled`: prompt prose is on, the arrival is no background result, and the model is no local sub-32B.
+fn whisper_enabled(prompt: &str, inject_enabled: bool, words: &BTreeMap<String, String>) -> bool {
+    inject_enabled && !bg_result(prompt) && !local_sub_32b(words.get("FLEET_MODEL_FAMILY").map_or("", String::as_str))
+}
+
+/// True when a machine-envelope prompt is a fresh peer chat wake or subagent handback (`moments.py` `PEER`/`HANDBACK`/`AGENT_MSG`).
+pub(crate) fn is_peer_wake_or_handback(prompt: &str, now: f64) -> bool {
+    matches!(classify_arrival(prompt, None, now).kind, PEER | HANDBACK | AGENT_MSG)
+}
+
+// ---------- the rendered sample ----------
+
+/// What the prompt chain rendered, as its `whisper_after` effect carries it: each lane's bytes, the pinned lane's
+/// identity (the seen file's `pinned`, gen3 `seen["pinned"]`), the caller's harness words and the project.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rendered {
+    pub pinned: usize,
+    pub reflex: usize,
+    pub posture: usize,
+    pub state: usize,
+    pub jit: usize,
+    pub pinned_block: Option<String>,
+    pub words: BTreeMap<String, String>,
+    pub project: Option<String>,
+    pub has_project: bool,
+    pub seat: Option<String>,
+    pub fired: Vec<String>,
+    pub withheld_budget: Vec<String>,
+    pub withheld_cap: Vec<String>,
+    pub withheld_cooled: Vec<String>,
+    pub in_context: usize,
+    /// The posture memo's `ending` pair this turn's posture lane leaves (`[arm, rule fingerprint]`, gen3
+    /// `seen["posture"]["ending"]`), written into the seen file once the answer has left; None leaves the memo as it was.
+    pub posture_ending: Option<Value>,
+}
+
+impl Rendered {
+    /// The `whisper_after` effect this sample travels in, from the answer to its settlement.
+    pub fn effect(&self) -> Option<ValidatedEffect> {
+        ValidatedEffect::from_value(&json!({
+            "op": WHISPER_AFTER,
+            "args": {
+                "rendered": {
+                    "pinned": self.pinned,
+                    "reflex": self.reflex,
+                    "posture": self.posture,
+                    "state": self.state,
+                    "jit": self.jit,
+                    "pinned_block": self.pinned_block,
+                    "words": self.words,
+                    "project": self.project,
+                    "seat": self.seat,
+                    "fired": self.fired,
+                    "withheld_budget": self.withheld_budget,
+                    "withheld_cap": self.withheld_cap,
+                    "withheld_cooled": self.withheld_cooled,
+                    "in_context": self.in_context,
+                    "posture_ending": self.posture_ending,
+                },
+            },
+        }))
+        .ok()
+    }
+
+    fn of(effect: &ValidatedEffect) -> Option<Self> {
+        let r = effect.args.get("rendered")?;
+        let n = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+        Some(Self {
+            pinned: n("pinned"),
+            reflex: n("reflex"),
+            posture: n("posture"),
+            state: n("state"),
+            jit: n("jit"),
+            pinned_block: text(r.get("pinned_block")),
+            words: r
+                .get("words")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+                .unwrap_or_default(),
+            project: text(r.get("project")),
+            has_project: r.get("project").is_some(),
+            seat: text(r.get("seat")),
+            fired: strings(r.get("fired")),
+            withheld_budget: strings(r.get("withheld_budget")),
+            withheld_cap: strings(r.get("withheld_cap")),
+            withheld_cooled: strings(r.get("withheld_cooled")),
+            in_context: n("in_context"),
+            posture_ending: r.get("posture_ending").filter(|v| ending_pair(v)).cloned(),
+        })
+    }
+}
+
+/// The context the answer delivered, in UTF-8 bytes: its `additionalContext` (Claude/Devin),
+/// `injectSteps[0].systemMessage.systemMessage` (agy), or `additional_context` (Cursor) when JSON,
+/// else its plain text.
+fn delivered_bytes(action: &str) -> usize {
+    let t = action.trim();
+    if t.starts_with('{') {
+        if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(t.as_bytes()) {
+            let text = doc
+                .get("hookSpecificOutput")
+                .and_then(|h| h.get("additionalContext"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    doc.get("injectSteps")
+                        .and_then(Value::as_array)
+                        .and_then(|steps| steps.first())
+                        .and_then(|step| step.get("systemMessage"))
+                        .and_then(|sm| sm.get("systemMessage"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| doc.get("additional_context").and_then(Value::as_str));
+            return text.map_or(0, |c| c.trim_end_matches('\n').len());
+        }
+    }
+    t.trim_end_matches('\n').len()
+}
+
+// ---------- the appends ----------
+
+/// One line appended under the ledger's writer lock, rotating to `.1` first when it would pass `max`.
+fn append_rotating(path: &Path, data: &[u8], max: u64, lock_path: Option<&Path>) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let _held = match lock_path {
+        Some(lp) => match lock(lp) {
+            Some(held) => Some(held),
+            None => return,
+        },
+        None => None,
+    };
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len().saturating_add(data.len() as u64) > max) {
+        let _ = fs::rename(path, format!("{}.1", path.display()));
+    }
+    let mut options = OpenOptions::new();
+    options.append(true).create(true).mode(0o600);
+    let Ok(mut f) = open_no_follow(path, &mut options, true) else {
+        return;
+    };
+    if f.metadata().is_ok_and(|m| m.is_file()) {
+        let _ = f.write_all(data);
+    }
+}
+
+// ---------- the prompt census ----------
+
+/// Gen3 `promptcensus.forms`: lowercase ASCII runs, their parts, and inflection stems (`len >= 4`).
+fn census_forms(text: &str) -> BTreeSet<String> {
+    let low = text.to_lowercase();
+    let bytes = low.as_bytes();
+    let mut forms = BTreeSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        loop {
+            let part = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let word = &low[part..i];
+            forms.insert(word.to_owned());
+            if word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                for suffix in ["ing", "es", "ed", "s"] {
+                    if let Some(stem) = word.strip_suffix(suffix).filter(|s| s.len() >= 4) {
+                        forms.insert(stem.to_owned());
+                    }
+                }
+            }
+            if i + 1 >= bytes.len() || !matches!(bytes[i], b'-' | b'\'') || !bytes[i + 1].is_ascii_alphanumeric() {
+                break;
+            }
+            i += 1;
+        }
+        forms.insert(low[start..i].to_owned());
+    }
+    forms
+}
+
+/// Gen3 `promptcensus._read`: `(turns, df)` from disk, or `(0, {})` on missing, torn, or wrong-shape JSON.
+fn census_read(path: &Path) -> (i64, BTreeMap<String, i64>) {
+    let Some(pyjson::PyJson::Object(doc)) = read(path) else {
+        return (0, BTreeMap::new());
+    };
+    let Some(turns) = doc.iter().find(|(k, _)| k == "turns").and_then(|(_, v)| match v {
+        pyjson::PyJson::Int(d) => d.parse::<i64>().ok().filter(|n| *n >= 0),
+        _ => None,
+    }) else {
+        return (0, BTreeMap::new());
+    };
+    let Some(pyjson::PyJson::Object(raw_df)) = doc.iter().find(|(k, _)| k == "df").map(|(_, v)| v) else {
+        return (0, BTreeMap::new());
+    };
+    let mut df = BTreeMap::new();
+    for (k, v) in raw_df {
+        let pyjson::PyJson::Int(d) = v else {
+            return (0, BTreeMap::new());
+        };
+        let Ok(c) = d.parse::<i64>() else {
+            return (0, BTreeMap::new());
+        };
+        df.insert(k.clone(), c);
+    }
+    (turns, df)
+}
+
+/// Gen3 `promptcensus.record`: count non-empty prompt substance forms under `prompt-census.json.lock`.
+fn record_census(state_dir: &Path, substance: &str) {
+    const WINDOW: i64 = 4000;
+    const CAP: usize = 6000;
+
+    let forms = census_forms(substance);
+    if forms.is_empty() || fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let Some(_held) = lock(&state_dir.join("prompt-census.json.lock")) else {
+        return;
+    };
+    let path = state_dir.join("prompt-census.json");
+    let (mut turns, mut df) = census_read(&path);
+    turns = turns.saturating_add(1);
+    for form in forms {
+        let count = df.entry(form).or_default();
+        *count = count.saturating_add(1);
+    }
+    if turns >= WINDOW {
+        turns /= 2;
+        df.retain(|_, count| {
+            *count = count.div_euclid(2);
+            *count != 0
+        });
+    }
+    if df.len() > CAP {
+        let mut ranked: Vec<_> = df.into_iter().collect();
+        ranked.sort_unstable_by(|(left, a), (right, b)| b.cmp(a).then_with(|| left.cmp(right)));
+        ranked.truncate(CAP * 3 / 4);
+        df = ranked.into_iter().collect();
+    }
+    let out = json!({"v": 1, "turns": turns, "df": df});
+    write(&path, &pyjson::PyJson::from(&out));
+}
+
+fn attempt_hex() -> String {
+    if let Ok(buf) = fleetd_infra::crypto::random_bytes::<16>() {
+        fleetd_infra::crypto::hex_encode(&buf)
+    } else {
+        let seed = format!("{}:{:?}", std::process::id(), SystemTime::now());
+        fleetd_infra::crypto::sha256_hex(seed.as_bytes())[..32].to_string()
+    }
+}
+
+fn now_iso() -> String {
+    UtcTimestamp::now().map(UtcTimestamp::format_utc_seconds).unwrap_or_default()
+}
+
+// ---------- the settlement ----------
+
+/// An answered `UserPromptSubmit`'s three ledgers (gen3 `record_ups_ledgers` via `ledger_native_prompt`): a
+/// blocked prompt writes nothing, any other writes exactly one inject-ledger row, silent when it delivered nothing.
+pub fn record(env: &Env<'_>, s: &Settlement) {
+    if s.event != crate::Event::UserPromptSubmit || blocks(&s.action, s.exit) {
+        return;
+    }
+    let began = Instant::now();
+    let field = |k: &str| s.payload.get(k).and_then(Value::as_str).unwrap_or("");
+    let session = field("session_id");
+    let prompt = field("prompt");
+    let cwd = Some(field("cwd")).filter(|c| !c.is_empty());
+    let rendered = s.after.iter().find(|e| e.op == WHISPER_AFTER).and_then(Rendered::of).unwrap_or_default();
+    let words = &rendered.words;
+    let setting = |k: &str| env.settings.get(k);
+
+    let seen_dir = super::inject_seen_dir(env.global_dir, env.settings, env.home);
+    let (version, context, sources, unavailable) = sample_context(session, cwd, env.home, words);
+    let mut seen = (!session.is_empty()).then(|| seen_load(&seen_dir, session));
+    let turn = seen.as_ref().map_or(0, |s| s.turn.saturating_add(1));
+    let now = UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64);
+    let arrival = classify_arrival(prompt, seen.as_ref(), now);
+    let moments = detect_moments(&arrival);
+    if let (Some(seen), Some(fp)) = (seen.as_mut(), arrival.fingerprint.as_ref()) {
+        if arrival.kind != TYPED && arrival.kind != DUPLICATE {
+            seen.subs.retain(|x| x != fp);
+            seen.subs.push(fp.clone());
+            let over = seen.subs.len().saturating_sub(SUBS_KEEP);
+            seen.subs.drain(..over);
+        }
+    }
+    let inject_enabled = setting(INJECT_ENABLED_KEY).and_then(Value::as_bool).unwrap_or(false);
+    let fast_path = is_fast_path_kind(arrival.kind) || !whisper_enabled(prompt, inject_enabled, words);
+    let ts = now_iso();
+    let bytes = delivered_bytes(&s.action);
+    let cap = if fast_path { 0 } else { arrival_cap(arrival.kind, &setting) };
+
+    let project = if rendered.has_project {
+        rendered.project
+    } else {
+        rendered.project.or_else(|| cwd.and_then(|c| fleetd_store::ProjectLens::new(env.global_dir).project_for_cwd(c)))
+    };
+
+    let mut row = Map::new();
+    row.insert("v".into(), json!(version));
+    row.insert("ts".into(), json!(ts));
+    row.insert("project".into(), json!(project));
+    row.insert("elapsed_ms".into(), json!((began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0));
+    row.insert(
+        "sample".into(),
+        json!({
+            "encoding": "utf-8",
+            "rendered_bytes": bytes,
+            "lane_bytes": {
+                "whisper": 0,
+                "pinned": rendered.pinned,
+                "reflex": rendered.reflex,
+                "posture": rendered.posture,
+                "state": rendered.state,
+                "jit": rendered.jit,
+            },
+        }),
+    );
+    row.insert("context".into(), Value::Object(context));
+    row.insert("context_sources".into(), Value::Object(sources));
+    row.insert("arrival".into(), json!(arrival.kind));
+    row.insert("moments".into(), json!(moments));
+    row.insert("sig".into(), json!(signatures(prompt)));
+    row.insert("timed_out".into(), json!(false));
+    row.insert("fast_path".into(), json!(fast_path));
+    // gen3 `process_wall_ms`: the answering process's age, null where /proc cannot say.
+    let wall_ms = crate::duty::process_age_s().map(|s| (s * 10_000.0).round() / 10.0);
+    row.insert("wall_ms".into(), json!(wall_ms));
+    if let Some(why) = unavailable {
+        row.insert("context_unavailable".into(), json!(why));
+    }
+    if let Some(probe) = hook_probe(&s.payload) {
+        row.insert("hook".into(), Value::Object(probe));
+    }
+    // The row's own law (gen3 `_whisper.py`): silent <=> nothing delivered.
+    if bytes == 0 {
+        row.insert("silent".into(), json!(true));
+    }
+    row.insert("cap".into(), json!(cap));
+    if is_notice(prompt) {
+        row.insert("notice".into(), json!(true));
+    }
+    if !session.is_empty() {
+        row.insert("session".into(), json!(session));
+        row.insert("turn".into(), json!(turn));
+        if let Some((source, vouch)) = seen.as_ref().and_then(|s| s.epoch.as_ref()) {
+            row.insert("epoch".into(), json!({"source": source, "vouch": vouch}));
+        }
+    }
+    let attempt = attempt_hex();
+    row.insert("writer".into(), json!(LEDGER_WRITER));
+    row.insert("_fleet_inject_ledger".into(), json!({"protocol": LEDGER_PROTOCOL, "attempt": attempt}));
+
+    // 1. The inject ledger, under gen1's stable generation lock.
+    let state_dir = env.global_dir.join(".state");
+    let ledger = state_dir.join("inject-ledger.jsonl");
+    let max = setting(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
+    let line = format!("{}\n", Value::Object(row));
+    append_rotating(&ledger, line.as_bytes(), max, Some(&state_dir.join("inject-ledger.jsonl.lock")));
+
+    // 2. The seen file, with the pinned lane's identity this turn delivered.
+    if let Some(mut seen) = seen {
+        seen.turn = turn;
+        if rendered.pinned_block.is_some() {
+            seen.pinned = rendered.pinned_block.clone();
+        }
+        // The posture line this context heard (gen3 `_whisper._posture`: `seen["posture"] = memo`), beside the memo's
+        // other pairs.
+        if let Some(pair) = rendered.posture_ending.clone() {
+            seen.posture.get_or_insert_with(Map::new).insert("ending".into(), pair);
+        }
+        seen_save(&seen_dir, session, &seen, &ts);
+    }
+
+    // 2b. The prompt census: only for admitted prompts with non-empty substance (gen3 _whisper.py:1390-1394).
+    if !s.denied {
+        record_census(&state_dir, &arrival.substance);
+    }
+
+    // 3. The moment ledger: one row per moment the arrival names.
+    let mut data = String::new();
+    for route in &moments {
+        let mut m = json!({
+            "v": 1, "ts": ts, "hook": "UserPromptSubmit", "arrival": arrival.kind, "timed_out": false,
+            "fast_path": fast_path, "route": route, "outcome": "silent", "ids": [],
+        });
+        if !session.is_empty() {
+            m["session"] = json!(session);
+            m["turn"] = json!(turn);
+        }
+        if let Some(p) = &project {
+            m["project"] = json!(p);
+        }
+        data.push_str(&m.to_string());
+        data.push('\n');
+    }
+    if !data.is_empty() {
+        append_rotating(&env.global_dir.join(".state").join("moment-ledger.jsonl"), data.as_bytes(), MOMENT_LEDGER_MAX, None);
+    }
+
+    // 4. The whisper fire log (gen3 _whisper.py:2301 -> firelog.py:132): one line per non-fast-path turn.
+    if !fast_path {
+        super::firelog::record(
+            env,
+            super::firelog::Turn {
+                seat: rendered.seat.as_deref(),
+                session: (!session.is_empty()).then_some(session),
+                turn: (!session.is_empty()).then_some(turn),
+                arrival: arrival.kind,
+                attempt: Some(&attempt),
+                now,
+                fired: &rendered.fired,
+                budget: &rendered.withheld_budget,
+                cap: &rendered.withheld_cap,
+                cooled: &rendered.withheld_cooled,
+                in_context: rendered.in_context,
+            },
+        );
+    }
+}
+
+/// Update `<state_dir>/prompt-census.json` serialized under `prompt-census.json.lock` (gen3 promptcensus.py).
+pub(crate) fn record_prompt_census(state_dir: &Path, text: &str) {
+    record_census(state_dir, text);
+}
+
+/// The ledger row's `cap` for a turn past the fast path (gen3 _whisper.py:1386-1388, moments.POLICY): a typed turn's
+/// `inject.arrival_cap`, a jit-carrying notice's `inject.arrival_cap_peer` (both 5500 by default), else the kind's
+/// policy literal. A fast-path row says 0 (`_fast_path`), whatever `inject.max_bytes` the answer rendered under.
+fn arrival_cap<'a>(kind: &str, setting: &dyn Fn(&str) -> Option<&'a Value>) -> i64 {
+    let dial = |key: &str| setting(key).and_then(Value::as_i64).unwrap_or(5500);
+    match kind {
+        TYPED => dial("inject.arrival_cap"),
+        PEER | AGENT_MSG | HANDBACK => dial("inject.arrival_cap_peer"),
+        BG_RESULT | EXPIRED => 200,
+        MACHINE => 150,
+        _ => 0,
+    }
+}
+
+/// Write one `arrival: "agy-wake"` row to `<global>/.state/inject-ledger.jsonl` (gen3 51f01fb836a8 `_ledger_wake`).
+pub(crate) fn record_agy_wake(global_dir: &Path, settings: &BTreeMap<String, Value>, session: &str, wake: &crate::chains::WakePinned, began: Instant) {
+    let (text, admitted, candidates, project) = wake;
+    let text_bytes = text.len();
+    let deliv: Vec<Value> = admitted.lines.iter().zip(&admitted.ids).map(|(l, id)| json!([id, l.len()])).collect();
+    let row = json!({
+        "v": 2, "ts": now_iso(), "project": project.as_deref(), "session": session,
+        "elapsed_ms": (began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+        "sample": { "encoding": "utf-8", "rendered_bytes": text_bytes, "lane_bytes": {"whisper": 0, "pinned": text_bytes, "jit": 0, "reflex": 0} },
+        "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
+        "fired": {"pinned": admitted.ids, "jit": [], "reflex": []}, "delivered": {"pinned": deliv, "jit": [], "reflex": []},
+        "pinned_over_budget": admitted.dropped_ids, "pinned_over_why": "budget", "candidates": candidates,
+        "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
+    });
+    let ledger = global_dir.join(".state/inject-ledger.jsonl");
+    let max = settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
+    append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+}
+
+/// PreCompact seen-state reset for harnesses listed in `inject.precompact_boundary_harnesses` (Devin by default; gen3 93e114a82526).
+pub(crate) fn precompact_reset(env: &Env<'_>, s: &Settlement) {
+    if s.event != crate::Event::PreCompact || blocks(&s.action, s.exit) || s.payload.get("agent_id").is_some_and(super::truthy) { return; }
+    let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+    let family = s.payload.get("family").or_else(|| s.payload.get("harness")).or_else(|| s.payload.get("_fleet_harness")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if session.is_empty() || family.is_empty() { return; }
+    let listed = env.settings.get("inject.precompact_boundary_harnesses")
+        .or_else(|| crate::facts::catalog_default("inject.precompact_boundary_harnesses"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|h| h.as_str().is_some_and(|h| h.trim().eq_ignore_ascii_case(family))));
+    if listed { crate::sessionstart::precompact_boundary(env.global_dir, env.settings, env.home, None, session); }
+}
+
+#[cfg(test)]
+mod hardening_w4_tests {
+    use super::*;
+    use std::io::Read as _;
+
+    #[test]
+    fn parse_iso_utc_epoch_and_classify_arrival_do_not_panic_on_extreme_years() {
+        assert!(parse_iso_utc_epoch("2026-12-10T00:00:00Z").is_some());
+        assert!(parse_iso_utc_epoch("999999999999999-01-01T00:00:00Z").is_none());
+        assert!(parse_iso_utc_epoch("-9223372036854775808-01-01T00:00:00Z").is_none());
+        let prompt = "<task-notification><event>[fleet chat main\u{2192}seat @999999999999999-01-01T00:00:00Z] peer: hi</event></task-notification>";
+        let arrival = classify_arrival(prompt, None, 1_800_000_000.0);
+        assert_eq!(arrival.kind, PEER);
+    }
+
+    #[test]
+    fn seen_save_and_record_saturate_extreme_turn_and_line_bounds() {
+        let dir = std::env::temp_dir().join(format!("g5-prompt-w4-turn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let seen_dir = dir.join("seen");
+        fs::create_dir_all(&seen_dir).unwrap();
+
+        let mut st = SeenState::fresh();
+        st.turn = i64::MAX;
+        st.lines.insert("fp1".to_string(), (0, i64::MIN));
+        seen_save(&seen_dir, "overflow-lines", &st, "2026-12-10T00:00:00Z");
+
+        let max_path = seen_dir.join(format!("{}.json", super::super::pk_slug("max-turn-sess")));
+        let doc = json!({ "v": 1, "turn": i64::MAX, "fired": {} });
+        fs::write(&max_path, doc.to_string()).unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("inject.seen_dir".into(), json!(seen_dir.to_string_lossy()));
+        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+        let mut payload = Map::new();
+        payload.insert("session_id".into(), json!("max-turn-sess"));
+        payload.insert("prompt".into(), json!("hello world"));
+        let settlement = Settlement {
+            call_id: "c1".into(),
+            event: crate::Event::UserPromptSubmit,
+            payload,
+            action: String::new(),
+            stderr: String::new(),
+            exit: 0,
+            denied: false,
+            at: 1_800_000_000.0,
+            after: Vec::new(),
+            friction: super::super::friction::Tally::default(),
+            reads: None,
+            chat_name: None,
+            chat_dir: None,
+            canonical: None,
+        };
+        record(&env, &settlement);
+        assert_eq!(seen_load(&seen_dir, "max-turn-sess").turn, i64::MAX);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_rotating_refuses_fifo_with_open_reader() {
+        let dir = std::env::temp_dir().join(format!("g5-prompt-w4-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("ledger.jsonl");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let mut rw = OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+        append_rotating(&fifo, b"LEAKED\n", 1024, None);
+        rw.write_all(b"END").unwrap();
+        let mut buf = [0u8; 32];
+        let n = rw.read(&mut buf).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(&buf[..n], b"END", "append_rotating must not write ledger bytes into a FIFO");
+    }
+}

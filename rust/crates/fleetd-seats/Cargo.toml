@@ -1,0 +1,29 @@
+[package]
+name = "fleetd-seats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Duty 2 (gen5, MAP.md): seats, identity, sessions/fold. One crate, one owner."
+autotests = false
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+# Duty 5's clock: the seat-health Tick and projection are duty 2's bodies mounted on it (healthtick.rs).
+fleetd-bones = { path = "../fleetd-bones" }
+# The standing-grants card renderer (gen3 standinggrants.py, duty 6's port) the first turn and the fold seed share.
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+rusqlite = { version = "0.32", features = ["bundled", "limits", "hooks"] }
+# The grok trust file's TOML read (gen3 seathooks.ensure_grok_trust's tomllib.loads); vendored.
+toml = "=0.8.23"
+# NFKC and NFKD for the kaomoji id rule (src/kaomoji_id.rs, RULE.md steps 4 and the name pass); vendored with tinyvec.
+unicode-normalization = "=0.1.25"
+
+[dev-dependencies]
+# `tests/record_teeth.rs` PARSES the crates' sources to ask whether a file holds a seat-record WRITE ACT
+# (not just the word "seats" near a write primitive): an act-level predicate is a grammar question, so
+# the guard reads the AST. Vendored (rust/vendor/syn), so the locked offline build resolves it.
+syn = { version = "2", features = ["full", "visit"] }
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
+
+# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).

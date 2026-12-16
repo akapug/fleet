@@ -1,0 +1,318 @@
+Gen3 3e9ac36f68: a shallow checkout's tip fabd already holds ships as itself; only one fabd lacks becomes a parentless
+snapshot. Wires cmd/fabc normal submit (--ref and clean working-tree SnapshotSafe) to fabd.Held(binding, project, repoID),
+ports ShallowSafe/SnapshotSafe/Held/heldOrSnapshot and unit tests in internal/fabd, and adds cmd/fabc/gen5_shallow_held_tip_test.go
+so KEPT_CLIENT_TEST=1 verifies the wired submit path.
+
+diff --git a/cmd/fabc/main.go b/cmd/fabc/main.go
+--- a/cmd/fabc/main.go
++++ b/cmd/fabc/main.go
+@@ -789,13 +789,13 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 			return die(err.Error())
+ 		}
+ 		if repoDir != "" {
+-			if tip, err = fabd.ShallowSafe(repoDir, tip, tree); err != nil {
++			if tip, err = fabd.ShallowSafe(repoDir, tip, tree, fabd.Held(binding, project, repoID)); err != nil {
+ 				return die(err.Error())
+ 			}
+ 		}
+ 	} else {
+ 		// One git start reads HEAD, its tree, the git dir and the shallow flag (fabd.SnapshotSafe).
+-		tip, tree, err = fabd.SnapshotSafe(repoDir)
++		tip, tree, err = fabd.SnapshotSafe(repoDir, fabd.Held(binding, project, repoID))
+ 		if err != nil {
+ 			return die(err.Error())
+ 		}
+diff --git a/internal/fabd/git.go b/internal/fabd/git.go
+--- a/internal/fabd/git.go
++++ b/internal/fabd/git.go
+@@ -182,14 +182,17 @@ func Snapshot(repo string) (tip, tree string, err error) {
+ // SnapshotSafe is Snapshot then ShallowSafe, reading HEAD, its tree, the git dir and the shallow flag in one git start:
+ // on a loaded hub each git start is 10-25 ms, and a `fab test` from an agent's dirty checkout paid seven of them before
+ // its first fabd call (11-10, staging/fabtrip_probe.py).
+-func SnapshotSafe(repo string) (tip, tree string, err error) {
++func SnapshotSafe(repo string, held func(string) (bool, error)) (tip, tree string, err error) {
+ 	at, err := headOf(repo)
+ 	if err != nil {
+ 		return "", "", err
+ 	}
+ 	if tip, tree, err = snapshotAt(repo, at); err != nil || !at.shallow {
+ 		return tip, tree, err
+ 	}
+-	safe, err := shallowCommit(repo, tip, tree)
++	if tip != at.commit {
++		held = nil // a dirty snapshot is a new commit whose parent the bundle cannot carry: fabd never holds it
++	}
++	safe, err := heldOrSnapshot(repo, tip, tree, held)
+ 	return safe, tree, err
+ }
+@@ -279,11 +282,42 @@ func stampOf(repo, rev string) (map[string]string, error) {
+ // tip is. A shallow checkout's commits name parents it doesn't hold, and a bundle carries no shallow boundary, so
+ // fabd's mirror took them as broken history and every ship to a node failed (11-08, a a private project worktree: 'Failed to
+ // traverse parents of commit'). A job needs the tree, never history the checkout lacks.
+-func ShallowSafe(repo, tip, tree string) (string, error) {
++//
++// held (Held, nil asks nothing) is asked first: a tip fabd already holds ships as itself, since nothing is bundled.
++// The snapshot is a different commit, so a request's tip then turned on whether the checkout happened to be shallow
++// when it was sent, and a keyed request sent twice was two payloads under one key (12-03 03:23 PT: the shared
++// checkout went shallow for minutes, and the trunk keeper's probe key keeper-probe-f562d5d94cb7-plain-3b6b3bf8d75787fd,
++// first sent with tip f562d5d94cb7, came back PAYLOAD_CONFLICT with tip aa157d565485, a "fab snapshot ... from a
++// shallow checkout").
++func ShallowSafe(repo, tip, tree string, held func(string) (bool, error)) (string, error) {
+ 	shallow, err := git(repo, true, nil, "rev-parse", "--is-shallow-repository")
+ 	if err != nil || shallow != "true" {
+ 		return tip, err
+ 	}
++	return heldOrSnapshot(repo, tip, tree, held)
++}
++
++// Held asks fabd whether it already holds tip (source.check, the question ShipSource asks first), for ShallowSafe.
++func Held(b *Binding, project, repoID string) func(string) (bool, error) {
++	return func(tip string) (bool, error) {
++		check, err := CallRetrying(b, proto.Request{Op: "source.check", Fields: map[string]any{
++			"project": project, "repo": repoID, "tip": tip,
++		}}, "")
++		if err != nil {
++			return false, err
++		}
++		return Str(check["tree"]) != "", nil
++	}
++}
++
++func heldOrSnapshot(repo, tip, tree string, held func(string) (bool, error)) (string, error) {
++	if held != nil {
++		// An unanswered question falls back to the snapshot: ShipSource asks fabd next and reports its transport error
++		// with the exit code a caller retries on.
++		if ok, err := held(tip); err == nil && ok {
++			return tip, nil
++		}
++	}
+ 	return shallowCommit(repo, tip, tree)
+ }
+ 
+diff --git a/internal/fabd/shallow_test.go b/internal/fabd/shallow_test.go
+--- a/internal/fabd/shallow_test.go
++++ b/internal/fabd/shallow_test.go
+@@ -1,6 +1,7 @@
+ package fabd
+ 
+ import (
++	"errors"
+ 	"os/exec"
+ 	"path/filepath"
+ 	"strconv"
+@@ -54,7 +55,7 @@ func TestAShallowCheckoutsTipShipsAsOneParentlessCommitOfItsTree(t *testing.T) {
+ 	if mirrorWalks(t, shallow, tip) {
+ 		t.Fatal("the cure is moot: a shallow HEAD's bundle walks in a mirror")
+ 	}
+-	safe, err := ShallowSafe(shallow, tip, tree)
++	safe, err := ShallowSafe(shallow, tip, tree, nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -70,7 +71,7 @@ func TestAShallowCheckoutsTipShipsAsOneParentlessCommitOfItsTree(t *testing.T) {
+ 	if !mirrorWalks(t, shallow, safe) {
+ 		t.Fatal("the mirror cannot walk the parentless commit")
+ 	}
+-	if again, _ := ShallowSafe(shallow, tip, tree); again != safe {
++	if again, _ := ShallowSafe(shallow, tip, tree, nil); again != safe {
+ 		t.Fatalf("the same tip is the same commit: %s then %s", safe, again)
+ 	}
+ }
+@@ -82,7 +83,7 @@ func TestADirtyShallowCheckoutShipsItsWorkingTree(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	safe, err := ShallowSafe(shallow, tip, tree)
++	safe, err := ShallowSafe(shallow, tip, tree, nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -94,13 +95,55 @@ func TestADirtyShallowCheckoutShipsItsWorkingTree(t *testing.T) {
+ 	}
+ }
+ 
++// 12-03: the shared checkout went shallow for minutes and the trunk keeper's keyed probe, sent before with tip f562d5d94cb7,
++// was sent with the snapshot's tip, a second payload under one key (PAYLOAD_CONFLICT). A tip fabd holds ships as itself
++// whatever the checkout's depth; one it does not hold (or an unanswered question) is the stable snapshot, as before.
++func TestAShallowCheckoutsTipFabdHoldsShipsAsItself(t *testing.T) {
++	_, shallow := shallowPair(t)
++	head := runGit(t, shallow, "rev-parse", "HEAD")
++	tree := runGit(t, shallow, "rev-parse", "HEAD^{tree}")
++	snapshot, err := ShallowSafe(shallow, head, tree, nil)
++	if err != nil || snapshot == head {
++		t.Fatalf("the shallow snapshot is a commit of its own: %s %v", snapshot, err)
++	}
++	var asked []string
++	held := func(answer bool, fail error) func(string) (bool, error) {
++		return func(tip string) (bool, error) { asked = append(asked, tip); return answer, fail }
++	}
++	if got, err := ShallowSafe(shallow, head, tree, held(true, nil)); err != nil || got != head {
++		t.Fatalf("a held tip ships as itself: %s %v, want %s", got, err, head)
++	}
++	if got, _, err := SnapshotSafe(shallow, held(true, nil)); err != nil || got != head {
++		t.Fatalf("a clean shallow HEAD fabd holds ships as itself: %s %v, want %s", got, err, head)
++	}
++	if got, _ := ShallowSafe(shallow, head, tree, held(false, nil)); got != snapshot {
++		t.Fatalf("a tip fabd does not hold is the snapshot: %s, want %s", got, snapshot)
++	}
++	if got, _ := ShallowSafe(shallow, head, tree, held(true, errors.New("no answer"))); got != snapshot {
++		t.Fatalf("an unanswered question is the snapshot: %s, want %s", got, snapshot)
++	}
++	if want := []string{head, head, head, head}; strings.Join(asked, ",") != strings.Join(want, ",") {
++		t.Fatalf("asked %v, want the tip each time", asked)
++	}
++	write(t, filepath.Join(shallow, "f.txt"), "dirty\n")
++	asked = nil
++	if got, _, err := SnapshotSafe(shallow, held(true, nil)); err != nil || got == head || len(asked) != 0 {
++		t.Fatalf("a dirty snapshot is never a held tip: %s %v asked %v", got, err, asked)
++	}
++	full, _ := shallowPair(t)
++	asked = nil
++	if _, err := ShallowSafe(full, runGit(t, full, "rev-parse", "HEAD"), tree, held(false, nil)); err != nil || len(asked) != 0 {
++		t.Fatalf("a full checkout asks fabd nothing: %v %v", err, asked)
++	}
++}
++
+ func TestAFullCheckoutShipsItsTipUnchanged(t *testing.T) {
+ 	full, _ := shallowPair(t)
+ 	tip, tree, err := Snapshot(full)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if safe, err := ShallowSafe(full, tip, tree); err != nil || safe != tip {
++	if safe, err := ShallowSafe(full, tip, tree, nil); err != nil || safe != tip {
+ 		t.Fatalf("%s %v, want %s", safe, err, tip)
+ 	}
+ }
+diff --git a/internal/fabd/snapshot_starts_test.go b/internal/fabd/snapshot_starts_test.go
+--- a/internal/fabd/snapshot_starts_test.go
++++ b/internal/fabd/snapshot_starts_test.go
+@@ -58,11 +58,11 @@ func TestSnapshotSafeMakesTheSameSnapshotWithFewerGitStarts(t *testing.T) {
+ 			if err != nil {
+ 				t.Fatal(err)
+ 			}
+-			if wantTip, err = ShallowSafe(tc.repo, wantTip, wantTree); err != nil {
++			if wantTip, err = ShallowSafe(tc.repo, wantTip, wantTree, nil); err != nil {
+ 				t.Fatal(err)
+ 			}
+ 			logPath := countingGit(t)
+-			tip, tree, err := SnapshotSafe(tc.repo)
++			tip, tree, err := SnapshotSafe(tc.repo, nil)
+ 			if err != nil {
+ 				t.Fatal(err)
+ 			}
+@@ -79,7 +79,7 @@ func TestSnapshotSafeRefusesAnUnbornHead(t *testing.T) {
+ func TestSnapshotSafeRefusesAnUnbornHead(t *testing.T) {
+ 	repo := t.TempDir()
+ 	runGit(t, repo, "init", "-q", repo)
+-	if _, _, err := SnapshotSafe(repo); err == nil || !strings.Contains(err.Error(), "fab: git rev-parse failed") {
++	if _, _, err := SnapshotSafe(repo, nil); err == nil || !strings.Contains(err.Error(), "fab: git rev-parse failed") {
+ 		t.Fatalf("an unborn HEAD snapshot: %v", err)
+ 	}
+ }
+diff --git a/cmd/fabc/gen5_shallow_held_tip_test.go b/cmd/fabc/gen5_shallow_held_tip_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fabc/gen5_shallow_held_tip_test.go
+@@ -0,0 +1,101 @@
++package main
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++
++	"github.com/akapug/fleet/client/internal/fabdtest"
++)
++
++func shallowCheckoutForTest(t *testing.T) (shallow, head, tree string) {
++	t.Helper()
++	gitRun := func(dir string, args ...string) string {
++		t.Helper()
++		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
++		cmd.Env = append(os.Environ(),
++			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
++			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
++			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
++		out, err := cmd.CombinedOutput()
++		if err != nil {
++			t.Fatalf("git %v: %v: %s", args, err, out)
++		}
++		return strings.TrimSpace(string(out))
++	}
++	tmp := t.TempDir()
++	full := filepath.Join(tmp, "full")
++	gitRun(tmp, "init", "-q", full)
++	for n := 0; n < 2; n++ {
++		if err := os.WriteFile(filepath.Join(full, "f.txt"), []byte(strconv.Itoa(n)+"\n"), 0o644); err != nil {
++			t.Fatal(err)
++		}
++		gitRun(full, "add", "f.txt")
++		gitRun(full, "commit", "-qm", "c"+strconv.Itoa(n))
++	}
++	shallow = filepath.Join(tmp, "shallow")
++	gitRun(tmp, "clone", "-q", "--depth", "1", "file://"+full, shallow)
++	return shallow, gitRun(shallow, "rev-parse", "HEAD"), gitRun(shallow, "rev-parse", "HEAD^{tree}")
++}
++
++// Gen3 3e9ac36f68: normal kept `fab test` (working tree and --ref) sends a shallow checkout's real tip when fabd holds
++// it, and falls back to the parentless shallow snapshot when fabd lacks it.
++func TestGen5ShallowCheckoutHeldTipSubmitPath(t *testing.T) {
++	shallow, head, tree := shallowCheckoutForTest(t)
++	for _, tc := range []struct {
++		name     string
++		args     []string
++		held     bool
++		wantHead bool
++	}{
++		{"clean working tree held", []string{"test", "--repo", shallow, "--quiet", "--key", "k-wt-held", "--", "true"}, true, true},
++		{"explicit ref held", []string{"test", "--repo", shallow, "--ref", head, "--quiet", "--key", "k-ref-held", "--", "true"}, true, true},
++		{"clean working tree unheld", []string{"test", "--repo", shallow, "--quiet", "--key", "k-wt-miss", "--", "true"}, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var submittedTip string
++			s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
++				switch op {
++				case "source.check":
++					if tc.held && fields["tip"] == head {
++						return map[string]any{"ok": true, "tree": tree, "origin": "forge", "haves": []any{}, "pack_threads": 2}
++					}
++					return map[string]any{"ok": true, "tree": "", "origin": "bundle", "haves": []any{}, "pack_threads": 2}
++				case "source.put":
++					return map[string]any{"ok": true, "tree": tree}
++				case "job.submit":
++					submittedTip, _ = fields["tip"].(string)
++					return map[string]any{"ok": true,
++						"receipt":    `{"outcome":"ACCEPTED","receipt_id":"rcp_1","commit_seq":7}`,
++						"replayed":   false,
++						"job":        "job_shallow",
++						"state":      "ACCEPTED",
++						"project_id": "proj_env"}
++				case "job.wait":
++					return map[string]any{"ok": true, "job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": fields["job"], "revision": 2})}
++				case "job.log":
++					return map[string]any{"ok": true, "text": "", "next": 0, "eof": true}
++				}
++				return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": op}
++			})
++			if code := run(tc.args); code != 0 {
++				t.Fatalf("fab %v exit = %d (seen=%+v)", tc.args, code, s.Seen())
++			}
++			if tc.wantHead && submittedTip != head {
++				t.Fatalf("held shallow tip submitted %q, want HEAD %q", submittedTip, head)
++			}
++			if !tc.wantHead {
++				if submittedTip == "" || submittedTip == head {
++					t.Fatalf("unheld shallow tip submitted %q, want parentless snapshot != HEAD %q", submittedTip, head)
++				}
++				out, err := exec.Command("git", "-C", shallow, "rev-list", "--parents", "-n", "1", submittedTip).CombinedOutput()
++				if err != nil || strings.TrimSpace(string(out)) != submittedTip {
++					t.Fatalf("submitted snapshot %q is not parentless: %v %s", submittedTip, err, out)
++				}
++			}
++		})
++	}
++}

@@ -1,0 +1,90 @@
+{
+ "keys": {
+  "upstream_watch.enabled": {
+   "type": "bool",
+   "default": true,
+   "node": false,
+   "doc": "Whether the daily Claude Code installed-version/CHANGELOG content pass runs. False posts nothing and leaves all content/version snapshots alone."
+  },
+  "upstream_watch.versions_dir": {
+   "type": "text",
+   "default": "~/.local/share/claude/versions",
+   "doc": "Installed Claude Code version directory; regular files named by semver form its read-only installed-version inventory. Missing or unreadable inventory is UNAVAILABLE, never no releases."
+  },
+  "upstream_watch.max_installed_versions": {
+   "type": "int",
+   "default": 1000,
+   "min": 2,
+   "max": 100000,
+   "doc": "Bound for one installed Claude Code version-directory listing. Non-version entries are ignored by predicate, not read."
+  },
+  "upstream_watch.changelog_url": {
+   "type": "text",
+   "default": "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md",
+   "doc": "Public Claude Code CHANGELOG read without a credential. A failure, malformed JSON elsewhere, or byte-limit truncation does not masquerade as an unchanged release.",
+   "authority": {
+    "steers_nothing": "the public Claude Code CHANGELOG fetched without a credential by fleetd/upstreamwatch.py; a read-only source location, it admits, refuses or grants nothing ('_url$' matches)"
+   }
+  },
+  "upstream_watch.fetch_timeout_s": {
+   "type": "int",
+   "default": 45,
+   "min": 1,
+   "max": 600,
+   "doc": "Seconds one public CHANGELOG fetch may take before it is a named unavailable result."
+  },
+  "upstream_watch.fetch_max_bytes": {
+   "type": "int",
+   "default": 2097152,
+   "min": 1024,
+   "max": 16777216,
+   "doc": "Maximum response bytes the public CHANGELOG reader accepts, including one sentinel byte used to reject truncation."
+  },
+  "upstream_watch.changelog_excerpt_chars": {
+   "type": "int",
+   "default": 6000,
+   "min": 200,
+   "max": 50000,
+   "doc": "Maximum public CHANGELOG characters one release excerpt carries into the keyed digest. The source URL accompanies bounded evidence."
+  },
+  "upstream_watch.row_max_chars": {
+   "type": "int",
+   "default": 24000,
+   "min": 200,
+   "max": 64000,
+   "doc": "Maximum characters in one keyed [FYI] row. Long public evidence is visibly shortened and retained under the digest's evidence identity."
+  },
+  "upstream_watch.state_max_bytes": {
+   "type": "int",
+   "default": 1048576,
+   "min": 1024,
+   "max": 16777216,
+   "doc": "Maximum bytes of each native watcher's own private schema-1 state. A corrupt, linked or oversized file never resets the baseline."
+  },
+  "upstream_watch.argv": {
+   "type": "words",
+   "default": [
+    "{release}/bin/fleetd",
+    "tick",
+    "upstream_watch",
+    "run",
+    "--state-root",
+    "{fleet_home}/_global",
+    "--scheduled"
+   ],
+   "doc": "The one daily upstream-watch timer command. The service's scheduled route marker, independent of this saved argv, honors seats.do_not_track before any public source read; an explicit operator watch remains available. It runs Claude Code's content watch in process, one oneshot and no model call. cut the infeasible the operator repository stage. Gen5 runs the pass in its own binary, `{release}/bin/fleetd tick upstream_watch` with the words gen3's fleetd/upstreamtick.py took (fleetd_front:tick): no timer runs Python."
+  },
+  "upstream_watch.at": {
+   "type": "text",
+   "default": "05:52",
+   "doc": "Daily local time for fleet-upstream-watch, rendered by the door. Gen 1's hub watch ran at 05:52; Persistent catches a missed day."
+  },
+  "upstream_watch.timeout_s": {
+   "type": "int",
+   "default": 900,
+   "min": 60,
+   "max": 3600,
+   "doc": "Hard wall bound for the daily Claude Code content-watch timer, separate from its bounded source read; no headless model calls are involved."
+  }
+ }
+}

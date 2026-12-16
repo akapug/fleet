@@ -1,0 +1,1112 @@
+//! Duty 14's score board (gen3 fleetd/scoreverb.py and fleetd/scoretick.py at a8e73dcfbc, moved there from gen 1's
+//! fab/scoreboard.py): a stable metric key declared in `scoreboard.metrics` maps to an existing PROBLEM row; one refresh
+//! samples each DISTINCT source once and publishes one snapshot to `scoreboard.state_file` under its own sibling lock; a read
+//! that fails reports UNKNOWN with its why, never last-good and never a zero. The fleet-scoreboard timer runs one refresh
+//! (`fleetd tick scoreboard`, fleetd-front tick.rs), which binds the sources a pass outside the resident can read from disk
+//! ([`Binds`]).
+//!
+//! What gen5 reads where gen3's timer meant it and its live board did not (ledger/divergences.jsonl `scoreboard-*`; owner
+//! 12-04 12:05pm PT: a port builds the intended behaviour, not gen3's bug):
+//! - a keeper verdict's `red` is the count gen3's meter folds (landmeter.py:740), or a list of names; gen3 read only a list,
+//!   so every live verdict read "TypeError: 'int' object is not iterable" (12-05 score-readings.json).
+//! - the trunk's reflog is read with `--date=unix`: gen3's `%gD` gave `@{N}` indexes, which it took for times.
+//! - the task rows are the caller's (the timer binds the routed union, the resident's own read): gen3's timer folded the
+//!   fleet archive alone, so every routed project's rows were missing.
+//!
+//! Not carried, as in gen3: the per-transition task comment (the snapshot lists each in `transitions` and writes no ledger
+//! row), the capacity board's lanes fold (`lanes_running` reads UNKNOWN) and the board-wide work-state join
+//! (`landed_rows_still_open` reads UNKNOWN). `Score` serves `fab score [refresh] [--json]` over [`serve`] on duty 14.
+
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use fleetd_infra::json::truthy;
+
+pub const SCHEMA: i64 = 1;
+const DAY: f64 = 86400.0;
+
+pub const ST_ON: &str = "on-target";
+pub const ST_OFF: &str = "off-target";
+pub const ST_UNKNOWN: &str = "unknown";
+
+pub const METRICS_KEY: &str = "scoreboard.metrics";
+pub const STATE_KEY: &str = "scoreboard.state_file";
+pub const KEEP_KEY: &str = "scoreboard.history_per_metric";
+pub const AGE_KEY: &str = "scoreboard.history_max_age_s";
+
+/// gen3 scoreverb NO_READING_RC: a pass that read nothing (every declared metric UNKNOWN) exits 3, the one code the door's
+/// fleet-scoreboard.service declares in SuccessExitStatus (routes.json timers.scoreboard `success_exit`); a failure stays 1.
+pub const NO_READING_RC: i32 = 3;
+
+/// gen3 scoretick's usage line (its docstring's first paragraph).
+pub const TICK_USAGE: &str = "The score board's clock: one `fab score refresh` pass outside fleetd, published to fleetd's own snapshot.";
+
+/// gen3 `scoreverb.USAGE` (`fleetd/scoreverb.py:238-240`).
+pub const USAGE: &str = "usage: fab score [refresh] [--json]\n  refresh samples each declared metric's sources once and publishes the snapshot; the bare verb reads it and\n  samples nothing. Every metric is declared in `scoreboard.metrics` (key -> PROBLEM row, target, better).";
+
+/// gen3 DEFAULT_METRICS, also the shipped `scoreboard.metrics`: a lookup that does not know the key reads this.
+const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down", "project": "fleet"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down", "project": "fleet"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down", "project": "fleet"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down", "project": "fleet"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down", "project": "fleet"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up", "project": "fleet"}, "lands_24h": {"row": "fleet/443", "target": 24, "better": "up", "project": "fleet"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down", "project": "fleet"}}"#;
+const DEFAULT_STATE: &str = "{state}/score-readings.json";
+const DEFAULT_KEEP: i64 = 60;
+const DEFAULT_AGE: f64 = 7.0 * DAY;
+/// gen3 ledgerfile.DEFAULT_LOCK_WAIT_S: how long the snapshot's writer waits for its lock.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// gen3 _src_trunk_git's git bound.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum stdout bytes accepted from a single `git` read in `src_trunk_git`.
+const GIT_OUTPUT_MAX: usize = 8 * 1024 * 1024;
+/// Retired gen1 project key (`projects.fleet`, removed in gen3-live-census row 15) and its gen5 trunk successor
+/// until the repo rename (row 17) restores `projects.fleet`. Never falls back to gen3 `fleet-rebuild`.
+const GEN1_FLEET_PROJECT: &str = "fleet";
+const GEN5_FLEET_PROJECT: &str = "fleet-gen5";
+
+/// gen3 _MEASURE: each metric's sources, in the order a refresh reads them.
+const MEASURES: [(&str, &[&str]); 8] = [
+    ("main_reds", &["trunk_ci"]),
+    ("land_to_verdict_minutes", &["trunk_ci", "trunk_git"]),
+    ("open_fleet_rows", &["task_list"]),
+    ("new_non_owner_rows_24h", &["task_list"]),
+    ("task_list_seconds", &["task_list"]),
+    ("lanes_running", &["capacity_board"]),
+    ("lands_24h", &["trunk_git"]),
+    ("landed_rows_still_open", &["task_work"]),
+];
+
+/// gen3 taskrows.OPEN_STATUSES.
+const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
+
+/// A fab-catalog lookup: the key's value, None for a key it does not know (gen3 scoreverb Settings).
+pub type Setting<'a> = &'a dyn Fn(&str) -> Option<Value>;
+
+/// The task rows a refresh reads, by id.
+pub type TaskRows = BTreeMap<String, Map<String, Value>>;
+
+/// What a refresh reads, bound by its caller (gen3 scoretick bind_sources and home_for).
+#[allow(clippy::type_complexity)]
+pub struct Binds<'a> {
+    /// The state root (gen3 home.state_root): `{state}` in `scoreboard.state_file`.
+    pub state_root: PathBuf,
+    /// The fleet's global dir, whose `registry.json` names each project's repo (gen3 home.global_dir).
+    pub global_dir: PathBuf,
+    /// The task fold (gen3 queue_pull.read_tasks): every row by id, or why it did not read. None: not bound here.
+    pub read_tasks: Option<&'a dyn Fn() -> Result<TaskRows, String>>,
+    /// The keeper verdicts the land meter folded (gen3 Meter.state["verdicts"]). None: no meter is composed here.
+    pub verdicts: Option<&'a dyn Fn() -> Vec<Value>>,
+    /// The capacity board's read for a project (gen3 board_read). None: its lanes fold is not composed for a refresh.
+    pub board_read: Option<&'a dyn Fn(Option<&str>) -> Value>,
+}
+
+/// One declared metric (gen3 metrics' checked decl).
+#[derive(Clone, Debug)]
+pub struct Decl {
+    pub key: String,
+    pub row: String,
+    pub target: Value,
+    pub better: String,
+    pub project: Option<String>,
+    pub repo: Option<String>,
+    pub sources: Vec<&'static str>,
+}
+
+/// Python `str(v or "")`.
+fn py_text(v: Option<&Value>) -> String {
+    match v {
+        Some(v) if !truthy(v) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(true)) => "True".into(),
+        Some(Value::Number(n)) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => i.to_string(),
+            (_, Some(u), _) => u.to_string(),
+            (_, _, Some(f)) => fleetd_infra::pyjson::float_repr(f),
+            _ => n.to_string(),
+        },
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// The text's first `n` characters (Python's `s[:n]`).
+fn head(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// gen3 _metrics_doc: the declaration in the order it was written, or why it is no declaration.
+fn metrics_doc(setting: Setting) -> Result<Vec<(String, Value)>, String> {
+    let raw = match setting(METRICS_KEY) {
+        Some(Value::Object(m)) => return Ok(m.into_iter().collect()),
+        Some(Value::String(s)) if !s.trim().is_empty() => s,
+        _ => DEFAULT_METRICS.to_string(),
+    };
+    let doc: Value = serde_json::from_str(&raw).map_err(|e| format!("{METRICS_KEY} is not JSON ({e})"))?;
+    let Some(map) = doc.as_object().filter(|m| !m.is_empty()) else {
+        return Err(format!("{METRICS_KEY} is not a nonempty object"));
+    };
+    // The written order, as gen3's dict keeps it: the order sources are read in and transitions are named.
+    let mut order: Vec<String> = match fleetd_infra::pyjson::loads(&raw) {
+        Some(fleetd_infra::pyjson::PyJson::Object(pairs)) => pairs.into_iter().map(|(k, _)| k).collect(),
+        _ => map.keys().cloned().collect(),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    order.retain(|k| seen.insert(k.clone()));
+    Ok(order.into_iter().filter_map(|k| map.get(&k).cloned().map(|v| (k, v))).collect())
+}
+
+/// gen3 metrics: (the declared metrics this board can read, errors); a malformed entry is SKIPPED and NAMED.
+pub fn metrics(setting: Setting) -> (Vec<Decl>, Vec<String>) {
+    let doc = match metrics_doc(setting) {
+        Ok(doc) => doc,
+        Err(why) => return (Vec::new(), vec![why]),
+    };
+    let (mut out, mut errors) = (Vec::new(), Vec::new());
+    for (key, decl) in doc {
+        let sources = MEASURES.iter().find(|(k, _)| *k == key).map(|(_, s)| *s);
+        let refuse = match (decl.as_object(), sources) {
+            (None, _) => Some("decl is not an object"),
+            (_, None) => Some("no measure of that name in the score board"),
+            (Some(d), Some(_)) => {
+                let better = d.get("better").and_then(Value::as_str);
+                let target = d.get("target");
+                if py_text(d.get("row")).trim().is_empty() {
+                    Some("decl names no problem row")
+                } else if !matches!(better, Some("up" | "down")) {
+                    Some("better is not up|down")
+                } else if !(target == Some(&json!("live")) || target.is_some_and(Value::is_number)) {
+                    Some("target is not a number or \"live\"")
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(why) = refuse {
+            errors.push(format!("{key}: {why}"));
+            continue;
+        }
+        let d = decl.as_object().expect("checked above");
+        let named = |k: &str| d.get(k).filter(|v| truthy(v)).map(|v| py_text(Some(v)));
+        out.push(Decl {
+            row: py_text(d.get("row")).trim().to_string(),
+            target: d["target"].clone(),
+            better: d["better"].as_str().unwrap_or_default().to_string(),
+            project: named("project"),
+            repo: named("repo"),
+            sources: sources.expect("checked above").to_vec(),
+            key,
+        });
+    }
+    (out, errors)
+}
+
+/// One source's reading (gen3's per-source dict): `unread` names why it did not read.
+#[derive(Clone, Debug, Default)]
+struct Src {
+    unread: Option<String>,
+    rows: TaskRows,
+    elapsed_s: Option<f64>,
+    tip: Option<String>,
+    /// (sha, unix time) newest first.
+    reflog: Vec<(String, f64)>,
+    day_updates: Option<usize>,
+    state: Option<&'static str>,
+    sha: Option<String>,
+    at: Option<f64>,
+    failing: f64,
+    keeper: bool,
+    board: Option<Value>,
+}
+
+fn unread(why: impl Into<String>) -> Src {
+    Src { unread: Some(why.into()), ..Src::default() }
+}
+
+/// Read `projects` from `<global_dir>/registry.json` through `shared_target` + `read_regular`.
+/// Absent registry returns an empty map; corrupt JSON, missing `projects`, or a non-regular target fails closed.
+fn registry_projects(global_dir: &Path) -> Result<Map<String, Value>, String> {
+    let reg = global_dir.join("registry.json");
+    let target = match fleetd_infra::fs::shared_target(&reg) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(format!("registry.json unreadable ({e})")),
+    };
+    let bytes = match fleetd_infra::fs::read_regular(&target) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(format!("registry.json unreadable ({e})")),
+    };
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| format!("registry.json unreadable ({e})"))?;
+    doc.get("projects")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| "registry.json has no projects object".into())
+}
+
+fn project_path(projects: &Map<String, Value>, name: &str) -> Option<String> {
+    projects
+        .get(name)
+        .and_then(|p| p.get("path"))
+        .filter(|p| truthy(p))
+        .map(|p| py_text(Some(p)))
+}
+
+/// gen3 _project_repo: a declaring metric's `repo`, else the registered path of the first declaring project.
+/// After gen1 `projects.fleet` retirement (row 15), `"fleet"` resolves to `"fleet-gen5"` when `"fleet"` is absent,
+/// and never falls back to gen3 `"fleet-rebuild"`.
+fn project_repo(binds: &Binds, decls: &[&Decl]) -> Result<String, String> {
+    if let Some(repo) = decls.iter().find_map(|d| d.repo.clone()) {
+        return Ok(repo);
+    }
+    let projects = registry_projects(&binds.global_dir)?;
+    if let Some(project) = decls.iter().find_map(|d| d.project.as_deref()) {
+        let path = project_path(&projects, project).or_else(|| {
+            if project == GEN1_FLEET_PROJECT {
+                project_path(&projects, GEN5_FLEET_PROJECT)
+            } else {
+                None
+            }
+        });
+        return path.ok_or_else(|| format!("project {project} names no repo path"));
+    }
+    Err("no metric declared a repo or a project".into())
+}
+
+fn git(repo: &str, args: &[&str]) -> Result<String, String> {
+    if repo.is_empty() || repo.contains('\0') {
+        return Err("invalid repo path".into());
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(fleetd_infra::child::QUIET_GIT)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    let ran = fleetd_infra::child::capped(&mut cmd, None, GIT_TIMEOUT, GIT_OUTPUT_MAX + 1)
+        .map_err(|e| format!("git did not start: {e}"))?;
+    if !ran.finished() {
+        return Err(format!("timed out after {}s", GIT_TIMEOUT.as_secs()));
+    }
+    if ran.out.len() > GIT_OUTPUT_MAX {
+        return Err(format!("git stdout exceeded {GIT_OUTPUT_MAX} bytes"));
+    }
+    if ran.ok() { Ok(ran.out_text()) } else { Err(head(ran.err_text().trim(), 160)) }
+}
+
+/// gen3 _src_trunk_git: origin/main's tip and its reflog, each move at its unix time.
+fn src_trunk_git(binds: &Binds, decls: &[&Decl], now: f64) -> Src {
+    let repo = match project_repo(binds, decls) {
+        Ok(repo) => repo,
+        Err(why) => return unread(why),
+    };
+    let tip = match git(&repo, &["rev-parse", "origin/main"]) {
+        Ok(tip) => tip.trim().to_string(),
+        Err(why) => return unread(format!("git rev-parse origin/main failed: {why}")),
+    };
+    let log = match git(&repo, &["log", "-g", "--date=unix", "--format=%H %gD", "refs/remotes/origin/main"]) {
+        Ok(log) => log,
+        Err(why) => return unread(format!("git reflog origin/main failed: {why}")),
+    };
+    let mut reflog = Vec::new();
+    for line in log.lines() {
+        let Some(sha) = line.split_whitespace().next() else { continue };
+        let Some(mark) = line.find("@{").map(|at| &line[at + 2..]) else { continue };
+        let Some(epoch) = mark.split('}').next().and_then(|e| e.parse::<i64>().ok()) else { continue };
+        reflog.push((sha.to_string(), epoch as f64));
+    }
+    let day = reflog.iter().filter(|(_, at)| now - at <= DAY).count();
+    let day_updates = (!reflog.is_empty()).then_some(day);
+    Src { tip: Some(tip), reflog, day_updates, ..Src::default() }
+}
+
+/// gen3 _src_trunk_ci: the newest keeper verdict the land meter folded. Its `red` is the meter's count (landmeter.py:740)
+/// or a list of the red modules.
+fn src_trunk_ci(binds: &Binds) -> Src {
+    let Some(read) = binds.verdicts else {
+        return unread("the land meter is not composed here; no keeper verdict is available");
+    };
+    let verdicts: Vec<Value> = read().into_iter().filter(Value::is_object).collect();
+    let at_of = |v: &Value| v.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+    // Python's max: the first of the newest.
+    let Some(newest) = verdicts.iter().fold(None::<&Value>, |best, v| match best {
+        Some(b) if at_of(v) <= at_of(b) => Some(b),
+        _ => Some(v),
+    }) else {
+        return unread("the land meter has folded no keeper verdict");
+    };
+    let red = newest.get("red").cloned().unwrap_or(Value::Null);
+    let failing = match &red {
+        Value::Array(a) => a.len() as f64,
+        Value::String(s) => s.chars().count() as f64,
+        v if !truthy(v) => 0.0,
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        _ => 1.0,
+    };
+    Src {
+        state: Some(if truthy(&red) { "RED" } else { "GREEN" }),
+        sha: newest.get("sha").filter(|s| truthy(s)).map(|s| py_text(Some(s))),
+        at: newest.get("at").and_then(Value::as_f64),
+        failing,
+        keeper: true,
+        ..Src::default()
+    }
+}
+
+/// gen3 _src_task_list: the task fold, timed.
+fn src_task_list(binds: &Binds) -> Src {
+    let Some(read) = binds.read_tasks else {
+        return unread("the task fold is not bound here");
+    };
+    let started = Instant::now();
+    let got = read();
+    let elapsed = started.elapsed().as_secs_f64();
+    match got {
+        Ok(rows) => Src { rows, elapsed_s: Some(elapsed), ..Src::default() },
+        Err(why) => Src { unread: Some(why), elapsed_s: Some(elapsed), ..Src::default() },
+    }
+}
+
+fn read_source(name: &'static str, binds: &Binds, decls: &[Decl], now: f64, sources: &mut BTreeMap<&'static str, Src>, order: &mut Vec<&'static str>) {
+    if sources.contains_key(name) {
+        return;
+    }
+    if name == "task_work" {
+        read_source("task_list", binds, decls, now, sources, order);
+    }
+    let mine: Vec<&Decl> = decls.iter().filter(|d| d.sources.contains(&name)).collect();
+    let got = match name {
+        "task_list" => src_task_list(binds),
+        // gen3 _src_task_work: fleetd's work-state join is composed per task call, not as a board-wide read.
+        "task_work" => {
+            let tl = &sources["task_list"];
+            unread(tl.unread.clone().unwrap_or_else(|| "the work-state join is not composed for a board-wide read".into()))
+        }
+        "trunk_git" => src_trunk_git(binds, &mine, now),
+        "trunk_ci" => src_trunk_ci(binds),
+        "capacity_board" => match binds.board_read {
+            None => unread("the capacity board's lanes fold is not composed for a refresh"),
+            Some(read) => Src { board: Some(read(mine.iter().find_map(|d| d.project.as_deref()))), ..Src::default() },
+        },
+        other => unread(format!("no source named {other}")),
+    };
+    sources.insert(name, got);
+    order.push(name);
+}
+
+/// One measure's answer: its value (None is UNKNOWN), its detail, and a target the source names in place of the decl's.
+struct Got {
+    value: Option<f64>,
+    detail: String,
+    target: Option<Value>,
+}
+
+fn got(value: Option<f64>, detail: impl Into<String>) -> Got {
+    Got { value, detail: detail.into(), target: None }
+}
+
+fn project_rows<'a>(tl: &'a Src, project: Option<&str>) -> Vec<&'a Map<String, Value>> {
+    tl.rows
+        .values()
+        .filter(|row| {
+            let of = py_text(row.get("project")).trim().to_string();
+            project.is_none_or(|p| (!of.is_empty()).then_some(of.as_str()) == Some(p))
+        })
+        .collect()
+}
+
+fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
+    match decl.key.as_str() {
+        "main_reds" => {
+            let t = &s["trunk_ci"];
+            match (&t.sha, t.state) {
+                (Some(sha), Some(state)) if !(state == "RED" && t.failing == 0.0) => {
+                    got(Some(t.failing), format!("sha={} state={state}", head(sha, 12)))
+                }
+                _ => got(None, format!("unjudged: state={} why={}", t.state.unwrap_or("None"), t.unread.as_deref().unwrap_or("None"))),
+            }
+        }
+        "land_to_verdict_minutes" => {
+            let (t, g) = (&s["trunk_ci"], &s["trunk_git"]);
+            let (Some(sha), Some(at), true) = (&t.sha, t.at, t.keeper) else {
+                return got(None, format!("no keeper verdict: source={}", if t.keeper { "keeper" } else { "None" }));
+            };
+            let Some(i) = g.reflog.iter().rposition(|(r, _)| r == sha) else {
+                return got(None, format!("judged sha={} is not in the origin/main reflog", head(sha, 12)));
+            };
+            let took = (at - g.reflog[i].1) / 60.0;
+            let waited = if i > 0 { (now - g.reflog[i - 1].1) / 60.0 } else { 0.0 };
+            got(Some(took.max(waited)), format!("sha={} verdict_after={:.0}m", head(sha, 12), took))
+        }
+        "open_fleet_rows" => {
+            let tl = &s["task_list"];
+            if let Some(why) = &tl.unread {
+                return got(None, format!("task ledger unread: {why}"));
+            }
+            let rows = project_rows(tl, decl.project.as_deref());
+            if rows.is_empty() {
+                return got(None, "empty list, so not trusted as a zero");
+            }
+            let open = rows.iter().filter(|r| r.get("status").and_then(Value::as_str).is_some_and(|st| OPEN_STATUSES.contains(&st))).count();
+            got(Some(open as f64), format!("open={open} of {} rows", rows.len()))
+        }
+        "new_non_owner_rows_24h" => {
+            let tl = &s["task_list"];
+            if let Some(why) = &tl.unread {
+                return got(None, format!("task ledger unread: {why}"));
+            }
+            let rows = project_rows(tl, decl.project.as_deref());
+            if rows.is_empty() {
+                return got(None, "empty list");
+            }
+            let new: Vec<_> = rows.iter().filter(|r| r.get("ts").and_then(Value::as_f64).is_some_and(|ts| now - ts < DAY)).collect();
+            let other = new.iter().filter(|r| r.get("origin").and_then(Value::as_str) != Some("owner")).count();
+            got(Some(other as f64), format!("of {} filed", new.len()))
+        }
+        "task_list_seconds" => {
+            let tl = &s["task_list"];
+            match &tl.unread {
+                Some(why) => got(None, format!("task ledger unread: {why}")),
+                None => got(tl.elapsed_s, "wall at the in-process read"),
+            }
+        }
+        "lanes_running" => {
+            let b = &s["capacity_board"];
+            if let Some(why) = &b.unread {
+                return got(None, format!("lanes unread: {why}"));
+            }
+            let lanes = b.board.as_ref().and_then(|bd| bd.get("projects")).and_then(|p| p.get(decl.project.as_deref().unwrap_or("")));
+            let lanes = lanes.and_then(|g| g.get("lanes"));
+            let running = lanes.and_then(|l| l.get("running")).and_then(Value::as_f64);
+            let target = lanes.and_then(|l| l.get("target")).filter(|t| truthy(t)).cloned();
+            match (lanes.filter(|l| l.is_object() && !l.get("unread").is_some_and(truthy)), running, target) {
+                (Some(_), Some(running), Some(target)) => Got {
+                    value: Some(running),
+                    detail: format!("target={}", py_text(Some(&target))),
+                    target: Some(target),
+                },
+                _ => got(None, format!("lanes unread: {}", lanes.map(Value::to_string).unwrap_or_else(|| "None".into()))),
+            }
+        }
+        "lands_24h" => {
+            let g = &s["trunk_git"];
+            match g.day_updates {
+                None => got(None, "origin/main reflog has no readable observations"),
+                Some(n) => got(Some(n as f64), format!("tip={}", head(g.tip.as_deref().unwrap_or("None"), 12))),
+            }
+        }
+        "landed_rows_still_open" => {
+            let tw = &s["task_work"];
+            got(None, tw.unread.clone().unwrap_or_else(|| "no composed work-state join".into()))
+        }
+        other => got(None, format!("no measure named {other}")),
+    }
+}
+
+fn identity(decl: &Decl) -> Value {
+    json!({
+        "key": decl.key, "row": decl.row, "project": decl.project, "repo": decl.repo, "target": decl.target,
+        "better": decl.better, "sources": decl.sources,
+    })
+}
+
+/// gen3 _status_of: UNKNOWN with no value or a "live" target; else off-target past the target on its worse side.
+fn status_of(decl: &Decl, value: Option<f64>, target: &Value) -> &'static str {
+    let (Some(value), Some(target)) = (value, target.as_f64()) else { return ST_UNKNOWN };
+    let gap = if decl.better == "down" { value - target } else { target - value };
+    if gap > 0.0 { ST_OFF } else { ST_ON }
+}
+
+fn number(setting: Setting, key: &str) -> Option<f64> {
+    setting(key)
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .filter(|n| n.is_finite())
+}
+
+/// gen3 _trim: the history kept, within its age and its count.
+fn trim(history: Vec<Value>, setting: Setting, now: f64) -> Vec<Value> {
+    let keep = number(setting, KEEP_KEY).map(|n| n as i64).unwrap_or(DEFAULT_KEEP).max(0) as usize;
+    let age = number(setting, AGE_KEY).unwrap_or(DEFAULT_AGE);
+    let tail: Vec<Value> = history.into_iter().filter(|h| h.get("at").and_then(Value::as_f64).is_some_and(|at| now - at <= age)).collect();
+    let from = tail.len().saturating_sub(keep);
+    tail[from..].to_vec()
+}
+
+/// gen3 state_path: `scoreboard.state_file` with `{state}` the state root, `~` expanded, made absolute.
+pub fn state_path(state_root: &Path, setting: Setting) -> PathBuf {
+    let raw = setting(STATE_KEY).filter(truthy).map(|v| py_text(Some(&v))).unwrap_or_else(|| DEFAULT_STATE.into());
+    let raw = raw.replace("{state}", &state_root.to_string_lossy());
+    let raw = match (raw.strip_prefix('~'), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home.to_string_lossy()),
+        _ => raw,
+    };
+    let path = PathBuf::from(raw);
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+/// gen3 load_state: the published snapshot, or why there is none. Never an invented board.
+pub fn load_state(path: &Path) -> Result<Value, String> {
+    let bytes = match fleetd_infra::fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("no refresh has published yet (fab score refresh)".into()),
+        Err(e) => return Err(format!("{} unreadable ({e})", path.display())),
+    };
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} unreadable ({e})", path.display()))?;
+    if doc.get("schema").and_then(Value::as_i64) != Some(SCHEMA) || !doc.get("metrics").is_some_and(Value::is_object) {
+        return Err(format!("{} is not a score snapshot", path.display()));
+    }
+    Ok(doc)
+}
+
+/// gen3 _write_state: the snapshot replaced whole under its sibling lock (`<path>.lock`, gen3 ledgerfile.locked).
+fn write_state(path: &Path, doc: &Value) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("score state lock unavailable ({}: the state path is a link)", path.display()));
+    }
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    let _held = fleetd_infra::fs::LockGuard::exclusive_until(Path::new(&lock), Instant::now() + LOCK_WAIT, Duration::from_millis(5))
+        .map_err(|e| format!("score state lock unavailable ({}: {e})", path.display()))?;
+    let bytes = fleetd_infra::pyjson::dumps_value(doc, Some(1), true) + "\n";
+    fleetd_infra::fs::replace_atomic(path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// gen3 refresh: one sampling pass -> (the published snapshot, the declaration's errors). Each distinct source reads once;
+/// a source that does not read leaves its metrics UNKNOWN naming it. Err: the snapshot did not publish.
+pub fn refresh(binds: &Binds, setting: Setting, now: f64) -> Result<(Value, Vec<String>), String> {
+    let (decls, errors) = metrics(setting);
+    let (mut sources, mut order) = (BTreeMap::new(), Vec::new());
+    for decl in &decls {
+        for name in &decl.sources {
+            read_source(name, binds, &decls, now, &mut sources, &mut order);
+        }
+    }
+    let path = state_path(&binds.state_root, setting);
+    let prev = load_state(&path).ok();
+    let prev_metrics = prev.as_ref().and_then(|p| p.get("metrics")).and_then(Value::as_object).cloned().unwrap_or_default();
+    let (mut metrics, mut transitions) = (Map::new(), Vec::new());
+    for decl in &decls {
+        let blind = decl.sources.iter().find_map(|s| sources[s].unread.as_ref().map(|why| (s, why)));
+        let got = match blind {
+            Some((name, why)) => got(None, format!("source {name} unread: {why}")),
+            None => measure(decl, &sources, now),
+        };
+        let value = got.value.filter(|v| v.is_finite());
+        let target = got.target.clone().unwrap_or_else(|| decl.target.clone());
+        let status = status_of(decl, value, &target);
+        let ident = identity(decl);
+        let old = prev_metrics.get(&decl.key).filter(|o| o.get("identity") == Some(&ident));
+        let mut history: Vec<Value> = old.and_then(|o| o.get("history")).and_then(Value::as_array).cloned().unwrap_or_default();
+        history.push(json!({"at": now, "value": value, "status": status, "target": target}));
+        let history = trim(history, setting, now);
+        let detail = head(&got.detail.split_whitespace().collect::<Vec<_>>().join(" "), 200);
+        let reading = json!({
+            "value": value, "observed_at": now, "target": target, "status": status,
+            "provenance": format!("refresh sources=[{}]", decl.sources.join(",")), "detail": detail,
+        });
+        if let Some(prior) = old.and_then(|o| o.get("latest")).and_then(|l| l.get("status")).filter(|p| !p.is_null()) {
+            if prior != &json!(status) {
+                transitions.push(json!({"key": decl.key, "row": decl.row, "from": prior, "to": status, "at": now}));
+            }
+        }
+        metrics.insert(decl.key.clone(), json!({"row": decl.row, "latest": reading, "identity": ident, "history": history}));
+    }
+    let doc = json!({
+        "schema": SCHEMA, "refreshed_at": now, "sources_read": order, "metrics": metrics, "transitions": transitions,
+    });
+    write_state(&path, &doc)?;
+    Ok((doc, errors))
+}
+
+/// gen3 _blind: no declared metric read anything (no metric at all included).
+pub fn blind(doc: &Value) -> bool {
+    !doc.get("metrics")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.values().any(|slot| slot["latest"]["status"] != json!(ST_UNKNOWN)))
+}
+
+/// Python `"%g" % f` for integer-valued numbers (gen3 `fleetd/scoreverb.py:430`).
+fn fmt_g(f: f64) -> String {
+    if !f.is_finite() {
+        return fleetd_infra::pyjson::float_repr(f);
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    if f.abs() < 1_000_000.0 && f.fract() == 0.0 {
+        return (f as i64).to_string();
+    }
+    let exp = format!("{f:.5e}");
+    let Some((mant, exp_part)) = exp.split_once('e') else {
+        return exp;
+    };
+    let mant = if mant.contains('.') {
+        mant.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        mant
+    };
+    let exp_num: i32 = exp_part.parse().unwrap_or(0);
+    format!("{mant}e{exp_num:+03}")
+}
+
+/// gen3 `scoreverb._fmt` (`fleetd/scoreverb.py:429-430`).
+fn fmt_val(v: &Value) -> String {
+    match v {
+        Value::Null => "?".into(),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                fmt_g(i as f64)
+            } else if let Some(u) = n.as_u64() {
+                fmt_g(u as f64)
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() != 0.0 {
+                    format!("{f:.1}")
+                } else {
+                    fmt_g(f)
+                }
+            } else {
+                n.to_string()
+            }
+        }
+        other => py_text(Some(other)),
+    }
+}
+
+/// gen3 `scoreverb.score_lines` (`fleetd/scoreverb.py:433-442`): tabular board over a published snapshot.
+pub fn score_lines(doc: &Value) -> Vec<String> {
+    let mut out = vec!["  metric                     value   target   status      detail".to_owned()];
+    let Some(metrics) = doc.get("metrics").and_then(Value::as_object) else {
+        return out;
+    };
+    for (key, slot) in metrics {
+        let latest = slot.get("latest");
+        let val_str = match latest.and_then(|l| l.get("value")).filter(|v| !v.is_null()) {
+            Some(v) => fmt_val(v),
+            None => "UNKNOWN".to_owned(),
+        };
+        let tgt_str = match latest.and_then(|l| l.get("target")) {
+            Some(Value::String(s)) if s == "live" => "live".to_owned(),
+            Some(v) => fmt_val(v),
+            None => "?".to_owned(),
+        };
+        let status = latest
+            .and_then(|l| l.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or(ST_UNKNOWN);
+        let detail = head(
+            &latest
+                .and_then(|l| l.get("detail"))
+                .map(|d| py_text(Some(d)))
+                .unwrap_or_default(),
+            40,
+        );
+        out.push(format!("  {key:<26} {val_str:<7} {tgt_str:<8} {status:<11} {detail}"));
+    }
+    out
+}
+
+fn asks_help(args: &[&str]) -> bool {
+    args.iter().any(|a| matches!(*a, "-h" | "--help" | "help"))
+}
+
+/// gen3 `scoreverb.serve` (`fleetd/scoreverb.py:449-471`): `fab score [refresh] [--json]`.
+pub fn serve(binds: &Binds, args: &[&str], setting: Setting, now: f64) -> fleetd_infra::duty::CliAnswer {
+    use fleetd_infra::duty::CliAnswer;
+    if asks_help(args) {
+        return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());
+    }
+    if let Some(bad) = args.iter().find(|a| !matches!(**a, "refresh" | "--json")) {
+        return CliAnswer {
+            lines: Vec::new(),
+            notes: vec![format!("fab score: unknown word {}", fleetd_infra::text::repr(bad)), USAGE.to_owned()],
+            rc: 2,
+        };
+    }
+    let as_json = args.contains(&"--json");
+    if args.contains(&"refresh") {
+        return match refresh(binds, setting, now) {
+            Ok((doc, errors)) => {
+                let lines = if as_json {
+                    vec![fleetd_infra::pyjson::dumps_value(&doc, Some(1), true)]
+                } else {
+                    score_lines(&doc)
+                };
+                CliAnswer {
+                    lines,
+                    notes: errors,
+                    rc: if blind(&doc) { NO_READING_RC } else { 0 },
+                }
+            }
+            Err(why) => CliAnswer::refuse(1, format!("fab score: {why}")),
+        };
+    }
+    let path = state_path(&binds.state_root, setting);
+    let doc = match load_state(&path) {
+        Ok(doc) => doc,
+        Err(why) => return CliAnswer::refuse(1, format!("fab score: {why}")),
+    };
+    let (_decls, errors) = metrics(setting);
+    let lines = if as_json {
+        vec![fleetd_infra::pyjson::dumps_value(&doc, Some(1), true)]
+    } else {
+        score_lines(&doc)
+    };
+    CliAnswer { lines, notes: errors, rc: 0 }
+}
+
+/// Shared reader for the resident's task fold (`fleetd-tasks` union rows).
+pub type TasksReader = Arc<dyn Fn() -> Result<TaskRows, String> + Send + Sync>;
+/// Shared reader for the land meter's folded keeper verdicts.
+pub type VerdictsReader = Arc<dyn Fn() -> Vec<Value> + Send + Sync>;
+/// Shared reader for fab settings (`scoreboard.*`).
+pub type SettingReader = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
+
+/// Duty 14's served `fab score [refresh] [--json]` door (`fleetd/seats/ops.py:1181` `score_verb`,
+/// `fleetd/scoreverb.py:449` `serve`).
+pub struct Score {
+    global: PathBuf,
+    state_root: PathBuf,
+    read_tasks: Option<TasksReader>,
+    verdicts: Option<VerdictsReader>,
+    setting: Option<SettingReader>,
+    shipped_fab: OnceLock<fleetd_store::settings::catalog::Catalog>,
+}
+
+impl Score {
+    pub fn new(global: &Path, state_root: &Path) -> Self {
+        Self {
+            global: global.to_path_buf(),
+            state_root: state_root.to_path_buf(),
+            read_tasks: None,
+            verdicts: None,
+            setting: None,
+            shipped_fab: OnceLock::new(),
+        }
+    }
+
+    pub fn with_tasks(mut self, read_tasks: TasksReader) -> Self {
+        self.read_tasks = Some(read_tasks);
+        self
+    }
+
+    pub fn with_verdicts(mut self, verdicts: VerdictsReader) -> Self {
+        self.verdicts = Some(verdicts);
+        self
+    }
+
+    pub fn with_setting(mut self, setting: SettingReader) -> Self {
+        self.setting = Some(setting);
+        self
+    }
+}
+
+/// gen3 `fleetd/seats/ops.py:53` (`WRITES`: `("score", "refresh")`) and `:156` (help never writes).
+fn words_write(request: &Map<String, Value>) -> bool {
+    let words = fleetd_infra::duty::words(request).unwrap_or_default();
+    if words.first().map(String::as_str) != Some("score") {
+        return false;
+    }
+    let tail: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    !asks_help(&tail) && tail.contains(&"refresh")
+}
+
+impl fleetd_infra::duty::Duty for Score {
+    fn number(&self) -> u8 {
+        14
+    }
+    fn ops(&self) -> &[&'static str] {
+        &[]
+    }
+    fn verbs(&self) -> &[&'static str] {
+        &["score"]
+    }
+    fn writes(&self, op: &str) -> Option<fleetd_infra::duty::Writes> {
+        (op == fleetd_infra::duty::WORDS_OP).then_some(words_write as fleetd_infra::duty::Writes)
+    }
+    fn call(&self, call: &fleetd_infra::duty::Call<'_>) -> Result<Value, fleetd_infra::duty::Refusal> {
+        if call.caller.is_none() {
+            return Err(fleetd_infra::duty::Refusal::new("authentication_required"));
+        }
+        let words = call.words();
+        if call.op != fleetd_infra::duty::WORDS_OP || words.first().map(String::as_str) != Some("score") {
+            return Err(fleetd_infra::duty::Refusal::new("unsupported_operation"));
+        }
+        let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+        let now = fleetd_infra::time::UtcTimestamp::now()
+            .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+            .unwrap_or(0.0);
+        let tasks_closure = self.read_tasks.as_ref().map(|f| move || f());
+        let verdicts_closure = self.verdicts.as_ref().map(|f| move || f());
+        let binds = Binds {
+            state_root: self.state_root.clone(),
+            global_dir: self.global.clone(),
+            read_tasks: tasks_closure.as_ref().map(|f| f as &dyn Fn() -> Result<TaskRows, String>),
+            verdicts: verdicts_closure.as_ref().map(|f| f as &dyn Fn() -> Vec<Value>),
+            board_read: None,
+        };
+        let setting = |key: &str| -> Option<Value> {
+            if let Some(reader) = &self.setting {
+                reader(key)
+            } else {
+                self.shipped_fab
+                    .get_or_init(fleetd_store::settings::catalog::Catalog::shipped_fab)
+                    .default_of(key)
+                    .map(fleetd_store::settings::val::to_serde)
+            }
+        };
+        Ok(serve(&binds, &args, &setting, now).to_value())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_val_matches_gen3_python_fmt() {
+        assert_eq!(fmt_val(&Value::Null), "?");
+        assert_eq!(fmt_val(&json!(0)), "0");
+        assert_eq!(fmt_val(&json!(0.0)), "0");
+        assert_eq!(fmt_val(&json!(1.0)), "1");
+        assert_eq!(fmt_val(&json!(1.25)), "1.2");
+        assert_eq!(fmt_val(&json!(1.26)), "1.3");
+        assert_eq!(fmt_val(&json!(2.5)), "2.5");
+        assert_eq!(fmt_val(&json!(30)), "30");
+        assert_eq!(fmt_val(&json!(1_000_000.0)), "1e+06");
+        assert_eq!(fmt_val(&json!(123_456.0)), "123456");
+    }
+
+    #[test]
+    fn serve_formats_table_handles_help_errors_and_blind_rc() {
+        let dir = std::env::temp_dir().join(format!("gen5-score-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let binds = Binds {
+            state_root: dir.clone(),
+            global_dir: dir.clone(),
+            read_tasks: None,
+            verdicts: None,
+            board_read: None,
+        };
+        let no_settings = |_: &str| None;
+
+        let help = serve(&binds, &["--help"], &no_settings, 1_700_000_000.0);
+        assert_eq!(help.rc, 0);
+        assert_eq!(help.lines[0], "usage: fab score [refresh] [--json]");
+
+        let bad = serve(&binds, &["nope"], &no_settings, 1_700_000_000.0);
+        assert_eq!(bad.rc, 2);
+        assert_eq!(bad.notes[0], "fab score: unknown word 'nope'");
+
+        let missing = serve(&binds, &[], &no_settings, 1_700_000_000.0);
+        assert_eq!(missing.rc, 1);
+        assert_eq!(missing.notes[0], "fab score: no refresh has published yet (fab score refresh)");
+
+        let blind_ans = serve(&binds, &["refresh", "--json"], &no_settings, 1_700_000_000.0);
+        assert_eq!(blind_ans.rc, NO_READING_RC);
+
+        let table = serve(&binds, &[], &no_settings, 1_700_000_001.0);
+        assert_eq!(table.rc, 0);
+        assert_eq!(table.lines[0], "  metric                     value   target   status      detail");
+        assert_eq!(table.lines.len(), 9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gen5-score-{label}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fleet_decl(project: &str) -> Decl {
+        Decl {
+            key: "lands_24h".into(),
+            row: "fleet/443".into(),
+            target: json!(24),
+            better: "up".into(),
+            project: Some(project.into()),
+            repo: None,
+            sources: vec!["trunk_git"],
+        }
+    }
+
+    fn binds_at(dir: &Path) -> Binds<'static> {
+        Binds {
+            state_root: dir.to_path_buf(),
+            global_dir: dir.to_path_buf(),
+            read_tasks: None,
+            verdicts: None,
+            board_read: None,
+        }
+    }
+
+    #[test]
+    fn project_repo_resolves_fleet_gen5_after_row15_and_never_gen3() {
+        let dir = scratch("row15");
+        let binds = binds_at(&dir);
+        let fleet = fleet_decl("fleet");
+        let other = fleet_decl("other");
+
+        // Post-Row-15 live registry: gen1 `projects.fleet` retired, `fleet-gen5` active beside gen3 `fleet-rebuild`.
+        let post_row15 = json!({
+            "projects": {
+                "fleet-gen5": {"path": "/srv/fleet-gen5"},
+                "fleet-rebuild": {"path": "/srv/fleet-rebuild"}
+            }
+        });
+        std::fs::write(dir.join("registry.json"), post_row15.to_string()).unwrap();
+        assert_eq!(project_repo(&binds, &[&fleet]).unwrap(), "/srv/fleet-gen5");
+        assert_eq!(
+            project_repo(&binds, &[&other]).unwrap_err(),
+            "project other names no repo path"
+        );
+
+        // Post-Row-17 rename: exact `projects.fleet` wins over `fleet-gen5`.
+        let post_rename = json!({
+            "projects": {
+                "fleet": {"path": "/srv/fleet"},
+                "fleet-gen5": {"path": "/srv/fleet-gen5"}
+            }
+        });
+        std::fs::write(dir.join("registry.json"), post_rename.to_string()).unwrap();
+        assert_eq!(project_repo(&binds, &[&fleet]).unwrap(), "/srv/fleet");
+
+        // Gen3-only registry: never falls back to `fleet-rebuild`.
+        let gen3_only = json!({
+            "projects": {
+                "fleet-rebuild": {"path": "/srv/fleet-rebuild"}
+            }
+        });
+        std::fs::write(dir.join("registry.json"), gen3_only.to_string()).unwrap();
+        assert_eq!(
+            project_repo(&binds, &[&fleet]).unwrap_err(),
+            "project fleet names no repo path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_projects_fails_closed_on_corrupt_or_symlink_dir() {
+        let dir = scratch("regfail");
+        let binds = binds_at(&dir);
+        let fleet = fleet_decl("fleet");
+
+        // Absent registry keeps the exact missing-repo message.
+        assert_eq!(
+            project_repo(&binds, &[&fleet]).unwrap_err(),
+            "project fleet names no repo path"
+        );
+
+        // Corrupt JSON must not collapse to "names no repo path".
+        std::fs::write(dir.join("registry.json"), b"{not json").unwrap();
+        let corrupt = project_repo(&binds, &[&fleet]).unwrap_err();
+        assert!(corrupt.starts_with("registry.json unreadable"), "{corrupt}");
+
+        // Object missing `projects` fails closed.
+        std::fs::write(dir.join("registry.json"), json!({"schema": 1}).to_string()).unwrap();
+        assert_eq!(
+            project_repo(&binds, &[&fleet]).unwrap_err(),
+            "registry.json has no projects object"
+        );
+
+        // Symlink to directory fails closed via shared_target.
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::remove_file(dir.join("registry.json")).unwrap();
+        std::os::unix::fs::symlink(&subdir, dir.join("registry.json")).unwrap();
+        let dirlink = project_repo(&binds, &[&fleet]).unwrap_err();
+        assert!(dirlink.starts_with("registry.json unreadable"), "{dirlink}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_reads_fleet_gen5_trunk_git_and_disables_repo_fsmonitor() {
+        let dir = scratch("trunk-git");
+        let repo = dir.join("fleet-gen5");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let ran = std::process::Command::new("git")
+                .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                ran.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            String::from_utf8_lossy(&ran.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let one = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["update-ref", "--create-reflog", "-m", "fetch", "refs/remotes/origin/main", &one]);
+        run_git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let two = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["update-ref", "--create-reflog", "-m", "fetch", "refs/remotes/origin/main", &two]);
+        let marker = dir.join("fsmonitor-pwned");
+        let hostile = format!("touch {}", marker.display());
+        run_git(&["config", "core.fsmonitor", &hostile]);
+        run_git(&["config", "core.hooksPath", "/tmp/hostile-hooks"]);
+
+        // Verify git() overrides repo-local core.fsmonitor and core.hooksPath.
+        let repo_str = repo.to_string_lossy().into_owned();
+        assert_eq!(git(&repo_str, &["config", "--get", "core.fsmonitor"]).unwrap().trim(), "false");
+        assert_eq!(git(&repo_str, &["config", "--get", "core.hooksPath"]).unwrap().trim(), "/dev/null");
+        assert!(!marker.exists(), "hostile core.fsmonitor must not execute");
+
+        // Post-Row-15 registry with only `fleet-gen5`: `refresh` reads `lands_24h` live.
+        let reg = json!({
+            "projects": {
+                "fleet-gen5": {"path": repo_str}
+            }
+        });
+        std::fs::write(dir.join("registry.json"), reg.to_string()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let binds = binds_at(&dir);
+        let no_settings = |_: &str| None;
+        let (doc, errors) = refresh(&binds, &no_settings, now).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let lands = &doc["metrics"]["lands_24h"]["latest"];
+        assert_eq!(lands["value"].as_f64(), Some(2.0), "{doc}");
+        assert_eq!(lands["status"], json!(ST_OFF), "{doc}");
+        assert_eq!(lands["detail"], json!(format!("tip={}", &two[..12])), "{doc}");
+        assert!(!marker.exists(), "hostile core.fsmonitor must not execute during refresh");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_ignores_non_finite_history_settings() {
+        let now = 1_700_000_000.0;
+        let history = vec![json!({"at": now - 60.0, "value": 1.0, "status": ST_ON, "target": 0})];
+        let bad = |key: &str| match key {
+            AGE_KEY => Some(json!("NaN")),
+            KEEP_KEY => Some(json!("inf")),
+            _ => None,
+        };
+        let kept = trim(history, &bad, now);
+        assert_eq!(kept.len(), 1, "NaN/Inf settings must fall back to defaults instead of wiping history");
+    }
+}

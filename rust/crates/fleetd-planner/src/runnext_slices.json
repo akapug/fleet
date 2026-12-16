@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "note": "Which parts of gen3 fleetd/runnext.py are in gen5 yet. The module is the unit: a slice lands whole (the functions it names) with teeth that set a setting and see gen3's effect, and a row flips only on those teeth. Read from gen3 fleetd/runnext.py (1189 lines).",
+  "source": "fleetd/runnext.py",
+  "gen5_home": "rust/crates/fleetd-planner/src/runnext.rs",
+  "slices": [
+    {
+      "name": "rank",
+      "gen3": ["_num", "leading", "projection", "pools", "pain_slug", "_rank_time", "rank", "seat_yield", "seat_mood", "_fits", "pool_work", "_taker"],
+      "lines": "106-365",
+      "state": "open",
+      "why": "The core: turn the raw pool projections into ranked work, with each seat's room, yield and mood deciding who takes it. It reads the settings this module owns (runnext.cores_per_lane, runnext.prefer, runnext.yield_basis, runnext.mood_unhappy_at, runnext.pain_days, runnext.pain_lift) and nothing else."
+    },
+    {
+      "name": "inputs",
+      "gen3": ["check_inputs", "input_lines", "_input"],
+      "lines": "366-440",
+      "state": "open",
+      "why": "The plan's input lines: what each reader answered and what it could not (capacity, tasks, signals), each as UNKNOWN naming its reason, never an empty guess."
+    },
+    {
+      "name": "plan",
+      "gen3": ["plan"],
+      "lines": "441-551",
+      "state": "open",
+      "why": "The whole-plan answer, which composes the slices above."
+    },
+    {
+      "name": "signals",
+      "gen3": ["bind_signals", "read_signals", "_gitdir", "_common", "ref_age", "trunk_ref", "discover_repos", "_git_landed", "Signals"],
+      "lines": "552-766",
+      "state": "open",
+      "why": "The join signals (land freshness per repo, from git) that rank reads. It needs the repos' git reads, which are their own port."
+    },
+    {
+      "name": "summary",
+      "gen3": ["mood_summary", "summary", "signal_lines"],
+      "lines": "767-842",
+      "state": "open",
+      "why": "The one-line summaries a human reads; depends on signals."
+    },
+    {
+      "name": "tick",
+      "gen3": ["_q", "_seats_yield", "top", "tick_text", "lead_sender", "Ticker"],
+      "lines": "843-949",
+      "state": "open",
+      "why": "The hourly tick that sends the project lead its top picks (runnext.tick_s, tick_first_s, tick_top, tick_seat). lead_sender is ported in planlead.rs, which mounts gen3 queue_pull's live tick (mount_lead_tick) on its no-join fallback text; Ticker and tick_text wait for the run-next join."
+    },
+    {
+      "name": "burst",
+      "gen3": ["lane_for", "burst_items", "stage"],
+      "lines": "950-1189",
+      "state": "open",
+      "why": "The staged burst queue (runnext.stage, burst.max_items, burst.readers and the claim words). `burst.title_chars` is the only queue.json key gen5 reads today."
+    }
+  ]
+}

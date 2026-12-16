@@ -1,0 +1,12 @@
+{
+  "about": "The kaomoji id rule (RULE.md) is shared with the agent service and lives in the kaomoji-id repo. Every file named under files is an unedited copy of that repo at commit; do not edit the copies here. To update: copy the files from the repo, set commit and each sha256 below, and run the fleetd-seats suite (kaomoji_id_vendored). A file whose sha256 is not its pin fails that test.",
+  "upstream": "github.com/akapug/kaomoji-id",
+  "commit": "9ca58eb6ab0898e31ca62c13086a4bfe7fa0fe3a",
+  "files": {
+    "RULE.md": "db0c435557525d7eb3f1a08815c228cd2df8b6198f230f056c6f7503b3598c32",
+    "vectors.json": "84c30974733dee5f33c9f966dc2cb177b3f04f94d5913a32afc3cfaf89c36616",
+    "name-vectors.json": "9533dca7651f4841ce58b510bfc3d086526966df56f5d2226f4662469aecbdfc",
+    "tables/unicode-16.0.0.json": "2dfc644305bd0c3534d708fbe76880d9e7af0895f15109d395e10ed8b733c283",
+    "tables/name-skeleton-16.0.0.json": "c65e828e234ab7bb3297827ad018ffc8ae57cfe9c7d1c98e40fb9081c9180e10"
+  }
+}

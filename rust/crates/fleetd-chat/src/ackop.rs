@@ -1,0 +1,766 @@
+//! gen3's ack door (`fleetd/chatread/ack.py`): `render_ack`, `ack_many`, `by_number`, `_ack_room`,
+//! `_checked_evidence`, `_mine` (recut old-label aliases), `_tell_asker` (signed `ask-close` row),
+//! `row_answers` (landmeter tracking), delegate-marked session suppression, shadowtap dry-run
+//! capture, and relayed owner directive mutations (`rel-` ids).
+
+use crate::ackop_cache::{load_directive_acts, owner_matches, DirectiveActs};
+use crate::address;
+use crate::deliverable;
+use crate::delivery;
+use crate::names::{canonical, clip, recipient_matches, seat_label};
+use crate::pending::{ack_acts, is_ask, recipients, record, Act, ASK_CLOSE};
+use crate::post;
+use crate::render::{ack_ids, launder, py_repr, truthy, Row};
+use crate::roster;
+use crate::settings::Settings;
+use crate::store::{dm_room, is_machine, now_ts, sign_row, slug, ChatStore, DM_PREFIX};
+use crate::types::ChatRow;
+use crate::wait::WakePlane;
+use fleetd_infra::fs::{open_no_follow, read_regular};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const USAGE: &str = "usage: fleet chat ack <id> [<id> ...] [done|blocked] [--reply ROWID|--sha SHA|--task ID] [--break-glass] [--note ...] [--seat S]  (a done on an [ACT] ask names its evidence; --note goes last, it takes the rest of the line)";
+const RELAY_USAGE: &str =
+    "usage: fleet chat ack <rel-id|owner-directive-id> done --sha SHA|--task ID|--reply TEXT | reopen | slug WORD";
+const EVIDENCE: [(&str, &str); 3] = [("--reply", "reply"), ("--sha", "sha"), ("--task", "task")];
+const DIRECTIVE_EVIDENCE: [&str; 3] = ["sha", "task", "reply"];
+pub use fleetd_seats::foldswitch::{keeper_name, KEEPER_SUFFIX};
+
+/// One captured write from `ack` dry-run / shadowtap observation (`ack.py:121-126`, `shadowtap.py`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowWrite {
+    pub target: PathBuf,
+    pub kind: &'static str,
+    pub data: Vec<u8>,
+    pub before: Option<(u64, u64, u64)>,
+}
+
+/// Optional shadowtap capture: when `dry_run` is true, appends are recorded here and NOT written
+/// to disk; when `dry_run` is false, real appends also record `(path, "append", data, before)`.
+#[derive(Debug, Default)]
+pub struct ShadowTap {
+    pub dry_run: bool,
+    pub writes: Mutex<Vec<ShadowWrite>>,
+}
+
+impl ShadowTap {
+    pub fn dry_run() -> Self { Self { dry_run: true, writes: Mutex::new(Vec::new()) } }
+    pub fn observer() -> Self { Self { dry_run: false, writes: Mutex::new(Vec::new()) } }
+    pub fn recorded(&self) -> Vec<ShadowWrite> { self.writes.lock().map(|g| g.clone()).unwrap_or_default() }
+}
+
+/// One ack answer on a row (`ack.py row_answers`, consumed by landmeter).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowAnswer {
+    pub row: String,
+    pub state: Option<String>,
+    pub task: Option<String>,
+    pub ts: Option<String>,
+}
+
+pub struct Acker<'a> {
+    pub store: &'a ChatStore,
+    pub settings: &'a Settings,
+}
+
+type Answer = (Vec<String>, Vec<String>, i64);
+
+fn rstr<'a>(m: &'a Row, k: &str) -> Option<&'a str> { m.get(k).and_then(Value::as_str) }
+fn rstr_or<'a>(m: &'a Row, k: &str, d: &'a str) -> &'a str { rstr(m, k).unwrap_or(d) }
+fn row_id(m: &Row) -> String { m.get("id").map(crate::render::py_str).unwrap_or_default() }
+fn short_id(s: &str) -> String { s.chars().take(8).collect() }
+
+fn err_ans(msg: impl Into<String>, usage: Option<&str>, rc: i64) -> Answer {
+    let mut notes = vec![msg.into()];
+    if let Some(u) = usage { notes.push(u.into()); }
+    (Vec::new(), notes, rc)
+}
+
+fn push_skip(skipped: &mut Vec<Skip>, tid: String, kind: &'static str, label: String, private_dm: bool) {
+    if !skipped.iter().any(|s| s.tid == tid) { skipped.push(Skip { tid, kind, label, private_dm }); }
+}
+
+/// `recut.led_names`: seats whose active recut has `lead_seat == seat` (excluding `seat` itself).
+pub fn recut_led_names(global_dir: &Path, seat: &str) -> Vec<String> {
+    let dir = fleetd_seats::foldswitch::record_dir(global_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in entries.flatten() {
+        let fname = item.file_name().to_string_lossy().to_string();
+        let Some(name) = fname.strip_suffix(".json") else {
+            continue;
+        };
+        let Some(doc) = fleetd_seats::foldswitch::read_cached(global_dir, name) else {
+            continue;
+        };
+        if fleetd_seats::foldswitch::active(Some(&doc))
+            && doc.get("lead_seat").and_then(Value::as_str) == Some(seat)
+            && name != seat
+        {
+            out.push(name.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `recut.old_labels`: active led names plus `<seat>.keeper` when a recut record proves the move.
+pub fn recut_old_labels(global_dir: &Path, seat: &str) -> Vec<String> {
+    let mut names = recut_led_names(global_dir, seat);
+    if fleetd_seats::foldswitch::read_cached(global_dir, seat).is_some() {
+        names.push(keeper_name(seat));
+    }
+    names
+}
+
+/// `ack._mine`: `seat` itself plus any recut old labels (`recut.old_labels`), read where the recut is written
+/// (`<fleet global>/.state/recuts`, `ChatStore::fleet_global`).
+pub fn mine_names(store: &ChatStore, seat: &str) -> Vec<String> {
+    let scf = canonical(seat).unwrap_or_default();
+    let base = if scf.is_empty() { seat } else { &scf };
+    let mut out: Vec<String> = (!scf.is_empty()).then_some(scf.clone()).into_iter().collect();
+    for n in recut_old_labels(store.fleet_global(), base) {
+        if !n.is_empty() && !out.contains(&n) { out.push(n); }
+    }
+    out
+}
+
+fn hexrun(v: &str, lo: usize, hi: usize) -> bool {
+    (lo..=hi).contains(&v.len()) && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn shape_ok(field: &str, v: &str) -> bool {
+    match field {
+        "reply" => hexrun(v, 6, 12),
+        "sha" => hexrun(v, 7, 40),
+        _ => {
+            let n = v.strip_prefix("task/").unwrap_or(v);
+            (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+/// Evidence flags in CLI order (`ack.py _evidence_flags` keeps an insertion-ordered dict;
+/// gen3 335838c557): `Vec<(field, value)>`, never a sorted map.
+type EvidencePairs = Vec<(String, String)>;
+
+fn ev_get<'a>(ev: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    ev.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// `ack.py _evidence_flags`.
+fn evidence_flags(args: &[String]) -> Result<(Vec<String>, EvidencePairs), String> {
+    let (mut rest, mut got, mut i) = (Vec::new(), Vec::new(), 0);
+    while i < args.len() {
+        let word = &args[i];
+        let (flag, value) = word.split_once('=').map_or((word.as_str(), None), |(f, v)| (f, Some(v.to_string())));
+        if let Some((_, field)) = EVIDENCE.iter().find(|(f, _)| *f == flag) {
+            let value = match value {
+                Some(v) => v,
+                None => {
+                    if i + 1 >= args.len() || args[i + 1].starts_with('-') { return Err(format!("{flag} needs a value")); }
+                    i += 1;
+                    args[i].clone()
+                }
+            };
+            if ev_get(&got, field).is_some() { return Err(format!("{flag} given twice")); }
+            let v = if *field == "reply" { value.trim().to_string() } else { value.trim().to_lowercase() };
+            got.push((field.to_string(), v));
+        } else {
+            rest.push(word.clone());
+        }
+        i += 1;
+    }
+    Ok((rest, got))
+}
+
+pub fn evidence_words(ev: &[(String, String)]) -> String {
+    EVIDENCE.iter().filter_map(|(_, field)| {
+        let v = ev_get(ev, field).filter(|v| !v.is_empty())?;
+        Some(if *field == "task" { format!("task/{}", v.rsplit('/').next().unwrap_or(v)) } else { format!("{field} {v}") })
+    }).collect::<Vec<_>>().join(", ")
+}
+
+/// `unchanged.said`.
+fn said(subject: &str, state: &str) -> String {
+    format!("{subject}: already {state}: nothing was written and nobody was told")
+}
+
+/// `ack.py NUMBER`: `[n]` or a bare n shorter than a shown id.
+fn number(t: &str) -> Option<String> {
+    let inner = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(t);
+    (!inner.is_empty() && inner.len() <= 7 && inner.bytes().all(|b| b.is_ascii_digit()) && (inner.len() != t.len() || t == inner))
+        .then(|| inner.to_string())
+}
+
+struct Skip { tid: String, kind: &'static str, label: String, private_dm: bool }
+
+/// The record of the owner's own words (the rows an owner directive's id names), resolved as its writer resolves it
+/// (`fleetd_infra::ownerwords`) under `ChatStore::fleet_global`, never the front's state root.
+fn owner_record_path(store: &ChatStore, settings: &Settings) -> PathBuf {
+    let raw = settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
+    fleetd_infra::ownerwords::record_path(store.fleet_global(), raw.as_ref().and_then(Value::as_str), None)
+}
+
+fn append_directive_line(path: &Path, row: &Map<String, Value>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let mut data = crate::store::canonical_json_bytes(&Value::Object(row.clone())).map_err(std::io::Error::other)?;
+    data.push(b'\n');
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).mode(0o600);
+    open_no_follow(path, &mut opts, false)?.write_all(&data)
+}
+
+fn valid_directive_slug(s: &str) -> bool {
+    let b = s.as_bytes();
+    (2..=24).contains(&b.len()) && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn write_directive(sidecar: &Path, act: &str, id: &str, seat: &str, extra: &[(&str, &str)]) -> Result<(), String> {
+    let mut row = Map::from_iter([("act".into(), json!(act)), ("id".into(), json!(id)), ("by".into(), json!(seat)), ("at".into(), json!(now_ts()))]);
+    for (k, v) in extra { row.insert((*k).into(), json!(v)); }
+    append_directive_line(sidecar, &row).map_err(|e| e.to_string())
+}
+
+/// Dashed record ids belong to directives. The old 8+ hex prefix and the hook's six-hex
+/// slug overlap chat, so neither may claim a chat hit, ambiguity or unreadable lane.
+fn owner_directive_call(
+    store: &ChatStore, settings: &Settings, rest: &[String], evidence: &[(String, String)], seat: &str,
+) -> Option<Answer> {
+    let id = rest.first()?;
+    let short = id.len() == 6;
+    if id.starts_with("rel-") || id.starts_with('-') || (!short && id.len() < 8) { return None; }
+    let action = match rest.get(1).map(|w| w.to_lowercase()) {
+        Some(w) => matches!(w.as_str(), "done" | "--done" | "reopen" | "slug"),
+        None => !evidence.is_empty(),
+    };
+    if !action { return None; }
+    let dashed = !short && id.contains('-');
+    if !dashed && !id.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    if short && seat.trim().is_empty() { return None; }
+    let record = owner_record_path(store, settings);
+    if dashed { return Some(render_relay_directive(&record, rest, evidence, seat, None)); }
+    let sidecar = fleetd_infra::ownerwords::acts_path(&record);
+    let scoped = if short {
+        if number(id).is_some() {
+            // A number printed by the last read (even a cut row) still belongs to chat.
+            let last = last_read(store, seat).ok()?;
+            if ["rows", "cut"].iter().any(|k| last.get(*k).and_then(|v| v.get(id.as_str())).is_some()) { return None; }
+        }
+        Some(load_directive_acts(&sidecar).ok()?)
+    } else {
+        None
+    };
+    let matches = owner_matches(&record, id, scoped.as_deref().map(|acts| (seat, acts))).ok()?;
+    if matches.is_empty() || (!short && matches.len() != 1) || !crate::locate::prefix_absent(store, id) { return None; }
+    let acts = scoped.unwrap_or_else(|| load_directive_acts(&sidecar).unwrap_or_else(|_| Arc::new(DirectiveActs::default())));
+    Some(render_relay_directive(&record, rest, evidence, seat, Some((matches, acts))))
+}
+
+/// `ack._render_relay_directive_ack`: authenticated close / reopen / slug on a `rel-...` directive, and on an owner directive
+/// (a row of the owner's record, gen3 `directives.close|reopen|rename` reached by `ownerwords.py`): the same sidecar line.
+fn render_relay_directive(
+    record: &Path, rest: &[String], evidence: &[(String, String)], seat: &str,
+    resolved: Option<(BTreeSet<String>, Arc<DirectiveActs>)>,
+) -> Answer {
+    // The router (`render_with`) sent this call here: a `rel-` id or what `owner_directive_call` read as an owner directive.
+    let Some(tid) = rest.first() else {
+        return err_ans("fleet chat: missing rel- or owner directive id", Some(RELAY_USAGE), 2);
+    };
+    let kind = if tid.starts_with("rel-") { "relayed" } else { "owner" };
+    let tail = &rest[1..];
+    let verb = tail.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "done".into());
+    let sidecar = fleetd_infra::ownerwords::acts_path(record);
+    let (candidates, acts) = match resolved {
+        Some((ids, acts)) => (Some(ids), acts),
+        None => (None, load_directive_acts(&sidecar).unwrap_or_else(|_| Arc::new(DirectiveActs::default()))),
+    };
+    let relays = &acts.relays;
+    let closed = &acts.closed;
+    let resolve_checked = || -> Result<String, String> {
+        if kind == "owner" {
+            // gen3 _assert_relay_actor binds only a relayed directive to its recipient; an owner directive is closed by the
+            // authenticated seat that did the work, as ownerwords.py close --by did.
+            if seat.trim().is_empty() {
+                return Err(format!("owner directive {tid} requires an authenticated seat command: fleet chat ack {tid} done --sha S|--task T|--reply R (or reopen | slug WORD)"));
+            }
+            let matches = match candidates {
+                Some(ids) => ids,
+                None => owner_matches(record, tid, None)?,
+            };
+            return match matches.len() {
+                1 => Ok(matches.into_iter().next().unwrap_or_default()),
+                0 => Err(format!("no owner directive matches {}", py_repr(&json!(tid)))),
+                _ if tid.len() == 6 => {
+                    let ids = matches.into_iter().collect::<Vec<_>>().join(", ");
+                    Err(format!("owner directive prefix {} is ambiguous: {ids}", py_repr(&json!(tid))))
+                }
+                _ => Err(format!("owner directive prefix {} is ambiguous", py_repr(&json!(tid)))),
+            };
+        }
+        let ident = if relays.contains_key(tid) {
+            tid.clone()
+        } else {
+            let matches: Vec<String> = relays.keys().filter(|k| k.starts_with(tid)).cloned().collect();
+            match matches.len() {
+                1 => matches[0].clone(),
+                0 => return Err(format!("no relayed directive matches {}", py_repr(&json!(tid)))),
+                _ => return Err(format!("relayed directive prefix {} is ambiguous", py_repr(&json!(tid)))),
+            }
+        };
+        if let Some(rec) = relays.get(&ident) {
+            let (expected, actor) = (rstr_or(rec, "recipient", "").trim(), seat.trim());
+            if actor.is_empty() {
+                return Err(format!("relayed directive {ident} requires authenticated seat command: fleet chat ack {ident} done --sha S|--task T|--reply R (or reopen | slug WORD)"));
+            }
+            if actor != expected {
+                let ar = py_repr(&json!(actor));
+                return Err(format!("only authenticated recipient {} may mutate relayed directive {ident} (verified_actor={ar}, by={ar})", py_repr(&json!(expected))));
+            }
+        }
+        Ok(ident)
+    };
+    let fail = |e: String| err_ans(format!("fleet chat: {e}"), None, 2);
+    match verb.as_str() {
+        "done" | "--done" => {
+            if tail.len() > 1 { return err_ans("fleet chat: unexpected arguments for relayed directive close", Some(RELAY_USAGE), 2); }
+            let given: BTreeMap<String, String> = evidence.iter()
+                .filter(|(k, v)| DIRECTIVE_EVIDENCE.contains(&k.as_str()) && !v.trim().is_empty()).cloned().collect();
+            if given.is_empty() { return err_ans("fleet chat: a close names what closed it: --sha, --task or --reply", None, 2); }
+            let ident = match resolve_checked() { Ok(id) => id, Err(e) => return fail(e) };
+            let extra: Vec<(&str, &str)> = given.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            if let Err(e) = write_directive(&sidecar, "close", &ident, seat, &extra) { return fail(e); }
+            let proof = DIRECTIVE_EVIDENCE.iter().filter_map(|k| given.get(*k).map(|v| format!("{k} {v}"))).collect::<Vec<_>>().join(", ");
+            (vec![format!("fleet chat: closed {kind} directive {ident} as {seat} ({proof})")], Vec::new(), 0)
+        }
+        "reopen" => {
+            if tail.len() > 1 || !evidence.is_empty() { return err_ans("fleet chat: reopen takes no extra arguments", Some(RELAY_USAGE), 2); }
+            let ident = match resolve_checked() { Ok(id) => id, Err(e) => return fail(e) };
+            if !closed.contains(&ident) { return (vec![format!("fleet chat: {kind} directive {tid} has no close standing; nothing written")], Vec::new(), 0); }
+            if let Err(e) = write_directive(&sidecar, "reopen", &ident, seat, &[]) { return fail(e); }
+            (vec![format!("fleet chat: reopened {kind} directive {ident} as {seat}")], Vec::new(), 0)
+        }
+        "slug" => {
+            if tail.len() != 2 || !evidence.is_empty() { return err_ans("fleet chat: slug wants one short word", Some(RELAY_USAGE), 2); }
+            let new_slug = tail[1].trim().to_lowercase();
+            if !valid_directive_slug(&new_slug) {
+                return err_ans("fleet chat: a slug is one short word: letters, digits and dashes, 2 to 24 characters", None, 2);
+            }
+            let ident = match resolve_checked() { Ok(id) => id, Err(e) => return fail(e) };
+            if let Err(e) = write_directive(&sidecar, "slug", &ident, seat, &[("slug", new_slug.as_str())]) { return fail(e); }
+            (vec![format!("fleet chat: renamed {kind} directive {ident} to [{new_slug}] as {seat}")], Vec::new(), 0)
+        }
+        _ => err_ans(format!("fleet chat: unknown relayed directive action {}", py_repr(&json!(verb))), Some(RELAY_USAGE), 2),
+    }
+}
+
+/// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their
+/// ask was closed with `words`. Returns `None` on success, or the gen3 warning sentence on failure.
+fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str, wake: Option<&WakePlane>) -> Option<String> {
+    let (aid, asker) = (row_id(ask), rstr_or(ask, "from", ""));
+    let text = format!("{} closed your ask {aid}: {words}", seat_label(seat));
+    let target_room = if room.starts_with(DM_PREFIX) { dm_room(asker) } else { room.to_string() };
+    let res = (|| -> crate::error::Result<String> {
+        let (seed, resolved, ts) = (crate::machinekey::ensure(&store.global_dir)?, store.resolve_dm_target(&target_room)?, now_ts());
+        let mut row = ChatRow::new(&ts, ASK_CLOSE, &text);
+        row.id = Some(post::keyed_id(ASK_CLOSE, &format!("close:{aid}:{seat}")));
+        row.origin = Some("fleetd".into());
+        row.extra.insert("closes".into(), json!({"ask": aid, "by": seat, "room": room, "evidence": words}));
+        row.to = Some(vec![asker.to_lowercase()]);
+        if room.starts_with(DM_PREFIX) {
+            row.extra.insert("dm".into(), json!(asker));
+        } else {
+            row.reply_to = Some(aid.clone());
+            row.rfrom = Some(asker.to_string());
+            row.rts = rstr(ask, "ts").map(str::to_string);
+            row.rtext = rstr(ask, "text").map(str::to_string);
+        }
+        sign_row(&mut row, &seed)?;
+        let _lock = store.room_lock(&resolved)?;
+        let missing = match row.id.as_deref() {
+            Some(id) => !crate::span_index::has_row_id_path(&store.room_path(&resolved), id)?,
+            None => true,
+        };
+        if missing {
+            store.append_row_locked(&resolved, &mut row, true)?;
+        }
+        Ok(resolved)
+    })();
+    match res {
+        Ok(resolved) => {
+            if let Some(plane) = wake { plane.notify_room(&resolved); }
+            None
+        }
+        Err(exc) => Some(format!(
+            "fleet chat: the ack of {} is recorded, but @{} was not told (ChatError: {}); tell them yourself",
+            short_id(&aid), launder(asker), launder(&exc.to_string())
+        )),
+    }
+}
+
+/// `ack.py row_answers`: every ack `seat` recorded on any of `ids`, in `room` and in `seat`'s DM
+/// lane, in record order -> `(answers, fault)`. Consumed by landmeter to check breach answers.
+pub fn row_answers(store: &ChatStore, ids: &[String], seat: &str, room: Option<&str>) -> (Vec<RowAnswer>, Option<String>) {
+    let want: BTreeSet<&str> = ids.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    if want.is_empty() { return (Vec::new(), None); }
+    let scf = canonical(seat).unwrap_or_else(|| seat.to_string());
+    let mut lanes: Vec<String> = room.filter(|r| !r.is_empty()).map(str::to_string).into_iter().collect();
+    if let Ok(dm_target) = store.resolve_dm_target(&dm_room(&scf)) {
+        if !lanes.contains(&dm_target) { lanes.push(dm_target); }
+    }
+    let (mut out, mut faults) = (Vec::new(), Vec::new());
+    for lane in lanes {
+        let (acts, fault) = ack_acts(store, &lane);
+        if let Some(f) = fault { faults.push(format!("{lane}: {f}")); }
+        for a in acts.into_iter().filter(|a| recipient_matches(&scf, rstr_or(a, "from", ""))) {
+            let task = a.get("evidence").and_then(Value::as_object).and_then(|e| rstr(e, "task"))
+                .filter(|t| !t.is_empty()).map(|t| format!("task/{}", t.rsplit('/').next().unwrap_or(t)));
+            let (state, ts) = (rstr(&a, "ackstate").map(str::to_string), rstr(&a, "ts").map(str::to_string));
+            for rid in ack_ids(&a).into_iter().filter(|rid| want.contains(rid.as_str())) {
+                out.push(RowAnswer { row: rid, state: state.clone(), task: task.clone(), ts: ts.clone() });
+            }
+        }
+    }
+    (out, (!faults.is_empty()).then(|| faults.join("; ")))
+}
+
+fn record_with_shadow(store: &ChatStore, room: &str, act: &Act<'_>, shadow: Option<&ShadowTap>) -> std::io::Result<()> {
+    let Some(tap) = shadow else { return record(store, room, act) };
+    let path = store.ack_path(room);
+    let before = fs::metadata(&path).ok().map(|m| (m.dev(), m.ino(), m.size()));
+    let data = crate::pending::encode(act)?;
+    if !tap.dry_run { record(store, room, act)?; }
+    if let Ok(mut g) = tap.writes.lock() { g.push(ShadowWrite { target: path, kind: "append", data, before }); }
+    Ok(())
+}
+
+fn last_read(store: &ChatStore, seat: &str) -> std::io::Result<Row> {
+    let path = store.state_path(delivery::LASTREAD_FAMILY, &format!("{}.json", crate::store::seat_key(seat)));
+    match read_regular(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Row::new()),
+        Err(e) => Err(e),
+    }
+}
+
+impl Acker<'_> {
+    /// `ack.py by_number`: each `[n]` replaced by the row id the seat's last read printed there.
+    fn by_number(&self, tids: &[String], seat: &str) -> Result<Vec<String>, String> {
+        if !tids.iter().any(|t| number(t).is_some()) { return Ok(tids.to_vec()); }
+        let last = last_read(self.store, seat).unwrap_or_default();
+        let rows = last.get("rows").and_then(Value::as_object).cloned().unwrap_or_default();
+        let cut = last.get("cut").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for t in tids {
+            let Some(n) = number(t) else { out.push(t.clone()); continue; };
+            if let Some(id) = rows.get(&n) { out.push(crate::render::py_str(id)); continue; }
+            if let Some(id) = cut.get(&n) {
+                return Err(format!(
+                    "{} is a row your last read cut, so you have not seen it whole: fleet chat read --id {} prints it, and then {t} acks it",
+                    py_repr(&json!(t)), launder(&crate::render::py_str(id))
+                ));
+            }
+            let why = if last.is_empty() {
+                "no `fleet chat read` of yours recorded any [n]".to_string()
+            } else if truthy(last.get("delegate")) {
+                "your last read ran while a delegate of this session was reading chat, so its [n] cannot be told from the delegate's; ack the id printed beside [n]".into()
+            } else {
+                let mut got: Vec<i64> = rows.keys().chain(cut.keys()).filter_map(|k| k.parse().ok()).collect();
+                got.sort();
+                got.dedup();
+                let printed = match (got.first(), got.last()) { (Some(a), Some(b)) => format!("[{a}]..[{b}]"), _ => "no [n]".into() };
+                let room = last.get("room").map(crate::render::py_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "?".into());
+                format!("your last `fleet chat read` did not print [{n}] (it printed {printed} of room {})", launder(&room))
+            };
+            return Err(format!("{} is a row number: {why}", py_repr(&json!(t))));
+        }
+        Ok(out)
+    }
+
+    fn row_of(&self, rid: &str, room: &str) -> Option<Row> {
+        crate::span_index::find_first_obj_by_id_path(&self.store.room_path(room), rid)
+            .ok()
+            .flatten()
+    }
+
+    /// `ack.py _checked_evidence`.
+    fn checked_evidence(&self, ev: &[(String, String)], mine: &[String]) -> Result<(), String> {
+        for (flag, field) in EVIDENCE {
+            if let Some(v) = ev_get(ev, field).filter(|v| !shape_ok(field, v)) {
+                let what = match field {
+                    "reply" => "a row id (hex, as fleet chat read prints it)",
+                    "sha" => "a commit sha (7-40 hex)",
+                    _ => "a task id (N or task/N)",
+                };
+                return Err(format!("{flag} {} is not {what}", py_repr(&json!(v))));
+            }
+        }
+        if let Some(reply) = ev_get(ev, "reply") {
+            match crate::locate::locate_rows(self.store, &[reply.to_string()], "ack").into_iter().next() {
+                Some(Ok((rid, room))) => {
+                    let from = self.row_of(&rid, &room).and_then(|m| rstr(&m, "from").map(str::to_string)).unwrap_or_default();
+                    if !mine.iter().any(|n| recipient_matches(n, &from)) {
+                        return Err(format!(
+                            "--reply {reply} is a row by {}; the evidence a done carries is a row you wrote",
+                            seat_label(if from.is_empty() { "?" } else { &from })
+                        ));
+                    }
+                }
+                Some(Err(e)) => return Err(format!("--reply {reply}: {e}")),
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `ack.py render_ack` -> `(lines, notes, rc)`.
+    pub fn render(&self, args: &[String], seat: &str, note: Option<&str>, session: Option<&str>) -> Answer {
+        self.render_with(args, seat, note, session, None, None)
+    }
+
+    /// Full `render_ack` with optional wake plane notification and shadowtap dry-run capture.
+    pub fn render_with(
+        &self, args: &[String], seat: &str, note: Option<&str>, session: Option<&str>,
+        wake: Option<&WakePlane>, shadow: Option<&ShadowTap>,
+    ) -> Answer {
+        let relay = args.first().is_some_and(|a| a.starts_with("rel-"));
+        let (args, evidence) = match evidence_flags(args) {
+            Ok(got) => got,
+            Err(e) if relay => return err_ans(format!("fleet chat: {e} — nothing was updated"), Some(RELAY_USAGE), 2),
+            Err(e) => return err_ans(format!("fleet chat: {e} — nothing was acked"), Some(USAGE), 2),
+        };
+        if relay {
+            return render_relay_directive(&owner_record_path(self.store, self.settings), &args, &evidence, seat, None);
+        }
+        if let Some(answer) = owner_directive_call(self.store, self.settings, &args, &evidence, seat) {
+            return answer;
+        }
+        let state_word = |a: &str| match a.to_lowercase().as_str() {
+            "done" | "--done" => Some("done"),
+            "blocked" | "--blocked" => Some("blocked"),
+            _ => None,
+        };
+        let states: Vec<&str> = args.iter().filter_map(|a| state_word(a)).collect();
+        let mut tids: Vec<String> = args.iter().filter(|a| state_word(a).is_none()).cloned().collect();
+        while let Some(i) = tids.iter().position(|t| t == "--id") {
+            if i + 1 >= tids.len() { break; }
+            let val = tids.remove(i + 1);
+            tids.remove(i);
+            for (k, part) in val.split(',').enumerate() { tids.insert(i + k, part.to_string()); }
+        }
+        if tids.is_empty() { return (vec!["fleet chat: no ids, nothing to ack".into()], Vec::new(), 0); }
+        if states.len() > 1 || tids.iter().any(|t| t.starts_with('-')) {
+            return err_ans(format!("fleet chat: ack takes ids, one state word and --note (got {})", args.join(" ")), Some(USAGE), 2);
+        }
+        let tids = match self.by_number(&tids, seat) {
+            Ok(t) => t,
+            Err(e) => return err_ans(format!("fleet chat: {e} — nothing was acked"), None, 1),
+        };
+        let state = states.first().copied().unwrap_or("done");
+        match self.ack_many(&tids, state, note, seat, session, evidence, wake, shadow) {
+            Err(e) => err_ans(format!("fleet chat: {e} — nothing was acked"), None, 1),
+            Ok((results, skipped, told)) => self.lines(results, skipped, told, state, note, seat),
+        }
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn ack_many(
+        &self, tids: &[String], state: &str, note: Option<&str>, seat: &str, session: Option<&str>,
+        evidence: EvidencePairs, wake: Option<&WakePlane>, shadow: Option<&ShadowTap>,
+    ) -> Result<(Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, Vec<Skip>, Vec<String>), String> {
+        let mut note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+        let (scf, mine) = (canonical(seat).unwrap_or_default(), mine_names(self.store, seat));
+        let (known, rfailed) = roster::roster_checked(self.store);
+        let keys: BTreeMap<String, String> = known.keys().filter_map(|k| canonical(k).map(|c| (c, k.clone()))).collect();
+        let (mut rooms, mut skipped): (Vec<(String, Vec<Row>)>, Vec<Skip>) = (Vec::new(), Vec::new());
+        let aliases = roster::aliases_for(self.store, seat);
+        let my_lanes: BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
+        for got in crate::locate::locate_rows(self.store, tids, "ack") {
+            let (rid, room) = got?;
+            let Some(m) = self.row_of(&rid, &room) else {
+                return Err(format!("no message matches id {} (fleet chat read)", py_repr(&json!(rid))));
+            };
+            if room.starts_with(DM_PREFIX)
+                && !crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &room)
+                && !crate::readop::is_dm_sender(&aliases, &m)
+                && !crate::readop::is_dm_recipient(&aliases, &m)
+            {
+                push_skip(&mut skipped, rid, "foreign", String::new(), true);
+                continue;
+            }
+            let recips = recipients(&m, &keys, false);
+            if crate::pending::foreign(&recips, &mine) {
+                let label = recips.iter().map(|(_, shown)| seat_label(shown)).collect::<Vec<_>>().join("/");
+                push_skip(&mut skipped, rid, "foreign", label, false);
+                continue;
+            }
+            if recips.is_empty() {
+                if rfailed {
+                    return Err(format!("cannot prove {} is addressed to no one — the roster could not be read, and a mention of you would hide there; repair that and retry", short_id(&rid)));
+                }
+                let from = rstr_or(&m, "from", "?");
+                push_skip(&mut skipped, rid, "unaddressed", seat_label(if from.is_empty() { "?" } else { from }), false);
+                continue;
+            }
+            match rooms.iter_mut().find(|(r, _)| *r == room) {
+                Some((_, rows)) => if !rows.iter().any(|x| x.get("id") == m.get("id")) { rows.push(m); },
+                None => rooms.push((room, vec![m])),
+            }
+        }
+        if rooms.is_empty() {
+            let (s, short) = (&skipped[0], short_id(&skipped[0].tid));
+            return Err(if s.private_dm {
+                format!("{short} is a DM in a private lane, not yours ({}) — no id in this call is yours to ack", seat_label(seat))
+            } else if s.kind == "foreign" {
+                let keeper = keeper_name(if scf.is_empty() { seat } else { &scf });
+                if recipient_matches(&keeper, &s.label) {
+                    format!("{short} is addressed to {}, a keeper label this seat has no recut record for — not you ({}) — no id in this call is yours to ack", s.label, seat_label(seat))
+                } else {
+                    format!("{short} is addressed to {}, not you ({}) — no id in this call is yours to ack", s.label, seat_label(seat))
+                }
+            } else {
+                format!("{short} is not an addressed message — nothing to ack (from {})", s.label)
+            });
+        }
+        let evidence: EvidencePairs = evidence.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+        let sc = delivery::seat_scope(self.store, seat);
+        let mut asked = mine.clone();
+        for n in deliverable::seat_names(seat, &sc) {
+            if !n.is_empty() && !asked.contains(&n) { asked.push(n); }
+        }
+        let needs = self.settings.flag("chat.ack_done_needs_evidence");
+        let asks: Vec<(String, Row)> = if state == "done" {
+            rooms.iter().flat_map(|(room, rows)| rows.iter().map(move |m| (room.clone(), m.clone())))
+                .filter(|(_, m)| needs && address::declared_act(rstr_or(m, "text", "")) && !is_machine(rstr_or(m, "from", "")) && is_ask(m, &asked))
+                .collect()
+        } else { Vec::new() };
+        if !asks.is_empty() && evidence.is_empty() {
+            let aid = row_id(&asks[0].1);
+            return Err(format!(
+                "{} is an [ACT] ask from @{}, and a done on it says what was done: fleet chat ack {aid} done --reply ROWID (your row that answers it) | --sha SHA | --task ID; if it is not done: fleet chat ack {aid} blocked --note WHY",
+                short_id(&aid), launder(rstr_or(&asks[0].1, "from", "?"))
+            ));
+        }
+        if asks.len() > 1 {
+            let ids = asks.iter().map(|(_, m)| short_id(&row_id(m))).collect::<Vec<_>>().join(", ");
+            return Err(format!("a done closes ONE [ACT] ask with its own evidence; this call names {} ({ids}): ack each with its own --reply/--sha/--task", asks.len()));
+        }
+        let mut words = String::new();
+        let evidence = if !evidence.is_empty() && state == "done" {
+            self.checked_evidence(&evidence, &mine)?;
+            words = evidence_words(&evidence);
+            note = Some(format!("evidence: {words}{}", note.as_deref().map(|n| format!("; {n}")).unwrap_or_default()));
+            evidence
+        } else { Vec::new() };
+        let delegated = delivery::delegate_marked(self.settings, self.store, session);
+        let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
+        let (dry, mut out, mut told) = (shadow.is_some_and(|s| s.dry_run), Vec::new(), Vec::new());
+        for (room, targets) in rooms {
+            let lock = self.store.room_lock(&room).map_err(|e| format!("the ack in #{room} was not recorded (the room stayed locked: {e}); nothing in that room was acked, retry"))?;
+            let ids: Vec<String> = targets.iter().map(row_id).collect();
+            let ((acts, _), legacy_acks) = (
+                ack_acts(self.store, &room),
+                crate::span_index::legacy_ack_rows_for_ids_path(&self.store.room_path(&room), &ids)
+                    .unwrap_or_default(),
+            );
+            let mut latest: BTreeMap<String, Row> = BTreeMap::new();
+            for x in legacy_acks.iter().chain(acts.iter()) {
+                if recipient_matches(rstr_or(x, "from", ""), &scf) {
+                    for a in ack_ids(x) { latest.insert(a, x.clone()); }
+                }
+            }
+            let note_s = note.clone().unwrap_or_default();
+            let already: Vec<String> = ids.iter().filter(|t| {
+                latest.get(*t).is_some_and(|p| rstr(p, "ackstate") == Some(state) && rstr(p, "session").map(str::to_string) == stamp && rstr_or(p, "text", "") == note_s)
+            }).cloned().collect();
+            let fresh: Vec<String> = ids.iter().filter(|t| !already.contains(t)).cloned().collect();
+            if !fresh.is_empty() {
+                let act = Act { seat, keys: &fresh, state, session: stamp.as_ref().and(session), note: note.as_deref(), evidence: (!evidence.is_empty()).then_some(evidence.as_slice()) };
+                record_with_shadow(self.store, &room, &act, shadow).map_err(|e| {
+                    format!("the ack of {} in #{room} was not recorded (ack state unwritable ({})); nothing in that room was acked, retry", short_id(&fresh[0]), crate::readop::py_exc_name(&e))
+                })?;
+            }
+            drop(lock);
+            if !dry {
+                for (ask_room, m) in &asks {
+                    let aid = row_id(m);
+                    if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
+                        if let Some(warn) = tell_asker(self.store, seat, &room, m, &words, wake) { told.push(warn); }
+                    }
+                }
+            }
+            out.push((room, targets, fresh, already));
+        }
+        Ok((out, skipped, told))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn lines(
+        &self, results: Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, skipped: Vec<Skip>,
+        told: Vec<String>, state: &str, note: Option<&str>, seat: &str,
+    ) -> Answer {
+        let lbl = state.to_uppercase();
+        let targets: Vec<&Row> = results.iter().flat_map(|(_, t, _, _)| t.iter()).collect();
+        let written: Vec<&String> = results.iter().flat_map(|(_, _, w, _)| w.iter()).collect();
+        let mut lines = Vec::new();
+        for (kind, named) in [("foreign", " addressed to another seat (not yours to ack)"), ("unaddressed", " not-addressed")] {
+            let group: Vec<&Skip> = skipped.iter().filter(|s| s.kind == kind).collect();
+            if group.is_empty() { continue; }
+            let tail = if kind == "unaddressed" { format!(" — a read or catchup clears {}, an ack cannot", if group.len() == 1 { "it" } else { "them" }) } else { String::new() };
+            let list = group.iter().map(|s| {
+                let short = short_id(&s.tid);
+                if s.private_dm { format!("{short} (private lane)") } else { format!("{short} ({} {})", if kind == "foreign" { "to" } else { "from" }, s.label) }
+            }).collect::<Vec<_>>().join(", ");
+            lines.push(format!("fleet chat: skipped {} row{}{named}: {list}{tail}", group.len(), if group.len() == 1 { "" } else { "s" }));
+        }
+        if written.is_empty() {
+            let subject = if targets.len() == 1 { format!("fleet chat ack {}", short_id(&row_id(targets[0]))) } else { format!("fleet chat ack of {} rows", targets.len()) };
+            lines.push(said(&subject, &format!("acked {lbl} by {}", seat_label(seat))));
+            return (lines, told, 0);
+        }
+        let rows = results.iter().filter(|(_, _, w, _)| !w.is_empty()).count();
+        let mut senders: Vec<String> = targets.iter().map(|m| launder(rstr_or(m, "from", "?"))).collect();
+        senders.sort();
+        senders.dedup();
+        let what = if written.len() == 1 { short_id(written[0]) } else { format!("{} rows", written.len()) };
+        let quoted = note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(": \"{}\"", clip(&launder(n), 80))).unwrap_or_default();
+        let in_acks = if targets.len() > 1 { format!(" in {rows} ack{}", if rows == 1 { "" } else { "s" }) } else { String::new() };
+        let already = if targets.len() > written.len() { format!(" ({} already acked)", targets.len() - written.len()) } else { String::new() };
+        lines.push(format!(
+            "fleet chat: acked {what} {lbl}{quoted}{in_acks}{already} — {} watch{} it leave \u{60}fleet chat pending\u{60}",
+            senders.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(", "),
+            if senders.len() == 1 { "es" } else { "" }
+        ));
+        (lines, told, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ack_words_read_as_gen3s() {
+        assert_eq!(number("[3]"), Some("3".into()));
+        assert_eq!(number("12"), Some("12".into()));
+        assert_eq!(number("aaaaaaaa"), None);
+        let (rest, ev) =
+            evidence_flags(&["abc".into(), "--sha".into(), "DEADBEEF".into(), "--task=task/12".into()])
+                .unwrap();
+        assert_eq!(rest, vec!["abc".to_string()]);
+        assert_eq!(evidence_words(&ev), "sha deadbeef, task/12");
+        assert!(evidence_flags(&["--sha".into()]).is_err());
+    }
+}

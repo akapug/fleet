@@ -1,0 +1,1934 @@
+//! Git, shared-checkout, public-push, work-claims, and fab-node fact readers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use fleetd_infra::time::UtcTimestamp;
+use fleetd_store::store_jit::FileSig;
+use serde_json::{json, Map, Value};
+
+use super::{read_json_opt, realpath, LiveFactContext, LiveReader};
+use crate::shellread::{Command as ShellCommand, Word as ShellWord};
+
+const STASH_TAIL_BYTES: u64 = 64 << 10;
+const GIT_OUTPUT_CAP: usize = 512 << 10;
+
+/// The git, shared-checkout, public-push, work-claims and fab-node readers, by fact name ([`super::live_reader`]).
+pub(crate) static READERS: &[(&str, LiveReader)] = &[
+    ("git.calls", read_git_calls), ("git.push_words", |c, _| read_git_push_words(c)),
+    ("public.known", read_public_known), ("shared.top", read_shared_top), ("shared.opted_in", read_shared_opted_in),
+    ("claims.state", |c, _| read_claims_state(c)), ("fab.node", read_fab_node),
+    ("git.head", |_, a| read_git_head(a)), ("git.worktree", |_, a| read_git_worktree(a)),
+    ("git.stash_top", |_, a| read_git_stash_top(a)), ("git.common_dir", |_, a| read_git_common_dir(a)),
+    ("git.remote_slugs", read_git_remote_slugs), ("git.push_to", read_git_push_to), ("git.checked_out_ref", |_, a| read_git_checked_out_ref(a)),
+    ("git.clean_ff", |_, a| read_git_clean_ff(a)),
+    ("git.ignored", |_, a| read_git_ignored(a)), ("git.rev_parse", |_, a| super::git_attribution::read_git_rev_parse(a)),
+    ("git.published_tips", |c, a| super::git_attribution::read_git_published_tips(Some(c), a)),
+    ("git.other_remote_tips", |_, a| super::git_attribution::read_git_other_remote_tips(a)),
+    ("git.scan_commits", |_, a| super::git_attribution::read_git_scan_commits(a)),
+    ("git.path_log", |_, a| super::path_log::read(a)),
+];
+
+fn word_json(w: &ShellWord, with_glob: bool) -> Value {
+    let mut m = Map::new();
+    m.insert("text".into(), Value::String(w.text.clone()));
+    m.insert("dynamic".into(), Value::Bool(w.dynamic));
+    if with_glob || w.glob { m.insert("glob".into(), Value::Bool(w.glob)); }
+    Value::Object(m)
+}
+
+#[cfg(test)]
+thread_local! {
+    static GIT_CMD_REALPATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn git_cmd_realpath_calls() -> usize {
+    GIT_CMD_REALPATH_CALLS.with(std::cell::Cell::get)
+}
+
+fn git_cmd_realpath(path: &str) -> Result<String, String> {
+    #[cfg(test)]
+    GIT_CMD_REALPATH_CALLS.with(|c| c.set(c.get() + 1));
+    realpath(path)
+}
+
+fn resolve_dir(base: Option<&str>, sub: &str) -> Option<String> {
+    let joined = if sub.starts_with('/') { sub.to_string() } else { format!("{}/{sub}", base?) };
+    git_cmd_realpath(&joined).ok()
+}
+
+struct ParsedGit<'a> { at: Option<String>, verb: &'a str, rest: &'a [ShellWord], help: bool }
+
+/// Zero-allocation, zero-syscall pass to locate a local `git` command's subcommand verb and index.
+fn find_git_verb(cmd: &ShellCommand) -> Option<(&str, usize)> {
+    if cmd.origin == "remote" || cmd.program() != "git" { return None; }
+    let (mut i, args) = (0, cmd.args());
+    while i < args.len() {
+        let w = &args[i];
+        if w.dynamic {
+            i += 1;
+            continue;
+        }
+        let t = w.text.as_str();
+        if t == "-C" {
+            args.get(i + 1)?;
+            i += 2;
+        } else if t.starts_with("-C") || t.starts_with("--git-dir=") || t.starts_with("--work-tree=")
+            || t == "--bare" || t.starts_with("--bare=")
+        {
+            i += 1;
+        } else if matches!(t, "--git-dir" | "--work-tree" | "-c" | "--namespace" | "--super-prefix" | "--config-env" | "--attr-source") {
+            i += 2;
+        } else if t.starts_with('-') {
+            i += 1;
+        } else {
+            return Some((t, i));
+        }
+    }
+    None
+}
+
+fn git_opt_takes_value(verb: &str, flag: &str) -> bool {
+    if !flag.starts_with('-') || flag.len() < 2 || flag.contains('=') {
+        return false;
+    }
+    let long_val = match verb {
+        "push" => matches!(flag, "--repo" | "--rep") || is_valued_push_opt(flag),
+        "commit" => matches!(
+            flag,
+            "-m" | "--message" | "-F" | "--file" | "-C" | "--reuse-message" | "-c" | "--reedit-message"
+                | "--fixup" | "--squash" | "--author" | "--date" | "-t" | "--template" | "--cleanup"
+                | "--trailer" | "--pathspec-from-file"
+        ),
+        "clean" => matches!(flag, "-e" | "--exclude"),
+        "stash" => matches!(flag, "-m" | "--message" | "--pathspec-from-file"),
+        "reset" | "add" => matches!(flag, "--pathspec-from-file" | "--chmod"),
+        "checkout" | "switch" => matches!(flag, "-b" | "-B" | "-c" | "-C" | "--orphan" | "--conflict" | "--pathspec-from-file"),
+        "restore" => matches!(flag, "-s" | "--source" | "--conflict" | "--pathspec-from-file"),
+        "merge" => matches!(flag, "-m" | "-F" | "--file" | "-s" | "--strategy" | "-X" | "--strategy-option" | "--cleanup" | "--into-name"),
+        "fetch" | "pull" => matches!(
+            flag,
+            "--depth" | "--deepen" | "--shallow-since" | "--shallow-exclude" | "--negotiation-tip"
+                | "--upload-pack" | "--refmap" | "-j" | "--jobs" | "-o" | "--server-option"
+                | "-s" | "--strategy" | "-X" | "--strategy-option"
+        ),
+        "rebase" => matches!(flag, "--onto" | "-s" | "--strategy" | "-X" | "--strategy-option" | "-x" | "--exec" | "--empty"),
+        "config" => matches!(flag, "-f" | "--file" | "--blob" | "--type" | "--default"),
+        "cherry-pick" | "revert" => matches!(flag, "-m" | "--mainline" | "-s" | "--strategy" | "-X" | "--strategy-option" | "--cleanup"),
+        "am" => matches!(flag, "--directory" | "--exclude" | "--include" | "--whitespace" | "--patch-format" | "--quoted-cr" | "-C" | "-p"),
+        "update-ref" => flag == "-m",
+        _ => false,
+    };
+    if long_val || flag.starts_with("--") {
+        return long_val;
+    }
+    let short_val_chars: &str = match verb {
+        "push" => "o",
+        "commit" => "mFCct",
+        "clean" => "e",
+        "stash" => "m",
+        "checkout" | "switch" => "bBcC",
+        "restore" => "s",
+        "merge" => "mFsX",
+        "fetch" | "pull" => "josX",
+        "rebase" => "sXx",
+        "config" => "f",
+        "cherry-pick" | "revert" => "msX",
+        "am" => "Cp",
+        "update-ref" => "m",
+        _ => "",
+    };
+    if short_val_chars.is_empty() {
+        return false;
+    }
+    let body = &flag[1..];
+    for (idx, ch) in body.char_indices() {
+        if short_val_chars.contains(ch) {
+            return idx + ch.len_utf8() == body.len();
+        }
+    }
+    false
+}
+
+fn wants_help(verb: &str, rest: &[ShellWord]) -> bool {
+    let mut i = 0;
+    while i < rest.len() {
+        let w = &rest[i];
+        if w.dynamic {
+            return false;
+        }
+        let t = w.text.as_str();
+        if t == "--" {
+            return false;
+        }
+        if matches!(t, "-h" | "--help" | "--help-all") {
+            return true;
+        }
+        if git_opt_takes_value(verb, t) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Resolve `-C` / `cwd` (at most one `realpath` per `-C` or final `cwd`, never double-canonicalizing) and `help`
+/// ONLY after `find_git_verb` has already matched the requested verb.
+fn finish_git_cmd<'a>(cmd: &'a ShellCommand, verb: &'a str, verb_idx: usize) -> ParsedGit<'a> {
+    let args = cmd.args();
+    let (mut at, mut resolved, mut i) = (cmd.cwd.clone(), false, 0);
+    while i < verb_idx {
+        let w = &args[i];
+        if w.dynamic {
+            at = None;
+            resolved = true;
+            i += 1;
+            continue;
+        }
+        let t = w.text.as_str();
+        if t == "-C" {
+            let next = &args[i + 1];
+            at = if next.dynamic { None } else { resolve_dir(at.as_deref(), &next.text) };
+            resolved = true;
+            i += 2;
+        } else if let Some(dir) = t.strip_prefix("-C") {
+            at = resolve_dir(at.as_deref(), dir);
+            resolved = true;
+            i += 1;
+        } else if matches!(t, "--git-dir" | "--work-tree") {
+            at = None;
+            resolved = true;
+            i += 2;
+        } else if t.starts_with("--git-dir=") || t.starts_with("--work-tree=") || t == "--bare" || t.starts_with("--bare=") {
+            at = None;
+            resolved = true;
+            i += 1;
+        } else if matches!(t, "-c" | "--namespace" | "--super-prefix" | "--config-env" | "--attr-source") {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let at = if resolved { at } else { at.and_then(|d| git_cmd_realpath(&d).ok()) };
+    let rest = &args[verb_idx + 1..];
+    let help = wants_help(verb, rest);
+    ParsedGit { at, verb, rest, help }
+}
+
+fn is_valued_push_opt(t: &str) -> bool {
+    if t.contains('=') {
+        return false;
+    }
+    if matches!(t, "-o" | "--recurse-submodules") {
+        return true;
+    }
+    [("--push-option", 5), ("--receive-pack", 6), ("--exec", 4)]
+        .into_iter()
+        .any(|(full, min_len)| t.len() >= min_len && t.len() <= full.len() && full.starts_with(t))
+}
+
+fn parse_push_words(rest: &[ShellWord]) -> (Vec<String>, Vec<ShellWord>) {
+    let (mut flags, mut pos, mut repo_opt, mut after_dd, mut i) = (Vec::new(), Vec::new(), None, false, 0);
+    while i < rest.len() {
+        let (w, t) = (&rest[i], rest[i].text.as_str());
+        if !after_dd && !w.dynamic && t == "--" { after_dd = true; i += 1; continue; }
+        if !after_dd && !w.dynamic && t.starts_with('-') {
+            flags.push(t.to_string());
+            if matches!(t, "--repo" | "--rep") {
+                if let Some(val) = rest.get(i + 1) {
+                    if val.split {
+                        pos.push(val.clone());
+                    }
+                    repo_opt = Some(val.clone());
+                }
+                i += 2;
+            } else if t.len() >= 8 && "--no-repo".starts_with(t) {
+                repo_opt = None;
+                i += 1;
+            } else if let Some(val) = t.strip_prefix("--repo=").or_else(|| t.strip_prefix("--rep=")) {
+                let mut rw = w.clone();
+                rw.text = val.to_string();
+                repo_opt = Some(rw);
+                i += 1;
+            } else if is_valued_push_opt(t) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if !after_dd
+            && w.dynamic
+            && !w.split
+            && w.literal_prefix
+                .as_deref()
+                .is_some_and(|p| p.starts_with("--repo=") || p.starts_with("--rep="))
+        {
+            let val = t
+                .strip_prefix("--repo=")
+                .or_else(|| t.strip_prefix("--rep="))
+                .unwrap_or("");
+            let mut rw = w.clone();
+            rw.text = val.to_string();
+            repo_opt = Some(rw);
+            i += 1;
+        } else {
+            pos.push(w.clone());
+            i += 1;
+        }
+    }
+    if pos.is_empty() {
+        if let Some(r) = repo_opt {
+            pos.push(r);
+        }
+    }
+    (flags, pos)
+}
+
+/// The `git push` inside `git subtree push` (git-subtree(1)): its first other word is the repository. Options stand
+/// anywhere among the words. None for another subtree verb; a verb the shell settles may be a push to anywhere.
+fn parse_subtree_push(rest: &[ShellWord]) -> Option<(Vec<String>, Vec<ShellWord>)> {
+    let (mut words, mut i) = (Vec::new(), 0);
+    while i < rest.len() {
+        let w = &rest[i];
+        let valued = !w.dynamic && matches!(w.text.as_str(), "-P" | "--prefix" | "-b" | "--branch" | "--annotate" | "--onto" | "-m" | "--message");
+        if w.dynamic || !w.text.starts_with('-') {
+            words.push(w.clone());
+        }
+        i += if valued { 2 } else { 1 };
+    }
+    let verb = words.first()?;
+    match (verb.dynamic, verb.text.as_str()) {
+        (true, _) => Some((Vec::new(), words)),
+        (false, "push") => Some((Vec::new(), words.split_off(1))),
+        _ => None,
+    }
+}
+
+fn read_git_calls(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let verbs: Vec<String> = match args {
+        Value::String(s) => vec![s.clone()],
+        Value::Object(m) => m.get("verbs").and_then(Value::as_array)
+            .ok_or("git.calls wants {verbs}")?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => return Err("git.calls wants {verbs}".into()),
+    };
+    let mut out = Vec::new();
+    for cmd in &ctx.shell_read()?.commands {
+        let Some((verb, idx)) = find_git_verb(cmd) else { continue };
+        if !verbs.iter().any(|v| v == verb) { continue; }
+        let p = finish_git_cmd(cmd, verb, idx);
+        let words = match p.verb {
+            "push" => Some(parse_push_words(p.rest)),
+            "subtree" => parse_subtree_push(p.rest),
+            _ => None,
+        };
+        let push = words.map(|(flags, pos)| {
+            json!({ "flags": flags, "positional": pos.iter().map(|w| word_json(w, false)).collect::<Vec<_>>() })
+        });
+        let env: Map<String, Value> = cmd.assigns.iter()
+            .map(|(name, w)| (name.clone(), if w.dynamic { Value::Null } else { Value::String(w.text.clone()) })).collect();
+        out.push(json!({
+            "at": p.at, "verb": p.verb, "help": p.help, "push": push, "env": env,
+            "rest": p.rest.iter().map(|w| word_json(w, false)).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+pub(crate) fn read_git_push_words(ctx: &LiveFactContext) -> Result<Value, String> {
+    let mut out = Vec::new();
+    for cmd in &ctx.shell_read()?.commands {
+        let Some((verb, idx)) = find_git_verb(cmd) else { continue };
+        if verb != "push" { continue; }
+        let p = finish_git_cmd(cmd, verb, idx);
+        let (_, pos) = parse_push_words(p.rest);
+        out.push(json!({
+            "at": p.at, "help": p.help,
+            "args": cmd.args().iter().map(|w| w.text.clone()).collect::<Vec<_>>(),
+            "assigns": cmd.assigns.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            "rest": p.rest.iter().map(|w| word_json(w, true)).collect::<Vec<_>>(),
+            "positional": pos.iter().map(|w| word_json(w, true)).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+pub(crate) fn find_git_dir(start: &str) -> Option<String> {
+    let mut cur = PathBuf::from(start);
+    loop {
+        let dot = cur.join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&dot) {
+            if meta.is_dir() { return dot.to_str().map(str::to_string); }
+            if meta.is_file() {
+                if let Some(target) = fs::read_to_string(&dot).ok().and_then(|t| t.trim().strip_prefix("gitdir:").map(|s| s.trim().to_string())) {
+                    let resolved = if target.starts_with('/') { target } else { cur.join(target).to_string_lossy().into_owned() };
+                    return realpath(&resolved).ok().or(Some(resolved));
+                }
+            }
+        }
+        if !cur.pop() { return None; }
+    }
+}
+
+pub(crate) fn git_common_dir(gitdir: &str) -> String {
+    if let Ok(text) = fs::read_to_string(Path::new(gitdir).join("commondir")) {
+        let rel = text.trim();
+        if !rel.is_empty() {
+            let joined = if rel.starts_with('/') { rel.to_string() } else { Path::new(gitdir).join(rel).to_string_lossy().into_owned() };
+            return realpath(&joined).unwrap_or(joined);
+        }
+    }
+    gitdir.to_string()
+}
+
+fn head_branch(gitdir: &str) -> Option<String> {
+    let head = fleetd_infra::fs::read_regular(&Path::new(gitdir).join("HEAD")).ok()?;
+    String::from_utf8_lossy(&head).trim().strip_prefix("ref:").map(str::trim).and_then(|r| r.strip_prefix("refs/heads/")).map(str::to_string)
+}
+
+pub(crate) fn git_head_info(dir: &str) -> (Option<String>, Option<String>) {
+    let Some(gitdir) = find_git_dir(dir) else { return (None, None); };
+    let branch = head_branch(&gitdir);
+    (Some(gitdir), branch)
+}
+
+fn abs_arg<'a>(fact: &str, args: &'a Value) -> Result<&'a str, String> {
+    let d = args.as_str().ok_or_else(|| format!("{fact} wants an absolute directory"))?;
+    if !d.starts_with('/') { return Err(format!("{fact} wants an absolute directory, not {d:?}")); }
+    Ok(d)
+}
+
+fn read_git_head(args: &Value) -> Result<Value, String> {
+    let (gitdir, branch) = git_head_info(abs_arg("git.head", args)?);
+    Ok(json!({ "gitdir": gitdir, "branch": branch }))
+}
+
+fn read_git_worktree(args: &Value) -> Result<Value, String> {
+    let real = realpath(abs_arg("git.worktree", args)?)?;
+    let (gitdir, branch) = git_head_info(&real);
+    let linked = gitdir.as_deref().is_some_and(|g| fs::metadata(Path::new(g).join("commondir")).is_ok_and(|m| m.is_file()));
+    Ok(json!({ "linked": linked, "branch": branch }))
+}
+
+fn read_git_common_dir(args: &Value) -> Result<Value, String> {
+    Ok(Value::String(git_common_dir(args.as_str().ok_or("git.common_dir wants a path")?)))
+}
+
+fn read_git_checked_out_ref(args: &Value) -> Result<Value, String> {
+    let dir = args.as_str().ok_or("git.checked_out_ref wants a directory")?;
+    let r = find_git_dir(dir)
+        .and_then(|gd| fleetd_infra::fs::read_regular(&Path::new(&gd).join("HEAD")).ok().and_then(|b| String::from_utf8(b).ok()))
+        .and_then(|t| t.trim().strip_prefix("ref:").map(|s| s.trim().to_string()));
+    Ok(r.map_or(Value::Null, Value::String))
+}
+
+/// How long `git.clean_ff`'s `git status --porcelain` may run (gen3 `shared_checkout._FF_STATUS_SECONDS`).
+const CLEAN_FF_STATUS_SECS: Duration = Duration::from_secs(3);
+/// Cap for `git status --porcelain` output: any byte means dirty, past this reads null (fail-closed).
+const CLEAN_FF_STATUS_MAX: usize = 64 << 10;
+const CLEAN_FF_READ_MAX: u64 = 1 << 20;
+
+/// Read a small regular UTF-8 file without following symlinks (gen3 `r4_facts::read_small_text`).
+fn read_clean_ff_text(path: &Path) -> Option<String> {
+    let (bytes, truncated) = fleetd_infra::fs::read_no_follow(path, CLEAN_FF_READ_MAX, false).ok()?;
+    if truncated {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// `git.clean_ff` (gen3 `22588eb986`, `shared_checkout._ff_state(top, remote, branch)`):
+/// `{remote, tracks, head, clean}`. Every unreadable answer is the refusing one (never `Err`, which would defer).
+fn read_git_clean_ff(args: &Value) -> Result<Value, String> {
+    let obj = args.as_object().ok_or("git.clean_ff wants {top, remote, branch}")?;
+    let top = obj.get("top").and_then(Value::as_str).ok_or("git.clean_ff top must be a string")?;
+    let remote = obj.get("remote").and_then(Value::as_str).ok_or("git.clean_ff remote must be a string")?;
+    let branch = obj.get("branch").and_then(Value::as_str).ok_or("git.clean_ff branch must be a string")?;
+    if !top.starts_with('/') {
+        return Err(format!("git.clean_ff wants an absolute top, not {top:?}"));
+    }
+    let dot = PathBuf::from(format!("{}/.git", top.trim_end_matches('/')));
+    let plain = !remote.is_empty() && remote != "." && remote != ".." && !remote.contains('/') && !remote.contains('\0');
+    let mut known = false;
+    let mut tracks: Option<String> = None;
+    let mut head: Option<String> = None;
+    if let Some(cfg) = read_clean_ff_text(&dot.join("config")) {
+        for line in git_cfg_lines(&cfg) {
+            if plain && line.section == "remote" && line.sub == remote {
+                known = true;
+            }
+            if line.section == "branch" && line.sub == branch && line.key == "remote" && !line.value.is_empty() {
+                tracks = Some(line.value);
+            }
+        }
+    }
+    if plain {
+        let head_path = dot.join("refs/remotes").join(remote).join("HEAD");
+        if let Some(text) = read_clean_ff_text(&head_path) {
+            let prefix = format!("ref: refs/remotes/{remote}/");
+            if let Some(named) = text.trim().strip_prefix(prefix.as_str()) {
+                if !named.is_empty() {
+                    head = Some(named.to_string());
+                }
+            }
+        }
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["-C", top, "--no-optional-locks", "status", "--porcelain"]);
+    let clean = match fleetd_infra::child::capped(&mut cmd, None, CLEAN_FF_STATUS_SECS, CLEAN_FF_STATUS_MAX) {
+        Ok(got) if got.ok() => Value::Bool(got.out.is_empty()),
+        _ => Value::Null,
+    };
+    Ok(json!({
+        "remote": known,
+        "tracks": tracks,
+        "head": head,
+        "clean": clean,
+    }))
+}
+
+fn read_git_stash_top(args: &Value) -> Result<Value, String> {
+    let Some(gitdir) = find_git_dir(abs_arg("git.stash_top", args)?) else {
+        return Ok(json!({ "subject": "", "proven": false }));
+    };
+    let common = git_common_dir(&gitdir);
+    if Path::new(&common).join("reftable").is_dir() { return Ok(json!({ "subject": "", "proven": false })); }
+    let (log_path, ref_path) = (Path::new(&common).join("logs/refs/stash"), Path::new(&common).join("refs/stash"));
+    if !log_path.exists() { return Ok(json!({ "subject": "", "proven": !ref_path.exists() })); }
+    let Ok(mut f) = fs::File::open(&log_path) else { return Ok(json!({ "subject": "", "proven": false })); };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 { return Ok(json!({ "subject": "", "proven": !ref_path.exists() })); }
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(STASH_TAIL_BYTES)));
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() { return Ok(json!({ "subject": "", "proven": false })); }
+    match String::from_utf8_lossy(&buf).lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| l.split_once('\t')) {
+        Some((_, subj)) => Ok(json!({ "subject": subj.trim(), "proven": true })),
+        None => Ok(json!({ "subject": "", "proven": false })),
+    }
+}
+
+/// A remote address in the parts that say whose repository it is.
+struct Address {
+    host: String,
+    ssh: bool,
+    /// `owner/repo`, the shape every GitHub repository's path has.
+    slug: String,
+}
+
+/// GitHub's own names: ssh.github.com is its ssh over port 443, and www.github.com redirects to it.
+fn is_github(host: &str) -> bool {
+    ["github.com", "ssh.github.com", "www.github.com"].iter().any(|name| host.trim_end_matches('.').eq_ignore_ascii_case(name))
+}
+
+/// The parts of an address whose path is two names; None for a path, another scheme, and any longer path.
+fn parse_address(url: &str) -> Option<Address> {
+    let u = url.trim();
+    let (host, ssh, path) = if let Some((scheme, after)) = u.split_once("://") {
+        let sch = scheme.to_ascii_lowercase();
+        if !matches!(sch.as_str(), "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git") {
+            return None;
+        }
+        let (authority, rest) = after.split_once('/')?;
+        let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = match hostport.split_once(':') {
+            Some((h, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                h
+            }
+            None => hostport,
+        };
+        (host, sch.contains("ssh"), rest)
+    } else if let Some((lhs, rest)) = u.split_once(':') {
+        if lhs.is_empty() || lhs.contains('/') {
+            return None;
+        }
+        (lhs.rsplit_once('@').map_or(lhs, |(_, h)| h), true, rest)
+    } else {
+        return None;
+    };
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/');
+    let mut parts = trimmed.split('/');
+    let (owner, repo) = (parts.next()?.trim(), parts.next()?.trim());
+    if owner.is_empty()
+        || repo.is_empty()
+        || parts.next().is_some()
+        || owner.chars().any(char::is_whitespace)
+        || repo.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(Address { host: host.trim_matches(['[', ']']).to_string(), ssh, slug: format!("{owner}/{repo}") })
+}
+
+/// The most of one ssh config file that is read; a longer one is said not to read.
+const SSH_CONFIG_MAX: u64 = 256 << 10;
+
+/// The machine an ssh address's host leads to, from the files ssh reads and never from ssh: the first HostName a block that
+/// holds for the host gives (ssh_config(5)), else the host itself. Err: what stands before any HostName and is not settled here.
+/// `home` is the caller's own, as ssh takes it: a HOME the command sets moves git's config and not ssh's.
+fn ssh_machine(home: Option<&str>, host: &str) -> Result<String, String> {
+    let user = home.map(|h| (Path::new(h).join(".ssh"), "config"));
+    for (base, file) in user.into_iter().chain([(PathBuf::from("/etc/ssh"), "ssh_config")]) {
+        if let Some(name) = ssh_host_name(&base.join(file), &base, home, host, false)? {
+            return Ok(name);
+        }
+    }
+    Ok(host.to_string())
+}
+
+fn ssh_host_name(file: &Path, base: &Path, home: Option<&str>, host: &str, included: bool) -> Result<Option<String>, String> {
+    let shown = match home.and_then(|h| file.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => file.display().to_string(),
+    };
+    let text = match fs::canonicalize(file).and_then(|real| fleetd_infra::fs::read_no_follow(&real, SSH_CONFIG_MAX, false)) {
+        Ok((bytes, _)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(format!("{shown} does not read")),
+    };
+    let mut holds = true;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (key, rest) = line.split_at(line.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(line.len()));
+        let key = key.to_ascii_lowercase();
+        if !matches!(key.as_str(), "host" | "match" | "hostname" | "include" | "canonicalizehostname") || (!holds && !matches!(key.as_str(), "host" | "match")) {
+            continue;
+        }
+        if key == "match" {
+            return Err(format!("a Match block in {shown} may name its machine"));
+        }
+        let rest = rest.trim_start();
+        let words = ssh_words(rest.strip_prefix('=').unwrap_or(rest))
+            .ok_or_else(|| format!("{shown} has a quote or a backslash in a line that may name its machine"))?;
+        match key.as_str() {
+            "host" => {
+                let hit = |p: &str| fleetd_infra::glob::fnmatch_case(host, &p.replace('[', "[[]"));
+                holds = words.iter().any(|p| hit(p)) && !words.iter().any(|p| p.strip_prefix('!').is_some_and(hit));
+            }
+            "hostname" => {
+                let name = words.first().map(|w| w.replace("%h", host)).unwrap_or_default();
+                if name.is_empty() || name.contains('%') {
+                    return Err(format!("its HostName in {shown} holds a token"));
+                }
+                return Ok(Some(name));
+            }
+            "include" if included => return Err(format!("{shown} has an Include inside an included file")),
+            "include" => {
+                for word in &words {
+                    for path in ssh_included(word, base, home).ok_or_else(|| format!("{shown} has an Include of {word}"))? {
+                        if let Some(name) = ssh_host_name(&path, base, home, host, true)? {
+                            return Ok(Some(name));
+                        }
+                    }
+                }
+            }
+            _ if words.first().is_some_and(|w| !w.eq_ignore_ascii_case("no")) => {
+                return Err(format!("{shown} turns CanonicalizeHostname on"));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// An ssh config line's arguments; None where a backslash or an open quote leaves them unread.
+fn ssh_words(text: &str) -> Option<Vec<String>> {
+    let (mut words, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    for c in text.chars() {
+        match (quote, c) {
+            (_, '\\') => return None,
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, '#') if word.is_none() => break,
+            (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
+}
+
+/// The files one Include word names, in the order ssh reads them. None: a user's home, a variable or a pattern above the last
+/// name, which are not read here.
+fn ssh_included(word: &str, base: &Path, home: Option<&str>) -> Option<Vec<PathBuf>> {
+    let path = match word.strip_prefix("~/") {
+        Some(rest) => Path::new(home?).join(rest),
+        None => base.join(word),
+    };
+    let wild = |s: &str| s.contains(['*', '?', '[']);
+    let (dir, last) = (path.parent()?, path.file_name()?.to_str()?);
+    if (word.starts_with('~') && !word.starts_with("~/")) || word.contains(['$', '%']) || wild(dir.to_str()?) {
+        return None;
+    }
+    if !wild(last) {
+        return Some(vec![path]);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return (e.kind() == std::io::ErrorKind::NotFound).then(Vec::new),
+    };
+    let mut names: Vec<String> = entries.map(|e| e.ok()?.file_name().into_string().ok()).collect::<Option<_>>()?;
+    names.retain(|n| (last.starts_with('.') || !n.starts_with('.')) && fleetd_infra::glob::fnmatch_case(n, last));
+    names.sort();
+    Some(names.into_iter().map(|n| dir.join(n)).collect())
+}
+
+/// One line of a git config file: its section and key folded to lower case, the subsection as written ("" for none). A
+/// section's own header is a line with an empty key.
+struct GitCfgLine {
+    section: String,
+    sub: String,
+    key: String,
+    value: String,
+}
+
+impl GitCfgLine {
+    /// The line `git -c name=value` writes: `section.key`, or `section.sub.key` with a subsection that may hold dots.
+    fn named(name: &str, value: String) -> Self {
+        let (section, rest) = name.split_once('.').unwrap_or((name, ""));
+        let (sub, key) = rest.rsplit_once('.').unwrap_or(("", rest));
+        Self { section: section.to_ascii_lowercase(), sub: sub.into(), key: key.to_ascii_lowercase(), value }
+    }
+}
+
+type CfgChars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// A git config file's lines as git reads them (config.c get_value, parse_value): a key may follow its header on one
+/// line, a value may go on past a backslash at a line's end, and `[remote.x]` is the old spelling of `[remote "x"]`.
+fn git_cfg_lines(text: &str) -> Vec<GitCfgLine> {
+    let mut out = Vec::new();
+    let (mut section, mut sub) = (String::new(), String::new());
+    let mut it = text.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(ch) = it.next() {
+        let (key, value) = match ch {
+            '#' | ';' => {
+                it.by_ref().find(|c| *c == '\n');
+                continue;
+            }
+            c if c.is_whitespace() => continue,
+            '[' => {
+                (section, sub) = git_cfg_header(&mut it);
+                (String::new(), String::new())
+            }
+            first => {
+                let mut key = first.to_ascii_lowercase().to_string();
+                while let Some(c) = it.next_if(|c| !matches!(c, '=' | '\n' | '#' | ';')) {
+                    key.push(c.to_ascii_lowercase());
+                }
+                let value = if it.next_if_eq(&'=').is_some() { git_cfg_value(&mut it) } else { String::new() };
+                (key.trim().to_string(), value)
+            }
+        };
+        out.push(GitCfgLine { section: section.clone(), sub: sub.clone(), key, value });
+    }
+    out
+}
+
+fn git_cfg_header(it: &mut CfgChars<'_>) -> (String, String) {
+    let (mut name, mut sub, mut quoted) = (String::new(), String::new(), false);
+    while let Some(ch) = it.next() {
+        match ch {
+            '\n' => break,
+            '"' => quoted = !quoted,
+            '\\' if quoted => sub.extend(it.next()),
+            _ if quoted => sub.push(ch),
+            ']' => break,
+            _ => name.push(ch.to_ascii_lowercase()),
+        }
+    }
+    let name = name.trim();
+    match name.split_once(|c: char| c == '.' || c.is_whitespace()) {
+        Some((section, old)) if sub.is_empty() => (section.to_string(), old.trim().to_string()),
+        _ => (name.to_string(), sub),
+    }
+}
+
+fn git_cfg_value(it: &mut CfgChars<'_>) -> String {
+    let (mut out, mut keep, mut quoted) = (String::new(), 0, false);
+    while let Some(ch) = it.next() {
+        match ch {
+            '\n' => break,
+            '#' | ';' if !quoted => {
+                it.by_ref().find(|c| *c == '\n');
+                break;
+            }
+            '"' => {
+                quoted = !quoted;
+                keep = out.len();
+            }
+            '\\' => {
+                match it.next() {
+                    Some('\n') | None => continue,
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => out.push('\x08'),
+                    Some(other) => out.push(other),
+                }
+                keep = out.len();
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !out.is_empty() {
+                    out.push(c);
+                }
+            }
+            c => {
+                out.push(c);
+                keep = out.len();
+            }
+        }
+    }
+    out.truncate(keep);
+    out
+}
+
+fn longest_rewrite(url: &str, rules: &[(String, String)]) -> Option<String> {
+    let mut best: Option<(&str, &str)> = None;
+    for (prefix, base) in rules {
+        if !prefix.is_empty() && url.starts_with(prefix.as_str())
+            && best.is_none_or(|(p, _)| prefix.len() > p.len())
+        {
+            best = Some((prefix.as_str(), base.as_str()));
+        }
+    }
+    best.map(|(prefix, base)| format!("{base}{}", &url[prefix.len()..]))
+}
+
+/// What a `git push` takes from git's config: each remote's addresses, the address rewrites, and the remotes a push that
+/// names none goes to.
+#[derive(Default)]
+struct PushConfig {
+    /// Each remote's `url` values and its `pushurl` values.
+    remotes: BTreeMap<String, (Vec<String>, Vec<String>)>,
+    instead_of: Vec<(String, String)>,
+    push_instead_of: Vec<(String, String)>,
+    push_default: Vec<String>,
+    /// Each branch's `pushRemote` values and its `remote` values.
+    branches: BTreeMap<String, (Vec<String>, Vec<String>)>,
+}
+
+impl PushConfig {
+    fn take(&mut self, line: GitCfgLine) {
+        let GitCfgLine { section, sub, key, value } = line;
+        if value.is_empty() {
+            return;
+        }
+        match (section.as_str(), key.as_str()) {
+            ("remote", "url") => self.remotes.entry(sub).or_default().0.push(value),
+            ("remote", "pushurl") => self.remotes.entry(sub).or_default().1.push(value),
+            ("remote", "pushdefault") if sub.is_empty() => self.push_default.push(value),
+            ("branch", "pushremote") => self.branches.entry(sub).or_default().0.push(value),
+            ("branch", "remote") => self.branches.entry(sub).or_default().1.push(value),
+            ("url", "insteadof") => self.instead_of.push((value, sub)),
+            ("url", "pushinsteadof") => self.push_instead_of.push((value, sub)),
+            _ => {}
+        }
+    }
+
+    /// The remote of a push from `branch` that names none, as git picks it (remote.c pushremote_for_branch): the branch's
+    /// pushRemote, else remote.pushDefault, else the branch's remote, else the only remote there is, else origin.
+    fn default_remote(&self, branch: Option<&str>) -> String {
+        let (push, fetch) = branch.and_then(|b| self.branches.get(b)).map_or((None, None), |(p, f)| (p.last(), f.last()));
+        let only = || self.remotes.keys().next().filter(|_| self.remotes.len() == 1);
+        push.or(self.push_default.last()).or(fetch).or_else(only).map_or_else(|| "origin".to_string(), Clone::clone)
+    }
+}
+
+/// The config that governs a push from one directory: `now` is what the files say, `may` is what may hold as well (a
+/// conditional include, and what the same command writes before the push). An address in `may` never hides one in `now`.
+#[derive(Default)]
+struct PushScope {
+    now: PushConfig,
+    may: PushConfig,
+    /// An included file that could not be read, so a name missing here may stand in it.
+    unread: bool,
+    /// The worktree's top, which a path remote is read from; none outside a repository.
+    top: Option<PathBuf>,
+    branch: Option<String>,
+    /// The caller's home, where ssh reads its config, and the command's own `GIT_SSH_COMMAND` where that names another.
+    ssh_home: Option<String>,
+    ssh_moved: bool,
+}
+
+/// What a command puts in a push's environment over its caller's; None where the shell has yet to settle the value.
+type PushEnv = BTreeMap<String, Option<String>>;
+
+impl PushScope {
+    /// Read the files git reads, in its order: system, global, the common config, the worktree's own where
+    /// `extensions.worktreeConfig` is on, then the lines the environment holds. Err: what cannot be read of it, and the form
+    /// that can.
+    fn read(ctx: &LiveFactContext, dir: &str, own: &PushEnv) -> Result<Self, String> {
+        let given = |name: &str| own.get(name).cloned().unwrap_or_else(|| ctx.environ.get(name).cloned()).filter(|v| !v.is_empty());
+        let caller = ctx.environ.get("HOME").filter(|h| !h.is_empty());
+        let env = |name: &str| given(name).map(|v| match (v.strip_prefix("~/"), caller) {
+            (Some(rest), Some(home)) => Path::new(home).join(rest),
+            _ => Path::new(dir).join(v),
+        });
+        let home = env("HOME");
+        let unsettled = |name: &str| matches!(own.get(name), Some(None));
+        let mut scope = Self {
+            // As an include that does not read: a name no config here holds may stand in the file the shell picks.
+            unread: ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].into_iter().any(unsettled),
+            ssh_home: caller.cloned(),
+            ssh_moved: unsettled("GIT_SSH_COMMAND") || given("GIT_SSH_COMMAND")
+                .is_some_and(|v| v.split_whitespace().any(|w| w.starts_with("-F") || w.to_ascii_lowercase().contains("hostname"))),
+            ..Self::default()
+        };
+        if !own.contains_key("GIT_CONFIG_NOSYSTEM") && !ctx.environ.contains_key("GIT_CONFIG_NOSYSTEM") {
+            scope.load(&env("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into()), home.as_deref(), true, 0);
+        }
+        if own.contains_key("GIT_CONFIG_GLOBAL") || ctx.environ.contains_key("GIT_CONFIG_GLOBAL") {
+            if let Some(path) = env("GIT_CONFIG_GLOBAL") {
+                scope.load(&path, home.as_deref(), true, 0);
+            }
+        } else {
+            let xdg = env("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+            for path in [xdg.map(|x| x.join("git/config")), home.as_ref().map(|h| h.join(".gitconfig"))].into_iter().flatten() {
+                scope.load(&path, home.as_deref(), true, 0);
+            }
+        }
+        let picks = ["GIT_DIR", "GIT_COMMON_DIR"];
+        let plain = |name: &str, why: &str| format!("{name} names the repository it pushes from, and {why}; push with `git -C DIR push REMOTE BRANCH` and no {name}");
+        if let Some(name) = picks.into_iter().find(|n| unsettled(n)) {
+            return Err(plain(name, "the shell has yet to settle it"));
+        }
+        if let Some(gitdir) = env("GIT_DIR").map(|d| d.to_string_lossy().into_owned()).or_else(|| find_git_dir(dir)) {
+            let common = env("GIT_COMMON_DIR").unwrap_or_else(|| PathBuf::from(git_common_dir(&gitdir)));
+            let own = fleetd_infra::fs::read_regular(&common.join("config")).map_err(|_| match picks.into_iter().find(|n| given(n).is_some()) {
+                Some(name) => plain(name, "no git config reads there"),
+                None => format!("the git config of {dir} does not read; mend it (`git config --list` names the line), then push"),
+            })?;
+            scope.load(&common.join("config"), home.as_deref(), true, 0);
+            let on = |l: &GitCfgLine| l.section == "extensions" && l.key == "worktreeconfig" && !matches!(l.value.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0");
+            if git_cfg_lines(&String::from_utf8_lossy(&own)).iter().any(on) {
+                scope.load(&Path::new(&gitdir).join("config.worktree"), home.as_deref(), true, 0);
+            }
+            scope.top = Path::new(dir).ancestors().find(|d| d.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf);
+            scope.branch = head_branch(&gitdir);
+        }
+        scope.take_environment(own, &given, home.as_deref())?;
+        Ok(scope)
+    }
+
+    /// The config lines the environment holds (git-config(1) GIT_CONFIG_COUNT), which git reads after every file.
+    fn take_environment(&mut self, own: &PushEnv, given: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Result<(), String> {
+        let unread = |name: &str| format!("{name} sets a git config line nobody here can read; set it with `git config` in its own command, then push without {name}");
+        let held = |name: &str| own.contains_key(name) || given(name).is_some();
+        if held("GIT_CONFIG_PARAMETERS") {
+            return Err(unread("GIT_CONFIG_PARAMETERS"));
+        }
+        if !held("GIT_CONFIG_COUNT") {
+            return Ok(());
+        }
+        let count: usize = given("GIT_CONFIG_COUNT").and_then(|n| n.trim().parse().ok()).ok_or_else(|| unread("GIT_CONFIG_COUNT"))?;
+        for i in 0..count {
+            let (key, value) = (format!("GIT_CONFIG_KEY_{i}"), format!("GIT_CONFIG_VALUE_{i}"));
+            let name = given(&key).ok_or_else(|| unread(&key))?;
+            let line = GitCfgLine::named(&name, given(&value).unwrap_or_default());
+            let settled = !matches!(own.get(&value), Some(None)) && held(&value);
+            match (line.section.as_str(), line.key.as_str()) {
+                ("include" | "includeif", "path") if settled => self.include(Path::new("/"), &line, home, true, 0),
+                _ if settled => self.now.take(line),
+                ("remote", "url" | "pushurl" | "pushdefault") | ("branch", "remote" | "pushremote") | ("url" | "include" | "includeif", _) => {
+                    return Err(unread(&value));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One config file and, as git does at that line, the files it includes: a missing one holds nothing, and one past a
+    /// plain local path (or past git's own depth of ten) is `unread`. A conditional include is never evaluated: it may hold.
+    fn load(&mut self, path: &Path, home: Option<&Path>, sure: bool, depth: u8) {
+        if path == Path::new("/dev/null") {
+            return;
+        }
+        let text = match fs::canonicalize(path).and_then(|real| fleetd_infra::fs::read_regular(&real)) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                self.unread |= e.kind() != std::io::ErrorKind::NotFound;
+                return;
+            }
+        };
+        for line in git_cfg_lines(&text) {
+            if matches!(line.section.as_str(), "include" | "includeif") && line.key == "path" {
+                self.include(path, &line, home, sure, depth);
+            } else if sure {
+                self.now.take(line);
+            } else {
+                self.may.take(line);
+            }
+        }
+    }
+
+    fn include(&mut self, from: &Path, line: &GitCfgLine, home: Option<&Path>, sure: bool, depth: u8) {
+        let target = match (line.value.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => from.parent().unwrap_or(Path::new("/")).join(&line.value),
+        };
+        if line.value.is_empty() || line.value.starts_with("%(") || target.components().any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"~")) || depth >= 10 {
+            self.unread = true;
+        } else {
+            self.load(&target, home, sure && line.section == "include", depth + 1);
+        }
+    }
+
+    /// Every address a push to `name` may go to, rewritten as git rewrites it; None when no config here holds the name and it is
+    /// neither an address nor a path.
+    fn addresses(&self, name: &str) -> Option<Vec<String>> {
+        let none = (Vec::new(), Vec::new());
+        let (urls, pushurls) = self.now.remotes.get(name).unwrap_or(&none);
+        let (may_urls, may_pushurls) = self.may.remotes.get(name).unwrap_or(&none);
+        let own = [name.to_string()];
+        let fetched = urls.iter().filter(|_| pushurls.is_empty()).chain(may_urls);
+        let mut raw: Vec<(&String, bool)> = fetched.map(|u| (u, false)).chain(pushurls.iter().chain(may_pushurls).map(|u| (u, true))).collect();
+        let held = !raw.is_empty();
+        if !held {
+            raw.push((&own[0], false));
+        }
+        let mut out = Vec::new();
+        for (url, push_only) in raw {
+            // git's pushInsteadOf rewrites a url and never a pushurl.
+            let for_push = if push_only { None } else { longest_rewrite(url, &self.now.push_instead_of) };
+            out.push(for_push.or_else(|| longest_rewrite(url, &self.now.instead_of)).unwrap_or_else(|| url.clone()));
+            let rules = self.may.push_instead_of.iter().chain(&self.may.instead_of);
+            out.extend(rules.filter_map(|(prefix, base)| url.strip_prefix(prefix.as_str()).map(|rest| format!("{base}{rest}"))));
+        }
+        let path = || self.top.as_ref().is_some_and(|top| top.join(name).exists());
+        (held || out.iter().any(|u| u != name) || name.contains(['/', ':']) || name == "." || path()).then_some(out)
+    }
+
+    /// The remotes a push that names none may go to. `moved`: the branches the command may have moved to, and whether git
+    /// could have given each a remote the config does not hold yet (a first checkout, a new upstream): then any remote.
+    fn default_remotes(&self, moved: &[(String, bool)]) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = self.may.push_default.iter().cloned().collect();
+        names.extend(self.may.branches.values().flat_map(|(push, fetch)| push.iter().chain(fetch).cloned()));
+        if self.may.remotes.contains_key("origin") || (self.now.remotes.is_empty() && names.is_empty()) {
+            names.extend(self.may.remotes.keys().cloned());
+        }
+        for (branch, open) in moved {
+            let held = self.now.branches.contains_key(branch) || !self.now.push_default.is_empty();
+            if branch.is_empty() || (*open && !held) {
+                names.extend(self.now.remotes.keys().chain(self.may.remotes.keys()).cloned());
+            } else {
+                names.insert(self.now.default_remote(Some(branch)));
+            }
+        }
+        // What the files say now is dropped only where it names nothing and the command itself gives a remote.
+        let now = self.now.default_remote(self.branch.as_deref());
+        if names.is_empty() || self.addresses(&now).is_some() {
+            names.insert(now);
+        }
+        names
+    }
+
+    /// Every GitHub repository a push to `name` may reach, and why an address of it cannot be said.
+    fn slugs(&self, name: &str) -> (BTreeSet<String>, Option<String>) {
+        let (mut slugs, mut untold) = (BTreeSet::new(), None);
+        for address in self.addresses(name).unwrap_or_default().iter().filter_map(|u| parse_address(u)) {
+            match self.on_github(&address) {
+                Ok(true) => {
+                    slugs.insert(address.slug);
+                }
+                Ok(false) => {}
+                Err(why) => untold = Some(why),
+            }
+        }
+        (slugs, untold)
+    }
+
+    /// Whether an address is GitHub's, by its own host or by the machine ssh takes that host for.
+    fn on_github(&self, address: &Address) -> Result<bool, String> {
+        let host = &address.host;
+        if !address.ssh || is_github(host) {
+            return Ok(is_github(host));
+        }
+        if self.ssh_moved {
+            return Err(format!("its GIT_SSH_COMMAND may give the ssh host `{host}` another machine; push without it"));
+        }
+        ssh_machine(self.ssh_home.as_deref(), host).map(|name| is_github(&name)).map_err(|why| {
+            format!("the ssh host `{host}` may be another machine: {why}; put a `Host {host}` block with its HostName at the top of ~/.ssh/config, then push")
+        })
+    }
+}
+
+fn read_git_remote_slugs(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let dir = args.as_str().ok_or("git.remote_slugs wants a directory")?;
+    let Some(scope) = find_git_dir(dir).and_then(|_| PushScope::read(ctx, dir, &PushEnv::new()).ok()) else { return Ok(Value::Null) };
+    let mut slugs = Map::new();
+    for name in scope.now.remotes.keys().chain(scope.may.remotes.keys()) {
+        let (goes, untold) = scope.slugs(name);
+        let mut goes = goes.into_iter();
+        if let (Some(slug), None, None) = (goes.next(), goes.next(), untold) {
+            slugs.insert(name.clone(), Value::String(slug));
+        }
+    }
+    Ok(Value::Object(slugs))
+}
+
+/// `git.push_to` (host.d.ts): where a push goes, with the config lines its own command writes first.
+fn read_git_push_to(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    struct Ask {
+        dir: String,
+        to: Vec<String>,
+        moved: Vec<(String, bool)>,
+        set: Vec<(String, Option<String>)>,
+        #[serde(default)]
+        env: PushEnv,
+    }
+    let ask: Ask = serde_json::from_value(args.clone()).map_err(|e| format!("git.push_to wants {{dir, to, moved, set, env}}: {e}"))?;
+    let mut scope = match PushScope::read(ctx, &ask.dir, &ask.env) {
+        Ok(scope) => scope,
+        Err(why) => return Ok(json!({ "slugs": [], "unknown": [], "unsettled": false, "untold": why })),
+    };
+    let mut dark = BTreeSet::new();
+    let mut unsettled = false;
+    for (name, value) in ask.set {
+        let open = value.is_none();
+        let line = GitCfgLine::named(&name, value.unwrap_or_default());
+        if !open {
+            scope.may.take(line);
+        } else if line.sub.is_empty() || line.section == "branch" {
+            unsettled |= ask.to.is_empty();
+        } else {
+            dark.insert(line.sub);
+        }
+    }
+    let names = if ask.to.is_empty() { scope.default_remotes(&ask.moved) } else { ask.to.iter().cloned().collect() };
+    unsettled |= names.iter().any(|n| dark.contains(n));
+    let mut unknown: Vec<&String> = names.iter().filter(|n| scope.addresses(n).is_none() && !dark.contains(*n)).collect();
+    // The words of a named push are one remote's names (before and after a rename): one known is enough.
+    if !ask.to.is_empty() && unknown.len() < names.len() {
+        unknown.clear();
+    }
+    if scope.unread && !unknown.is_empty() {
+        unsettled = true;
+        unknown.clear();
+    }
+    let (mut slugs, mut untold) = (BTreeSet::new(), None);
+    for (goes, why) in names.iter().map(|n| scope.slugs(n)) {
+        slugs.extend(goes);
+        untold = untold.or(why);
+    }
+    Ok(json!({ "slugs": slugs, "unknown": unknown, "unsettled": unsettled, "untold": untold }))
+}
+
+/// How a bounded git call ended: it exited (with its code and capped stdout), the deadline killed it, or it never
+/// ran (no deadline could be made, or git did not spawn).
+pub(crate) enum GitRun {
+    Exited(i32, String),
+    OutOfTime,
+    Failed,
+}
+
+pub(crate) fn run_git_bounded_ex(at: &str, args: &[&str], seconds: f64) -> GitRun {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(at)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    match fleetd_infra::child::capped(&mut cmd, None, fleetd_infra::time::safe_duration_secs(seconds.clamp(0.005, 30.0)), GIT_OUTPUT_CAP) {
+        // A signal has no exit code. In particular, never invent merge-base's definitive “no” (1).
+        Ok(got) if got.finished() => got.code().map_or(GitRun::Failed, |code| GitRun::Exited(code, got.out_text())),
+        Ok(_) => GitRun::OutOfTime,
+        Err(_) => GitRun::Failed,
+    }
+}
+
+pub(crate) fn run_git_bounded(at: &str, args: &[&str], seconds: f64) -> Option<(i32, String)> {
+    match run_git_bounded_ex(at, args, seconds) {
+        GitRun::Exited(rc, out) => Some((rc, out)),
+        _ => None,
+    }
+}
+
+fn read_git_ignored(args: &Value) -> Result<Value, String> {
+    let arr = args.as_array().ok_or("git.ignored wants [dir, path]")?;
+    let (Some(dir), Some(path)) = (arr.first().and_then(Value::as_str), arr.get(1).and_then(Value::as_str)) else { return Ok(Value::Null); };
+    Ok(match run_git_bounded(dir, &["check-ignore", "-q", "--", path], 2.0) {
+        Some((0, _)) => Value::Bool(true), Some((1, _)) => Value::Bool(false), _ => Value::Null,
+    })
+}
+
+fn str_list(obj: &Map<String, Value>, key: &str, lower: bool) -> Vec<String> {
+    obj.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str)
+        .map(|s| if lower { s.to_ascii_lowercase() } else { s.to_string() }).collect()).unwrap_or_default()
+}
+
+/// `public.known`: the setting's slugs and the public rows of the visibility file, and beside them its private rows. No file is a list with nothing on it;
+/// a file that is there and yields nothing though it should is `unread`, never an empty list.
+fn read_public_known(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let obj = args.as_object().ok_or("public.known wants object")?;
+    let mut known: BTreeSet<String> = str_list(obj, "public_repos", true).into_iter().filter(|s| !s.is_empty()).collect();
+    let mut private = BTreeSet::new();
+    let mut unknown = BTreeSet::new();
+    let mut unread = None;
+    if let Some(cache) = obj.get("visibility_cache").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        use fleetd_store::registry_publish::visibility;
+        let path = ctx.fab_home().join("_global/.state").join(cache);
+        match visibility::read(&path) {
+            Ok(None) => {}
+            Err(why) => unread = Some(why),
+            // The writer's shape: {"version": 1, "repos": {slug: {visibility, why, checked_at}}}. A public row counts at any age.
+            Ok(Some((_, doc))) => match doc.get("repos").and_then(Value::as_object) {
+                None => unread = Some(format!("{} holds no \"repos\" table", path.display())),
+                Some(repos) => {
+                    // gh prints PUBLIC where the file's writer wrote public, so a row written by hand may hold either.
+                    let said = |row: &Value| row.get("visibility").and_then(Value::as_str).map(str::to_ascii_lowercase);
+                    if !repos.is_empty() && repos.values().all(|row| said(row).is_none()) {
+                        unread = Some(format!("{}: no row of it says a visibility", path.display()));
+                    } else if doc["version"] != 1 {
+                        unread = Some(format!("{}: unsupported visibility version", path.display()));
+                    }
+                    let ttl = ctx.settings.get("judge.visibility_private_ttl_s").and_then(Value::as_u64);
+                    for (slug, row) in repos {
+                        let slug = slug.to_ascii_lowercase();
+                        if said(row).as_deref() == Some("public") {
+                            known.insert(slug);
+                        } else if visibility::fresh_private(row, ctx.now_epoch, ttl) {
+                            private.insert(slug);
+                        } else {
+                            unknown.insert(slug);
+                        }
+                    }
+                }
+            },
+        }
+    }
+    Ok(json!({ "known": known, "private": private, "unknown": unknown, "unread": unread }))
+}
+
+const REGISTRY_CACHE_CAP: usize = 16;
+const REGISTRY_RELS: [&str; 3] = ["projects.json", "registry.json", ".state/registry.json"];
+
+pub(crate) struct CachedRegistry {
+    pub(crate) projects: BTreeMap<String, Value>,
+    /// Pre-resolved `(realpath, project_key)` pairs in `BTreeMap` key order for `project_for_cwd`.
+    pub(crate) roots: Vec<(String, String)>,
+}
+
+struct HeldRegistry {
+    global_dir: PathBuf,
+    sigs: [Option<FileSig>; 3],
+    reg: Arc<CachedRegistry>,
+}
+
+pub(crate) fn file_sig(path: PathBuf) -> Option<FileSig> {
+    fs::metadata(&path).ok().map(|m| FileSig::of(path, &m))
+}
+
+pub(crate) fn cached_registry(ctx: &LiveFactContext) -> Arc<CachedRegistry> {
+    static CACHE: OnceLock<Mutex<Vec<HeldRegistry>>> = OnceLock::new();
+    let sigs = REGISTRY_RELS.map(|rel| file_sig(ctx.global_dir.join(rel)));
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|h| h.global_dir == ctx.global_dir && h.sigs == sigs) {
+            let reg = Arc::clone(&held[pos].reg);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            return reg;
+        }
+    }
+    let mut projects = BTreeMap::new();
+    for rel in REGISTRY_RELS {
+        if let Ok(Some(Value::Object(map))) = read_json_opt(&ctx.global_dir.join(rel)) {
+            projects = match map.get("projects") {
+                Some(Value::Object(p)) => p.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                _ => map.into_iter().collect(),
+            };
+            break;
+        }
+    }
+    let roots = projects
+        .iter()
+        .filter_map(|(k, v)| proj_path(v).map(|root| (root, k.clone())))
+        .collect();
+    let reg = Arc::new(CachedRegistry { projects, roots });
+    let wall = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(ctx.now_epoch);
+    let racy = fleetd_store::store_jit::racy_s(&ctx.global_dir);
+    if sigs.iter().flatten().all(|sig| wall - sig.changed_s() >= racy) {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|h| h.global_dir != ctx.global_dir);
+        while held.len() >= REGISTRY_CACHE_CAP {
+            held.remove(0);
+        }
+        held.push(HeldRegistry {
+            global_dir: ctx.global_dir.clone(),
+            sigs,
+            reg: Arc::clone(&reg),
+        });
+    }
+    reg
+}
+
+fn proj_path(v: &Value) -> Option<String> {
+    v.get("path").or_else(|| v.get("root")).or_else(|| v.get("checkout"))
+        .and_then(Value::as_str).map(|p| realpath(p).unwrap_or_else(|_| p.to_string()))
+}
+
+fn read_shared_top(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let obj = args.as_object().ok_or("shared.top wants object")?;
+    let (path, rail) = (obj.get("path").and_then(Value::as_str).unwrap_or(""), obj.get("rail_profile").and_then(Value::as_str).unwrap_or(""));
+    if !path.starts_with('/') { return Ok(Value::Null); }
+    let Some(gitdir) = find_git_dir(&realpath(path).unwrap_or_else(|_| path.to_string())) else { return Ok(Value::Null); };
+    let gd = Path::new(&gitdir);
+    if gd.join("commondir").is_file() || !fs::read_dir(gd.join("worktrees")).ok().is_some_and(|mut it| it.next().is_some()) {
+        return Ok(Value::Null);
+    }
+    let Some(top) = gd.parent().and_then(Path::to_str) else { return Ok(Value::Null); };
+    // gen3 r4_facts.rs shared_top: `judge.rail_profile` is a comma list (split, stripped, empties dropped), and the
+    // repository is shared only when its `fab "guard"` `profile` is one of those words; an empty list names none.
+    let profile = fleetd_infra::fs::read_regular(&gd.join("config")).ok().and_then(|cfg| guard_profile(&String::from_utf8_lossy(&cfg)));
+    if !profile.is_some_and(|p| rail.split(',').map(str::trim).any(|w| !w.is_empty() && w == p)) {
+        return Ok(Value::Null);
+    }
+    let top_real = realpath(top).unwrap_or_else(|_| top.to_string());
+    let reg = cached_registry(ctx).roots.iter().any(|(root, _)| root == &top_real);
+    Ok(if reg { Value::String(top_real) } else { Value::Null })
+}
+
+/// Read the profile with Gen3's `shared.top` INI parser, not Git's command-line config grammar.
+fn guard_profile(config: &str) -> Option<String> {
+    Config::read(config)
+        .ok()?
+        .get("fab \"guard\"", "profile")
+        .map(|value| value.trim().to_string())
+}
+
+// Ported verbatim from Gen3 fleetd-rulehost/src/r4_facts.rs at 53b388d0ad62.
+/// One `[section]` of a git/INI config, read the way `configparser.RawConfigParser` reads it in `_git.remote_slugs` and
+/// `shared_checkout._shared_top`. This is CPython's `_read_inner`/`_handle_continuation_line`/`_handle_option` ported,
+/// not an INI grammar guessed at: a real `git config` indents its FIRST option with a tab, and treating every indented
+/// line as a continuation (as a naive reader does) drops the whole of `[core]`.
+///
+/// The rules, as CPython means them:
+/// - a line's `clean` text is its strip()ped form with a `#`/`;` comment removed (a full-line comment is any line whose
+///   stripped form starts with one; there are no inline comment prefixes here, so `a # c` keeps the `#`);
+/// - a line is a CONTINUATION only when a section and an option are open AND its indent (the offset of its first
+///   non-space character) is GREATER than the indent the current option's first line had; its clean text is appended to
+///   that option's value with a newline;
+/// - a BLANK line is kept in the value (empty_lines_in_values), resetting nothing; a line that is ONLY a comment is
+///   dropped and no more;
+/// - a `[header]` is any `[` ... `]`, the header being everything between; a repeated section merges into the first;
+/// - an option is `name = value` or `name : value` (the name may hold spaces, is `rstrip`ped, and is lowercased);
+///   the value is stripped and the LAST of a repeated name wins;
+/// - a line with no delimiter, or an option before any section, is a parse error: the whole read is `Err`, which both
+///   Python callers turn into their own null answer.
+#[derive(Debug, Default)]
+struct Config {
+    sections: Vec<(String, BTreeMap<String, String>)>,
+}
+
+/// `_CommentSpec.strip` with no inline prefixes: remove a `^[#;].*` from the text and rstrip. `_Line.clean` is this over
+/// the line's `strip()`.
+fn clean_line(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut out = trimmed;
+    if let Some(first) = trimmed.chars().next() {
+        if first == '#' || first == ';' {
+            // A full-line comment: everything from the first character on.
+            out = "";
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// The count of leading whitespace CHARACTERS (CPython's `NONSPACECRE.search(line).start()`, a character offset).
+fn indent_of(text: &str) -> usize {
+    text.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+impl Config {
+    fn read(text: &str) -> Result<Config, String> {
+        let mut out = Config::default();
+        let mut cur: Option<usize> = None;
+        let mut optname: Option<String> = None;
+        // The indent the current option's first line had; a deeper line continues it.
+        let mut indent_level: i64 = -1;
+        let mut errors: Vec<String> = Vec::new();
+        for (lineno, raw) in text.split('\n').enumerate() {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            let clean = clean_line(line);
+            let raw_trimmed = line.trim();
+            if clean.is_empty() {
+                // A blank line, or one that is only a comment: CPython's `not line.clean` branch. A blank line is
+                // appended to an open value; a comment-only line (`line.has_comments`) is not. Neither closes the
+                // option, and neither is ever an option or a continuation: a `# note` in a real git config must not
+                // fail the whole read (which would answer null where Python answers the remotes).
+                if raw_trimmed.is_empty() && cur.is_some() && optname.is_some() {
+                    if let (Some(at), Some(key)) = (cur, optname.as_ref()) {
+                        if let Some(value) = out.sections[at].1.get_mut(key) {
+                            value.push('\n');
+                        }
+                    }
+                }
+                continue;
+            }
+            let cur_indent = indent_of(line) as i64;
+            // A continuation: a section and option are open and this line is indented deeper than the option's own line.
+            let continues = cur.is_some() && optname.is_some() && cur_indent > indent_level;
+            if continues {
+                if let (Some(at), Some(key)) = (cur, optname.as_ref()) {
+                    if let Some(value) = out.sections[at].1.get_mut(key) {
+                        value.push('\n');
+                        value.push_str(&clean);
+                    }
+                }
+                continue;
+            }
+            indent_level = cur_indent;
+            // A section header: the first `[` ... last `]`? CPython's SECTCRE is `\[(.+)\]`, greedy, on `clean`.
+            if let Some(rest) = clean.strip_prefix('[') {
+                if let Some(end) = rest.rfind(']') {
+                    let name = rest[..end].to_string();
+                    let at = match out.sections.iter().position(|(held, _)| *held == name) {
+                        Some(at) => at,
+                        None => {
+                            out.sections.push((name, BTreeMap::new()));
+                            out.sections.len() - 1
+                        }
+                    };
+                    cur = Some(at);
+                    optname = None;
+                    continue;
+                }
+            }
+            if cur.is_none() {
+                return Err(format!("line {lineno}: an option before any section"));
+            }
+            // An option: `name` then `=` or `:` then `value` (CPython's OPTCRE, `(.*?)\s*(=|:)\s*(.*)$`), the name
+            // rstripped and lowercased and the value stripped.
+            let cut = clean.find(['=', ':']);
+            let Some(cut) = cut else {
+                errors.push(format!("line {}: {clean:?} is not an option", lineno + 1));
+                continue;
+            };
+            let key = clean[..cut].trim_end().to_lowercase();
+            if key.is_empty() {
+                errors.push(format!("line {}: an option with no name", lineno + 1));
+                continue;
+            }
+            let value = clean[cut + 1..].trim().to_string();
+            let at = cur.expect("a section is open");
+            out.sections[at].1.insert(key.clone(), value);
+            optname = Some(key);
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(out)
+    }
+
+    /// `parser.get(section, option, fallback="")`, option case-folded as configparser's own `optionxform` does. A value
+    /// the reader left as a joined list is joined with newlines and rstripped, as `_join_multiline_values` does.
+    fn get(&self, section: &str, option: &str) -> Option<&str> {
+        let option = option.to_lowercase();
+        self.sections
+            .iter()
+            .find(|(name, _)| name == section)
+            .and_then(|(_, opts)| opts.get(&option))
+            .map(|value| value.trim_end())
+    }
+}
+
+fn read_shared_opted_in(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let obj = args.as_object().ok_or("shared.opted_in wants object")?;
+    let (top, opted) = (obj.get("top").and_then(Value::as_str).unwrap_or(""), str_list(obj, "projects", false));
+    if opted.is_empty() || top.is_empty() { return Ok(Value::Bool(false)); }
+    let base = Path::new(top).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if opted.iter().any(|p| p == base) { return Ok(Value::Bool(true)); }
+    let top_real = realpath(top).unwrap_or_else(|_| top.to_string());
+    let reg = cached_registry(ctx);
+    let hit = reg.roots.iter().any(|(root, k)| {
+        root == &top_real
+            && opted.iter().any(|p| {
+                p == k
+                    || reg.projects.get(k).and_then(|v| v.get("name")).and_then(Value::as_str)
+                        == Some(p.as_str())
+            })
+    });
+    Ok(Value::Bool(hit))
+}
+
+fn read_claims_state(ctx: &LiveFactContext) -> Result<Value, String> {
+    let now = ctx.now_epoch;
+    let settings = match fleetd_tasks::settings::Settings::load(&ctx.global_dir) {
+        Ok(s) => s,
+        Err(why) => return Ok(json!({ "state": null, "now_mono": now, "unreadable": why })),
+    };
+    let book = fleetd_tasks::custody::Book::open(&ctx.global_dir, &settings);
+    let mut grants = match book.read() {
+        Ok(g) => g,
+        Err(why) => return Ok(json!({ "state": null, "now_mono": now, "unreadable": why })),
+    };
+    grants.now = now;
+    let mut state = Map::new();
+    if let Some(fence) = grants.rows.get(fleetd_tasks::custody::FENCE) {
+        state.insert(fleetd_tasks::custody::FENCE.into(), fence.clone());
+    }
+    for (resource, grant) in grants.all_live() {
+        let mut row = grant.clone();
+        if let Some(end) = fleetd_tasks::custody::Grants::end(grant) {
+            row.insert("exp_mono".into(), json!(end));
+        }
+        state.insert(resource.to_string(), Value::Object(row));
+    }
+    Ok(json!({ "state": state, "now_mono": now, "unreadable": null }))
+}
+
+pub(crate) fn fab_nodes_path(ctx: &LiveFactContext) -> PathBuf {
+    ctx.environ.get("FAB_NODES").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| ctx.fab_home().join("nodes.toml"))
+}
+
+const FAB_NODES_CACHE_CAP: usize = 8;
+const FAB_NODES_RACY_NS: i64 = 2_000_000_000;
+
+type FabNodesStamp = (u64, u64, u64, i64, i64);
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedFabNodes {
+    pub hub_names: Vec<String>,
+    pub nodes: Vec<(String, Vec<String>)>,
+    pub has_hub: bool,
+    pub ambiguous: bool,
+}
+
+impl ParsedFabNodes {
+    fn parse(text: &str) -> Self {
+        let ambiguous = text.contains("\"\"\"") || text.contains("'''");
+        let has_hub = !ambiguous
+            && text.lines().any(|l| {
+                let t = l.trim();
+                t == "[hub]" || t.starts_with("[hub]") || t.starts_with("[hub.")
+            });
+        let (mut in_hub, mut in_node, mut cur_host, mut cur_names, mut hub_names, mut nodes) =
+            (false, false, None, Vec::new(), Vec::new(), Vec::new());
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            if line.starts_with('[') {
+                if in_node {
+                    if let Some(h) = cur_host.take() { nodes.push((h, std::mem::take(&mut cur_names))); } else { cur_names.clear(); }
+                }
+                let hdr: String = line.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+                in_hub = hdr == "[hub]";
+                in_node = hdr == "[[node]]";
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (key, val) = (k.trim(), v.split('#').next().unwrap_or("").trim());
+            let unq = val.trim_matches(['"', '\'']);
+            if in_hub && matches!(key, "host" | "tailnet_alias") && !unq.is_empty() { hub_names.push(unq.to_ascii_lowercase()); }
+            else if in_node && key == "host" && !unq.is_empty() { cur_host = Some(unq.to_string()); cur_names.push(unq.to_ascii_lowercase()); }
+            else if in_node && key == "tailnet_alias" && !unq.is_empty() { cur_names.push(unq.to_ascii_lowercase()); }
+            else if in_node && key == "ssh_aliases" {
+                for item in val.trim_matches(['[', ']']).split(',') {
+                    let a = item.trim().trim_matches(['"', '\'']);
+                    if !a.is_empty() { cur_names.push(a.to_ascii_lowercase()); }
+                }
+            }
+        }
+        if in_node { if let Some(h) = cur_host { nodes.push((h, cur_names)); } }
+        ParsedFabNodes { hub_names, nodes, has_hub, ambiguous }
+    }
+
+    fn approx_bytes(&self) -> u64 {
+        let hub_b: u64 = self.hub_names.iter().map(|s| s.capacity() as u64 + 24).sum();
+        let node_b: u64 = self.nodes.iter().map(|(h, ns)| {
+            h.capacity() as u64 + 48 + ns.iter().map(|s| s.capacity() as u64 + 24).sum::<u64>()
+        }).sum();
+        64 + hub_b + node_b
+    }
+}
+
+#[derive(Default)]
+struct FabNodesCache {
+    tick: u64,
+    entries: BTreeMap<PathBuf, (u64, FabNodesStamp, bool, Arc<ParsedFabNodes>)>,
+}
+
+static FAB_NODES_CACHE: OnceLock<Mutex<FabNodesCache>> = OnceLock::new();
+
+fn fab_nodes_cache() -> &'static Mutex<FabNodesCache> {
+    FAB_NODES_CACHE.get_or_init(Default::default)
+}
+
+pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
+    let Some(c) = FAB_NODES_CACHE.get() else {
+        return Vec::new();
+    };
+    vec![fleetd_infra::heap::Reading::new(
+        "hooks.facts.fab_nodes",
+        "facts/git.rs:FAB_NODES_CACHE",
+        "nodes.toml files",
+    )
+    .bound(FAB_NODES_CACHE_CAP)
+    .read(c, |r, held| {
+        let bytes: u64 = held.entries.iter().map(|(p, (_, _, _, v))| p.as_os_str().len() as u64 + v.approx_bytes()).sum();
+        r.entries(held.entries.len()).bytes(bytes).estimate()
+    })]
+}
+
+fn fab_nodes_stamp(meta: &fs::Metadata) -> (FabNodesStamp, bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    let now_ns = fleetd_infra::time::unix_now_ns();
+    let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(FAB_NODES_RACY_NS));
+    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
+}
+
+/// Cached read & parse of `nodes.toml` (follows symlinks as `fs::read_to_string` does), returning `Ok(None)` on NotFound.
+pub(crate) fn cached_fab_nodes(ctx: &LiveFactContext) -> Result<Option<Arc<ParsedFabNodes>>, std::io::Error> {
+    let path = fab_nodes_path(ctx);
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            return Ok(None);
+        }
+        Err(e) => {
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            return Err(e);
+        }
+    };
+    let (stamp, settled) = fab_nodes_stamp(&meta);
+    if settled {
+        if let Ok(c) = fab_nodes_cache().lock() {
+            if let Some((_, cached_stamp, cached_settled, parsed)) = c.entries.get(&path) {
+                if *cached_stamp == stamp && *cached_settled {
+                    return Ok(Some(Arc::clone(parsed)));
+                }
+            }
+        }
+    }
+    // fail-open-allow: nodes.toml follows symlinks as gen3 read_to_string does; non-NotFound errors surface as Err/deferral
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            return Ok(None);
+        }
+        Err(e) => {
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            return Err(e);
+        }
+    };
+    let parsed = Arc::new(ParsedFabNodes::parse(&text));
+    if let Ok(post) = fs::metadata(&path) {
+        let (post_stamp, post_settled) = fab_nodes_stamp(&post);
+        if post_stamp == stamp && post_settled {
+            if let Ok(mut c) = fab_nodes_cache().lock() {
+                if !c.entries.contains_key(&path) && c.entries.len() >= FAB_NODES_CACHE_CAP {
+                    if let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _, _))| *t).map(|(k, _)| k.clone()) {
+                        c.entries.remove(&oldest);
+                    }
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.entries.insert(path, (tick, post_stamp, true, Arc::clone(&parsed)));
+            }
+        }
+    }
+    Ok(Some(parsed))
+}
+
+fn read_fab_node(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let Some(name) = args.as_str().filter(|s| !s.is_empty()) else { return Ok(Value::Null); };
+    let parsed = match cached_fab_nodes(ctx) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(Value::Null),
+        Err(_) => return Ok(json!({ "not_moved": "file-write.remote" })),
+    };
+    let needle = name.to_ascii_lowercase();
+    if parsed.hub_names.iter().any(|n| n == &needle) { return Ok(Value::Null); }
+    Ok(parsed.nodes.iter().find(|(_, ns)| ns.iter().any(|n| n == &needle)).map_or(Value::Null, |(h, _)| Value::String(h.clone())))
+}
+
+#[cfg(test)]
+mod guard_profile_tests {
+    use super::guard_profile;
+
+    #[test]
+    fn profile_matches_gen3_section_parsing() {
+        let cases = [
+            ("[fab \"guard\"]\n\tProfile = sample\n", Some("sample")),
+            (
+                "# repo settings\n[fab \"guard\"] ; section note\n\t; profile note\n\tProfile = sample\n",
+                Some("sample"),
+            ),
+            (
+                "[fab \"guard\"]\n\tProfile = sample # literal value text\n",
+                Some("sample # literal value text"),
+            ),
+            (
+                "[fab \"guard\"]\n\tProfile = first\n[fab \"guard\"] # section note\n\tprofile = sample\n",
+                Some("sample"),
+            ),
+        ];
+        for (config, expected) in cases {
+            assert_eq!(guard_profile(config).as_deref(), expected, "{config:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_facts_security_tests {
+    use super::*;
+    use crate::facts::{CallFactHost, FactCaps, LiveFactContext, Scalars};
+    use crate::host::FactHost;
+    use crate::Event;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-hooks-git-sec-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir scratch");
+        dir
+    }
+
+    fn make_host(cwd: &Path, command: &str) -> CallFactHost {
+        let mut payload = Map::new();
+        payload.insert("tool_name".into(), json!("Bash"));
+        payload.insert("tool_input".into(), json!({ "command": command }));
+        payload.insert("cwd".into(), json!(cwd.to_string_lossy().into_owned()));
+        let scalars = Scalars::from_payload_with_seat(Event::PreToolUse, &payload, payload.get("seat").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()));
+        CallFactHost::with_live_readers(Arc::new(LiveFactContext::new(
+            cwd.to_path_buf(),
+            cwd.to_path_buf(),
+            scalars,
+            payload,
+            BTreeMap::new(),
+            Arc::new(BTreeMap::new()),
+            Arc::new(FactCaps::default()),
+            None,
+        )))
+    }
+
+    #[test]
+    fn dynamic_pre_verb_words_do_not_drop_git_calls_and_mark_at_uncertain() {
+        let dir = scratch_dir("dynamic-pre-verb");
+        for (cmd, verb) in [
+            (r#"git -C"$DIR" push --force origin main"#, "push"),
+            (r#"git --git-dir="$G" push --force origin main"#, "push"),
+            (r#"git --work-tree="$W" reset --hard"#, "reset"),
+            (r#"git $OPTS push --force origin main"#, "push"),
+            (r#"git -c"user.name=$U" push --force origin main"#, "push"),
+        ] {
+            let mut host = make_host(&dir, cmd);
+            let calls = host
+                .read("git.calls", &json!({ "verbs": [verb] }))
+                .expect("git.calls");
+            let arr = calls.as_array().expect("array");
+            assert_eq!(arr.len(), 1, "dynamic prefix dropped `{cmd}`: {calls}");
+            assert_eq!(arr[0]["verb"], json!(verb));
+            assert_eq!(
+                arr[0]["at"],
+                Value::Null,
+                "dynamic prefix `{cmd}` must mark at=null (uncertain), got {}",
+                arr[0]["at"]
+            );
+            if verb == "push" {
+                let pw = host.read("git.push_words", &Value::Null).expect("push_words");
+                assert_eq!(pw.as_array().map(Vec::len), Some(1), "push_words dropped `{cmd}`");
+                assert_eq!(pw[0]["at"], Value::Null);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn help_flag_does_not_short_circuit_when_value_or_post_dd_or_after_dynamic() {
+        let dir = scratch_dir("help-bypass");
+        let not_help = [
+            ("git push -o -h --force origin main", "push"),
+            ("git push --push-option --help --force origin main", "push"),
+            ("git push --repo -h --force origin main", "push"),
+            ("git push --receive-pack -h --force origin main", "push"),
+            ("git push --exec -h --force origin main", "push"),
+            ("git push --force origin -- main -h", "push"),
+            ("git push --force origin main -- --help", "push"),
+            ("git commit -m -h", "commit"),
+            ("git commit -am -h", "commit"),
+            ("git clean -fd -- -h", "clean"),
+            ("git clean -fd -e -h", "clean"),
+            ("git clean -fde -h", "clean"),
+            ("git reset --hard -- -h", "reset"),
+            ("git stash push -m -h", "stash"),
+            ("git stash clear -- -h", "stash"),
+            ("git push $OPT -h --force origin main", "push"),
+        ];
+        for (cmd, verb) in not_help {
+            let mut host = make_host(&dir, cmd);
+            let calls = host
+                .read("git.calls", &json!({ "verbs": [verb] }))
+                .expect("git.calls");
+            let arr = calls.as_array().expect("array");
+            assert_eq!(arr.len(), 1, "missing call for `{cmd}`");
+            assert_eq!(
+                arr[0]["help"],
+                json!(false),
+                "naive help bypass on `{cmd}`: help should be false, got {}",
+                arr[0]["help"]
+            );
+        }
+        let is_help = [
+            ("git push -h", "push"),
+            ("git push --help", "push"),
+            ("git push --help-all", "push"),
+            ("git push origin main -h", "push"),
+            ("git clean -fd --help", "clean"),
+            ("git reset --hard -h", "reset"),
+        ];
+        for (cmd, verb) in is_help {
+            let mut host = make_host(&dir, cmd);
+            let calls = host
+                .read("git.calls", &json!({ "verbs": [verb] }))
+                .expect("git.calls");
+            assert_eq!(calls[0]["help"], json!(true), "real help `{cmd}` should be true");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_words_surfaces_repo_option_when_no_positional() {
+        let dir = scratch_dir("push-repo-opt");
+        let mut h1 = make_host(&dir, "git push --repo=https://github.com/org/pub");
+        let c1 = h1.read("git.calls", &json!({ "verbs": ["push"] })).expect("calls");
+        assert_eq!(c1[0]["push"]["positional"][0]["text"], json!("https://github.com/org/pub"));
+
+        let mut h2 = make_host(&dir, "git push --repo https://github.com/org/pub");
+        let c2 = h2.read("git.calls", &json!({ "verbs": ["push"] })).expect("calls");
+        assert_eq!(c2[0]["push"]["positional"][0]["text"], json!("https://github.com/org/pub"));
+
+        let mut h3 = make_host(&dir, r#"git push --repo "$URL""#);
+        let c3 = h3.read("git.calls", &json!({ "verbs": ["push"] })).expect("calls");
+        assert_eq!(c3[0]["push"]["positional"][0]["dynamic"], json!(true));
+
+        let mut h4 = make_host(&dir, "git push --repo=/other origin main");
+        let c4 = h4.read("git.calls", &json!({ "verbs": ["push"] })).expect("calls");
+        assert_eq!(c4[0]["push"]["positional"][0]["text"], json!("origin"));
+        assert_eq!(c4[0]["push"]["positional"][1]["text"], json!("main"));
+
+        let mut h5 = make_host(&dir, r#"git push --repo="$URL" private-remote main"#);
+        let c5 = h5.read("git.calls", &json!({ "verbs": ["push"] })).expect("calls");
+        assert_eq!(c5[0]["push"]["positional"][0]["text"], json!("private-remote"));
+        assert_eq!(c5[0]["push"]["positional"][0]["dynamic"], json!(false));
+
+        let mut h6 = make_host(&dir, r#"git push --repo="$URL""#);
+        let c6 = h6.read("git.calls", &json!({ "verbs": ["push"] })).expect("calls");
+        assert_eq!(c6[0]["push"]["positional"][0]["dynamic"], json!(true));
+
+        let mut h7 = make_host(&dir, "git push --repo=https://github.com/org/pub --no-repo");
+        let c7 = h7.read("git.calls", &json!({ "verbs": ["push"] })).expect("calls");
+        assert_eq!(c7[0]["push"]["positional"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_slugs_handles_userinfo_ports_pushurl_and_insteadof() {
+        let dir = scratch_dir("remote-slugs");
+        let gitdir = dir.join(".git");
+        fs::create_dir_all(&gitdir).expect("mkdir .git");
+        let gh = "github.com";
+        let cfg = format!(
+            concat!(
+                "[url \"https://{gh}/\"]\n\tinsteadOf = gh:\n",
+                "[url \"ssh://git@{gh}:443/\"]\n\tpushInsteadOf = local:\n",
+                "[remote \"r1\"]\n\turl = https://user@{gh}/org/r1.git\n",
+                "[remote \"r2\"]\n\turl = https://user:tok@{gh}/org/r2.git\n",
+                "[remote \"r3\"]\n\turl = ssh://custom@{gh}/org/r3.git\n",
+                "[remote \"r4\"]\n\turl = custom@{gh}:org/r4.git\n",
+                "[remote \"r5\"]\n\turl = https://{gh}:443/org/r5.git\n",
+                "[remote \"r6\"]\n\turl = ssh://git@{gh}:22/org/r6.git\n",
+                "[remote \"r7\"]\n\turl = ssh://git@{gh}:443/org/r7.git\n",
+                "[remote \"r8\"]\n\turl = git://{gh}:9418/org/r8.git\n",
+                "[remote \"r9\"]\n\turl = https://GitHub.COM./org/r9.git\n",
+                "[remote \"r10\"]\n\turl = git@github.com:/org/r10.git\n",
+                "[remote \"r11\"]\n\turl = /tmp/local-bare\n\tpushurl = https://{gh}/org/pub11.git\n",
+                "[remote \"r12\"]\n\turl = https://{gh}/org/priv.git\n\tpushurl = https://{gh}/other/pub12.git\n",
+                "[remote \"r13\"]\n\turl = gh:org/pub13.git\n",
+                "[remote \"r14\"]\n\turl = local:org/pub14.git\n",
+                "[remote \"r15\"]\n\turl = /tmp/local-bare\n\tpushurl = gh:org/pub15.git\n",
+                "[REMOTE \"r16\"] # trailing comment\n\turl = \"https://{gh}/org/pub16.git\" # inline comment\n",
+                "[remote \"r17\"] url = https://{gh}/org/r17.git\n",
+                "[remote \"r18\"]\n\turl = https://{gh}/\\\norg/r18.git\n",
+                "[remote.r19]\n\turl = https://{gh}/org/r19.git # a note \\\n\tpushurl = https://{gh}/org/pub19.git\n",
+                "[remote \"two\"]\n\turl = https://{gh}/org/a.git\n\turl = https://{gh}/org/b.git\n",
+                "[remote \"evil1\"]\n\turl = https://{gh}@example.com/org/repo.git\n",
+                "[remote \"evil2\"]\n\turl = https://{gh}.example.com/org/repo.git\n",
+                "[remote \"evil3\"]\n\turl = https://example.com/{gh}/org/repo.git\n",
+                "[remote \"evil4\"]\n\turl = git@example.com:{gh}/org/repo.git\n",
+                "[remote \"localpush\"]\n\turl = https://{gh}/org/priv.git\n\tpushurl = /tmp/local-bare.git\n",
+                "[remote \"pushurl_no_pushinsteadof\"]\n\turl = /tmp/local-bare\n\tpushurl = local:org/repo.git\n",
+            ),
+            gh = gh,
+        );
+        fs::write(gitdir.join("config"), cfg).expect("write config");
+        let mut host = make_host(&dir, "git push");
+        let slugs = host
+            .read("git.remote_slugs", &json!(dir.to_string_lossy().into_owned()))
+            .expect("remote_slugs");
+        let obj = slugs.as_object().expect("slugs map");
+        for (rem, want) in [
+            ("r1", "org/r1"),
+            ("r2", "org/r2"),
+            ("r3", "org/r3"),
+            ("r4", "org/r4"),
+            ("r5", "org/r5"),
+            ("r6", "org/r6"),
+            ("r7", "org/r7"),
+            ("r8", "org/r8"),
+            ("r9", "org/r9"),
+            ("r10", "org/r10"),
+            ("r11", "org/pub11"),
+            ("r12", "other/pub12"),
+            ("r13", "org/pub13"),
+            ("r14", "org/pub14"),
+            ("r15", "org/pub15"),
+            ("r16", "org/pub16"),
+            // A key on its header's line, a value carried past a line's end, the old `[remote.x]` and a comment's backslash.
+            ("r17", "org/r17"),
+            ("r18", "org/r18"),
+            ("r19", "org/pub19"),
+        ] {
+            assert_eq!(
+                obj.get(rem).and_then(Value::as_str),
+                Some(want),
+                "remote {rem}: got {:?} in {slugs}",
+                obj.get(rem)
+            );
+        }
+        // "two" goes to two repositories: one slug cannot say that, so `git.push_to` is asked.
+        for absent in ["two", "evil1", "evil2", "evil3", "evil4", "localpush", "pushurl_no_pushinsteadof"] {
+            assert!(
+                !obj.contains_key(absent),
+                "remote {absent} should NOT resolve to GitHub, got {:?}",
+                obj.get(absent)
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

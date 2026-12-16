@@ -1,0 +1,19 @@
+[package]
+name = "fleetd-console"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Duty 12: console."
+autotests = false
+
+[dependencies]
+fleetd-chat = { path = "../fleetd-chat" }
+fleetd-infra = { path = "../fleetd-infra" }
+# A seat's rest record is the seat domain's ONE record (lifecycle::rest_path, wake::rest::mark/end); the console reads
+# and writes it there, never a store of its own.
+fleetd-seats = { path = "../fleetd-seats" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

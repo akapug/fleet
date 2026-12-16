@@ -1,0 +1,250 @@
+// Typed helpers over the exact gen3 fabd op shapes (cmd/fabc/main.go, cancel.go, oldforms.go, read.go).
+package fabclient
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// TestResources converts human CLI resource strings into fabd's exact numeric wire keys
+// (cpu_millicores, memory_bytes, scratch_bytes, wall_ms). Copied from cmd/fabc/main.go.
+func TestResources(cores, memory, scratch, wall string) (map[string]any, error) {
+	resources := map[string]any{}
+	for _, spec := range []struct {
+		key, flag, value string
+		mult             float64
+	}{
+		{"cpu_millicores", "--cores", cores, 1000},
+		{"memory_bytes", "--memory-gb", memory, 1 << 30},
+		{"scratch_bytes", "--scratch-gb", scratch, 1 << 30},
+		{"wall_ms", "--wall-min", wall, 60000},
+	} {
+		if spec.value == "" {
+			continue
+		}
+		f, err := strconv.ParseFloat(strings.TrimSpace(spec.value), 64)
+		if err != nil {
+			return nil, errors.New("fab: " + spec.flag + " is not a number")
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, errors.New("fab: " + spec.flag + " is not finite")
+		}
+		if f <= 0 {
+			return nil, errors.New("fab: " + spec.flag + " must be positive")
+		}
+		scaled := f * spec.mult
+		if math.IsInf(scaled, 0) || scaled >= float64(uint64(1)<<63) {
+			return nil, errors.New("fab: " + spec.flag + " is too large")
+		}
+		n := int64(scaled)
+		if n <= 0 {
+			return nil, errors.New("fab: " + spec.flag + " must be positive")
+		}
+		resources[spec.key] = n
+	}
+	if len(resources) == 0 {
+		return nil, nil
+	}
+	return resources, nil
+}
+
+// CoresRange reads --cores as (least, most): "N" is (0, "N"), "MIN:MAX" is (MIN, "MAX"), and "" passes through
+// (client.py cores_range; gen3 client/cmd/fabc/main.go coresRange). MIN is the hard admission floor fabd holds the job
+// unstarted below (resources.cpu_min_millicores); MAX is the ask it grows into.
+func CoresRange(word string) (int, string, error) {
+	low, high, ranged := strings.Cut(word, ":")
+	if !ranged {
+		return 0, word, nil
+	}
+	lo, lerr := strconv.Atoi(low)
+	hi, herr := strconv.Atoi(high)
+	if lerr != nil || herr != nil || lo < 1 || lo > hi {
+		return 0, "", fmt.Errorf("fab: --cores MIN:MAX needs whole numbers with 1 <= MIN <= MAX (got %q)", word)
+	}
+	return lo, high, nil
+}
+
+// MinCoreSpeedMilli is computeoptions.py speed: --min-core-speed (or FAB_MIN_CORE_SPEED) as the integer thousandths
+// placement.min_core_speed_milli carries, since fabd's canonical request forms forbid floats. A positive decimal with at
+// most three places.
+func MinCoreSpeedMilli(value string) (int64, error) {
+	const why = "fab: --min-core-speed / FAB_MIN_CORE_SPEED needs a positive decimal with at most 3 places"
+	whole, fraction, dotted := strings.Cut(value, ".")
+	nonDigit := func(r rune) bool { return r < '0' || r > '9' }
+	if whole == "" || (dotted && (fraction == "" || len(fraction) > 3)) || (len(whole) > 1 && whole[0] == '0') ||
+		strings.IndexFunc(whole, nonDigit) >= 0 || strings.IndexFunc(fraction, nonDigit) >= 0 {
+		return 0, errors.New(why)
+	}
+	w, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil || w > (math.MaxInt64-999)/1000 {
+		return 0, errors.New("fab: --min-core-speed / FAB_MIN_CORE_SPEED needs positive signed-64 integer thousandths")
+	}
+	f, _ := strconv.ParseInt((fraction + "000")[:3], 10, 64)
+	milli := w*1000 + f
+	if milli <= 0 {
+		return 0, errors.New(why)
+	}
+	return milli, nil
+}
+
+// SubmitRetrying submits job.submit, dropping optional hints if an older fabd refuses UNKNOWN_FIELD.
+func SubmitRetrying(b *Binding, fields map[string]any, key string) (map[string]any, error) {
+	reply, err := CallRetrying(b, Request{Op: "job.submit", Fields: fields}, key)
+	var ref *Refused
+	if err == nil || !errors.As(err, &ref) || ref.Code != "UNKNOWN_FIELD" {
+		return reply, err
+	}
+	var dropped []string
+	for _, word := range strings.Split(ref.Detail, ",") {
+		if (word == "attached" && fields["attached"] == true) ||
+			(word == "supersede_key" && fields["supersede_key"] != nil) ||
+			(word == "serves" && fields["serves"] != nil) {
+			dropped = append(dropped, word)
+		}
+	}
+	if len(dropped) == 0 {
+		return reply, err
+	}
+	for _, word := range dropped {
+		delete(fields, word)
+	}
+	errLine("fabd refused the %s hint (an older server); submitting once without it", strings.Join(dropped, " and "))
+	return CallRetrying(b, Request{Op: "job.submit", Fields: fields}, key)
+}
+
+// HubPortWaitDelays is a hub-port preview's first wait, doubling to the last, between asks while no node can take the
+// job now (gen3 client.py HUB_PORT_WAIT_DELAYS_S; fabd's grant_release::HUB_PORT_WAIT_DELAYS_S).
+var HubPortWaitDelays = [2]time.Duration{5 * time.Second, 60 * time.Second}
+
+// HubPortPreview is gen3 client.py hub_port_preview: job.preview picks the node a --hub-port job will run on, before its
+// carrier starts and its submit pins it there. While no node it may use can take it now, fabd answers PLACEMENT_UNKNOWN
+// and this asks again with backoff (HubPortWaitDelays), as a queued job would wait, for up to the job's own --wall, else
+// client.hub_port_place_wait_s (the door's, else the shipped default; 0 waits not at all); past that the refusal stands,
+// said with the wait. PLACEMENT_UNSATISFIABLE and every other refusal stand at once.
+func HubPortPreview(b *Binding, fields map[string]any, key string, wallMS int64, quiet bool) (string, error) {
+	bound, named := time.Duration(wallMS)*time.Millisecond, "its --wall"
+	if wallMS <= 0 {
+		var door *Door
+		if b != nil {
+			door = b.Gateway
+		}
+		bound, named = seconds(doorSetting(door, "hub_port_place_wait_s")), "client.hub_port_place_wait_s"
+	}
+	began, delay, said := time.Now(), HubPortWaitDelays[0], false
+	for {
+		reply, err := CallRetrying(b, Request{Op: "job.preview", Fields: fields}, key)
+		if err == nil {
+			host := Str(reply["transport_host"])
+			if host == "" {
+				host = Str(reply["host"])
+			}
+			if host == "" {
+				return "", errors.New("native hub-port placement UNKNOWN; nothing was submitted")
+			}
+			return host, nil
+		}
+		var refused *Refused
+		if !errors.As(err, &refused) || refused.Code != "PLACEMENT_UNKNOWN" {
+			return "", err
+		}
+		waited := time.Since(began)
+		if waited+delay > bound {
+			errLine("no node could take this hub-port job in %d s of waiting (%s %g s); nothing was submitted",
+				int64(waited.Seconds()), named, bound.Seconds())
+			return "", err
+		}
+		if !quiet || !said {
+			said = true
+			errLine("no node can take this hub-port job now; asking again in %g s, up to %g s (%s): %s",
+				delay.Seconds(), bound.Seconds(), named, refused.Detail)
+		}
+		time.Sleep(delay)
+		delay = min(delay*2, HubPortWaitDelays[1])
+	}
+}
+
+// NodeList calls node.list (NOT nodes.list).
+func NodeList(b *Binding) ([]any, error) {
+	reply, err := CallRetrying(b, Request{Op: "node.list"}, "")
+	if err != nil {
+		return nil, err
+	}
+	nodes, _ := reply["nodes"].([]any)
+	return nodes, nil
+}
+
+// Whoami calls whoami.
+func Whoami(b *Binding) (map[string]any, error) {
+	return CallRetrying(b, Request{Op: "whoami"}, "")
+}
+
+// JobGet calls job.get using the exact server field name "job" (NOT job_id).
+func JobGet(b *Binding, project, jobID string) (map[string]any, error) {
+	reply, err := CallRetrying(b, Request{Op: "job.get", Fields: map[string]any{"project": firstNonEmpty(project, b.Project), "job": jobID}}, "")
+	if err != nil {
+		return nil, err
+	}
+	doc, ok := reply["job"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("fab: job.get reply carried no job")
+	}
+	return doc, nil
+}
+
+// JobList calls job.list with optional live, limit, before cursor, and submitted_by (FLEET/NAME).
+// When submittedBy is non-empty, refuses any reply whose filters.submitted_by does not echo it
+// (an older fabd ignores submitted_by and would return every submitter's jobs).
+func JobList(b *Binding, project string, live bool, limit int, before *int64, submittedBy string) (map[string]any, error) {
+	fields := map[string]any{"project": firstNonEmpty(project, b.Project)}
+	if limit > 0 {
+		fields["limit"] = limit
+	}
+	if live {
+		fields["live"] = true
+	}
+	if before != nil {
+		fields["before"] = *before
+	}
+	if submittedBy != "" {
+		fields["submitted_by"] = submittedBy
+	}
+	reply, err := CallRetrying(b, Request{Op: "job.list", Fields: fields}, "")
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := reply["jobs"]; !ok {
+		return nil, fmt.Errorf("fab: job.list reply carried no jobs")
+	}
+	if submittedBy != "" {
+		filters, _ := reply["filters"].(map[string]any)
+		if got, _ := filters["submitted_by"].(string); got != submittedBy {
+			return nil, fmt.Errorf("fab job list: this fabd did not apply submitted_by %s (its reply names filters %v); it predates the submitter filter", submittedBy, reply["filters"])
+		}
+	}
+	return reply, nil
+}
+
+// JobLog calls job.log using the exact server field name "job" (NOT job_id).
+func JobLog(b *Binding, project, jobID string, offset, limit int64, node bool) (map[string]any, error) {
+	fields := map[string]any{"project": firstNonEmpty(project, b.Project), "job": jobID, "offset": offset}
+	if limit >= 0 {
+		fields["limit"] = limit
+	}
+	if node {
+		fields["node"] = true
+	}
+	return CallRetrying(b, Request{Op: "job.log", Fields: fields}, "")
+}
+
+// JobCancel calls job.cancel using the exact server field name "job" (NOT job_id).
+func JobCancel(b *Binding, project, jobID, key, reason string) (map[string]any, error) {
+	if key == "" {
+		key = NewKey()
+	}
+	fields := CancelFields(firstNonEmpty(project, b.Project), jobID, key, reason)
+	return CallRetrying(b, Request{Op: "job.cancel", Fields: fields}, key)
+}

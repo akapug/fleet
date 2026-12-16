@@ -1,0 +1,999 @@
+//! `fleet projects [--all]` and `fleet projects list [--json]` (duty 1): gen3 `fleetd/projectverbs.py` `board` (the bare
+//! activity board) and `fleetd/projectmove.py` `listing` (its `verb`'s `list` arm), with the
+//! noun's usage and its `example` line. Every registered project, its name and its folder, off the strict merge of the
+//! two registry layers (gen3 `fleetd/registryread.py` `merge`, `fleetd_store::registry_read::merge`) at the paths duty
+//! 11's resolver names (`fleetd_store::registry_bindings::registry_paths`, gen3 `compose.homes`): the projection beside
+//! fleet's settings, the authored layer beside fab's. A layer that is not there (or holds a false JSON value) is the empty
+//! population, as gen3's `reg or {"projects": {}}`. It reads and never writes.
+//!
+//! The answers are gen3 `cli.run`'s: a help word before any `--` is the usage on stdout at exit 0; a word that is not a
+//! flag is the usage refused at exit 2; a `--` word other than `--json` is gen3's not-moved answer (`<word> is not served
+//! here`, exit 2, `not_moved`); a registry that does not read is `fleet projects list: the registry did not read (<Type>:
+//! <why>)` at exit 2. Where gen5 cannot spell gen3's words: a layer that is not JSON reads `JSONDecodeError: not one JSON
+//! document` (gen3 prints Python's decoder position), and a usage over a registry that does not merge drops the example
+//! line (gen3's `example` raises there).
+//!
+//! THE BOARD (gen3 projectverbs.py `board`, gen 1 `cmd_projects`): the merged registry newest first, one row a project
+//! with its light (the authored colour with a `*`, else the scan's status, else dormant), its last-seen age, its session
+//! count and harnesses, and its folder; shelf repos and retired projects only with `--all`. Both layers are read strictly
+//! (gen3 `Layers.read`: missing is empty, a failed read is UNKNOWN).
+//!
+//! THE WRITES (gen3 `projectverbs.cmd_add`, `cmd_state` and `cmd_membership`'s repoint/forget, ported from gen3's Rust
+//! arm fleet-rebuild a760f49072 rust/crates/fleetd-bin/src/cli_projects.rs): `add` registers one owned Git checkout,
+//! `state` authors a project's light, `repoint` moves a project whose folder someone else moved, `forget` archives a
+//! gone registration under `forgotten_projects`. Each parses its words here and writes through duty 11's registry write
+//! doors (`fleetd_store::registry_write`) under the one registry lock; leaving off `--apply` is always a preview that
+//! writes nothing. `add [--trunk refs/heads/BRANCH]` validates the ref with `git check-ref-format` and declares
+//! repo-local `fab.trunkRef` and `fab.trunkRemote` (rolling back on partial write), matching gen3 `declare_trunk`.
+//!
+//! THE CREDHOMES (gen3 `projectverbs.cmd_credhome`'s bare arm, gen3 Rust cli_projects.rs `serve_credhome` at a760f49072):
+//! bare `fleet projects credhome` lists every merged project with the credential home its authored binding names (`*`),
+//! else `-`. Its write form (`credhome NAME HOME --reason TEXT [--apply]`) and the other known-unbuilt subverbs (move,
+//! residency, restore, forgotten, publish, gate) answer the router's own `not_implemented` (crate::duty::unbuilt),
+//! naming their ledger row; any unknown subverb refuses at rc 2 with gen3's `did you mean` suggestion.
+
+use crate::verbs::asks_help;
+use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_store::registry_read::{authored_entry, merge, py_error_name};
+use fleetd_infra::duty::Refusal;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+/// gen3 `projectmove.USAGE`, verbatim.
+const USAGE: &str = "usage: fleet projects [--all] | list | move | add | state | residency | credhome | forget | restore | forgotten | repoint\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list                    every registered project: its name and its folder\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects residency [NAME (lan-only|may-leave-lan|clear) --reason TEXT [--apply]] may turn text leave the LAN\n  fleet projects credhome [NAME (HOME|PROVIDER:HOME|clear) --reason TEXT [--apply]]     the home a project's lead spends\n  fleet projects forget NAME [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects publish                 rebuild the projection and every per-project mirror; writes no authority\n  fleet projects gate                    still the old release's (routes.json keeps_old)\n  fleet projects move NAME TO            a preview: every record naming NAME's folder and what it becomes; changes nothing\n  fleet projects move NAME TO --apply    moves the folder and every one of those records, journaled (needs seats.manage)\n  fleet projects move --rollback RUN     a preview of undoing run RUN; add --apply to undo it (newest run first)\n  fleet projects move --records          who records a project path, and why each record moves or is kept\nLeaving off --apply is always a preview. TO is an absolute path that doesn't exist yet.";
+
+/// The folders `fleet projects move --apply` may write under: the example line names a project inside one of them.
+const WRITE_ROOTS: &str = "project_move.write_roots";
+
+
+/// The two registry layers `fleet projects list` reads.
+struct Layers {
+    projection: PathBuf,
+    authored: PathBuf,
+}
+
+impl Layers {
+    /// The roots a refusal names: the authored layer sits in the fab home the composition chose, the projection in the
+    /// fleet home's, so a missing file says which home was read.
+    fn named(&self) -> String {
+        format!(" (authored {}, projection {})", self.authored.display(), self.projection.display())
+    }
+}
+
+/// gen3 `projectverbs.SERVED + KEPT_OLD + ("list", "move")`: every subverb of `fleet projects`.
+const SUBVERBS: [&str; 12] = [
+    "state", "residency", "credhome", "add", "forget", "restore", "forgotten", "repoint", "publish", "gate", "list", "move",
+];
+
+/// `cli.run`'s data for `words` (`projects ...`): the router hands duty 1 every word of the noun, and this answers the
+/// built subverbs; known-unbuilt subverbs return `not_implemented`, and unknown subverbs refuse at rc 2 with `did you mean`.
+pub(crate) fn answer(state_root: &Path, global: &Path, words: &[String], cwd: Option<&str>, by: &str) -> Result<Value, Refusal> {
+    let (projection, authored) = fleetd_store::registry_bindings::registry_paths(state_root, global);
+    let layers = Layers { projection, authored };
+    let args = words.get(1..).unwrap_or_default();
+    if asks_help(args) {
+        return Ok(json!({"lines": layers.usage(global), "notes": [], "rc": 0}));
+    }
+    match args.first().map(String::as_str) {
+        None => Ok(board(&layers, args, now())),
+        Some(word) if word.starts_with('-') => Ok(board(&layers, args, now())),
+        Some("list") => Ok(list(&layers, global, args)),
+        Some("add") => Ok(add(&layers, global, &args[1..], cwd).to_value()),
+        Some("state") => Ok(state(&layers, global, &args[1..], by)),
+        Some("repoint") => Ok(repoint(&layers, global, args)),
+        Some("forget") => Ok(forget(&layers, global, args)),
+        Some("credhome") if args.len() == 1 => Ok(credhomes(&layers)),
+        Some("move" | "residency" | "credhome" | "restore" | "forgotten" | "publish" | "gate") => {
+            let (verb, owner) = crate::words::Verbs::ledger().owner(words).unwrap_or_else(|| ("projects".to_owned(), 1));
+            Err(crate::duty::unbuilt(&verb, owner))
+        }
+        Some(word) => {
+            let hint = fleetd_infra::argv::suggest(word, &SUBVERBS);
+            let note = format!(
+                "fleet projects: unknown subverb {}{hint} (projects [--all]|list|move|add|state|residency|credhome|gate|forget|restore|forgotten|repoint|publish)",
+                crate::settings::py_str(word),
+            );
+            Ok(json!({"lines": [], "notes": [note], "rc": 2}))
+        }
+    }
+}
+
+/// gen3 `projectmove.verb`'s `list` arm over `args` (`list ...`).
+fn list(layers: &Layers, global: &Path, args: &[String]) -> Value {
+    let rest = args.get(1..).unwrap_or_default();
+    if let Some(flag) = rest.iter().find(|w| w.starts_with("--") && w.as_str() != "--json") {
+        return json!({"lines": [], "notes": [format!("{flag} is not served here")], "rc": 2, "not_moved": true});
+    }
+    if args.first().map(String::as_str) != Some("list") || rest.iter().any(|w| w != "--json") {
+        return json!({"lines": [], "notes": layers.usage(global), "rc": 2});
+    }
+    match layers.rows() {
+        Ok(rows) => json!({"lines": listing(&rows, rest.iter().any(|w| w == "--json")), "notes": [], "rc": 0}),
+        Err(why) => json!({"lines": [], "notes": [format!("fleet projects list: the registry did not read ({why})")], "rc": 2}),
+    }
+}
+
+/// The clock the board's ages are read against.
+fn now() -> f64 {
+    fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)
+}
+
+/// gen3 `projectverbs.board`: the activity board over the strict merge, newest first. `args` are the noun's own words
+/// (none, or flags): `--all` is the one it reads (gen3 `argv.guard_tail`, its usage `projects [--all]`).
+fn board(layers: &Layers, args: &[String], now: f64) -> Value {
+    let refuse = |rc: i32, note: String| json!({"lines": [], "notes": [note], "rc": rc});
+    if let Some(junk) = args.iter().find(|a| a.as_str() != "--all") {
+        let hint = fleetd_infra::argv::suggest(junk, &["--all"]);
+        return refuse(2, format!("fleet projects: unknown arg {}{hint} (projects [--all])", crate::settings::py_str(junk)));
+    }
+    let (reg, auth) = match layers.merged() {
+        Ok(read) => read,
+        Err(why) => return refuse(1, format!("fleet projects: registry UNKNOWN: {why}{}", layers.named())),
+    };
+    let records = match reg.get("projects") {
+        Some(PyJson::Object(records)) => records.as_slice(),
+        _ => &[],
+    };
+    let (mut projects, mut malformed) = (Vec::new(), 0usize);
+    for (key, rec) in records {
+        if !matches!(rec, PyJson::Object(_)) {
+            malformed += 1;
+            continue;
+        }
+        let text = |field: &str| rec.get(field).and_then(PyJson::as_str).filter(|s| !s.is_empty());
+        // gen3 `light`: authorship from the authored layer, never from the merged record.
+        let said = match authored_entry(&auth, key, text("path")) {
+            Ok(entry) => entry.and_then(|e| e.get("state")).filter(|s| matches!(s, PyJson::Object(_))),
+            Err(why) => return refuse(1, format!("fleet projects: registry UNKNOWN: {why}{}", layers.named())),
+        };
+        let authored = said.and_then(|s| s.get("colour")).and_then(PyJson::as_str).filter(|c| STATE_COLOURS.contains(c));
+        let colour = authored.or(text("status")).unwrap_or("dormant");
+        projects.push(Row {
+            name: text("name").unwrap_or(key).to_owned(),
+            light: format!("{colour}{}", if authored.is_some() { "*" } else { "" }),
+            last_seen: number(rec.get("last_seen")),
+            sessions: rec.get("sessions"),
+            path: text("path").unwrap_or("").to_owned(),
+            shelf: text("status") == Some("shelf"),
+            retired: rec.get("retired").is_some_and(|r| !falsy(r)),
+        });
+    }
+    if projects.is_empty() {
+        if malformed > 0 {
+            let s = if malformed == 1 { "" } else { "s" };
+            return refuse(1, format!("fleet: {malformed} unreadable registry row{s} and no usable project — `fleet sync` rebuilds"));
+        }
+        return json!({"lines": ["fleet: no projects yet — run `fleet sync`"], "notes": [], "rc": 0});
+    }
+    let show_all = args.iter().any(|a| a == "--all");
+    // gen3's `sort(key=-(last_seen or 0))`: stable, newest first.
+    projects.sort_by(|a, b| b.last_seen.unwrap_or(0.0).total_cmp(&a.last_seen.unwrap_or(0.0)));
+    let shelf = projects.iter().filter(|p| p.shelf).count();
+    let rows: Vec<[String; 6]> = projects
+        .iter()
+        .filter(|p| show_all || !(p.retired || p.shelf))
+        .map(|p| {
+            let (total, harnesses) = sessions(p.sessions);
+            [p.name.clone(), p.light.clone(), age(p.last_seen, now), total, harnesses, p.path.clone()]
+        })
+        .collect();
+    if rows.is_empty() {
+        return json!({"lines": [format!("fleet: {shelf} shelf repos only — `fleet projects --all`")], "notes": [], "rc": 0});
+    }
+    let width: Vec<usize> = (0..5).map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0)).collect();
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let cols: Vec<String> = (0..5).map(|i| format!("{:<w$}", r[i], w = width[i])).collect();
+            format!("{}  {}", cols.join("  "), r[5])
+        })
+        .collect();
+    if rows.iter().any(|r| r[1].ends_with('*')) {
+        lines.push("  (* an AUTHORED light — somebody decided it; the rest is what the scan saw. A project's light outranks any \
+                    credential flag: a green cred is capacity, never permission.)".to_owned());
+    }
+    if shelf > 0 && !show_all {
+        lines.push(format!("  (+{shelf} shelf repos on disk with no agent activity — `fleet projects --all`)"));
+    }
+    json!({"lines": lines, "notes": [], "rc": 0})
+}
+
+/// gen3 projectverbs.py `STATE_COLOURS`: the colours an authored light may take.
+const STATE_COLOURS: [&str; 4] = ["green", "yellow", "orange", "red"];
+
+/// One board project as gen3's `board` reads its merged record.
+struct Row<'a> {
+    name: String,
+    light: String,
+    last_seen: Option<f64>,
+    sessions: Option<&'a PyJson>,
+    path: String,
+    shelf: bool,
+    retired: bool,
+}
+
+/// A JSON number as Python holds it, else None.
+fn number(v: Option<&PyJson>) -> Option<f64> {
+    match v? {
+        PyJson::Int(digits) => digits.parse().ok(),
+        PyJson::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
+/// gen 1 fleet/cli.py `_age`: never, today, 1d, else whole days.
+fn age(epoch: Option<f64>, now: f64) -> String {
+    let Some(epoch) = epoch.filter(|e| *e != 0.0) else { return "never".to_owned() };
+    let days = (now - epoch) / 86400.0;
+    if days < 1.0 {
+        "today".to_owned()
+    } else if days < 2.0 {
+        "1d".to_owned()
+    } else {
+        format!("{}d", days.trunc() as i64)
+    }
+}
+
+/// gen3's `str(sum(sess.values()))` and `"+".join(sorted(sess)) or "-"`: an int total stays an int, a float one is
+/// Python's float repr.
+fn sessions(sess: Option<&PyJson>) -> (String, String) {
+    let Some(PyJson::Object(pairs)) = sess else { return ("0".to_owned(), "-".to_owned()) };
+    let ints: Option<i128> = pairs.iter().try_fold(0i128, |sum, (_, v)| match v {
+        PyJson::Int(d) => d.parse::<i128>().ok().and_then(|n| sum.checked_add(n)),
+        PyJson::Bool(b) => sum.checked_add(i128::from(*b)),
+        _ => None,
+    });
+    let total = match ints {
+        Some(n) => n.to_string(),
+        None => pyjson::float_repr(pairs.iter().filter_map(|(_, v)| number(Some(v))).sum()),
+    };
+    let mut names: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+    names.sort_unstable();
+    (total, if names.is_empty() { "-".to_owned() } else { names.join("+") })
+}
+
+
+/// gen3 `listing`: the names padded to the widest (at least 4) and a count line, or `json.dumps(indent=1)` of the rows as
+/// one answer line.
+fn listing(rows: &[(String, String)], as_json: bool) -> Vec<String> {
+    if as_json {
+        let doc = PyJson::Array(
+            rows.iter()
+                .map(|(name, path)| {
+                    PyJson::Object(vec![("name".into(), PyJson::Str(name.clone())), ("path".into(), PyJson::Str(path.clone()))])
+                })
+                .collect(),
+        );
+        return vec![pyjson::dumps_indented(&doc, 1)];
+    }
+    let width = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0).max(4);
+    let mut lines: Vec<String> = rows.iter().map(|(name, path)| format!("{name:<width$}  {path}")).collect();
+    lines.push(format!("{} projects; `fleet projects move NAME TO` previews moving one", rows.len()));
+    lines
+}
+
+impl Layers {
+    /// gen3 `Layers.read` then `merge`: the strict merge of both layers, and the authored layer it read.
+    fn merged(&self) -> Result<(PyJson, PyJson), String> {
+        let auth = layer_strict(&self.authored)?;
+        Ok((merge(&layer_strict(&self.projection)?, &auth)?, auth))
+    }
+
+    /// Each merged record's name (its `name`, else its key) and folder (its `path`, else empty), sorted.
+    fn rows(&self) -> Result<Vec<(String, String)>, String> {
+        let merged = merge(&layer(&self.projection)?, &layer(&self.authored)?).map_err(|e| format!("ValueError: {e}"))?;
+        let mut rows: Vec<(String, String)> = match merged.get("projects") {
+            Some(PyJson::Object(projects)) => projects
+                .iter()
+                .map(|(key, rec)| {
+                    let text = |field| rec.get(field).and_then(PyJson::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                    (text("name").unwrap_or_else(|| key.clone()), text("path").unwrap_or_default())
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// gen3 `usage(home)`: the usage, and the example line when there is one.
+    fn usage(&self, global: &Path) -> Vec<String> {
+        let mut lines: Vec<String> = USAGE.lines().map(str::to_owned).collect();
+        lines.extend(self.example(global));
+        lines
+    }
+
+    /// gen3 `example(home)`: a `projects move` line that previews as printed: the first registered project (by name) whose
+    /// folder is on disk, inside `project_move.write_roots` when that names any absolute folder, moved beside itself.
+    fn example(&self, global: &Path) -> Option<String> {
+        let roots: Vec<String> = match crate::tick::setting(global, WRITE_ROOTS) {
+            Value::Array(roots) => roots.iter().filter_map(Value::as_str).filter(|r| r.starts_with('/')).map(str::to_owned).collect(),
+            _ => Vec::new(),
+        };
+        let (name, path) = self.rows().ok()?.into_iter().find(|(_, path)| {
+            path.starts_with('/') && Path::new(path).is_dir() && (roots.is_empty() || roots.iter().any(|root| under(path, root)))
+        })?;
+        Some(format!("example (a preview): fleet projects move {name} {path}-moved"))
+    }
+}
+
+/// gen3 `projectmove.sub(path, root, root)` is not None: `path` is `root` or under it.
+fn under(path: &str, root: &str) -> bool {
+    let trimmed = root.trim_end_matches('/');
+    path == root || path.strip_prefix(trimmed).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// gen3 `_read_json` and `or {"projects": {}}`: a layer's document, the empty population when it is not there or false.
+fn layer(path: &Path) -> Result<PyJson, String> {
+    let empty = || PyJson::Object(vec![("projects".into(), PyJson::Object(Vec::new()))]);
+    let Some(bytes) = layer_bytes(path)? else { return Ok(empty()) };
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("UnicodeDecodeError: {e}"))?;
+    let doc = pyjson::loads(text).ok_or_else(|| "JSONDecodeError: not one JSON document".to_string())?;
+    Ok(if falsy(&doc) { empty() } else { doc })
+}
+
+/// gen3 `Layers.read` (`pk.read_json(path, EMPTY, strict=True)` then `_checked_value`): a layer that is not there is
+/// the empty population; one that does not read, or repeats a key, is UNKNOWN with its reason.
+fn layer_strict(path: &Path) -> Result<PyJson, String> {
+    let Some(bytes) = layer_bytes(path)? else {
+        return Ok(PyJson::Object(vec![("version".into(), PyJson::int(1)), ("projects".into(), PyJson::Object(Vec::new()))]));
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    pyjson::loads_strict(text).ok_or_else(|| format!("{}: not one strict JSON document", path.display()))
+}
+
+/// `registry.DEFAULT_MAX_SOURCE_BYTES`: the most of one layer read.
+const MAX_LAYER_BYTES: u64 = 4 << 20;
+
+/// One layer's bytes, None when it is not there. A final link is followed as gen3's open() follows it (a front's state
+/// root holds registry.json as a link, fleetd_infra::fs::shared_target); what it names must be a regular file within
+/// [`MAX_LAYER_BYTES`], read without blocking (a FIFO would hold the call).
+fn layer_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fleetd_infra::fs::shared_target(path).and_then(|p| fleetd_infra::fs::read_no_follow(&p, MAX_LAYER_BYTES, false)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(os_error(&e, path)),
+        Ok((bytes, _)) => Ok(Some(bytes)),
+    }
+}
+
+/// Python's truth of a JSON value.
+fn falsy(doc: &PyJson) -> bool {
+    match doc {
+        PyJson::Null => true,
+        PyJson::Bool(b) => !b,
+        PyJson::Int(digits) => digits.trim_start_matches('-').bytes().all(|b| b == b'0'),
+        PyJson::Float(f) => *f == 0.0,
+        PyJson::Str(s) => s.is_empty(),
+        PyJson::Array(items) => items.is_empty(),
+        PyJson::Object(pairs) => pairs.is_empty(),
+    }
+}
+
+/// An `OSError`'s words as Python prints them: `<Type>: [Errno N] <strerror>: '<path>'`.
+fn os_error(e: &std::io::Error, path: &Path) -> String {
+    let text = e.to_string();
+    let strerror = text.split(" (os error").next().unwrap_or(&text);
+    match e.raw_os_error() {
+        Some(n) => format!("{}: [Errno {n}] {strerror}: {}", py_error_name(e), crate::settings::py_str(&path.to_string_lossy())),
+        None => format!("{}: {strerror}", py_error_name(e)),
+    }
+}
+
+
+// ---------------------------------------------------------------- the writes
+
+/// `projects.lock_wait_s`: how long a write waits for the registry lock (gen3 `lay.lock_wait`, 10 s shipped).
+fn lock_wait(global: &Path) -> std::time::Duration {
+    let settings = fleetd_store::SettingsDuty::new(global);
+    let fold = settings.fold();
+    let secs = fold
+        .get("fleet")
+        .and_then(|p| p.lookup("projects.lock_wait_s", None))
+        .map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
+        .and_then(|v| v.as_f64())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(10.0);
+    fleetd_infra::time::safe_duration_secs(secs)
+}
+
+/// The token after `flag` (the guard already refused a flag with no value).
+fn opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter().position(|w| w == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+/// `argv.guard_tail` as a `cli.run` answer: Some(the help or the refusal), None to proceed.
+fn guarded(prog: &str, args: &[String], flags: &[&str], valued: &[&str], usage: &str) -> Option<fleetd_infra::duty::CliAnswer> {
+    let (rc, said) = fleetd_infra::argv::guard_tail(prog, args, flags, valued, usage)?;
+    Some(if rc == 0 { fleetd_infra::duty::CliAnswer::out(0, vec![said]) } else { fleetd_infra::duty::CliAnswer::refuse(rc, said) })
+}
+
+/// gen3's `Unchanged`: the one no-op line at exit 0, beside the `unchanged` member a client reads.
+fn unchanged(line: String) -> Value {
+    json!({"lines": [line.clone()], "notes": [], "rc": 0, "unchanged": line})
+}
+
+/// `fleet projects add PATH [--name NAME] [--reason TEXT] [--trunk refs/heads/BRANCH] [--apply]` (gen3 `cmd_add`):
+/// a dry-run previews the record and the digest `--apply` echoes back; `--apply` writes it under the lock and declares
+/// repo-local `fab.trunkRef` / `fab.trunkRemote`. `args` are the words after `add`.
+fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> fleetd_infra::duty::CliAnswer {
+    use fleetd_infra::duty::CliAnswer;
+    use fleetd_store::registry_write::{register_git, Refusal as RegRefusal, Request};
+    const ADD_USAGE: &str = "projects add <path> [--name NAME] [--reason TEXT] [--trunk refs/heads/BRANCH] [--apply]";
+    let Some(first) = args.first().filter(|s| !s.starts_with('-')) else {
+        return CliAnswer::refuse(2, format!("usage: {ADD_USAGE}"));
+    };
+    if let Some(answer) = guarded("fleet projects add", &args[1..], &["--apply"], &["--name", "--reason", "--trunk"], ADD_USAGE) {
+        return answer;
+    }
+    let trunk = opt(args, "--trunk");
+    if let Some(t) = trunk {
+        if !(t.starts_with("refs/heads/") && t.len() > "refs/heads/".len()) {
+            return CliAnswer::refuse(2, "fleet projects add: declare a full branch ref (refs/heads/BRANCH); no trunk is inferred".into());
+        }
+    }
+    // `os.path.expanduser`, then a relative path against the caller's folder, then `os.path.normpath`.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let expanded = match first.as_str() {
+        "~" => home.clone(),
+        p => p.strip_prefix("~/").map_or_else(|| p.to_string(), |rest| format!("{}/{rest}", home.trim_end_matches('/'))),
+    };
+    let raw = if expanded.starts_with('/') {
+        expanded
+    } else {
+        match cwd.filter(|c| c.starts_with('/')) {
+            Some(c) => format!("{}/{expanded}", c.trim_end_matches('/')),
+            None => return CliAnswer::refuse(2, "fleet projects add: a relative path needs the caller's folder, which this call did not carry; name the checkout whole".into()),
+        }
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in raw.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    let path = format!("/{}", parts.join("/"));
+    let apply = args[1..].iter().any(|w| w == "--apply");
+    let name = opt(args, "--name").map(str::to_owned).unwrap_or_else(|| parts.last().copied().unwrap_or("").to_string());
+    let reason = opt(args, "--reason").unwrap_or("registered explicitly via `fleet projects add`").to_string();
+    let wait = lock_wait(global);
+    let refuse = |e: RegRefusal| match e {
+        RegRefusal::ValueError(sentence) => CliAnswer::refuse(1, format!("fleet projects add: {sentence}")),
+        RegRefusal::Unchanged(line) => CliAnswer::out(0, vec![line]),
+    };
+    let preview = Request { name: &name, path: &path, reason: &reason, apply: false, expect: None };
+    let plan = match register_git(&layers.projection, &layers.authored, &preview, wait) {
+        Ok(plan) => plan,
+        Err(e) => return refuse(e),
+    };
+    let rec_path = plan.record.get("path").and_then(PyJson::as_str).unwrap_or("").to_string();
+    // Validate explicit --trunk fail-closed BEFORE applying registry changes (never leave half-registered on bad ref).
+    if let Some(t) = trunk {
+        if let Err(why) = declare_trunk_config(Path::new(&rec_path), t, None, false) {
+            return CliAnswer::refuse(2, format!("fleet projects add: {why}"));
+        }
+    }
+    let plan = if apply {
+        let write = Request { name: &name, path: &path, reason: &reason, apply: true, expect: Some(plan.expect.as_str()) };
+        match register_git(&layers.projection, &layers.authored, &write, wait) {
+            Ok(plan) => plan,
+            Err(e) => return refuse(e),
+        }
+    } else {
+        plan
+    };
+    let field = |k: &str| plan.record.get(k).and_then(PyJson::as_str).unwrap_or("").to_string();
+    let rec_path = field("path");
+    let trunk_line = match trunk {
+        Some(t) => match declare_trunk_config(Path::new(&rec_path), t, None, apply) {
+            Ok(decl) => format!(
+                "  trunk: {} {} on {} (git config fab.trunkRef / fab.trunkRemote)",
+                if apply { "declared" } else { "--apply declares" },
+                decl.reference,
+                decl.remote
+            ),
+            Err(why) => return CliAnswer::refuse(1, format!("fleet projects add: {why}")),
+        },
+        None => declare_trunk_line(Path::new(&rec_path), apply),
+    };
+    let mut lines = vec![
+        format!("fleet projects: {} add {} ({rec_path})", if apply { "applied" } else { "dry-run" }, field("name")),
+        trunk_line,
+    ];
+    if !apply {
+        lines.push("  repeat with --apply to register it".into());
+    }
+    CliAnswer::out(0, lines)
+}
+
+/// gen3 `_REPO_SELECTION_ENV`: trunk config reads and writes inspect the repository itself, never caller env overlays.
+const TRUNK_SELECTION_ENV: [&str; 17] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+    "GIT_ALTERNATE_REFS", "GIT_REPLACE_REF_BASE",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrunkDeclaration {
+    reference: String,
+    remote: String,
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+}
+
+fn trunk_git(root: &Path, args: &[&str], raw: bool) -> fleetd_tasks::git::Ran {
+    let git = fleetd_tasks::git::Git { timeout: std::time::Duration::from_secs(10) };
+    git.call(
+        root,
+        args,
+        fleetd_tasks::git::How { raw, unset: &TRUNK_SELECTION_ENV, ..fleetd_tasks::git::How::default() },
+    )
+}
+
+fn read_trunk_key<G>(root: &Path, key: &str, git: &mut G) -> Result<Option<String>, String>
+where
+    G: FnMut(&[&str], bool) -> fleetd_tasks::git::Ran,
+{
+    let ran = git(&["config", "--local", "--get-all", key], true);
+    if ran.code == 1 && ran.out.is_empty() && ran.err.is_empty() {
+        return Ok(None);
+    }
+    if ran.code != 0 || !ran.err.is_empty() {
+        let why = first_line(&ran.err);
+        let detail = if why.is_empty() { format!("git returned {}", ran.code) } else { why.to_owned() };
+        return Err(format!("the trunk declaration in {} does not read ({key}): {detail}", root.display()));
+    }
+    let lines: Vec<&str> = ran.out.strip_suffix('\n').unwrap_or(&ran.out).split('\n').collect();
+    if lines.len() > 1 {
+        return Err(format!(
+            "{key} holds {} values in {}; fix it by hand: git -C {} config --local --unset-all {key}",
+            lines.len(),
+            root.display(),
+            root.display()
+        ));
+    }
+    Ok(lines.first().map(|l| l.trim().to_owned()).filter(|s| !s.is_empty()))
+}
+
+/// Port of gen3 `NativeLanded.declare` (`fleetd/workread_landed.py:520-589`): validates `reference` via
+/// `git check-ref-format`, checks existing repo-local `fab.trunkRef`/`fab.trunkRemote` (honoring retired `helm.trunk*`
+/// without overwriting a different declaration), resolves the remote, and on `apply` writes both keys with atomic
+/// rollback of the first key if the second write fails.
+fn declare_trunk_with<G>(
+    root: &Path,
+    reference: &str,
+    remote: Option<&str>,
+    apply: bool,
+    mut git: G,
+) -> Result<TrunkDeclaration, String>
+where
+    G: FnMut(&[&str], bool) -> fleetd_tasks::git::Ran,
+{
+    if !(reference.starts_with("refs/heads/") && reference.len() > "refs/heads/".len()) {
+        return Err("declare a full branch ref (refs/heads/BRANCH); no trunk is inferred".into());
+    }
+    if !git(&["check-ref-format", reference], false).ok() {
+        return Err(format!("{reference} is not a literal git branch ref"));
+    }
+    let fab_ref = read_trunk_key(root, "fab.trunkref", &mut git)?;
+    let fab_remote = read_trunk_key(root, "fab.trunkremote", &mut git)?;
+    let canonical = fab_ref.is_some();
+    let (held_ref, held_remote) = if fab_ref.is_some() || fab_remote.is_some() {
+        (fab_ref, fab_remote)
+    } else {
+        (
+            read_trunk_key(root, "helm.trunkref", &mut git)?,
+            read_trunk_key(root, "helm.trunkremote", &mut git)?,
+        )
+    };
+    if let Some(hr) = held_ref.as_deref() {
+        if hr != reference {
+            return Err(format!(
+                "{} already declares its trunk {hr}; trunk declare never replaces a declaration: git -C {} config --local fab.trunkRef {reference}",
+                root.display(),
+                root.display()
+            ));
+        }
+    }
+    if let (Some(want), Some(hr)) = (remote, held_remote.as_deref()) {
+        let norm = if hr.is_empty() || hr == "." { "." } else { hr };
+        if norm != want {
+            return Err(format!(
+                "{} already declares its trunk remote {norm}; trunk declare never replaces a declaration: git -C {} config --local fab.trunkRemote {want}",
+                root.display(),
+                root.display()
+            ));
+        }
+    }
+    let resolved_remote = match remote.map(str::to_owned).or_else(|| held_remote.clone()) {
+        Some(r) if !r.is_empty() => r,
+        _ => {
+            let ran = git(&["remote"], false);
+            if !ran.ok() {
+                let why = first_line(&ran.err);
+                let detail = if why.is_empty() { format!("rc {}", ran.code) } else { why.to_owned() };
+                return Err(format!("the remotes of {} could not be listed ({detail})", root.display()));
+            }
+            let names: Vec<&str> = ran.out.split_whitespace().collect();
+            if names.contains(&"origin") {
+                "origin".to_owned()
+            } else if names.len() == 1 {
+                names[0].to_owned()
+            } else if names.is_empty() {
+                ".".to_owned()
+            } else {
+                return Err(format!(
+                    "{} has remotes {} and none is origin, so which one the trunk lives on is a choice: git -C {} config --local fab.trunkRemote <remote>",
+                    root.display(),
+                    names.join(", "),
+                    root.display()
+                ));
+            }
+        }
+    };
+    let mut write: Vec<(&'static str, &str)> = Vec::new();
+    if !(held_ref.is_some() && canonical) {
+        write.push(("fab.trunkRef", reference));
+    }
+    if !(held_remote.is_some() && canonical) {
+        write.push(("fab.trunkRemote", resolved_remote.as_str()));
+    }
+    if apply {
+        let mut done: Vec<&'static str> = Vec::new();
+        for (key, value) in &write {
+            let ran = git(&["config", "--local", key, value], false);
+            if !ran.ok() {
+                for undo in &done {
+                    let _ = git(&["config", "--local", "--unset-all", undo], false);
+                }
+                let why = first_line(&ran.err);
+                let detail = if why.is_empty() { format!("rc {}", ran.code) } else { why.to_owned() };
+                return Err(format!(
+                    "git config --local {key} {value} did not take in {}: {detail}; nothing this call wrote is kept",
+                    root.display()
+                ));
+            }
+            done.push(*key);
+        }
+    }
+    drop(write);
+    Ok(TrunkDeclaration {
+        reference: reference.to_owned(),
+        remote: resolved_remote,
+    })
+}
+
+fn declare_trunk_config(root: &Path, reference: &str, remote: Option<&str>, apply: bool) -> Result<TrunkDeclaration, String> {
+    declare_trunk_with(root, reference, remote, apply, |args, raw| trunk_git(root, args, raw))
+}
+
+/// Port of gen3 `projectverbs.declare_trunk` when `--trunk` is omitted: reports an existing declaration, or makes the
+/// checkout's current readable fallback trunk explicit (`fab.trunkRef` / `fab.trunkRemote`).
+fn declare_trunk_line(root: &Path, apply: bool) -> String {
+    let cure = format!("cd {} && fab trunk declare --ref refs/heads/<branch> --apply", root.display());
+    let mut git = |args: &[&str], raw: bool| trunk_git(root, args, raw);
+    let existing = (|| -> Result<Option<(String, Option<String>)>, String> {
+        let fab_ref = read_trunk_key(root, "fab.trunkref", &mut git)?;
+        let fab_remote = read_trunk_key(root, "fab.trunkremote", &mut git)?;
+        let (r_ref, r_rem) = if fab_ref.is_some() || fab_remote.is_some() {
+            (fab_ref, fab_remote)
+        } else {
+            (
+                read_trunk_key(root, "helm.trunkref", &mut git)?,
+                read_trunk_key(root, "helm.trunkremote", &mut git)?,
+            )
+        };
+        if r_ref.is_none() && r_rem.is_none() {
+            return Ok(None);
+        }
+        let branch = r_ref
+            .as_deref()
+            .and_then(|r| r.strip_prefix("refs/heads/").or(Some(r)))
+            .map(str::to_owned);
+        let remote = r_rem
+            .map(|r| if r.is_empty() || r == "." { ".".to_owned() } else { r })
+            .unwrap_or_else(|| "origin".to_owned());
+        Ok(Some((remote, branch)))
+    })();
+    match existing {
+        Err(exc) => return format!("  trunk: not declared ({exc}): {cure}"),
+        Ok(Some((remote, branch))) => {
+            let what = branch.map_or_else(|| "the base branch".to_owned(), |b| format!("refs/heads/{b}"));
+            return format!("  trunk: declared ({what} on {remote})");
+        }
+        Ok(None) => {}
+    }
+    // Infer the fallback trunk branch from refs/heads/main, origin/HEAD, master, else refuse without guessing.
+    let base = if git(&["rev-parse", "--verify", "-q", "refs/heads/main"], false).ok() {
+        "main".to_owned()
+    } else {
+        let head = git(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], false);
+        if let Some(b) = head.ok().then(|| head.out.strip_prefix("refs/remotes/origin/")).flatten().filter(|b| !b.is_empty()) {
+            b.to_owned()
+        } else if git(&["rev-parse", "--verify", "-q", "refs/heads/master"], false).ok()
+            || git(&["rev-parse", "--verify", "-q", "refs/remotes/origin/master"], false).ok()
+        {
+            "master".to_owned()
+        } else {
+            "main".to_owned()
+        }
+    };
+    let remote_tracking = format!("refs/remotes/origin/{base}");
+    let local_ref = format!("refs/heads/{base}");
+    let (ref_name, remote) = if git(&["rev-parse", "--verify", "-q", &format!("{remote_tracking}^{{commit}}")], false).ok() {
+        (local_ref, "origin".to_owned())
+    } else if git(&["rev-parse", "--verify", "-q", &format!("{local_ref}^{{commit}}")], false).ok() {
+        let remotes = git(&["remote"], false);
+        if remotes.ok() && remotes.out.trim().is_empty() {
+            (local_ref, ".".to_owned())
+        } else {
+            return format!(
+                "  trunk: none declared, and the trunk it would fall back to does not read (fallback {remote_tracking} does not read here): {cure}"
+            );
+        }
+    } else {
+        return format!(
+            "  trunk: none declared, and the trunk it would fall back to does not read (fallback {local_ref} does not read here): {cure}"
+        );
+    };
+    match declare_trunk_config(root, &ref_name, Some(&remote), apply) {
+        Ok(said) => format!(
+            "  trunk: {} {} on {} (git config fab.trunkRef / fab.trunkRemote)",
+            if apply { "declared" } else { "--apply declares" },
+            said.reference,
+            said.remote
+        ),
+        Err(exc) => format!("  trunk: not declared ({exc}): {cure}"),
+    }
+}
+
+/// `fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]` (gen3 `cmd_state`): bare, the
+/// authored lights; with a name, author one (or `clear` it back to the scan's). `args` are the words after `state`.
+fn state(layers: &Layers, global: &Path, args: &[String], by: &str) -> Value {
+    use fleetd_store::registry_write::{set_state, Refusal as RegRefusal, StateRequest, STATE_COLOURS};
+    const STATE_USAGE: &str = "projects state [<name> (green|yellow|orange|red|clear) [--reason TEXT] [--apply]]";
+    let refuse = |rc: i32, note: String| json!({"lines": [], "notes": [note], "rc": rc});
+    if args.is_empty() {
+        return authored_lights(layers);
+    }
+    if args.len() < 2 || args[1].starts_with('-') {
+        return refuse(2, format!("usage: {STATE_USAGE}"));
+    }
+    if let Some(answer) = guarded("fleet projects state", &args[2..], &["--apply"], &["--reason"], STATE_USAGE) {
+        return answer.to_value();
+    }
+    let (name, colour) = (args[0].as_str(), args[1].as_str());
+    let apply = args[2..].iter().any(|a| a == "--apply");
+    let reason = opt(args, "--reason");
+    if colour != "clear" && reason.is_none_or(str::is_empty) {
+        return refuse(2, "fleet projects state: a colour needs --reason (what decided it, and what would change it back)".into());
+    }
+    if colour != "clear" && reason.unwrap_or("").trim().is_empty() {
+        return refuse(1, "fleet projects state: a colour needs a reason (what decided it, and what would change it back)".into());
+    }
+    if colour != "clear" && !STATE_COLOURS.contains(&colour) {
+        return refuse(1, format!("fleet projects state: colour must be one of {} (or 'clear' to hand the light back to the scan)", STATE_COLOURS.join(", ")));
+    }
+    let req = StateRequest { name, colour, reason: reason.unwrap_or(""), by, apply };
+    match set_state(&layers.projection, &layers.authored, &req, lock_wait(global)) {
+        Ok(change) => {
+            let col = |s: &Option<PyJson>| s.as_ref().and_then(|s| s.get("colour")).and_then(PyJson::as_str).unwrap_or("(the scan's)").to_string();
+            let mut lines = vec![format!("fleet projects state: {} {name} {} -> {}", if apply { "applied" } else { "dry-run" }, col(&change.was), col(&change.now))];
+            if !apply {
+                lines.push("  repeat with --apply to author it".into());
+            }
+            json!({"lines": lines, "notes": [], "rc": 0})
+        }
+        Err(RegRefusal::Unchanged(line)) => unchanged(line),
+        Err(RegRefusal::ValueError(e)) => refuse(1, format!("fleet projects state: {e}")),
+    }
+}
+
+/// Bare `fleet projects state`: every authored light, by name, with who set it, how long ago and why.
+fn authored_lights(layers: &Layers) -> Value {
+    let refuse = |why: String| json!({"lines": [], "notes": [format!("fleet projects state: registry UNKNOWN: {why}")], "rc": 1});
+    let (reg, auth) = match layers.merged() {
+        Ok(read) => read,
+        Err(why) => return refuse(why),
+    };
+    let Some(PyJson::Object(records)) = reg.get("projects") else {
+        return refuse("registry project population is malformed".into());
+    };
+    let mut records: Vec<&(String, PyJson)> = records.iter().collect();
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let now = now();
+    let mut rows: Vec<[String; 5]> = Vec::new();
+    for (key, rec) in records {
+        let path = rec.get("path").and_then(PyJson::as_str);
+        let Ok(Some(said)) = authored_entry(&auth, key, path).map(|e| e.and_then(|e| e.get("state"))) else { continue };
+        let Some(colour) = said.get("colour").and_then(PyJson::as_str).filter(|c| fleetd_store::registry_write::STATE_COLOURS.contains(c)) else { continue };
+        let text = |k: &str| said.get(k).and_then(PyJson::as_str).unwrap_or("").to_string();
+        let ts = match said.get("ts") {
+            Some(PyJson::Int(d)) => d.parse::<f64>().ok().filter(|t| *t != 0.0),
+            Some(PyJson::Float(f)) if *f != 0.0 => Some(*f),
+            _ => None,
+        };
+        let age = match ts {
+            None => "never".to_string(),
+            Some(t) if (now - t) / 86400.0 < 1.0 => "today".to_string(),
+            Some(t) if (now - t) / 86400.0 < 2.0 => "1d".to_string(),
+            Some(t) => format!("{}d", ((now - t) / 86400.0) as i64),
+        };
+        let by = Some(text("by")).filter(|b| !b.is_empty()).unwrap_or_else(|| "-".into());
+        rows.push([key.clone(), colour.to_string(), by, age, text("reason")]);
+    }
+    if rows.is_empty() {
+        return json!({"lines": ["fleet projects state: no project light is authored — every one is whatever the scan last saw"], "notes": [], "rc": 0});
+    }
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (i, width) in w.iter_mut().enumerate() {
+            *width = (*width).max(r[i].chars().count());
+        }
+    }
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let head = (0..4).map(|i| format!("{}{}", r[i], " ".repeat(w[i] - r[i].chars().count()))).collect::<Vec<_>>().join("  ");
+            if r[4].is_empty() { head } else { format!("{head}  {}", r[4]) }
+        })
+        .collect();
+    json!({"lines": lines, "notes": [], "rc": 0})
+}
+
+/// Bare `fleet projects credhome` (gen3 Rust `serve_credhome`'s empty-args arm): every merged project by key, its authored
+/// credhome binding marked `*` with its reason, else `-`; read only.
+fn credhomes(layers: &Layers) -> Value {
+    let refuse = |why: String| json!({"lines": [], "notes": [format!("fleet projects credhome: registry UNKNOWN: {why} — no project binds a credhome")], "rc": 1});
+    let (reg, auth) = match layers.merged() {
+        Ok(read) => read,
+        Err(why) => return refuse(why),
+    };
+    let Some(PyJson::Object(records)) = reg.get("projects") else {
+        return refuse("registry project population is malformed".into());
+    };
+    let mut records: Vec<&(String, PyJson)> = records.iter().collect();
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rows: Vec<(&str, &str, String, String)> = Vec::new();
+    for (key, rec) in records {
+        if !matches!(rec, PyJson::Object(_)) {
+            continue;
+        }
+        let said = authored_entry(&auth, key, rec.get("path").and_then(PyJson::as_str)).ok().flatten().and_then(|e| e.get("credhome"));
+        let bound = said.and_then(|s| s.get("value")).and_then(PyJson::as_str).filter(|v| !v.is_empty());
+        rows.push(match bound {
+            Some(value) => {
+                let reason = said.and_then(|s| s.get("reason")).and_then(PyJson::as_str).unwrap_or("");
+                (key.as_str(), "*", value.to_string(), reason.to_string())
+            }
+            None => (key.as_str(), "", "-".into(), String::new()),
+        });
+    }
+    if rows.is_empty() {
+        return json!({"lines": ["fleet projects credhome: no projects in the registry"], "notes": [], "rc": 0});
+    }
+    // gen3 pads the name (and its star) to the widest name plus one, the value to the widest value.
+    let pad = |s: &str, w: usize| format!("{s}{}", " ".repeat(w.saturating_sub(s.chars().count())));
+    let w0 = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0) + 1;
+    let w1 = rows.iter().map(|r| r.2.chars().count()).max().unwrap_or(0);
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|(key, star, value, reason)| {
+            let head = format!("{}  {}", pad(&format!("{key}{star}"), w0), pad(value, w1));
+            if reason.is_empty() { head } else { format!("{head}  {reason}") }
+        })
+        .collect();
+    lines.push("  (* authored. An unmarked '-' project has no binding — its lead's launch picks the home it would have anyway.)".into());
+    json!({"lines": lines, "notes": [], "rc": 0})
+}
+
+const MEMBERSHIP_USAGE: &str = "projects forget <name> [--apply] | restore <name> [--apply] | forgotten | repoint <name> --from PATH (--to PATH | --undo) [--apply]";
+
+fn membership_answer(verb: &str, name: &str, apply: bool, outcome: Result<String, fleetd_store::registry_write::Refusal>) -> Value {
+    use fleetd_store::registry_write::Refusal as RegRefusal;
+    match outcome {
+        Ok(path) => {
+            let mut lines = vec![format!("fleet projects: {} {verb} {name} ({path}) — project files are untouched", if apply { "applied" } else { "dry-run" })];
+            if !apply {
+                lines.push("  repeat with --apply to change registry membership".into());
+            }
+            json!({"lines": lines, "notes": [], "rc": 0})
+        }
+        Err(RegRefusal::Unchanged(line)) => unchanged(line),
+        Err(RegRefusal::ValueError(e)) => json!({"lines": [], "notes": [format!("fleet projects: {e}")], "rc": 1}),
+    }
+}
+
+/// `fleet projects forget NAME [--apply]` (gen3 `cmd_membership`'s forget). `args` are the noun's words from `forget` on.
+fn forget(layers: &Layers, global: &Path, args: &[String]) -> Value {
+    if args.len() < 2 || args[1].starts_with('-') {
+        return json!({"lines": [], "notes": [format!("usage: {MEMBERSHIP_USAGE}")], "rc": 2});
+    }
+    let tail = &args[2..];
+    if let Some(answer) = guarded("fleet projects forget", tail, &["--apply"], &[], MEMBERSHIP_USAGE) {
+        return answer.to_value();
+    }
+    let (name, apply) = (args[1].as_str(), tail.iter().any(|a| a == "--apply"));
+    membership_answer("forget", name, apply, fleetd_store::registry_write::forget(&layers.projection, &layers.authored, name, apply, lock_wait(global)))
+}
+
+/// `fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]` (gen3 `cmd_membership`'s repoint). `args`
+/// are the noun's words from `repoint` on.
+fn repoint(layers: &Layers, global: &Path, args: &[String]) -> Value {
+    use fleetd_store::registry_write::{repoint as repoint_door, RepointRequest};
+    let usage = || json!({"lines": [], "notes": [format!("usage: {MEMBERSHIP_USAGE}")], "rc": 2});
+    if args.len() < 2 || args[1].starts_with('-') {
+        return usage();
+    }
+    let tail = &args[2..];
+    if let Some(answer) = guarded("fleet projects repoint", tail, &["--apply", "--undo"], &["--from", "--to"], MEMBERSHIP_USAGE) {
+        return answer.to_value();
+    }
+    let has = |flag: &str| tail.iter().any(|a| a == flag);
+    if !has("--from") || has("--to") == has("--undo") {
+        return usage();
+    }
+    let name = args[1].as_str();
+    let apply = has("--apply");
+    let req = RepointRequest { name, source: opt(tail, "--from").unwrap_or(""), target: opt(tail, "--to"), undo: has("--undo"), apply };
+    membership_answer("repoint", name, apply, repoint_door(&layers.projection, &layers.authored, &req, lock_wait(global)))
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_handles_i128_overflow_without_panic() {
+        let sess = PyJson::Object(vec![
+            ("a".into(), PyJson::Int(i128::MAX.to_string())),
+            ("b".into(), PyJson::int(1)),
+        ]);
+        let (total, harnesses) = sessions(Some(&sess));
+        assert!(!total.is_empty());
+        assert_eq!(harnesses, "a+b");
+    }
+
+    #[test]
+    fn declare_trunk_rolls_back_first_key_when_second_write_fails() {
+        let dir = std::env::temp_dir().join(format!("g5-trunk-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = trunk_git(&dir, &["init", "-q"], false);
+        assert!(init.ok(), "{init:?}");
+
+        // Inject a failure on the second config write (`fab.trunkRemote`) after `fab.trunkRef` already succeeded.
+        let err = declare_trunk_with(&dir, "refs/heads/main", None, true, |args, raw| {
+            if args.len() == 4 && args[0] == "config" && args[1] == "--local" && args[2] == "fab.trunkRemote" {
+                return fleetd_tasks::git::Ran {
+                    code: 4,
+                    out: String::new(),
+                    err: "simulated lock failure".into(),
+                };
+            }
+            trunk_git(&dir, args, raw)
+        })
+        .unwrap_err();
+        assert!(err.contains("nothing this call wrote is kept"), "{err}");
+
+        // Neither key may remain in repo-local git config after rollback.
+        let got_ref = trunk_git(&dir, &["config", "--local", "--get-all", "fab.trunkRef"], false);
+        let got_rem = trunk_git(&dir, &["config", "--local", "--get-all", "fab.trunkRemote"], false);
+        assert_eq!(got_ref.code, 1, "fab.trunkRef leaked after rollback: {got_ref:?}");
+        assert_eq!(got_rem.code, 1, "fab.trunkRemote leaked after rollback: {got_rem:?}");
+
+        // Malformed ref fails closed before any write.
+        let bad = declare_trunk_config(&dir, "refs/heads/bad..name", None, true).unwrap_err();
+        assert!(bad.contains("not a literal git branch ref"), "{bad}");
+        let bare = declare_trunk_config(&dir, "main", None, true).unwrap_err();
+        assert!(bare.contains("declare a full branch ref"), "{bare}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

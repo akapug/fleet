@@ -1,0 +1,19 @@
+[package]
+name = "fleetd-actuators"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Gen5 Duty 14: fire trajectories, actuators, secrets/notify, clarity, and superfan."
+autotests = false
+
+[dependencies]
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+fleetd-bones = { path = "../fleetd-bones" }
+fleetd-infra = { path = "../fleetd-infra" }
+# `fleet elder` (elder.rs): duty 2's config-home expansion, duty 11's settings and registry lens.
+fleetd-seats = { path = "../fleetd-seats" }
+fleetd-store = { path = "../fleetd-store" }
+# The slice record (slice.rs) reads gen3's owner-actuator store, read only: fleetd-seats' own rusqlite.
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"

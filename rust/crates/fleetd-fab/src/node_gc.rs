@@ -1,0 +1,824 @@
+//! Gen5 Duty 3 node GC duty: `<state_root>/node-gc.json` persistence, `capacity.read` `"gc"`
+//! 21-key projection (`GC_FACTS`), gen3 report parsing (`gc_report`, `gc_classes`, `gc_target`,
+//! `gc_cache`, `gc_failure`, `gc_line`), and the periodic `fabd-node-gc` background loop
+//! (gen3 `fabd/engine.py:5366-5531`, `fabd/server.py:3017-3019, 4183-4185`, `fabd/executors.py:5962-6044`).
+
+use crate::node_power::NodePower;
+use crate::node_runner::{NodeRunner, SshCallOpts};
+use crate::store::{FabStore, JobState, NodeRecord, StoreSnapshot};
+use crate::{now_ms, FabConfig, FabError};
+use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::Duration;
+
+/// Why a due pass does not run (`gc_skip_why`): a live hold or booking keeps fab off the node.
+pub const SKIP_HELD: &str = "held";
+/// Why no pass runs (`gc_skip_why`): fabd powered the node off ([`crate::node_power::NodePower::asleep_nodes`]), so it is
+/// not dialed and its silence is no failure.
+pub const SKIP_ASLEEP: &str = "asleep";
+
+/// State file storing per-node GC facts beside `fabd.sqlite3` (`gen3: <state_root>/node-gc.json`).
+pub const NODE_GC_FILE_NAME: &str = "node-gc.json";
+
+pub const DEFAULT_GC_EVERY_S: u64 = 3600;
+pub const DEFAULT_GC_FILL_CHECK_S: u64 = 300;
+pub const DEFAULT_GC_FILL_MIN_INTERVAL_S: u64 = 900;
+pub const DEFAULT_GC_FILL_PCT: u64 = 85;
+pub const DEFAULT_GC_TAIL_LINES: usize = 12;
+pub const DEFAULT_GC_STORE_SHARE_MIN: f64 = 0.5;
+pub const DEFAULT_GC_TIMEOUT_S: u64 = 1800;
+/// node.gc_target_cap_gb: the GiB a node's warm targets may hold when its inventory names no capabilities.target_cap_gb
+/// (gen3 fabd/defaults.json; 0 is off).
+pub const DEFAULT_GC_TARGET_CAP_GB: u64 = 250;
+/// node.gc_idle_s: a warm target or cache entry used within this many seconds is never reaped (gen3 fabd/defaults.json).
+pub const DEFAULT_GC_IDLE_S: u64 = 900;
+/// node.gc_waiter_after_s: a job that has waited this long on a node's disk gets a pass that frees what it is short of,
+/// cold build units and idle slots first; 0 leaves such a job to the cap and the fill line.
+pub const DEFAULT_GC_WAITER_AFTER_S: u64 = 120;
+/// node.gc_target_sweep_days: a cap whole idle slots cannot meet is met from units this many days cold (gen3; 0 is off).
+pub const DEFAULT_GC_TARGET_SWEEP_DAYS: u64 = 3;
+/// node.gc_target_child_age_s: under fill pressure, units this many seconds cold go first (gen3; 0 is off).
+pub const DEFAULT_GC_TARGET_CHILD_AGE_S: u64 = 86_400;
+/// node.gc_cache_cap_gb: the GiB every repo's derived cache may hold together when the inventory names no
+/// capabilities.cache_cap_gb (gen3 fabd/defaults.json; 0 is off).
+pub const DEFAULT_GC_CACHE_CAP_GB: u64 = 40;
+
+/// One node's caps for its gc pass, in GiB (0 is off): its inventory capabilities, else the node.gc_* defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NodeGcCaps {
+    pub target_gb: u64, pub cache_gb: u64,
+    /// The MiB a job waiting on this node's disk needs free there ([`NodeGcBook::waiting_need_mb`]); 0 when none waits.
+    pub free_mb: u64,
+}
+/// node.gc_docker: a container, network or volume a finished job's docker calls left on a node is removed by the labels the
+/// job's producer gave it (gen3 fabd/dockergc.py; REMOTE_GC_SH's class docker).
+pub const DEFAULT_GC_DOCKER: bool = true;
+/// node.gc_docker_grace_s: how long after the job's end, and the object's creation, such an object stays (gen3).
+pub const DEFAULT_GC_DOCKER_GRACE_S: u64 = 900;
+/// node.gc_docker_keep_default_s: how long after its creation an empty fab.keep-until label keeps one (gen3).
+pub const DEFAULT_GC_DOCKER_KEEP_DEFAULT_S: u64 = 172_800;
+/// node.gc_docker_keep_max_s: the longest after its creation any fab.keep-until keeps one (gen3).
+pub const DEFAULT_GC_DOCKER_KEEP_MAX_S: u64 = 604_800;
+/// node.gc_docker_reclaim: a dead dir the login cannot remove because a docker job's container left entries owned by
+/// another uid is handed back to the login through the node's docker, then removed (task/13765). Off until a
+/// cross-family read of the identity-bound reclaim sets it on.
+pub const DEFAULT_GC_DOCKER_RECLAIM: bool = false;
+/// node.gc_docker_reclaim_image: the image that reclaim runs `chown -R` in, pinned by digest (a tag can move under it);
+/// used only when present on the node, never pulled. On 2026-12-10 four nodes held this alpine:latest image
+/// (created 2026-12-04); a fifth held the older 3f4d6b32e267..., created 2026-11-05.
+pub const DEFAULT_GC_DOCKER_RECLAIM_IMAGE: &str = "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc";
+
+/// A node.gc_docker_reclaim_image value: an image pinned by digest, `NAME@sha256:<64 lowercase hex>`, NAME of letters,
+/// digits and `. _ - / :` starting with a letter or digit so docker never reads it as a flag. A bare tag is refused.
+pub fn reclaim_image_ok(image: &str) -> bool {
+    let Some((name, digest)) = image.split_once("@sha256:") else { return false };
+    name.len() <= 255
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':'))
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Exact 21 keys projected into `capacity.read` `nodes[i]["gc"]` (gen3 `fabd/server.py:4183-4185`).
+pub const GC_FACTS: &[&str] = &[
+    "last_gc_at", "last_gc_rc", "last_gc_reason", "last_gc_tail", "last_gc_target",
+    "last_gc_cache", "last_gc_classes", "last_gc_failure", "last_gc_line", "freed_bytes",
+    "store_bytes", "disk_used_bytes", "disk_size_bytes", "hot_fill_pct", "hot_fill_at",
+    "reachable", "error", "gc_running_at", "gc_cut_at", "gc_skip_at", "gc_skip_why",
+];
+
+const GC_KEEP_PREFIXES: &[&str] = &[
+    "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "class ", "gc:", "out-volume:",
+];
+
+/// Remote hot-base fill reading: `<used KiB> <free KiB>` (gen3 `fabd/executors.py:2431`).
+pub const HOT_FILL_SH: &str = r#"H=${FAB_HOT_BASE:-$R/hot}; [ -e "$H" ] || H=$R
+df -Pk -- "$H" 2>/dev/null | awk 'NR==2 {print $3, $4}'
+"#;
+
+/// Bounded remote node GC pass (`$1`: keep_days, `$2`: fill_pct, `$3`: node.gc_docker_reclaim as 1/0, `$4`:
+/// node.gc_docker_reclaim_image, `$5`: the node's target cap in GiB, `$6`: node.gc_idle_s). Uses `$R/.gc.lock` (exit 75 on
+/// busy, matching gen3 `GC_SH`) and reaps only expired finished non-gate artifacts/logs/orphan hot
+/// dirs (a dead dir holding a docker job's foreign-owned entries reclaimed through the node's docker first), LRU-reaps idle
+/// unleased warm target slots past the target cap (its `target-cap:` lines), while emitting gen3-compatible `fill:`, `gc-sum:`, and `gc: node cpu` summary lines.
+pub const REMOTE_GC_SH: &str = include_str!("node_gc_remote.sh");
+
+#[derive(Debug, Clone)]
+pub struct NodeGcPolicy {
+    pub gc_every_s: u64,
+    pub gc_fill_check_s: u64,
+    pub gc_fill_min_interval_s: u64,
+    pub gc_fill_pct: u64,
+    pub gc_keep_days: u64,
+    pub gc_tail_lines: usize,
+    pub gc_store_share_min: f64,
+    pub gc_timeout_s: u64,
+    pub gc_docker: bool,
+    pub gc_docker_grace_s: u64,
+    pub gc_docker_keep_default_s: u64,
+    pub gc_docker_keep_max_s: u64,
+    pub gc_docker_reclaim: bool,
+    pub gc_docker_reclaim_image: String,
+    pub gc_target_cap_gb: u64,
+    pub gc_cache_cap_gb: u64,
+    pub gc_idle_s: u64,
+    pub gc_waiter_after_s: u64,
+    pub gc_target_sweep_days: u64,
+    pub gc_target_child_age_s: u64,
+    pub ssh_timeout_s: u64,
+    pub placement_floor_mb: u64,
+    pub default_executor: Option<String>,
+    pub exclude_hosts: BTreeSet<String>,
+}
+
+fn extra_u64(extra: &BTreeMap<String, Value>, key: &str, default: u64) -> u64 {
+    extra.get(key).and_then(|v| {
+        v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+    }).unwrap_or(default)
+}
+
+fn extra_f64(extra: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
+    extra.get(key).and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0).unwrap_or(default)
+}
+
+impl NodeGcPolicy {
+    /// `node`'s caps: its inventory capabilities.target_cap_gb and cache_cap_gb, else node.gc_target_cap_gb and
+    /// node.gc_cache_cap_gb (gen3 executors.NodeRunner.target_cap_gb/cache_cap_gb; 0 is no cap). A fractional cap rounds.
+    pub fn caps(&self, node: &NodeRecord) -> NodeGcCaps {
+        let cap = |key: &str, dflt: u64| node.extra.get("capabilities").and_then(|c| c.get(key))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)))
+            .unwrap_or(dflt);
+        NodeGcCaps { target_gb: cap("target_cap_gb", self.gc_target_cap_gb), cache_gb: cap("cache_cap_gb", self.gc_cache_cap_gb), free_mb: 0 }
+    }
+
+    pub fn from_config(cfg: &FabConfig) -> Self {
+        let mut exclude_hosts = BTreeSet::new();
+        let mut first_remote_exec = None;
+        if let Some(executors) = cfg.extra.get("executors").and_then(Value::as_object) {
+            for (name, spec) in executors {
+                if first_remote_exec.is_none() && spec.get("driver").and_then(Value::as_str) == Some("node-runner") {
+                    first_remote_exec = Some(name.clone());
+                }
+                if let Some(arr) = spec.get("exclude_hosts").and_then(Value::as_array) {
+                    exclude_hosts.extend(arr.iter().filter_map(Value::as_str).filter(|h| !h.is_empty()).map(str::to_owned));
+                }
+            }
+        }
+        let default_executor = cfg.extra.get("default_executor").and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "local").map(str::to_owned).or(first_remote_exec);
+        let u = |k, d| extra_u64(&cfg.extra, k, d);
+        Self {
+            gc_every_s: u("node.gc_every_s", DEFAULT_GC_EVERY_S),
+            gc_fill_check_s: u("node.gc_fill_check_s", DEFAULT_GC_FILL_CHECK_S),
+            gc_fill_min_interval_s: u("node.gc_fill_min_interval_s", DEFAULT_GC_FILL_MIN_INTERVAL_S),
+            gc_fill_pct: u("node.gc_fill_pct", DEFAULT_GC_FILL_PCT),
+            gc_keep_days: u("node.gc_keep_days", cfg.gc_keep_days),
+            gc_tail_lines: usize::try_from(u("node.gc_tail_lines", DEFAULT_GC_TAIL_LINES as u64)).unwrap_or(DEFAULT_GC_TAIL_LINES),
+            gc_store_share_min: extra_f64(&cfg.extra, "node.gc_store_share_min", DEFAULT_GC_STORE_SHARE_MIN),
+            gc_timeout_s: u("node.gc_timeout_s", DEFAULT_GC_TIMEOUT_S).max(1),
+            gc_docker: cfg.extra.get("node.gc_docker").and_then(Value::as_bool).unwrap_or(DEFAULT_GC_DOCKER),
+            gc_docker_grace_s: u("node.gc_docker_grace_s", DEFAULT_GC_DOCKER_GRACE_S),
+            gc_docker_keep_default_s: u("node.gc_docker_keep_default_s", DEFAULT_GC_DOCKER_KEEP_DEFAULT_S),
+            gc_docker_keep_max_s: u("node.gc_docker_keep_max_s", DEFAULT_GC_DOCKER_KEEP_MAX_S),
+            gc_docker_reclaim: cfg.extra.get("node.gc_docker_reclaim").and_then(Value::as_bool).unwrap_or(DEFAULT_GC_DOCKER_RECLAIM),
+            gc_docker_reclaim_image: cfg.extra.get("node.gc_docker_reclaim_image").and_then(Value::as_str)
+                .filter(|s| reclaim_image_ok(s)).unwrap_or(DEFAULT_GC_DOCKER_RECLAIM_IMAGE).to_owned(),
+            gc_target_cap_gb: u("node.gc_target_cap_gb", DEFAULT_GC_TARGET_CAP_GB),
+            gc_cache_cap_gb: u("node.gc_cache_cap_gb", DEFAULT_GC_CACHE_CAP_GB),
+            gc_idle_s: u("node.gc_idle_s", DEFAULT_GC_IDLE_S),
+            gc_waiter_after_s: u("node.gc_waiter_after_s", DEFAULT_GC_WAITER_AFTER_S),
+            gc_target_sweep_days: u("node.gc_target_sweep_days", DEFAULT_GC_TARGET_SWEEP_DAYS),
+            gc_target_child_age_s: u("node.gc_target_child_age_s", DEFAULT_GC_TARGET_CHILD_AGE_S),
+            ssh_timeout_s: cfg.node_lifecycle.ssh_timeout_s.max(1),
+            // gen3 placement_floor_mb: node.min_free_gb + node.expected_disk_gb, the free a node keeps before a job lands.
+            placement_floor_mb: cfg.node_min_free_gb.saturating_add(cfg.disk_policy.expected_disk_gb).saturating_mul(1024),
+            default_executor,
+            exclude_hosts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcSums {
+    pub freed_bytes: Option<u64>,
+    pub store_bytes: Option<u64>,
+    pub disk_used_bytes: Option<u64>,
+    pub disk_size_bytes: Option<u64>,
+}
+
+fn interval_i64(secs: u64) -> i64 {
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String { text.chars().take(max_chars).collect() }
+
+fn last_prefixed(report: &str, prefix: &str) -> Option<String> {
+    report.lines().map(str::trim).rfind(|l| l.starts_with(prefix)).map(str::to_owned)
+}
+
+fn map_of<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
+    pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+/// Parse `(tail, sums)` from one node GC report (gen3 `fabd/engine.py:748`).
+pub fn gc_report(report: &str, keep: usize) -> (Vec<String>, GcSums) {
+    let lines: Vec<&str> = report.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut sums = GcSums::default();
+    for rest in lines.iter().filter_map(|l| l.strip_prefix("gc-sum:")) {
+        for (name, val) in rest.split_whitespace().filter_map(|w| w.split_once('=')) {
+            if let Ok(parsed) = val.parse::<i64>() {
+                if parsed >= 0 {
+                    let n = Some(parsed as u64);
+                    match name {
+                        "freed_bytes" => sums.freed_bytes = n,
+                        "store_bytes" => sums.store_bytes = n,
+                        "disk_used_bytes" => sums.disk_used_bytes = n,
+                        "disk_size_bytes" => sums.disk_size_bytes = n,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if keep == 0 {
+        return (Vec::new(), sums);
+    }
+    let kept: Vec<String> = lines.into_iter()
+        .filter(|l| !l.starts_with("gc-sum:") && GC_KEEP_PREFIXES.iter().any(|&p| l.starts_with(p)))
+        .map(str::to_owned).collect();
+    let start = kept.len().saturating_sub(keep);
+    (kept.into_iter().skip(start).collect(), sums)
+}
+
+/// Parse `{class: [bytes, trees]}` from per-class summary lines (gen3 `fabd/engine.py:766`).
+pub fn gc_classes(report: &str) -> BTreeMap<String, [u64; 2]> {
+    let mut found = BTreeMap::new();
+    for rest in report.lines().filter_map(|raw| raw.trim().strip_prefix("class ")) {
+        let Some((name, after_name)) = rest.split_once(": freed ") else { continue };
+        if name.is_empty() || name.chars().any(char::is_whitespace) { continue; }
+        let Some((bytes_s, after_bytes)) = after_name.split_once(" bytes in ") else { continue };
+        let Some(trees_s) = after_bytes.strip_suffix(" tree(s)") else { continue };
+        if let (Ok(bytes), Ok(trees)) = (bytes_s.parse::<u64>(), trees_s.parse::<u64>()) {
+            found.insert(name.to_owned(), [bytes, trees]);
+        }
+    }
+    found
+}
+
+/// Last `target-cap:` line from a GC report (gen3 `fabd/engine.py:777`).
+pub fn gc_target(report: &str) -> Option<String> { last_prefixed(report, "target-cap:") }
+
+/// Last `cache-cap:` line from a GC report (gen3 `fabd/engine.py:785`).
+pub fn gc_cache(report: &str) -> Option<String> { last_prefixed(report, "cache-cap:") }
+
+/// Failure reason for a non-zero GC exit (gen3 `fabd/engine.py:795`).
+pub fn gc_failure(report: &str, code: i32) -> Option<String> {
+    if code == 0 { return None; }
+    let lines: Vec<&str> = report.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    for line in lines.iter().rev() {
+        if let Some((digits, msg)) = line.strip_prefix("gc: ").and_then(|r| r.split_once(" reap(s) FAILED: ")) {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && !msg.is_empty() {
+                return Some(truncate_chars(msg, 300));
+            }
+        }
+    }
+    if let Some(&err_line) = lines.iter().rev().find(|l| l.starts_with("gc stderr: ")) {
+        return Some(truncate_chars(err_line, 300));
+    }
+    let ending = lines.last().map(|&l| truncate_chars(l, 240)).unwrap_or_else(|| "(empty)".to_owned());
+    Some(format!("no step named its failure; the report ends: {ending}"))
+}
+
+/// One-line pass summary for `fab capacity` (gen3 `fabd/engine.py:812`). A pass reads the store's size only while the disk
+/// stays over its fill line (REMOTE_GC_SH), so a line without it leaves it out.
+pub fn gc_line(reason: &str, code: i32, sums: &GcSums, share_min: f64, failure: Option<&str>) -> String {
+    let gib = |v: Option<u64>| v.map_or_else(|| "?".to_owned(), |b| format!("{:.1}G", b as f64 / (1u64 << 30) as f64));
+    let fail_part = failure.filter(|f| !f.is_empty()).map_or_else(String::new, |f| format!("{f}; "));
+    let store_part = sums.store_bytes.map_or_else(String::new, |b| format!("fab store {} of ", gib(Some(b))));
+    let mut line = format!(
+        "gc ({reason}): rc {code}: {fail_part}freed {}; {store_part}{} used on its disk ({})",
+        gib(sums.freed_bytes), gib(sums.disk_used_bytes), gib(sums.disk_size_bytes),
+    );
+    if let (Some(store_b), Some(used_b)) = (sums.store_bytes, sums.disk_used_bytes) {
+        if used_b > 0 && (store_b as f64) < share_min * (used_b as f64) {
+            line.push_str(": GC could not help much, the disk is full of something else");
+        }
+    }
+    line
+}
+
+/// Parse `<used KiB> <free KiB>` from `HOT_FILL_SH` into `(fill_pct, free_mb)`
+/// (gen3 `fabd/executors.py:6034-6039`).
+pub fn parse_hot_fill(stdout: &str) -> Option<(u64, u64)> {
+    let mut parts = stdout.split_whitespace();
+    let (used_s, free_s) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() { return None; }
+    let (used, free): (u64, u64) = (used_s.parse().ok()?, free_s.parse().ok()?);
+    let total = used.checked_add(free).filter(|&t| t > 0)?;
+    let pct = used.saturating_mul(100).saturating_add(total - 1).checked_div(total)?;
+    Some((pct, free / 1024))
+}
+
+struct BusyGuard {
+    book: Arc<NodeGcBook>,
+    key: (String, String),
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.book.busy.lock() { busy.remove(&self.key); }
+    }
+}
+
+/// Durable `<state_root>/node-gc.json` book and periodic `fabd-node-gc` controller.
+pub struct NodeGcBook {
+    path: PathBuf,
+    file_mode: u32,
+    policy: NodeGcPolicy,
+    entries: Mutex<Option<BTreeMap<String, Map<String, Value>>>>,
+    busy: Mutex<BTreeSet<(String, String)>>,
+    stopped: AtomicBool,
+    wake: (Mutex<bool>, Condvar),
+}
+
+impl NodeGcBook {
+    pub fn new(config: &FabConfig) -> Self {
+        let policy = NodeGcPolicy::from_config(config);
+        // The scheduler does not spawn the loop when disabled. Explain that once at
+        // construction, not once per node or tick. Manual GC has its own entry point.
+        if policy.gc_every_s == 0 {
+            eprintln!("fabd: periodic node GC is off: node.gc_every_s is 0; no nodes scanned, no report written");
+        }
+        Self {
+            path: config.data_dir.join(NODE_GC_FILE_NAME),
+            file_mode: config.state_file_mode,
+            policy,
+            entries: Mutex::new(None),
+            busy: Mutex::new(BTreeSet::new()),
+            stopped: AtomicBool::new(false),
+            wake: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    pub fn path(&self) -> &Path { &self.path }
+    pub fn policy(&self) -> &NodeGcPolicy { &self.policy }
+    pub fn is_stopped(&self) -> bool { self.stopped.load(Ordering::SeqCst) }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut woke) = self.wake.0.lock() {
+            *woke = true;
+            self.wake.1.notify_all();
+        }
+    }
+
+    fn ensure_loaded<'a>(
+        &self,
+        slot: &'a mut Option<BTreeMap<String, Map<String, Value>>>,
+    ) -> &'a mut BTreeMap<String, Map<String, Value>> {
+        if slot.is_none() {
+            let mut loaded = BTreeMap::new();
+            if let Ok(bytes) = read_regular(&self.path) {
+                if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&bytes) {
+                    for (key, val) in root {
+                        if let Value::Object(mut entry) = val {
+                            // A pass the previous process began is no pass this process runs
+                            // (gen3 `fabd/engine.py:5512-5513`).
+                            entry.remove("gc_running_at");
+                            loaded.insert(key, entry);
+                        }
+                    }
+                }
+            }
+            *slot = Some(loaded);
+        }
+        slot.as_mut().expect("node-gc entries initialized")
+    }
+
+    /// Return the stored GC entry for `(executor_id, host)`, or an empty map if absent.
+    pub fn state_for(&self, executor_id: &str, host: &str) -> Map<String, Value> {
+        let Ok(mut guard) = self.entries.lock() else { return Map::new() };
+        self.ensure_loaded(&mut guard).get(&format!("{executor_id}/{host}")).cloned().unwrap_or_default()
+    }
+
+    /// Project a node's GC facts for `capacity.read` (`Value::Null` for `local` or when absent).
+    ///
+    /// Resolves `"{executor}/{host}"`, then `"{default_executor}/{host}"`, then any unique
+    /// non-local `"*/{host}"` entry so migrated nodes without an explicit executor still match
+    /// gen3 `"fab-nodes/<host>"` records.
+    pub fn project_for_node(&self, executor_id: &str, host: &str) -> Value {
+        if executor_id == "local" { return Value::Null; }
+        let Ok(mut guard) = self.entries.lock() else { return Value::Null };
+        let map = self.ensure_loaded(&mut guard);
+        let found = map.get(&format!("{executor_id}/{host}"))
+            .or_else(|| {
+                self.policy.default_executor.as_deref()
+                    .filter(|d| *d != "local" && *d != executor_id)
+                    .and_then(|d| map.get(&format!("{d}/{host}")))
+            })
+            .or_else(|| {
+                let suffix = format!("/{host}");
+                let mut matches = map.iter().filter(|(k, _)| !k.starts_with("local/") && k.ends_with(&suffix));
+                let first = matches.next();
+                matches.next().is_none().then(|| first.map(|(_, v)| v)).flatten()
+            });
+        let Some(entry) = found.filter(|m| !m.is_empty()) else { return Value::Null };
+        Value::Object(GC_FACTS.iter().map(|&f| (f.to_owned(), entry.get(f).cloned().unwrap_or(Value::Null))).collect())
+    }
+
+    /// Fold `found` into `<executor_id>/<host>` and atomically persist `<state_root>/node-gc.json`.
+    pub fn note(
+        &self,
+        executor_id: &str,
+        host: &str,
+        found: Map<String, Value>,
+        said: Option<&str>,
+    ) -> Result<(), FabError> {
+        let mut guard = self.entries.lock().map_err(|_| FabError::internal("node-gc lock poisoned"))?;
+        let map = self.ensure_loaded(&mut guard);
+        let entry = map.entry(format!("{executor_id}/{host}")).or_default();
+        entry.extend(found);
+        if let Some(msg) = said {
+            entry.insert("said".to_owned(), json!(msg));
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let encoded = serde_json::to_vec(map)?;
+        replace_atomic(&self.path, &encoded, ReplaceOptions { mode: self.file_mode })
+            .map_err(|e| FabError::internal(format!("node-gc write: {e}")))?;
+        Ok(())
+    }
+
+    /// Record one completed GC pass into `node-gc.json` with all gen3 summary/tail/sum fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gc_pass(
+        &self,
+        executor_id: &str,
+        host: &str,
+        moment_s: i64,
+        reason: &str,
+        report: &str,
+        exit_code: i32,
+        hot_fill_pct: Option<u64>,
+    ) -> Result<(), FabError> {
+        let (tail, sums) = gc_report(report, self.policy.gc_tail_lines);
+        let failure = gc_failure(report, exit_code);
+        let line = gc_line(reason, exit_code, &sums, self.policy.gc_store_share_min, failure.as_deref());
+        let mut found = map_of([
+            ("reachable", json!(true)),
+            ("error", Value::Null),
+            ("last_gc_at", json!(moment_s)),
+            ("last_gc_rc", json!(exit_code)),
+            ("last_gc_reason", json!(reason)),
+            ("last_gc_tail", json!(tail)),
+            ("last_gc_classes", json!(gc_classes(report))),
+            ("last_gc_target", json!(gc_target(report))),
+            ("last_gc_cache", json!(gc_cache(report))),
+            ("last_gc_failure", json!(failure)),
+            ("last_gc_line", json!(line)),
+            ("freed_bytes", json!(sums.freed_bytes)),
+            ("store_bytes", json!(sums.store_bytes)),
+            ("disk_used_bytes", json!(sums.disk_used_bytes)),
+            ("disk_size_bytes", json!(sums.disk_size_bytes)),
+            ("gc_cut_at", Value::Null),
+            ("gc_running_at", Value::Null),
+            ("gc_skip_at", Value::Null),
+            ("gc_skip_why", Value::Null),
+        ]);
+        if let Some(pct) = hot_fill_pct {
+            found.insert("hot_fill_pct".to_owned(), json!(pct));
+            found.insert("hot_fill_at".to_owned(), json!(moment_s));
+        }
+        self.note(executor_id, host, found, Some(&line))
+    }
+
+    fn read_hot_fill(&self, runner: &NodeRunner, host: &str) -> Result<(u64, u64), String> {
+        let opts = SshCallOpts { timeout: Some(Duration::from_secs(self.policy.ssh_timeout_s)), ..SshCallOpts::default() };
+        let out = runner.ssh(host, HOT_FILL_SH, &[], opts).map_err(|e| e.message)?;
+        let missing = || format!("{host} gave no hot fill reading (rc {})", out.rc);
+        if out.rc != 0 { return Err(missing()); }
+        parse_hot_fill(&out.stdout).ok_or_else(missing)
+    }
+
+    fn exec_remote_gc(&self, runner: &NodeRunner, host: &str, days: u64, caps: NodeGcCaps) -> Result<Result<(String, i32), String>, String> {
+        let pol = &self.policy;
+        let (days_s, fill_s) = (days.to_string(), pol.gc_fill_pct.to_string());
+        let (cap_s, idle_s, sweep_s) = (caps.target_gb.to_string(), pol.gc_idle_s.to_string(), pol.gc_target_sweep_days.to_string());
+        // A waiter asks for exact free space, not a tighter rounded fill percentage.
+        let (child_s, cache_s, floor_s) = (pol.gc_target_child_age_s.to_string(), caps.cache_gb.to_string(), pol.placement_floor_mb.to_string());
+        let waiter_s = caps.free_mb.to_string();
+        let reclaim_s = if self.policy.gc_docker_reclaim { "1" } else { "0" };
+        let docker_s = if pol.gc_docker { "1" } else { "0" };
+        let (grace_s, keep_s, keep_max_s) = (pol.gc_docker_grace_s.to_string(), pol.gc_docker_keep_default_s.to_string(), pol.gc_docker_keep_max_s.to_string());
+        let opts = SshCallOpts { timeout: Some(Duration::from_secs(self.policy.gc_timeout_s)), own: true, ..SshCallOpts::default() };
+        let out = runner.ssh(host, REMOTE_GC_SH, &[&days_s, &fill_s, reclaim_s, &pol.gc_docker_reclaim_image, &cap_s, &idle_s, &sweep_s, &child_s, &cache_s, &floor_s, &waiter_s, docker_s, &grace_s, &keep_s, &keep_max_s], opts).map_err(|e| e.message)?;
+        if out.rc == 75 && out.stdout.starts_with("gc: busy: ") {
+            return Ok(Err(out.stdout.lines().next().unwrap_or("gc: busy: busy").to_owned()));
+        }
+        let mut report = out.stdout;
+        if out.rc != 0 && !out.stderr.trim().is_empty() {
+            let err_lines: Vec<&str> = out.stderr.trim().lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let skip = err_lines.len().saturating_sub(3);
+            for line in err_lines.into_iter().skip(skip) {
+                report.push_str("gc stderr: ");
+                report.push_str(&truncate_chars(line, 300));
+                report.push('\n');
+            }
+        }
+        Ok(Ok((report, out.rc)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_and_record(
+        &self,
+        runner: &NodeRunner,
+        executor_id: &str,
+        host: &str,
+        moment_s: i64,
+        days: u64,
+        caps: NodeGcCaps,
+        reason: &str,
+        honor_stop: bool,
+    ) -> Result<(String, i32), FabError> {
+        let mut starting = map_of([("gc_running_at", json!(moment_s))]);
+        if caps.free_mb > 0 { starting.insert("gc_waiter_at".to_owned(), json!(moment_s)); }
+        let _ = self.note(executor_id, host, starting, None);
+        match self.exec_remote_gc(runner, host, days, caps) {
+            Ok(Ok((report, rc))) => {
+                let post_fill = self.read_hot_fill(runner, host).ok().map(|(pct, _)| pct);
+                let _ = self.record_gc_pass(executor_id, host, moment_s, reason, &report, rc, post_fill);
+                Ok((report, rc))
+            }
+            Ok(Err(busy_msg)) => {
+                let skip = map_of([
+                    ("gc_running_at", Value::Null),
+                    ("gc_skip_at", json!(moment_s)),
+                    ("gc_skip_why", json!("busy: a pass already runs there")),
+                ]);
+                let _ = self.note(executor_id, host, skip, None);
+                Err(FabError::new(crate::ErrorCode::Conflict, busy_msg))
+            }
+            Err(err) => {
+                if honor_stop && self.is_stopped() {
+                    let cut = map_of([("gc_cut_at", json!(moment_s)), ("gc_running_at", Value::Null)]);
+                    let _ = self.note(executor_id, host, cut, Some("cut by stop"));
+                } else {
+                    let fail = map_of([
+                        ("reachable", json!(false)),
+                        ("error", json!(truncate_chars(&err, 200))),
+                        ("gc_running_at", Value::Null),
+                        ("gc_skip_at", json!(moment_s)),
+                        ("gc_skip_why", json!("unreachable")),
+                    ]);
+                    let _ = self.note(executor_id, host, fail, Some("skipped: unreachable"));
+                }
+                Err(FabError::internal(err))
+            }
+        }
+    }
+
+    /// Execute a manual `fab gc HOST` pass over SSH and persist its outcome into `node-gc.json`. `caps` are the node's
+    /// ([`NodeGcPolicy::caps`]).
+    pub fn run_manual_gc(
+        &self,
+        runner: &NodeRunner,
+        executor_id: &str,
+        host: &str,
+        days: u64,
+        caps: NodeGcCaps,
+    ) -> Result<(String, i32), FabError> {
+        let moment_s = i64::try_from(now_ms() / 1000).unwrap_or(0);
+        self.execute_and_record(runner, executor_id, host, moment_s, days, caps, "manual", false)
+    }
+
+    /// Whether fabd holds `node` asleep: `asleep` names it, or the last turn before a restart (which empties that set)
+    /// skipped it as asleep and no probe has found it up since.
+    pub fn is_asleep(&self, executor_id: &str, node: &NodeRecord, asleep: &BTreeSet<String>) -> bool {
+        if asleep.contains(&node.host) { return true; }
+        let state = self.state_for(executor_id, &node.host);
+        state.get("gc_skip_why").and_then(Value::as_str) == Some(SKIP_ASLEEP)
+            && node.extra.get("sampled_at").and_then(Value::as_i64) <= state.get("gc_skip_at").and_then(Value::as_i64)
+    }
+
+    /// One node's periodic GC turn (gen3 `Engine._node_gc_turn`). `skip`: why it runs no pass now, from
+    /// [`Self::collect_candidates`].
+    pub fn run_node_turn(&self, runner: &NodeRunner, executor_id: &str, host: &str, caps: NodeGcCaps, moment_s: i64, skip: Option<&str>) {
+        let pol = &self.policy;
+        if pol.gc_every_s == 0 { return; }
+        let state = self.state_for(executor_id, host);
+        // Said once as the sleep begins, and dropped with it: the word is never left on a node that is up.
+        let said_asleep = state.get("gc_skip_why").and_then(Value::as_str) == Some(SKIP_ASLEEP);
+        if skip == Some(SKIP_ASLEEP) {
+            if !said_asleep {
+                let found = map_of([("gc_skip_at", json!(moment_s)), ("gc_skip_why", json!(SKIP_ASLEEP))]);
+                let _ = self.note(executor_id, host, found, Some("skipped: asleep"));
+            }
+            return;
+        }
+        if said_asleep {
+            let _ = self.note(executor_id, host, map_of([("gc_skip_at", Value::Null), ("gc_skip_why", Value::Null)]), None);
+        }
+        let last = state.get("last_gc_at").and_then(Value::as_i64);
+        let mut reason = match last {
+            Some(ts) if moment_s.saturating_sub(ts) < interval_i64(pol.gc_every_s) => None,
+            _ => Some(format!("every {}s", pol.gc_every_s)),
+        };
+        let hot_fill_at = state.get("hot_fill_at").and_then(Value::as_i64).unwrap_or(0);
+        if reason.is_none()
+            && pol.gc_fill_check_s > 0
+            && pol.gc_fill_pct > 0
+            && moment_s.saturating_sub(hot_fill_at) >= interval_i64(pol.gc_fill_check_s)
+        {
+            match self.read_hot_fill(runner, host) {
+                Err(exc) => {
+                    if self.is_stopped() {
+                        let _ = self.note(executor_id, host, Map::new(), Some("cut by stop"));
+                    } else {
+                        let fail = map_of([("reachable", json!(false)), ("error", json!(truncate_chars(&exc, 200)))]);
+                        let _ = self.note(executor_id, host, fail, Some("skipped: unreachable"));
+                    }
+                    return;
+                }
+                Ok((pct, free_mb)) => {
+                    let back = state.get("reachable").and_then(Value::as_bool) == Some(false);
+                    let ok_map = map_of([
+                        ("reachable", json!(true)),
+                        ("error", Value::Null),
+                        ("hot_fill_pct", json!(pct)),
+                        ("hot_fill_at", json!(moment_s)),
+                    ]);
+                    let said = back.then(|| format!("answers again: hot fill {pct}%"));
+                    let _ = self.note(executor_id, host, ok_map, said.as_deref());
+                    // Recheck the refusal against this reading. An empty waiter pass (e.g. all slots leased)
+                    // falls back to the ordinary pressure interval, not a full store scan at every fill check.
+                    let elapsed = moment_s.saturating_sub(last.unwrap_or(0));
+                    let pressure_due = elapsed >= interval_i64(pol.gc_fill_min_interval_s);
+                    let empty = state.get("gc_waiter_at").and_then(Value::as_i64) == last
+                        && state.get("freed_bytes").and_then(Value::as_u64).unwrap_or(0) == 0;
+                    let gap = caps.free_mb.saturating_sub(free_mb);
+                    let waiter_due = gap > 0 && (caps.target_gb == 0 || gap <= caps.target_gb.saturating_mul(512))
+                        && elapsed >= interval_i64(pol.gc_fill_check_s) && (!empty || pressure_due);
+                    if pressure_due && pct >= pol.gc_fill_pct {
+                        reason = Some(format!("fill {pct}% >= {}%", pol.gc_fill_pct));
+                    } else if pressure_due && free_mb < pol.placement_floor_mb {
+                        reason = Some(format!("free {free_mb} MB under the placement floor {} MB", pol.placement_floor_mb));
+                    } else if waiter_due {
+                        reason = Some(format!("free {free_mb} MB under the {} MB a waiting job needs", caps.free_mb));
+                    }
+                }
+            }
+        }
+        if reason.is_none() {
+            if let Some(cut) = state.get("gc_cut_at").and_then(Value::as_i64) {
+                if last.is_none_or(|l| l < cut) {
+                    reason = Some("cut by stop".to_owned());
+                }
+            }
+        }
+        let Some(reason) = reason else { return };
+        if let Some(why) = skip {
+            let found = map_of([("gc_skip_at", json!(moment_s)), ("gc_skip_why", json!(why))]);
+            let first_word = reason.split_whitespace().next().unwrap_or("gc");
+            let _ = self.note(executor_id, host, found, Some(&format!("skipped: {why} ({first_word} due)")));
+            return;
+        }
+        let _ = self.execute_and_record(runner, executor_id, host, moment_s, pol.gc_keep_days, caps, &reason, true);
+    }
+
+    /// Every node this loop may clean, as (executor, host, why it is skipped, caps). A node in `asleep` (the ones fabd
+    /// powered off) is not dialed at all ([`Self::is_asleep`]). A held node has its fill read but runs no pass: one fab is kept off, by a live `fab maint` hold or a live booking that leaves it no fab capacity (a whole-node booking, or
+    /// a core booking of every core it has). A core or memory booking that leaves the node taking fab jobs, or a yielded
+    /// one, holds nothing here (gen3 Engine.held_nodes: `partial_booking` rows are no whole-node hold), so its hot store
+    /// keeps being cleaned (12-11: a node went 143 min without a pass under a 6-core card booking beside a 24-core job).
+    pub fn collect_candidates(&self, snap: &StoreSnapshot, asleep: &BTreeSet<String>, now_ms_val: u64) -> Vec<(String, String, Option<&'static str>, NodeGcCaps)> {
+        if self.policy.gc_every_s == 0 { return Vec::new(); }
+        let mut out = Vec::new();
+        for node in snap.nodes.values() {
+            if node.host == "local" { continue; }
+            let exec = node.executor.as_deref().or(self.policy.default_executor.as_deref()).unwrap_or("nodes");
+            if exec == "local"
+                || node.extra.get("excluded").and_then(Value::as_bool).unwrap_or(false)
+                || self.policy.exclude_hosts.contains(&node.host)
+            {
+                continue;
+            }
+            let held = snap.node_holds.get(&node.host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now_ms_val))
+                || snap.bookings.get(&node.host).is_some_and(|b| {
+                    b.is_live_at(now_ms_val)
+                        && !b.is_yielded()
+                        && (b.is_whole() || b.booked_cores().is_some_and(|c| c >= u64::from(node.total_cores)))
+                });
+            let skip = if self.is_asleep(exec, node, asleep) { Some(SKIP_ASLEEP) } else { held.then_some(SKIP_HELD) };
+            let mut caps = self.policy.caps(node);
+            caps.free_mb = self.waiting_need_mb(snap, &node.host, caps.target_gb, now_ms_val);
+            out.push((exec.to_owned(), node.host.clone(), skip, caps));
+        }
+        out
+    }
+
+    /// The most MiB free a job waiting `node.gc_waiter_after_s` on `host`'s disk needs there (its last refusal's
+    /// `placement_disk`), or 0. A job short of more than half of what the warm slots may hold is left to the queue: a pass
+    /// would empty the node's warm slots and most likely still not let it in.
+    fn waiting_need_mb(&self, snap: &StoreSnapshot, host: &str, target_gb: u64, now_ms_val: u64) -> u64 {
+        let after_ms = self.policy.gc_waiter_after_s.saturating_mul(1000);
+        if after_ms == 0 { return 0; }
+        snap.jobs.values()
+            .filter(|j| j.state == JobState::Accepted && now_ms_val.saturating_sub(if j.queued_ms > 0 { j.queued_ms } else { j.created_ms }) >= after_ms)
+            .filter_map(|j| j.extra.get("placement_disk")?.as_array()?.iter().find(|r| r["host"].as_str() == Some(host)))
+            .filter_map(|r| Some((r["required_bytes"].as_u64()?, r["free_bytes"].as_u64()?)))
+            .filter(|(need, free)| need > free && (target_gb == 0 || (need - free) <= target_gb.saturating_mul(crate::BYTES_PER_GIB) / 2))
+            .map(|(need, _)| need.div_ceil(1 << 20)).max().unwrap_or(0)
+    }
+
+    fn wait_delay(&self, delay_s: u64) -> bool {
+        let Ok(mut woke) = self.wake.0.lock() else { return false };
+        if self.is_stopped() { return false; }
+        *woke = false;
+        let _ = self.wake.1.wait_timeout_while(woke, Duration::from_secs(delay_s.max(1)), |w| !*w && !self.is_stopped());
+        !self.is_stopped()
+    }
+
+    /// Spawn the background `fabd-node-gc` loop thread. Only runs when remote SSH is enabled and
+    /// `node.gc_every_s > 0`; `power` knows the nodes fabd powered off. Stops promptly when `stop()` is called or the `Arc` drops.
+    pub fn spawn_loop(
+        this: &Arc<Self>,
+        store: Arc<Mutex<Box<dyn FabStore>>>,
+        runner: Arc<NodeRunner>,
+        power: Option<Weak<NodePower>>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let weak: Weak<Self> = Arc::downgrade(this);
+        std::thread::Builder::new().name("fabd-node-gc".to_owned()).spawn(move || loop {
+            let Some(book) = weak.upgrade() else { return };
+            if book.is_stopped() || book.policy.gc_every_s == 0 { return; }
+            let now = now_ms();
+            let moment_s = i64::try_from(now / 1000).unwrap_or(0);
+            // Before the store lock: the power round holds its own lock while it takes the store's.
+            let asleep = power.as_ref().and_then(Weak::upgrade).map(|p| p.asleep_nodes()).unwrap_or_default();
+            let candidates = store.lock().map_or_else(|_| Vec::new(), |g| book.collect_candidates(g.snapshot(), &asleep, now));
+            for (executor_id, host, skip, caps) in candidates {
+                if book.is_stopped() { return; }
+                let key = (executor_id.clone(), host.clone());
+                if !book.busy.lock().is_ok_and(|mut b| b.insert(key.clone())) { continue; }
+                let (book_w, runner_w, fallback_key) = (Arc::clone(&book), Arc::clone(&runner), key.clone());
+                let spawned = std::thread::Builder::new().name(format!("fabd-node-gc-{host}")).spawn(move || {
+                    let _guard = BusyGuard { book: Arc::clone(&book_w), key };
+                    book_w.run_node_turn(&runner_w, &executor_id, &host, caps, moment_s, skip);
+                });
+                if spawned.is_err() {
+                    if let Ok(mut b) = book.busy.lock() { b.remove(&fallback_key); }
+                }
+            }
+            let delay_s = if book.policy.gc_fill_check_s > 0 {
+                book.policy.gc_every_s.min(book.policy.gc_fill_check_s)
+            } else {
+                book.policy.gc_every_s
+            };
+            if !book.wait_delay(delay_s) { return; }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node_runner::NodeRunnerConfig;
+
+    #[test]
+    fn huge_u64_gc_intervals_saturate_instead_of_wrapping_negative() {
+        assert_eq!(interval_i64(0), 0);
+        assert_eq!(interval_i64(3600), 3600);
+        assert_eq!(interval_i64(i64::MAX as u64), i64::MAX);
+        assert_eq!(interval_i64(i64::MAX as u64 + 1), i64::MAX);
+        assert_eq!(interval_i64(u64::MAX), i64::MAX);
+
+        let dir = std::env::temp_dir().join(format!("g5-node-gc-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = FabConfig { data_dir: dir.clone(), ..FabConfig::default() };
+        cfg.extra.insert("node.gc_every_s".to_owned(), json!(u64::MAX));
+        cfg.extra.insert("node.gc_fill_check_s".to_owned(), json!(u64::MAX));
+        cfg.extra.insert("node.gc_fill_min_interval_s".to_owned(), json!(u64::MAX));
+
+        let book = NodeGcBook::new(&cfg);
+        let seed = map_of([
+            ("last_gc_at", json!(1_700_000_000i64)),
+            ("hot_fill_at", json!(1_700_000_000i64)),
+        ]);
+        book.note("nodes", "box1", seed, None).unwrap();
+
+        let runner = NodeRunner::new(NodeRunnerConfig::from_fab_config(&cfg));
+        book.run_node_turn(&runner, "nodes", "box1", NodeGcCaps::default(), 1_700_000_010, Some(SKIP_HELD));
+        let state = book.state_for("nodes", "box1");
+        assert!(
+            state.get("gc_skip_why").is_none() && state.get("error").is_none(),
+            "u64::MAX intervals must saturate to i64::MAX, not wrap negative and trigger GC or hot-fill: {state:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

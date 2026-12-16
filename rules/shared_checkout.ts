@@ -1,0 +1,816 @@
+// fleetd/hooks/rungs/shared_checkout.py as a hosted rule: another seat's work, in a checkout that holds other lanes.
+// Environment words grant no exception (task/11879).
+//
+// Ported by hand, line for line. The rung's decision is pure over what it reads, and each read is a fact:
+//   `git.calls`      the call's git commands as `_git.git_call` reads one: its physical directory, verb, the words after
+//                    it, whether `-h`/`--help` is among them, and the push words `_git.push_words` reads;
+//   `git.checked_out_ref`  the ref `<top>/.git/HEAD` names, for the checked-out ref `update-ref` must not move;
+//   `shared.top`     `_shared_top(at)`: the shared checkout a directory stands in, or null;
+//   `git.head`, `git.common_dir`  `_common_top(at)`: the checkout whose git directory a shallow fetch or pull would cut;
+//   `shared.opted_in` `opted_in(top)`: `work.shared_checkout_projects` names it;
+//   `claims.state`   `read_claims_strict(<chat>/.claims.json)` with the clock its rows expire against;
+//   `seat.of`, `seat.chat_name`, `env`  `caller_seat(call)`: `_seat.of(payload)`, then the launch's seat name;
+//   `path.realpath`  `os.path.realpath` for a pathspec this check resolves, and `workclaims.repo_token`'s one read.
+// The rule never runs git and never opens a file. NOT EXPRESSED: nothing; the rung refuses or abstains, with no
+// `caller.after`, no write and no consumed read.
+//
+// A MUTATING rung: `judge.py` treats its raise AND its own cannot_decide as a refusal, so a fact that cannot answer
+// refuses the call rather than allowing a tree write into a shared checkout. Every reader behind these facts is real (a
+// stub would refuse every `add`/`commit`/tree write in an opted-in repo live).
+//
+// Python's `re` and a JS RegExp disagree where a guard is probed, so the one pattern here is written as Python means it:
+//   _clean's `-[A-Za-z]*n[A-Za-z]*` fullmatch: `[A-Za-z]` is ASCII on both sides, and the fullmatch is anchored at both
+//   ends (`^(?:...)$(?![\s\S])`), which is what `re.fullmatch` means. Named `_CLEAN_DRY_RUN` so
+//   tests.parity.regex_parity can hold it.
+import type { Facts, Host, Json, RungDescriptor, Verdict } from "../host.d.ts";
+
+export const descriptor: RungDescriptor = {
+  id: "shared-checkout",
+  events: ["PreToolUse:Bash", "PreToolUse:Monitor"],
+  phase: "judge",
+  cost: "cheap",
+  facts: [
+    "setting:work.shared_checkout_projects",
+    "setting:judge.rail_profile",
+    "setting:shared_checkout.refuse_shallow",
+    "setting:shared_checkout.clean_ff",
+    "setting:shared_checkout.clean_ff_branch",
+    "git.calls",
+    "git.head",
+    "git.common_dir",
+    "git.checked_out_ref",
+    "git.clean_ff",
+    "shared.top",
+    "shared.opted_in",
+    "claims.state",
+    "seat.of",
+    "seat.chat_name",
+    "env",
+    "path.realpath",
+  ],
+};
+
+/** `shared_checkout._clean`'s dry-run fullmatch: `-[A-Za-z]*n[A-Za-z]*`, anchored at both ends. */
+const _CLEAN_DRY_RUN = /^-[A-Za-z]*n[A-Za-z]*$(?![\s\S])/;
+/** `shared_checkout._CONFIG_READS`: `git config` flags that only read. */
+const CONFIG_READS: readonly string[] = [
+  "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l", "--list",
+];
+/** `shared_checkout._CONFIG_VALUED`: options whose value is the next word. */
+const CONFIG_VALUED: readonly string[] = [
+  "--type", "--file", "-f", "--blob", "--default", "--comment", "--value",
+];
+/** `shared_checkout._CONFIG_SUBCOMMANDS`: Git 2.46's subcommand spellings. */
+const CONFIG_SUBCOMMANDS: readonly string[] = [
+  "get", "list", "set", "unset", "edit", "remove-section", "rename-section",
+];
+/** `shared_checkout._ADD_VALUED_LONG`. */
+const ADD_VALUED_LONG: readonly string[] = ["--chmod", "--pathspec-from-file"];
+/** `shared_checkout._COMMIT_VALUED_LONG`. */
+const COMMIT_VALUED_LONG: readonly string[] = [
+  "--message", "--file", "--reuse-message", "--reedit-message", "--fixup", "--squash",
+  "--author", "--date", "--template", "--cleanup", "--pathspec-from-file", "--trailer",
+];
+/** `shared_checkout._RESTORE_HINT`. */
+const RESTORE_HINT = (top: string): string =>
+  " To put an out-of-sync shared checkout back, the seat the timed setting shared_checkout.restore_seat names runs " +
+  "`fleet shared-ff --apply --restore --repo " + top + "`.";
+/** `shared_checkout._DISCARDS`. */
+const DISCARDS: readonly string[] = ["reset", "checkout", "restore"];
+/** `shared_checkout._FF_QUIET`. */
+const FF_QUIET: readonly string[] = ["-q", "--quiet"];
+/** `shared_checkout._FF_HINT`. */
+const FF_HINT = (top: string): string =>
+  " A clean fast-forward of the default branch goes through: `git merge --ff-only <remote>/<default>` or " +
+  "`git pull --ff-only`, on the default branch with `git status --porcelain` empty " +
+  "(shared_checkout.clean_ff); `fleet shared-ff --apply --repo " + top + "` does the same.";
+
+const ABSTAIN: Verdict = { kind: "abstain" };
+
+/** A word, with Python's `w.dynamic or w.glob` read as one predicate. */
+interface Word {
+  readonly text: string;
+  readonly dynamic: boolean;
+  readonly glob: boolean;
+}
+
+function object(value: Json, why: string): { readonly [key: string]: Json } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new TypeError(why);
+  return value as { readonly [key: string]: Json };
+}
+
+function word(value: Json, where: string): Word {
+  const row = object(value, where + " is not a shell word");
+  if (typeof row.text !== "string" || typeof row.dynamic !== "boolean") throw new TypeError(where + " is not a shell word");
+  return { text: row.text, dynamic: row.dynamic, glob: row.glob === true };
+}
+
+function gitCall(value: Json): { at: string | null; verb: string; rest: readonly Word[]; help: boolean } {
+  const row = object(value, "git.calls holds a command that is not one git command");
+  if (typeof row.verb !== "string" || typeof row.help !== "boolean" || (row.at !== null && typeof row.at !== "string") ||
+      !Array.isArray(row.rest)) {
+    throw new TypeError("git.calls holds a command that is not one git command");
+  }
+  return {
+    at: row.at as string | null,
+    verb: row.verb,
+    rest: row.rest.map((w) => word(w, "git.calls rest")),
+    help: row.help,
+  };
+}
+
+/** Unambiguous git long-option prefix match (ignoring `=...` value). */
+function longPrefix(flag: string, full: string, minLen: number): boolean {
+  const eq = flag.indexOf("=");
+  const name = eq < 0 ? flag : flag.slice(0, eq);
+  return name.length >= minLen && name.length <= full.length && full.startsWith(name);
+}
+
+/** `shared_checkout._reset_moves_head`: a `git reset` naming a commit other than HEAD moves the branch and leaves the tree. */
+function resetMovesHead(args: readonly string[]): boolean {
+  for (const text of args) {
+    if (text === "--") return false;
+    if (!text.startsWith("-")) return text !== "HEAD";
+  }
+  return false;
+}
+
+/** `git reset` mode flags (`--hard`, `--merge`, `--keep`, `--soft` and unambiguous prefixes) before `--`. */
+function resetHasModeFlag(args: readonly string[]): boolean {
+  let i = 0;
+  while (i < args.length) {
+    const v = args[i];
+    if (v === "--") return false;
+    if (!v.includes("=") && (v === "-U" || longPrefix(v, "--unified", 3) ||
+        longPrefix(v, "--inter-hunk-context", 4) || longPrefix(v, "--pathspec-from-file", 14))) {
+      i += 2;
+      continue;
+    }
+    if (longPrefix(v, "--hard", 4) || longPrefix(v, "--merge", 4) ||
+        longPrefix(v, "--keep", 3) || longPrefix(v, "--soft", 3)) {
+      return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/** `git clean` dry-run tracking left-to-right stopping at `--`, skipping `-e`/`--exclude`. */
+function cleanIsDryRun(args: readonly string[]): boolean {
+  let dryRun = false;
+  let i = 0;
+  while (i < args.length) {
+    const v = args[i];
+    if (v === "--") break;
+    if (v === "-e" || (!v.includes("=") && longPrefix(v, "--exclude", 3))) {
+      i += 2;
+      continue;
+    }
+    if (longPrefix(v, "--dry-run", 3)) {
+      dryRun = true;
+    } else if (longPrefix(v, "--no-dry-run", 6)) {
+      dryRun = false;
+    } else if (v.startsWith("-") && !v.startsWith("--") && v.length > 1) {
+      const cluster = v.slice(1);
+      for (let idx = 0; idx < cluster.length; idx += 1) {
+        const ch = cluster[idx];
+        if (ch === "e") {
+          if (idx === cluster.length - 1) i += 1;
+          break;
+        }
+        if (ch === "n") dryRun = true;
+      }
+    }
+    i += 1;
+  }
+  return dryRun;
+}
+
+/** `shared_checkout._TREE_WRITES`: the verb's test over its words, or null when the verb writes no tree. */
+function treeWrites(verb: string, args: readonly string[]): boolean | null {
+  switch (verb) {
+    case "stash":
+      return args.length > 0 && ["pop", "apply", "drop", "branch"].includes(args[0]);
+    case "checkout":
+    case "restore":
+      return args.length > 0;
+    case "switch":
+      return true;
+    case "reset":
+      return resetHasModeFlag(args) || resetMovesHead(args);
+    case "merge":
+    case "pull":
+    case "rebase":
+    case "cherry-pick":
+    case "revert":
+    case "am":
+      return true;
+    case "clean":
+      return !cleanIsDryRun(args);
+    default:
+      return null;
+  }
+}
+
+/** `shared_checkout._ff_shape`: (remote, branch or null) when the call is exactly `git merge --ff-only <remote>/<branch>` or
+ * `git pull --ff-only [<remote> [<branch>]]` (a bare pull names origin), with only `-q`/`--quiet` beside it; else null. */
+function ffShape(verb: string, rest: readonly Word[]): { readonly remote: string; readonly branch: string | null } | null {
+  if ((verb !== "merge" && verb !== "pull") || rest.some((w) => w.dynamic || w.glob)) return null;
+  const words = rest.map((w) => w.text);
+  if (!words.includes("--ff-only")) return null;
+  const named = words.filter((w) => w !== "--ff-only" && !FF_QUIET.includes(w));
+  if (named.some((w) => w.startsWith("-") || w === "")) return null;
+  if (verb === "merge") {
+    if (named.length !== 1) return null;
+    const cut = named[0].indexOf("/");
+    if (cut < 0) return null;
+    const remote = named[0].slice(0, cut);
+    const branch = named[0].slice(cut + 1);
+    return remote !== "" && branch !== "" ? { remote, branch } : null;
+  }
+  if (named.length > 2) return null;
+  return { remote: named.length > 0 ? named[0] : "origin", branch: named.length > 1 ? named[1] : null };
+}
+
+/** `shared_checkout._clean_ff`: this merge or pull is a fast-forward of the shared checkout's default branch, on that
+ * branch, with `git status --porcelain` empty, from the remote the branch tracks (else origin). The default is the remote's
+ * recorded HEAD, else `shared_checkout.clean_ff_branch`. */
+function cleanFf(host: Host, top: string, verb: string, rest: readonly Word[]): boolean {
+  const shape = ffShape(verb, rest);
+  if (shape === null || !host.fact("setting", "shared_checkout.clean_ff")) return false;
+  const ref = host.fact("git.checked_out_ref", top);
+  if (ref === null || ref === "" || !ref.startsWith("refs/heads/")) return false;
+  const state = host.fact("git.clean_ff", { top, remote: shape.remote, branch: ref.slice("refs/heads/".length) });
+  if (!state.remote || shape.remote !== (state.tracks !== null && state.tracks !== "" ? state.tracks : "origin")) return false;
+  let fallback: Json = null;
+  if (state.head === null || state.head === "") fallback = host.fact("setting", "shared_checkout.clean_ff_branch");
+  const named = state.head !== null && state.head !== "" ? state.head : fallback;
+  const def = named === null || named === undefined || named === false ? "" : String(named);
+  return def !== "" && ref === "refs/heads/" + def && (shape.branch === null || shape.branch === def) &&
+    state.clean === true;
+}
+
+/** `shared_checkout._moves_checked_out_ref(top, args)`: a `git update-ref` would move HEAD or the checked-out branch, the
+ * ref `<top>/.git/HEAD` spells as `ref: <ref>` (null on a detached HEAD). */
+function movesCheckedOutRef(checkedOut: string | null, args: readonly string[]): boolean {
+  if (args.includes("--stdin")) return true;
+  const named: string[] = [];
+  let skip = false;
+  for (const text of args) {
+    if (skip) skip = false;
+    else if (text === "-m") skip = true;
+    else if (!text.startsWith("-")) named.push(text);
+  }
+  const first = named.length > 0 ? named[0] : null;
+  return first !== null && (first === "HEAD" || (checkedOut !== null && first === checkedOut));
+}
+
+/** `shared_checkout._hooks_key`. */
+function hooksKey(name: string): boolean {
+  return name === "core.hookspath" || name === "include.path" || (name.startsWith("includeif.") && name.endsWith(".path"));
+}
+
+/** `shared_checkout._hooks_section`. */
+function hooksSection(name: string): boolean {
+  return name === "core" || name === "include" || name.startsWith("includeif.");
+}
+
+/** `shared_checkout._config_moves_hooks`: a `git config` would write `core.hooksPath`, edit the whole config, or remove or
+ * rename the core section. `dynamic` is any word the shell may expand (a dynamic word or a glob). */
+function configMovesHooks(args: readonly Word[], dynamic: boolean): boolean {
+  const flags: string[] = [];
+  const positional: string[] = [];
+  let i = 0;
+  while (i < args.length) {
+    const lowered = args[i].text.toLowerCase();
+    if (CONFIG_VALUED.includes(lowered)) {
+      i += 2;
+      continue;
+    }
+    (lowered.startsWith("-") ? flags : positional).push(lowered);
+    i += 1;
+  }
+  const sub = positional.length > 0 && CONFIG_SUBCOMMANDS.includes(positional[0]) ? positional[0] : null;
+  const named = sub !== null ? positional.slice(1) : positional;
+  if (flags.some((f) => f === "--edit" || f === "-e") || sub === "edit") return true;
+  const section = flags.some((f) => f === "--remove-section" || f === "--rename-section") ||
+    sub === "remove-section" || sub === "rename-section";
+  if (section && named.slice(0, 2).some((name) => hooksSection(name))) return true;
+  if (sub === "get" || sub === "list" || flags.some((f) => CONFIG_READS.includes(f))) return false;
+  if (dynamic) return true;
+  if (named.length === 0 || !hooksKey(named[0])) return false;
+  return sub === "set" || sub === "unset" || named.length > 1 ||
+    flags.some((f) => f.startsWith("--unset") || f.startsWith("--replace-all") || f.startsWith("--add"));
+}
+
+/** `shared_checkout._pathspec_target`: (anchor, path) for a pathspec this check can judge, path null when the spec is
+ * broad, empty, or magic this check will not guess. */
+function pathspecTarget(text: string): { readonly anchor: "top" | "cwd"; readonly path: string | null } {
+  if (text === "" || text === "." || text === "./" || text === ":/" || text === ":(top)") return { anchor: "cwd", path: null };
+  if (text.startsWith(":(top)")) {
+    // `rest = text[len(":(top)"):].lstrip("/")`: EVERY leading slash goes, not just one (a `:(top)//src/a.py` is
+    // `src/a.py`, as Python reads it).
+    const rest = text.slice(":(top)".length).replace(/^\/+/, "");
+    // Python builds `rest or None`: an EMPTY string is None, and any other string (even a lone `/`) is kept.
+    return { anchor: "top", path: rest === "" ? null : rest };
+  }
+  if (text.startsWith(":/")) {
+    const rest = text.slice(2).replace(/^\/+/, "");
+    return { anchor: "top", path: rest === "" ? null : rest };
+  }
+  if (text.startsWith(":")) return { anchor: "cwd", path: null };
+  return { anchor: "cwd", path: text };
+}
+
+/** `workclaims.normalize_relpath`: strip `./` and trailing `/`, refuse an absolute path or `..`; null where Python raises. */
+function normalizeRelpath(relpath: string): string | null {
+  if (relpath === "" || relpath.includes("\u0000") || relpath.startsWith("/")) return null;
+  const parts: string[] = [];
+  for (const part of relpath.replace(/\\/g, "/").split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") return null;
+    parts.push(part);
+  }
+  return parts.length === 0 ? null : parts.join("/");
+}
+
+/** `workclaims.parse_path_resource` -> (repo token, relpath) or (null, null). Python splits on the FIRST two colons
+ * (`resource.split(":", 2)`), so a relpath that itself holds a colon keeps it; splitting on every colon and requiring
+ * exactly three parts would drop such a lease, and a dropped foreign lease is a write into another seat's work. */
+function parsePathResource(resource: string): { readonly token: string; readonly path: string } | null {
+  if (!resource.startsWith("path:")) return null;
+  const at = resource.indexOf(":", "path:".length);
+  if (at < 0) return null;
+  const token = resource.slice("path:".length, at);
+  const relpath = resource.slice(at + 1);
+  if (token === "" || relpath === "") return null;
+  const path = normalizeRelpath(relpath);
+  return path === null ? null : { token, path };
+}
+
+/** `workclaims.paths_overlap`: equal, or one an ancestor of the other (not a bare prefix). */
+function pathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+}
+
+/** `workclaims.repo_token(repo)`: `os.path.basename(os.path.realpath(repo))` for a path with a separator, else the name
+ * itself. The realpath is the `path.realpath` fact; a token Python would refuse (empty, a colon, a NUL) is null here. */
+function repoToken(repo: string, host: Host): string | null {
+  if (repo === "" || repo.includes("\u0000")) return null;
+  const cleaned = repo.replace(/\/+$/, "");
+  let token: string;
+  if (cleaned.includes("/")) {
+    // `os.path.realpath("")` is the current directory in Python; the caller's cwd is `facts.cwd`, which the rule cannot
+    // read here, so an empty `cleaned` uses "/" as `_shared_top`'s resolved top always starts with a separator.
+    const real = host.fact("path.realpath", cleaned === "" ? "/" : cleaned) ?? cleaned;
+    const trimmed = real.replace(/\/+$/, "");
+    const at = trimmed.lastIndexOf("/");
+    token = trimmed.slice(at + 1);
+  } else {
+    token = cleaned;
+  }
+  if (token === "" || token.includes(":") || token.includes("\u0000")) return null;
+  return token;
+}
+
+/** One live claims row, as `_live_state` keeps it: `exp_mono` past `now` (`_sweep` drops the others). */
+interface LiveRow {
+  readonly resource: string;
+  readonly path: string;
+  readonly holder: Json;
+  readonly row: { readonly [key: string]: Json };
+}
+
+/** `workclaims._live_state(state, now)`: the rows whose `exp_mono` is past `now`, `_fence` and non-objects dropped. */
+function liveState(state: { readonly [resource: string]: Json }, now: number): LiveRow[] {
+  const out: LiveRow[] = [];
+  for (const resource of Object.keys(state).sort()) {
+    if (resource === "_fence") continue;
+    const row = state[resource];
+    if (typeof row !== "object" || row === null || Array.isArray(row)) continue;
+    const exp = (row as { readonly [key: string]: Json }).exp_mono;
+    const value = typeof exp === "number" ? exp : exp === undefined ? 0 : Number(exp);
+    if (!(value > now)) continue;
+    const parsed = parsePathResource(resource);
+    if (parsed === null) continue;
+    out.push({ resource, path: parsed.path, holder: (row as { readonly [key: string]: Json }).holder ?? null, row: row as { readonly [key: string]: Json } });
+  }
+  return out;
+}
+
+/** `workclaims.format_lease_holder`'s format text, spelled exactly as Python spells it (`"%s (session %s, expires in
+ * %ds)"`): the refusal a seat reads is the same sentence whichever engine built it. */
+const LEASE_HOLDER = "%s (session %s, expires in %ds)"; // recorded-literal: workclaims.format_lease_holder's own
+// format string (fabd/workclaims.py:530); the rung imports `workclaims` lazily, so the gate's two-hop walk of its
+// imports never reaches it, and the text is Python's, not a value any fixture case records.
+
+/** Python's `round(x)` with no `ndigits` on a float: the nearest integer, a tie to EVEN (`Math.round` sends a tie up,
+ * so a ledger row expiring in exactly half a second would print a different number under the two engines). */
+function pyRound(x: number): number {
+  const floor = Math.floor(x);
+  const diff = x - floor;
+  if (diff > 0.5) return floor + 1;
+  if (diff < 0.5) return floor;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
+
+/** `workclaims.format_lease_holder`: holder, session and remaining TTL, through Python's own format string. */
+function formatLeaseHolder(row: { readonly [key: string]: Json }, now: number): string {
+  const holder = typeof row.holder === "string" && row.holder !== "" ? row.holder : "unknown";
+  const session = typeof row.session === "string" && row.session !== "" ? row.session : "unknown";
+  const exp = typeof row.exp_mono === "number" ? row.exp_mono : now;
+  const rem = Math.max(0, pyRound(exp - now));
+  const parts = [holder, session, String(rem)];
+  let at = 0;
+  return LEASE_HOLDER.replace(/%d|%s/g, () => parts[at++] ?? "");
+}
+
+export function judge(_facts: Facts, host: Host): Verdict {
+  // `_shared_top` reads `judge.rail_profile` on every call, and `opted_in` reads `work.shared_checkout_projects` every
+  // call; both are asked at the same places here, so a call that reaches neither read leaves neither in the fact log.
+  const sharedTop = (at: string): string | null => {
+    const rail = String(host.fact("setting", "judge.rail_profile") ?? "");
+    return host.fact("shared.top", { path: at, rail_profile: rail });
+  };
+  let unsure = false;
+  const calls = host.fact("git.calls", { verbs: ["stash", "checkout", "restore", "switch", "reset", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "clean", "config", "update-ref", "add", "commit", "fetch"] });
+  if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
+  for (const entry of calls) {
+    const call = gitCall(entry);
+    const args = call.rest.map((w) => w.text);
+    if (args.includes("-h") || args.includes("--help")) continue;
+    // A shallow fetch or pull anywhere in the shared checkout's family cuts the history every lane composes on (12-03
+    // 3:14am PT). Judged before the tree-write table, so a linked worktree's pull is still read for its cut.
+    if ((call.verb === "fetch" || call.verb === "pull") && shallows(args)
+        && Boolean(host.fact("setting", "shared_checkout.refuse_shallow"))) {
+      if (call.at === null) {
+        unsure = true;
+        continue;
+      }
+      const common = commonTop(host, call.at);
+      const top = common ? sharedTop(common) : null;
+      if (top !== null) {
+        return {
+          kind: "refuse",
+          reason:
+            "`git " + call.verb + "` with a shallow cut would run in a worktree of " + top + ", the shared checkout: the cut " +
+            "lands in its common git directory, so every lane's compose and merge would read a parentless main (12-03: " +
+            "unrelated histories, a keeper PAYLOAD_CONFLICT, a 437 CPU-s merge walk). Fetch shallow into a scratch clone " +
+            "instead: `git clone --depth 1 <url> <scratch dir>`, or `git init <scratch dir> && git -C <scratch dir> fetch " +
+            "--depth 1 <url> <ref>` (shared_checkout.refuse_shallow).",
+        };
+      }
+    }
+    const writes = treeWrites(call.verb, args);
+    if (writes === true) {
+      if (call.at === null) {
+        unsure = true;
+        continue;
+      }
+      const top = sharedTop(call.at);
+      if (top !== null) {
+        const fast = call.verb === "merge" || call.verb === "pull";
+        if (fast && cleanFf(host, top, call.verb, call.rest)) continue;
+        return {
+          kind: "refuse",
+          reason:
+            "`git " + call.verb + "` would run in " + top + ", the shared checkout other seats read and land through. Do " +
+            "it in your own clone or `fab work` lane." +
+            (DISCARDS.includes(call.verb) ? RESTORE_HINT(top) : fast ? FF_HINT(top) : ""),
+        };
+      }
+      continue;
+    }
+    if (call.verb === "config" && configMovesHooks(call.rest, call.rest.some((w) => w.dynamic || w.glob))) {
+      if (call.at === null) {
+        unsure = true;
+        continue;
+      }
+      const top = sharedTop(call.at);
+      if (top !== null) {
+        return {
+          kind: "refuse",
+          reason:
+            "`git config` would change which hooks Git runs in " + top + ", the shared checkout every land pushes " +
+            "through (11-25: a flipped core.hooksPath stopped every land). Its hooks are the guard install's: " +
+            "`fab work install-guard --apply --repo " + top + "`.",
+        };
+      }
+      continue;
+    }
+    if (call.verb === "update-ref") {
+      if (call.at === null) {
+        unsure = true;
+        continue;
+      }
+      const top = sharedTop(call.at);
+      if (top !== null) {
+        const checkedOut = host.fact("git.checked_out_ref", top);
+        if (movesCheckedOutRef(checkedOut, args)) {
+          return {
+            kind: "refuse",
+            reason:
+              "`git update-ref` would move the branch " + top + " has checked out and leave its tree behind (11-24: a " +
+              "20 h stale, dirty shared checkout). The trunk moves it by fast-forward only: `fleet shared-ff --apply`.",
+          };
+        }
+      }
+      continue;
+    }
+    if (call.verb === "add" || call.verb === "commit") {
+      if (call.at === null) {
+        unsure = true;
+        continue;
+      }
+      const top = sharedTop(call.at);
+      if (top === null) continue;
+      if (!host.fact("shared.opted_in", { top, projects: settingWords(host) })) continue;
+      const claims = host.fact("claims.state");
+      if (claims.state === null) {
+        // An unreadable or corrupt lease ledger is the guard not settling the call, never a refusal (owner 12-02:
+        // infrastructure failure never denies): the rule's cannot_decide, which the judge notes and counts.
+        unsure = true;
+        continue;
+      }
+      const seat = callerSeat(host);
+      const live = liveState(claims.state, claims.now_mono);
+      const refused = call.verb === "add"
+        ? gitAddCheck(call.at, top, call.rest, live, seat, claims.now_mono, host)
+        : gitCommitCheck(call.at, top, call.rest, live, seat, claims.now_mono, host);
+      if (refused !== null) return refused;
+    }
+  }
+  return unsure ? { kind: "cannot_decide", why: "shared_checkout: a git command the shell has yet to settle" } : ABSTAIN;
+}
+
+/** `shared_checkout._SHALLOW_OPTS`: the fetch/pull options that cut history. */
+const SHALLOW_OPTS: readonly string[] = ["--depth", "--shallow-since", "--shallow-exclude"];
+
+/** `_shallows(args)`: a fetch or pull's own options (before `--`) ask for a shallow cut. */
+function shallows(args: readonly string[]): boolean {
+  for (const word of args) {
+    if (word === "--") return false;
+    const eq = word.indexOf("=");
+    if (SHALLOW_OPTS.includes(eq < 0 ? word : word.slice(0, eq))) return true;
+  }
+  return false;
+}
+
+/** `_common_top(at)`: `_git.head`'s gitdir, then `_git.common_dir`; the checkout whose `.git` that is, else null. */
+function commonTop(host: Host, at: string): string | null {
+  const gitdir = host.fact("git.head", at).gitdir;
+  if (gitdir === null) return null;
+  const common = host.fact("git.common_dir", gitdir);
+  const cut = common.lastIndexOf("/");
+  if (common.slice(cut + 1) !== ".git") return null;
+  return cut <= 0 ? "/" : common.slice(0, cut);
+}
+
+/** `settings.get("work.shared_checkout_projects")` as `opted_in` reads it: `_stubbed`/the setting is words. Python's
+ * `opted_in` catches `KeyError`/`TypeError` and answers `False`; an unknown key is a host error here (the host refuses
+ * it), and a value that is not a list is Python's `TypeError` arm — no words. */
+function settingWords(host: Host): readonly string[] {
+  const raw = host.fact("setting", "work.shared_checkout_projects");
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter((item) => item !== "");
+}
+
+/** `workclaims.foreign_path_leases` and `active_foreign_path_leases`: the live `path:<token>:*` rows overlapping a target
+ * (or any, when `target` is null) held by a seat other than the caller's. */
+function foreignLeases(live: readonly LiveRow[], token: string, target: string | null, seat: string | null): LiveRow[] {
+  const out: LiveRow[] = [];
+  for (const row of live) {
+    if (rowTokenOf(row) !== token) continue;
+    if (seat !== null && row.holder === seat) continue;
+    if (target !== null && !pathsOverlap(row.path, target)) continue;
+    out.push(row);
+  }
+  return out;
+}
+
+/** The repo token a live row belongs to: `parse_path_resource` keeps it in the resource, `path:<token>:<relpath>`, and
+ * the relpath may hold its own colons (`split(":", 2)`), so the token runs from after `path:` to the NEXT colon. */
+function rowTokenOf(row: LiveRow): string {
+  if (!row.resource.startsWith("path:")) return "";
+  const at = row.resource.indexOf(":", "path:".length);
+  return at < 0 ? "" : row.resource.slice("path:".length, at);
+}
+
+/** `shared_checkout.caller_seat(call)`: `_seat.of(payload)`'s seat, else the launch's `FLEET_CHAT_NAME`/`MELD_CHAT_NAME`
+ * when it is a seat name (`home._SEAT_NAME_RE`), recut to its keeper. `seat.of` and `seat.chat_name` answer both halves. */
+function callerSeat(host: Host): string | null {
+  const found = host.fact("seat.of");
+  if ("seat" in found && typeof found.seat === "string" && found.seat !== "") return found.seat;
+  // `environ.get("FLEET_CHAT_NAME") or environ.get("MELD_CHAT_NAME")`: Python reads FLEET_CHAT_NAME, and reads
+  // MELD_CHAT_NAME ONLY when the first is empty; the first truthy value wins even when it is not a seat name. Read in
+  // that same order, so the fact log is the rung's own read (the fixture compares the log, not just the answer), and a
+  // non-seat FLEET_CHAT_NAME is no seat rather than falling through to MELD_CHAT_NAME -- a claimed seat's own rows are
+  // skipped, so a wrong seat there is a fail-open on another seat's lease.
+  let raw = host.fact("env", "FLEET_CHAT_NAME");
+  if (typeof raw !== "string" || raw === "") raw = host.fact("env", "MELD_CHAT_NAME");
+  if (typeof raw === "string" && /^[A-Za-z0-9._-]+$/.test(raw)) {
+    // `home.keeper_or(raw, session)` recuts to `<seat>.keeper` for the keeper session; that recut needs the state root
+    // a rule may not read, so the seat name is asked as the fact that already performs it (`seat.chat_name`), which
+    // reads the SAME environment variable and applies the SAME recut.
+    const named = host.fact("seat.chat_name");
+    return typeof named === "string" && named !== "" ? named : raw;
+  }
+  return null;
+}
+
+/** `_check_pathspecs`: the first foreign lease a pathspec overlaps. `at`, `top`, `live`, `seat`, `now` and `host` are the
+ * call's; `verb` names the refusal. */
+function checkPathspecs(
+  verb: string,
+  at: string,
+  top: string,
+  specs: readonly Word[],
+  live: readonly LiveRow[],
+  seat: string | null,
+  now: number,
+  host: Host,
+): Verdict | null {
+  const token = repoToken(top, host);
+  if (token === null) return null;
+  const foreignAll = foreignLeases(live, token, null, seat);
+  for (const item of specs) {
+    const target = pathspecTarget(item.text);
+    if (item.dynamic || item.glob || target.path === null) {
+      if (foreignAll.length > 0) {
+        return {
+          kind: "refuse",
+          reason:
+            "`git " + verb + "` broad/unresolved pathspec '" + item.text + "' in shared checkout " + top + " is refused " +
+            "while another seat holds a path lease (" + foreignAll[0].path + " held by " +
+            formatLeaseHolder(foreignAll[0].row, now) + ").",
+        };
+      }
+      continue;
+    }
+    const root = target.anchor === "top" ? top : at;
+    const joined = target.path.startsWith("/") ? target.path : root + "/" + target.path;
+    const resolved = host.fact("path.realpath", joined) ?? joined;
+    if (resolved === top || !resolved.startsWith(top + "/")) {
+      if (foreignAll.length > 0) {
+        return {
+          kind: "refuse",
+          reason:
+            "`git " + verb + "` covering checkout root in shared checkout " + top + " is refused while another seat holds " +
+            "a path lease (" + foreignAll[0].path + " held by " + formatLeaseHolder(foreignAll[0].row, now) + ").",
+        };
+      }
+      continue;
+    }
+    const rel = relpath(resolved, top);
+    if (rel === null) continue;
+    const foreign = foreignLeases(live, token, rel, seat);
+    if (foreign.length > 0) {
+      return {
+        kind: "refuse",
+        reason:
+          "`git " + verb + "` targeting " + item.text + " in shared checkout " + top + " overlaps path lease " +
+          foreign[0].path + " held by " + formatLeaseHolder(foreign[0].row, now) + ".",
+      };
+    }
+  }
+  return null;
+}
+
+/** `os.path.relpath(resolved, top)` for two absolute normalized paths; null where it cannot be said (Python would raise). */
+function relpath(path: string, base: string): string | null {
+  const split = (value: string) => value.split("/").filter((part) => part !== "");
+  const a = split(path);
+  const b = split(base);
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i += 1;
+  const parts: string[] = [];
+  for (let j = i; j < b.length; j += 1) parts.push("..");
+  for (let j = i; j < a.length; j += 1) parts.push(a[j]);
+  return parts.length === 0 ? "." : parts.join("/");
+}
+
+/** `_git_add_check`: a broad stage, or a pathspec overlapping a foreign lease. */
+function gitAddCheck(
+  at: string,
+  top: string,
+  rest: readonly Word[],
+  live: readonly LiveRow[],
+  seat: string | null,
+  now: number,
+  host: Host,
+): Verdict | null {
+  let broad = false;
+  let updateFlag = false;
+  const specs: Word[] = [];
+  let afterSep = false;
+  let i = 0;
+  while (i < rest.length) {
+    const item = rest[i];
+    const text = item.text;
+    if (afterSep) {
+      specs.push(item);
+      i += 1;
+      continue;
+    }
+    if (text === "--") {
+      afterSep = true;
+      i += 1;
+      continue;
+    }
+    if (text === "-A" || longPrefix(text, "--all", 4) || longPrefix(text, "--no-ignore-removal", 12)) {
+      broad = true;
+    } else if (text === "-u" || longPrefix(text, "--update", 3)) {
+      updateFlag = true;
+    } else if (text.startsWith("--")) {
+      const eq = text.indexOf("=");
+      const name = eq < 0 ? text : text.slice(0, eq);
+      if (ADD_VALUED_LONG.includes(name) && eq < 0) i += 1;
+    } else if (text.startsWith("-") && text.length > 1) {
+      if (text.slice(1).includes("A")) broad = true;
+      if (text.slice(1).includes("u")) updateFlag = true;
+    } else {
+      specs.push(item);
+    }
+    i += 1;
+  }
+  if (updateFlag && specs.length === 0) broad = true;
+  const token = repoToken(top, host);
+  const foreignAll = token === null ? [] : foreignLeases(live, token, null, seat);
+  if (broad) {
+    if (foreignAll.length > 0) {
+      return {
+        kind: "refuse",
+        reason:
+          "`git add` broad staging in shared checkout " + top + " is refused while another seat holds a path lease (" +
+          foreignAll[0].path + " held by " + formatLeaseHolder(foreignAll[0].row, now) + "). Stage only your own leased paths.",
+      };
+    }
+    return null;
+  }
+  return checkPathspecs("add", at, top, specs, live, seat, now, host);
+}
+
+/** `_git_commit_check`: a broad commit, or a pathspec overlapping a foreign lease. */
+function gitCommitCheck(
+  at: string,
+  top: string,
+  rest: readonly Word[],
+  live: readonly LiveRow[],
+  seat: string | null,
+  now: number,
+  host: Host,
+): Verdict | null {
+  let broad = false;
+  const specs: Word[] = [];
+  let afterSep = false;
+  let i = 0;
+  while (i < rest.length) {
+    const item = rest[i];
+    const text = item.text;
+    if (afterSep) {
+      specs.push(item);
+      i += 1;
+      continue;
+    }
+    if (text === "--") {
+      afterSep = true;
+      i += 1;
+      continue;
+    }
+    if (text === "--all") {
+      broad = true;
+    } else if (text.startsWith("--")) {
+      const eq = text.indexOf("=");
+      const name = eq < 0 ? text : text.slice(0, eq);
+      if (COMMIT_VALUED_LONG.includes(name) && eq < 0) i += 1;
+    } else if (text.startsWith("-") && text.length > 1) {
+      const cluster = text.slice(1);
+      for (let idx = 0; idx < cluster.length; idx += 1) {
+        const ch = cluster[idx];
+        if (ch === "a") broad = true;
+        if ("mFCct".includes(ch)) {
+          if (idx === cluster.length - 1) i += 1;
+          break;
+        }
+      }
+    } else {
+      specs.push(item);
+    }
+    i += 1;
+  }
+  const token = repoToken(top, host);
+  const foreignAll = token === null ? [] : foreignLeases(live, token, null, seat);
+  if (broad || specs.length === 0) {
+    if (foreignAll.length > 0) {
+      const how = broad ? "-a/--all" : "with no pathspec";
+      return {
+        kind: "refuse",
+        reason:
+          "`git commit " + how + "` in shared checkout " + top + " is refused while another seat holds a path lease (" +
+          foreignAll[0].path + " held by " + formatLeaseHolder(foreignAll[0].row, now) + "). Commit only your own paths.",
+      };
+    }
+    return null;
+  }
+  return checkPathspecs("commit", at, top, specs, live, seat, now, host);
+}

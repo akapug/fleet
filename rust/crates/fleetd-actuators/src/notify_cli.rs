@@ -1,0 +1,887 @@
+//! `fleet notify` served through `cli.run`: gen3's grammar and text answers, ported from fleetd/notifypush.py
+//! (`fleet notify push`) and fleetd/ownernotify.py (the Notifier and its `owner-pushes.jsonl` record), with gen3's
+//! cli.run handler (fleetd/seats/ops.py `notify_verb`) as the wiring.
+//!
+//! WHERE EACH VALUE COMES FROM (gen3, ground truth; routes.json domain `notify`):
+//! - `fleet notify push` reads the ntfy leg (`FLEET_NTFY_TOPIC`/`MELD_NTFY_TOPIC`) from the caller's environment when
+//!   it sets any of that leg's names, else the resident's (notifypush.py `transport_env`). A topic stored in the
+//!   tool-secrets vault under `ntfy-topic` wins the ntfy leg when the caller holds `tool_secrets.use`; the read is
+//!   bounded by `notify.vault_timeout_s`, and one process-wide admission slot means a second read while one runs falls
+//!   back to the environment at once (the VAULT_READ_BUSY fallback).
+//! - No setting and no credentials file holds a topic in gen3; the settings read here are
+//!   `notify.*`, `alive.notifications` and `tool_secrets.vault`/`backend`/`age_path`/`age_identity_path`.
+//!
+//! THE TRANSPORT. gen3 POSTs with urllib (`TIMEOUT_S = 6`). Here one bounded `curl` child per request
+//! (fleetd_infra::child::bounded) reads its URL, headers and body from a config on stdin (`-K -`), so no topic, token
+//! or body rides argv. The child runs in the resident's environment ([`Host::env`]), PATH included.
+//!
+//! THE GRANT. `notify push` needs `events.append` (notifypush.py `GRANT`), checked after the grammar and before any
+//! read or effect.
+use crate::Duty14Context;
+use fleetd_infra::duty::CliAnswer;
+use fleetd_infra::text::repr;
+use fleetd_seats::identity::has_capability;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The host: the resident's environment
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What the resident brings to a call: its own environment (gen3's `os.environ`, the resident leg of `notify push`, and
+/// the environment the transport child runs in).
+pub struct Host {
+    pub env: BTreeMap<String, String>,
+}
+
+impl Host {
+    /// This process's environment.
+    pub fn resident() -> Self {
+        let env = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        Host { env }
+    }
+}
+
+/// One `fleet notify ...` (`verb` "notify") call; `args` follow the verb.
+pub fn cli(verb: &str, args: &[&str], ctx: &Duty14Context) -> CliAnswer {
+    cli_with(verb, args, ctx, &Host::resident())
+}
+
+/// `cli` with the resident's side named: tests and the front pass their own [`Host`].
+pub fn cli_with(verb: &str, args: &[&str], ctx: &Duty14Context, host: &Host) -> CliAnswer {
+    match verb {
+        "notify" => notify_verb(args, ctx, host),
+        other => CliAnswer::refuse(2, format!("fleet {other}: not a notify verb")),
+    }
+}
+
+pub(crate) use fleetd_infra::argv::asks_help;
+
+/// Python's `str.strip()` and `str[:n]` over characters.
+fn chars_prefix(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Settings (the fleet's settings under ctx.global; an unread key reads as gen3's default)
+// ---------------------------------------------------------------------------------------------------------------------
+
+const PHONE_KINDS_KEY: &str = "notify.phone_kinds";
+const PHONE_KINDS_DEFAULT: [&str; 8] =
+    ["decision", "release", "login", "storm", "milestone", "late-row", "seat-stall", "unnamed"];
+const VAULT_TIMEOUT_KEY: &str = "notify.vault_timeout_s";
+const VAULT_TIMEOUT_DEFAULT: f64 = 2.0;
+const BODY_MAX_KEY: &str = "notify.ntfy_body_max_bytes";
+const BODY_MAX_DEFAULT: u64 = 4095;
+
+struct Settings {
+    values: BTreeMap<String, Value>,
+}
+
+impl Settings {
+    fn read(global: &Path) -> Settings {
+        let keys = [
+            PHONE_KINDS_KEY,
+            VAULT_TIMEOUT_KEY,
+            BODY_MAX_KEY,
+            "notify.opt_out_word",
+            "alive.notifications",
+        ];
+        let duty = fleetd_store::SettingsDuty::new(global);
+        let mut values = BTreeMap::new();
+        if let Some(fleet) = duty.fold().get("fleet") {
+            for key in keys {
+                if let Some((v, _)) = fleet.lookup(key, None) {
+                    values.insert(key.to_string(), fleetd_store::settings::val::to_serde(&v));
+                }
+            }
+        }
+        Settings { values }
+    }
+
+    /// ownernotify.py `phone_kinds`: an unreadable or malformed list reads as the shipped default.
+    fn phone_kinds(&self) -> Vec<String> {
+        match self.values.get(PHONE_KINDS_KEY).and_then(Value::as_array) {
+            Some(items) if items.iter().all(Value::is_string) => {
+                items.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).collect()
+            }
+            _ => PHONE_KINDS_DEFAULT.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// notifypush.py `vault_timeout`: a positive finite number, else the default.
+    fn vault_timeout(&self) -> f64 {
+        match self.values.get(VAULT_TIMEOUT_KEY) {
+            Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(VAULT_TIMEOUT_DEFAULT),
+            _ => VAULT_TIMEOUT_DEFAULT,
+        }
+    }
+
+    fn body_max(&self) -> usize {
+        let cap = self.values.get(BODY_MAX_KEY).and_then(Value::as_u64).unwrap_or(BODY_MAX_DEFAULT);
+        usize::try_from(cap).unwrap_or(usize::MAX)
+    }
+
+    /// alive_toggles `enabled(setting, "notifications")`: on only when the switch reads true (the catalog default).
+    fn switched_on(&self) -> bool {
+        self.values.get("alive.notifications").is_none_or(|v| v == &Value::Bool(true))
+    }
+
+    /// alive_toggles `on`: off only when the switch reads off.
+    fn switched_off(&self) -> bool {
+        !self.switched_on()
+    }
+
+    /// `notify.opt_out_word` (catalog default "off"); a non-text value matches no topic.
+    fn opt_out_word(&self) -> Option<&str> {
+        match self.values.get("notify.opt_out_word") {
+            None => Some("off"),
+            Some(v) => v.as_str(),
+        }
+    }
+}
+
+/// The caller's capabilities from its attested row; a missing or malformed list fails closed (seatauth `_capability_set`).
+fn capabilities(ctx: &Duty14Context) -> Option<BTreeSet<String>> {
+    let list = ctx.caller.as_ref()?.get("capabilities")?.as_array()?;
+    let mut held = BTreeSet::new();
+    for cap in list {
+        held.insert(cap.as_str()?.to_string());
+    }
+    Some(held)
+}
+
+fn caller_name(ctx: &Duty14Context) -> Option<String> {
+    ctx.caller.as_ref()?.get("name")?.as_str().map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The transport: one bounded curl child, its request on stdin
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// ownernotify.py `TIMEOUT_S`.
+const TIMEOUT_S: u64 = 6;
+/// How long past curl's own `--max-time` the child may take to close before its group is killed.
+const CHILD_GRACE: Duration = Duration::from_secs(4);
+/// The most of an answer a request keeps.
+const ANSWER_CAP: usize = 1 << 20;
+
+/// A curl config string: `"..."` with curl's escapes.
+fn curl_quote(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'"');
+    for &b in bytes {
+        match b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+/// A failed request in gen3's words: `"<ErrorClass>: <text>"`.
+struct PostError(String);
+
+fn valid_http_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+/// POST `body` to `url` with `headers` (name, value bytes as they go on the wire) -> the answer's bytes.
+fn post(host: &Host, url: &str, headers: &[(&str, Vec<u8>)], body: &[u8]) -> Result<Vec<u8>, PostError> {
+    if !valid_http_url(url) {
+        return Err(PostError("ValueError: invalid URL".to_string()));
+    }
+    let mut config = Vec::new();
+    config.extend_from_slice(b"url = ");
+    curl_quote(&mut config, url.as_bytes());
+    config.push(b'\n');
+    for (name, value) in headers {
+        let mut line = format!("{name}: ").into_bytes();
+        line.extend_from_slice(value);
+        config.extend_from_slice(b"header = ");
+        curl_quote(&mut config, &line);
+        config.push(b'\n');
+    }
+    config.extend_from_slice(b"data-raw = ");
+    curl_quote(&mut config, body);
+    config.push(b'\n');
+    let max_time = TIMEOUT_S.to_string();
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--globoff",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--location",
+        "--max-time",
+        max_time.as_str(),
+        "--config",
+        "-",
+    ])
+        .env_clear()
+        .envs(&host.env);
+    let got = fleetd_infra::child::capped(&mut cmd, Some(&config), Duration::from_secs(TIMEOUT_S) + CHILD_GRACE, ANSWER_CAP)
+        .map_err(|e| PostError(format!("OSError: curl did not start ({e})")))?;
+    if !got.finished() {
+        return Err(PostError("TimeoutError: timed out".to_string()));
+    }
+    if got.ok() {
+        return Ok(got.out);
+    }
+    let said = got.err_text().trim().to_string();
+    Err(PostError(match got.code() {
+        // urllib's words for a refused status: `HTTP Error 500` (curl: "The requested URL returned error: 500").
+        Some(22) => match said.rsplit_once("error: ") {
+            Some((_, code)) => format!("HTTPError: HTTP Error {}", code.trim()),
+            None => format!("HTTPError: {said}"),
+        },
+        Some(28) => "TimeoutError: timed out".to_string(),
+        _ => format!("URLError: {said}"),
+    }))
+}
+
+/// A header value as urllib sends it: latin-1 bytes; a character past U+00FF or a bare line break is refused before
+/// anything opens (http.client's `putheader`), in Python's words.
+fn header_value(value: &str) -> Result<Vec<u8>, String> {
+    let chars: Vec<char> = value.chars().collect();
+    if let Some(start) = chars.iter().position(|c| (*c as u32) > 0xff) {
+        let end = chars[start..].iter().position(|c| (*c as u32) <= 0xff).map_or(chars.len(), |n| start + n);
+        let escape = |c: char| {
+            let n = c as u32;
+            if n > 0xffff { format!("\\U{n:08x}") } else { format!("\\u{n:04x}") }
+        };
+        let what = if end - start == 1 {
+            format!("character '{}' in position {start}", escape(chars[start]))
+        } else {
+            format!("characters in position {start}-{}", end - 1)
+        };
+        return Err(format!("UnicodeEncodeError: 'latin-1' codec can't encode {what}: ordinal not in range(256)"));
+    }
+    let bytes: Vec<u8> = chars.iter().map(|c| *c as u32 as u8).collect();
+    if bytes.iter().any(|b| *b == b'\n' || *b == b'\r') {
+        let shown: String = bytes
+            .iter()
+            .map(|b| match b {
+                b'\n' => "\\n".to_string(),
+                b'\r' => "\\r".to_string(),
+                b'\'' => "\\'".to_string(),
+                b'\\' => "\\\\".to_string(),
+                0x20..=0x7e => (*b as char).to_string(),
+                _ => format!("\\x{b:02x}"),
+            })
+            .collect();
+        return Err(format!("ValueError: Invalid header value b'{shown}'"));
+    }
+    Ok(bytes)
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The owner's Notifier (fleetd/ownernotify.py)
+// ---------------------------------------------------------------------------------------------------------------------
+
+const NTFY_BASE: &str = "https://ntfy.sh/";
+pub const TOPIC_ENVS: [&str; 2] = ["FLEET_NTFY_TOPIC", "MELD_NTFY_TOPIC"];
+const TRIMMED: &str = "… (trimmed)";
+const LEDGER: &str = "owner-pushes.jsonl";
+const UNNAMED: &str = "unnamed";
+const DIGEST: &str = "digest";
+/// ledgerfile.py `MAX_EVENT_BYTES` and `DEFAULT_LOCK_WAIT_S`.
+const MAX_EVENT_BYTES: usize = 64 * 1024;
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// One `owner-pushes.jsonl` row, in gen3's key order (ownernotify.py `deliver`).
+#[derive(Serialize, Clone)]
+struct PushRow {
+    v: u8,
+    id: String,
+    at: f64,
+    kind: String,
+    source: String,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    title: String,
+    why: Option<String>,
+    rule: String,
+    priority: Option<String>,
+    phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legs: Option<Vec<(String, bool, String)>>,
+}
+
+/// The record's path: `<fleet global>/.state/owner-pushes.jsonl`.
+pub fn ledger_path(global: &Path) -> PathBuf {
+    global.join(".state").join(LEDGER)
+}
+
+/// ownernotify.py `record`: one locked O_APPEND row; a failure is one loud line on the resident's stderr, never a
+/// stopped push.
+fn record(global: &Path, row: &PushRow) -> bool {
+    let said = |why: String| {
+        eprintln!("owner-push: NOT RECORDED {} {} from {}{why}", row.phase, row.kind, row.source);
+        false
+    };
+    if global.as_os_str().is_empty() {
+        return said(": no fleet global is bound to this notifier".to_string());
+    }
+    let path = ledger_path(global);
+    let at = |why: String| format!(" at {}: {why}", path.display());
+    let line = match serde_json::to_string(row) {
+        Ok(text) => text + "\n",
+        Err(e) => return said(at(format!("ValueError: {e}"))),
+    };
+    if line.len() > MAX_EVENT_BYTES {
+        return said(at("the ledger writer refused the row".to_string()));
+    }
+    let wrote = (|| -> std::io::Result<bool> {
+        std::fs::create_dir_all(global.join(".state"))?;
+        let lock = PathBuf::from(format!("{}.lock", path.display()));
+        let _held = fleetd_infra::fs::LockGuard::exclusive_until(&lock, Instant::now() + LOCK_WAIT, Duration::from_millis(20))?;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options.append(true).create(true).mode(0o600);
+        let mut file = fleetd_infra::fs::open_no_follow(&path, &mut options, false)?;
+        let meta = file.metadata()?;
+        // gen3 ledgerfile: a regular file, one link, this user's.
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != fleetd_infra::peer::effective_uid() {
+            return Ok(false);
+        }
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        Ok(true)
+    })();
+    match wrote {
+        Ok(true) => true,
+        Ok(false) => said(at("the ledger writer refused the row".to_string())),
+        Err(e) => said(at(format!("OSError: {e}"))),
+    }
+}
+
+struct Notifier<'a> {
+    settings: &'a Settings,
+    env: BTreeMap<String, String>,
+    host: &'a Host,
+    global: &'a Path,
+    now: Option<u64>,
+}
+
+impl Notifier<'_> {
+    fn topic(&self) -> String {
+        for name in TOPIC_ENVS {
+            let value = self.env.get(name).map(|v| v.trim()).unwrap_or("");
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn opted_out(&self) -> bool {
+        self.settings.opt_out_word() == Some(self.topic().as_str())
+    }
+
+    fn endpoint(&self) -> Option<String> {
+        let topic = self.topic();
+        if topic.is_empty() || self.opted_out() || self.settings.switched_off() {
+            return None;
+        }
+        Some(if topic.starts_with("http://") || topic.starts_with("https://") { topic } else { format!("{NTFY_BASE}{topic}") })
+    }
+
+    fn configured(&self) -> bool {
+        self.settings.switched_on() && self.endpoint().is_some()
+    }
+
+    fn unreachable_note(&self) -> Option<String> {
+        if self.configured() {
+            return None;
+        }
+        Some(if self.settings.switched_off() {
+            "the owner's phone pushes are switched off (alive.notifications, `fleet seat toggle notifications on` turns \
+             them back on) — this card waits in the web queue"
+                .to_string()
+        } else if self.opted_out() {
+            "the owner has OPTED OUT of pages (the notify.opt_out_word in FLEET_NTFY_TOPIC) — this card waits in the web \
+             queue because he asked for the quiet"
+                .to_string()
+        } else {
+            "no push channel configured (FLEET_NTFY_TOPIC unset) — the owner will not learn about this card until he \
+             opens the web queue"
+                .to_string()
+        })
+    }
+
+    /// `notify.ntfy_body_max_bytes`, cut on a character boundary with the trim mark.
+    fn body(&self, body: &str) -> Vec<u8> {
+        let cap = self.settings.body_max();
+        if body.len() <= cap {
+            return body.as_bytes().to_vec();
+        }
+        let mut keep = cap.saturating_sub(TRIMMED.len());
+        while keep > 0 && !body.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let mut out = body.as_bytes()[..keep].to_vec();
+        out.extend_from_slice(TRIMMED.as_bytes());
+        out
+    }
+
+    fn phone_rule(&self, kind: &str) -> (bool, String) {
+        if self.settings.phone_kinds().iter().any(|k| k == kind) {
+            (true, format!("{PHONE_KINDS_KEY} names {kind}"))
+        } else {
+            (false, format!("{PHONE_KINDS_KEY} does not name {kind}: held for the digest (fleet q pushes)"))
+        }
+    }
+
+    fn legs(&self) -> Vec<&'static str> {
+        let mut legs = Vec::new();
+        if self.endpoint().is_some() {
+            legs.push("ntfy");
+        }
+        legs
+    }
+
+    fn clock(&self) -> f64 {
+        match self.now {
+            Some(ts) => ts as f64,
+            None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
+        }
+    }
+
+    /// ownernotify.py `deliver`: the record first, then each configured leg.
+    fn deliver(&self, body: &str, title: &str, priority: Option<&str>, kind: &str, source: &str, reference: Option<&str>) -> Vec<(String, bool, String)> {
+        let (allowed, rule) = self.phone_rule(kind);
+        let id = fleetd_infra::crypto::random_bytes::<6>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default();
+        let row = PushRow {
+            v: 1,
+            id,
+            at: self.clock(),
+            kind: kind.to_string(),
+            source: source.to_string(),
+            reference: reference.map(|r| chars_prefix(r, 200)),
+            title: chars_prefix(title, 200),
+            why: None,
+            rule: rule.clone(),
+            priority: priority.map(str::to_string),
+            phase: "intent",
+            accepted: None,
+            legs: None,
+        };
+        if !allowed {
+            let legs = vec![(DIGEST.to_string(), true, rule.clone())];
+            record(self.global, &PushRow { phase: "suppressed", accepted: Some(true), legs: Some(legs.clone()), ..row });
+            return legs;
+        }
+        record(self.global, &row);
+        let out = self.send_legs(body, title, priority);
+        let accepted = out.iter().any(|(_, ok, _)| *ok);
+        record(
+            self.global,
+            &PushRow { phase: "outcome", at: self.clock(), accepted: Some(accepted), legs: Some(out.clone()), ..row },
+        );
+        out
+    }
+
+    fn send_legs(&self, body: &str, title: &str, priority: Option<&str>) -> Vec<(String, bool, String)> {
+        if !self.settings.switched_on() {
+            return vec![("switch".to_string(), false, "alive.notifications is off".to_string())];
+        }
+        let mut out = Vec::new();
+        if let Some(url) = self.endpoint() {
+            let sent = (|| -> Result<(), String> {
+                let mut headers = vec![("Title", header_value(title)?)];
+                if let Some(p) = priority.filter(|p| !p.is_empty()) {
+                    headers.push(("Priority", header_value(p)?));
+                }
+                post(self.host, &url, &headers, &self.body(body)).map(|_| ()).map_err(|PostError(e)| e)
+            })();
+            match sent {
+                Ok(()) => out.push(("ntfy".to_string(), true, String::new())),
+                Err(e) => out.push(("ntfy".to_string(), false, self.scrub(&e, &url))),
+            }
+        }
+        out
+    }
+
+    fn scrub(&self, text: &str, url: &str) -> String {
+        let mut text = text.to_string();
+        for secret in [url.to_string(), self.topic()] {
+            if !secret.is_empty() {
+                text = text.replace(&secret, "<topic>");
+            }
+        }
+        chars_prefix(&text, 200)
+    }
+}
+
+/// A resident subsystem's push to the owner (gen3 ownernotify.py `Notifier.push`, as fleetd/bones/live.py `push` makes it):
+/// the record row first, then each leg the resident's own environment configures. True when a transport (or, for a kind
+/// `notify.phone_kinds` does not name, the digest) took it. `reference` is the row or object it is about (gen3 `ref`).
+pub fn owner_push(global: &Path, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
+    let settings = Settings::read(global);
+    let host = Host::resident();
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host: &host, global, now: None };
+    notifier.deliver(body, title, None, kind, source, reference).iter().any(|(_, ok, _)| *ok)
+}
+
+/// What a decision-card filer is told when no push can leave (gen3 ownernotify.py `Notifier.unreachable_note`):
+/// `None` when `alive.notifications` is on and the ntfy push transport is configured; otherwise the exact
+/// gen3 reason (`alive.notifications` switched off, opted out via `notify.opt_out_word`, or no push channel configured).
+pub fn owner_unreachable_note(global: &Path) -> Option<String> {
+    owner_unreachable_note_with(global, &Host::resident())
+}
+
+/// [`owner_unreachable_note`] over an explicit host environment.
+pub fn owner_unreachable_note_with(global: &Path, host: &Host) -> Option<String> {
+    let settings = Settings::read(global);
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None };
+    notifier.unreachable_note()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// `fleet notify push` (fleetd/notifypush.py)
+// ---------------------------------------------------------------------------------------------------------------------
+
+const GRANT: &str = "events.append";
+const SECRETS_USE: &str = "tool_secrets.use";
+/// The vault reference a stored ntfy topic is read from (`fleet secrets put ntfy-topic`), never printed.
+pub const REFERENCE: &str = "ntfy-topic";
+const PRIORITIES: [&str; 11] = ["1", "2", "3", "4", "5", "min", "low", "default", "high", "max", "urgent"];
+const NOTIFY_USAGE: &str = "usage: fleet notify push --title T [--kind K] [--priority P] [--dry-run]    (the body on stdin)\n\
+One push to the owner's phone through ntfy. K is what he is asked to see: decision, release, \
+login, storm, milestone or notice (none: unnamed); notify.phone_kinds decides which kinds reach the phone, any other is \
+held for the digest (fleet q pushes), and every push is recorded. Exit 0 only when a transport (or the digest) accepted \
+it; 1 with the reason when none did; 2 on a usage error. --dry-run says whether a transport is configured and sends \
+nothing. P is 1-5 or min, low, default, high, max, urgent (ntfy's Priority). Needs the events.append grant, which every \
+seat and every unit enrolled by `fleet unit enrol` holds. A topic stored in the vault (fleet secrets put \
+ntfy-topic) is read when this identity holds tool_secrets.use, else the environment's. Never prints the topic or a \
+token. Help reads nothing.";
+
+#[derive(Default)]
+struct PushOpts {
+    title: Option<String>,
+    priority: Option<String>,
+    kind: Option<String>,
+    dry_run: bool,
+}
+
+/// The kind word: `\A[a-z][a-z0-9-]{0,31}\Z`.
+fn kind_word(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && word.chars().count() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// notifypush.py `_parse`.
+fn parse_push(args: &[&str]) -> Result<PushOpts, String> {
+    if args.first() != Some(&"push") {
+        return Err("fleet notify: the verb is push".to_string());
+    }
+    let args = &args[1..];
+    let mut opts = PushOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        let word = args[i];
+        let (name, inline) = match word.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (word, None),
+        };
+        if matches!(name, "--title" | "--priority" | "--kind") {
+            let value = match inline {
+                Some(v) => {
+                    i += 1;
+                    v
+                }
+                None if i + 1 < args.len() => {
+                    i += 2;
+                    args[i - 1]
+                }
+                None => return Err(format!("{name} wants one value")),
+            };
+            let slot = match name {
+                "--title" => &mut opts.title,
+                "--priority" => &mut opts.priority,
+                _ => &mut opts.kind,
+            };
+            if slot.is_some() {
+                return Err(format!("{name} given twice"));
+            }
+            *slot = Some(value.to_string());
+        } else if word == "--dry-run" {
+            opts.dry_run = true;
+            i += 1;
+        } else {
+            return Err(format!("{} is not a word fleet notify push takes", repr(word)));
+        }
+    }
+    if let Some(p) = &opts.priority {
+        if !PRIORITIES.contains(&p.trim().to_lowercase().as_str()) {
+            return Err(format!("--priority {} is none of {}", repr(p), PRIORITIES.join(", ")));
+        }
+    }
+    if let Some(k) = &opts.kind {
+        if !kind_word(&k.trim().to_lowercase()) {
+            return Err(format!("--kind {} is not a kind word (lowercase letters, digits and dashes)", repr(k)));
+        }
+    }
+    if opts.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return Err("--title is empty".to_string());
+    }
+    if !opts.dry_run && opts.title.is_none() {
+        return Err("--title is required".to_string());
+    }
+    Ok(opts)
+}
+
+type EstateKey = (PathBuf, PathBuf);
+
+/// One single-flight vault-read slot per estate (`(global, state_root)`, notifypush.py `_VAULT_READ`): held until the
+/// read actually ends, so a read past its bound keeps later pushes on the same estate from starting another
+/// (`VAULT_READ_BUSY`) while independent estates (e.g. parallel tests) never block one another.
+static VAULT_READS: OnceLock<Mutex<HashSet<EstateKey>>> = OnceLock::new();
+
+fn vault_reads() -> &'static Mutex<HashSet<EstateKey>> {
+    VAULT_READS.get_or_init(Mutex::default)
+}
+
+/// Releases this estate's vault-read slot when the worker finishes, even on unwind; never held by the waiting caller.
+struct VaultSlot {
+    key: EstateKey,
+}
+
+impl VaultSlot {
+    fn acquire(key: EstateKey) -> Option<Self> {
+        let mut active = vault_reads().lock().unwrap_or_else(PoisonError::into_inner);
+        if active.insert(key.clone()) {
+            Some(VaultSlot { key })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for VaultSlot {
+    fn drop(&mut self) {
+        let mut active = vault_reads().lock().unwrap_or_else(PoisonError::into_inner);
+        active.remove(&self.key);
+    }
+}
+
+/// What one vault read answered: the topic, nothing stored, or gen3's sanitized refusal reason.
+enum Read {
+    Topic(String),
+    Missing,
+    Refused(&'static str),
+}
+
+/// notifypush.py `vault_topic` -> (topic, why). No vault, no `tool_secrets.use`, and nothing stored are silent.
+fn vault_topic(settings: &Settings, caps: Option<&BTreeSet<String>>, ctx: &Duty14Context) -> (String, String) {
+    if !has_capability(caps, SECRETS_USE) {
+        return (String::new(), String::new());
+    }
+    let global = ctx.global.clone();
+    let state_root = ctx.state_root.clone();
+    let timeout = settings.vault_timeout();
+    let Some(slot) = VaultSlot::acquire((global.clone(), state_root.clone())) else {
+        // VAULT_READ_BUSY: a read is already running for this estate; fall back to the environment without queueing.
+        return (String::new(), "was not read (a topic read is already in progress)".to_string());
+    };
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("notify-vault-read".into()).spawn(move || {
+        let read = match crate::secrets_cli::read_secret(&global, &state_root, REFERENCE) {
+            Ok(topic) => Read::Topic(topic),
+            Err("secret_missing") => Read::Missing,
+            Err(why) => Read::Refused(why),
+        };
+        drop(slot);
+        let _ = tx.send(read);
+    });
+    if let Err(e) = spawned {
+        return (String::new(), format!("was not read (OSError: {e})"));
+    }
+    match rx.recv_timeout(fleetd_infra::time::safe_duration_secs(timeout)) {
+        Ok(Read::Topic(t)) => (t, String::new()),
+        Ok(Read::Missing) => (String::new(), String::new()),
+        Ok(Read::Refused(why)) => (String::new(), format!("was not read ({why})")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            (String::new(), format!("timed out after {timeout}s (the {VAULT_TIMEOUT_KEY} bound)"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => (String::new(), "was not read (vault worker ended)".to_string()),
+    }
+}
+
+/// notifypush.py `transport_env`: ntfy's names from the caller when it sets any, else the resident's.
+/// The loop over legs went with the telegram leg (7ae93bd9a6); ntfy is the only one left.
+fn transport_env(
+    caller: &BTreeMap<String, String>,
+    resident: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, BTreeMap<&'static str, &'static str>) {
+    let pick = |from: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        TOPIC_ENVS
+            .iter()
+            .filter_map(|n| from.get(*n).filter(|v| !v.trim().is_empty()).map(|v| (n.to_string(), v.clone())))
+            .collect()
+    };
+    let (from_caller, from_resident) = (pick(caller), pick(resident));
+    let (mut env, mut source) = (BTreeMap::new(), BTreeMap::new());
+    if !from_caller.is_empty() {
+        env.extend(from_caller);
+        source.insert("ntfy", "caller");
+    } else if !from_resident.is_empty() {
+        env.extend(from_resident);
+        source.insert("ntfy", "resident");
+    }
+    (env, source)
+}
+
+fn where_from<'a>(legs: &[&'a str], source: &BTreeMap<&'a str, &'a str>) -> String {
+    legs.iter()
+        .map(|leg| {
+            let said = match source.get(leg).copied() {
+                Some("caller") => "the caller's environment",
+                Some("resident") => "the resident's environment",
+                Some("vault") => "the vault",
+                _ => "no source",
+            };
+            format!("{leg} ({said})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What happened at the phone transports, separately from the CLI's handled-or-held exit status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneOutcome {
+    Sent,
+    Held,
+    NotSent,
+}
+
+/// The resident's notify door with its machine outcome. The CLI uses the same implementation and keeps its text.
+pub fn push_with_outcome(args: &[&str], ctx: &Duty14Context, host: &Host) -> (CliAnswer, PhoneOutcome) {
+    let mut outcome = PhoneOutcome::NotSent;
+    let answer = notify_verb_outcome(args, ctx, host, &mut outcome);
+    (answer, outcome)
+}
+
+/// gen3 ops.py `notify_verb` over notifypush.py `serve`.
+fn notify_verb(args: &[&str], ctx: &Duty14Context, host: &Host) -> CliAnswer {
+    push_with_outcome(args, ctx, host).0
+}
+
+fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome: &mut PhoneOutcome) -> CliAnswer {
+    if asks_help(args) {
+        return CliAnswer::out(0, NOTIFY_USAGE.split('\n').map(str::to_string).collect());
+    }
+    let usage_line = NOTIFY_USAGE.split('\n').next().unwrap_or("").to_string();
+    let opts = match parse_push(args) {
+        Ok(o) => o,
+        Err(e) => return CliAnswer { lines: vec![], notes: vec![format!("fleet notify push: {e}"), usage_line], rc: 2 },
+    };
+    let caps = capabilities(ctx);
+    if !has_capability(caps.as_ref(), GRANT) {
+        return CliAnswer::refuse(
+            1,
+            format!(
+                "fleet notify push: this identity lacks {GRANT}, the grant a seat or an enrolled unit pushes with \
+                 (`fleet unit enrol UNIT --apply` enrols a unit with it). Nothing sent"
+            ),
+        );
+    }
+    let settings = Settings::read(&ctx.global);
+    let (topic, vault_why) = vault_topic(&settings, caps.as_ref(), ctx);
+    let (mut env, mut source) = transport_env(&ctx.env, &host.env);
+    let mut notes = Vec::new();
+    let mut vault_said = String::new();
+    if !topic.is_empty() {
+        env.insert("FLEET_NTFY_TOPIC".to_string(), topic);
+        source.insert("ntfy", "vault");
+    } else if !vault_why.is_empty() {
+        vault_said = format!("the vault's {REFERENCE} {vault_why}");
+    }
+    let notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override };
+    let kind = opts.kind.as_deref().map_or(UNNAMED.to_string(), |k| k.trim().to_lowercase());
+    let (reaches, rule) = notifier.phone_rule(&kind);
+    let legs = notifier.legs();
+    if legs.is_empty() {
+        let why = notifier.unreachable_note().unwrap_or_else(|| "no transport configured".to_string());
+        let mut line = format!("fleet notify push: NOT SENT: {why}");
+        if !vault_said.is_empty() {
+            line += &format!("; {vault_said}; nothing was sent");
+        }
+        return CliAnswer::refuse(1, line);
+    }
+    if !vault_said.is_empty() {
+        notes.push(format!("fleet notify push: {vault_said}; using the environment"));
+    }
+    if opts.dry_run {
+        let line = format!("transport configured: {}. kind {kind}: {rule}. DRY RUN: nothing sent", where_from(&legs, &source));
+        return CliAnswer { lines: vec![line], notes, rc: 0 };
+    }
+    let body = ctx.stdin.strip_suffix('\n').unwrap_or(&ctx.stdin);
+    if body.trim().is_empty() {
+        return CliAnswer {
+            lines: vec![],
+            notes: vec!["fleet notify push: no body on stdin; nothing sent".to_string(), usage_line],
+            rc: 2,
+        };
+    }
+    let priority = opts.priority.as_deref().map(|p| p.trim().to_lowercase());
+    let title = opts.title.as_deref().unwrap_or("").trim().to_string();
+    let source_name = caller_name(ctx).unwrap_or_else(|| "fleet notify push".to_string());
+    let said = notifier.deliver(body, &title, priority.as_deref(), &kind, &source_name, None);
+    if !reaches {
+        *outcome = PhoneOutcome::Held;
+        return CliAnswer { lines: vec![format!("held, not pushed: {rule}")], notes, rc: 0 };
+    }
+    let took: Vec<&str> = said.iter().filter(|(_, ok, _)| *ok).map(|(leg, _, _)| leg.as_str()).collect();
+    let failed: Vec<String> = said.iter().filter(|(_, ok, _)| !*ok).map(|(leg, _, why)| format!("{leg}: {why}")).collect();
+    if !failed.is_empty() {
+        notes.push(format!("not taken by {}", failed.join("; ")));
+    }
+    if !took.is_empty() {
+        *outcome = PhoneOutcome::Sent;
+        return CliAnswer { lines: vec![format!("pushed: {}", where_from(&took, &source))], notes, rc: 0 };
+    }
+    CliAnswer::refuse(1, format!("fleet notify push: NOT SENT: no transport accepted it ({})", failed.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_slot_is_single_flight_per_estate_and_isolated_across_estates() {
+        let pid = std::process::id();
+        let a = (PathBuf::from(format!("/tmp/vault-slot-a-{pid}/global")), PathBuf::from(format!("/tmp/vault-slot-a-{pid}/state")));
+        let b = (PathBuf::from(format!("/tmp/vault-slot-b-{pid}/global")), PathBuf::from(format!("/tmp/vault-slot-b-{pid}/state")));
+        let held_a = VaultSlot::acquire(a.clone()).expect("first acquire on estate A succeeds");
+        assert!(VaultSlot::acquire(a.clone()).is_none(), "second concurrent acquire on estate A must report busy");
+        let held_b = VaultSlot::acquire(b).expect("concurrent acquire on distinct estate B must succeed");
+        drop(held_a);
+        assert!(VaultSlot::acquire(a).is_some(), "estate A slot must release on drop");
+        drop(held_b);
+    }
+}

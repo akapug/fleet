@@ -1,0 +1,1942 @@
+//! The one clock (docs/duty5-bones.md section 2). A job runs only when an input it declared changed or a deadline it holds
+//! came due; with nothing due and nothing moving the clock thread sleeps in one poll(2) with no timeout, so it makes no
+//! wakeup at all. Inputs are subscribed once each (inotify through their directory, a pidfd, a PSI trigger, the front's
+//! own events). A directory that does not exist yet, or went away, is waited for through its nearest existing ancestor:
+//! its creation arms the real watch, with no restart and no polling. A file input whose stat key did not move triggers
+//! nothing; a ledger input hands its job only the bytes appended since its last run; a job whose result did not change dirties nothing downstream; every run records the
+//! input or deadline that caused it, and its CPU, wall time and bytes read.
+
+use crate::settings::Settings;
+use fleetd_infra::proc;
+use fleetd_infra::tail::{stat_key, Delta, StatKey, Tail};
+use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::wait::{Signal, Waiter, Waker};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Wall-clock UTC timestamp via `fleetd_infra::time::UtcTimestamp`.
+pub fn now_utc() -> UtcTimestamp {
+    UtcTimestamp::now().unwrap_or_else(|| {
+        UtcTimestamp::from_unix_parts(0, 0).expect("unix epoch is in UtcTimestamp range")
+    })
+}
+
+/// Convert a `UtcTimestamp` to `SystemTime` for existing kernel/q fields without calling `SystemTime::now` directly.
+pub fn utc_to_system_time(ts: UtcTimestamp) -> SystemTime {
+    let (secs, nanos) = ts.unix_parts();
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::new(secs as u64, nanos)
+    } else {
+        UNIX_EPOCH
+            .checked_sub(Duration::new(secs.unsigned_abs(), 0))
+            .and_then(|t| t.checked_add(Duration::from_nanos(u64::from(nanos))))
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+pub(crate) fn now_system_time() -> SystemTime {
+    utc_to_system_time(now_utc())
+}
+
+/// Upper bound for relative durations converted from `f64` or added to `Instant`/`SystemTime` (1 year).
+pub(crate) const MAX_DURATION_S: f64 = fleetd_infra::time::MAX_DURATION_S;
+const MAX_ARM: Duration = Duration::from_secs(86_400 * 365);
+
+pub(crate) fn safe_duration_secs(secs: f64) -> Duration {
+    fleetd_infra::time::safe_duration_secs(secs)
+}
+
+pub(crate) fn safe_system_time(epoch_s: f64) -> SystemTime {
+    fleetd_infra::time::safe_system_time(epoch_s)
+}
+
+fn add_instant(base: Instant, dur: Duration) -> Instant {
+    base.checked_add(dur)
+        .or_else(|| base.checked_add(MAX_ARM))
+        .unwrap_or(base)
+}
+
+fn add_system_time(base: SystemTime, dur: Duration) -> SystemTime {
+    base.checked_add(dur)
+        .or_else(|| base.checked_add(MAX_ARM))
+        .unwrap_or(base)
+}
+
+/// What a job declares it reads (rule 1). Nothing else wakes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// A file, seen through its directory: created, written, replaced or removed. A change that leaves its stat key
+    /// as it was (a second event for one write) is no change.
+    File(PathBuf),
+    /// Any entry of a directory.
+    Dir(PathBuf),
+    /// An append-only record: the job is handed the whole lines appended since its last run (`Ctx::deltas`).
+    Ledger(PathBuf),
+    /// A process's exit.
+    Process(u32),
+    /// Tasks stalled on a resource (cpu, memory, io) for `stall` within a `window` (a PSI trigger).
+    Pressure {
+        resource: String,
+        stall: Duration,
+        window: Duration,
+    },
+    /// An event the server posts itself (a task write, a chat post, a land): `Bones::post`.
+    Event(String),
+    /// Another job's result, when it changed.
+    Job(String),
+}
+
+impl Input {
+    /// The id a run's trigger and `fleet q sources` name the input by.
+    pub fn id(&self) -> String {
+        match self {
+            Input::File(p) => format!("file:{}", p.display()),
+            Input::Dir(p) => format!("dir:{}", p.display()),
+            Input::Ledger(p) => format!("ledger:{}", p.display()),
+            Input::Process(pid) => format!("process:{pid}"),
+            Input::Pressure { resource, .. } => format!("pressure:{resource}"),
+            Input::Event(kind) => format!("event:{kind}"),
+            Input::Job(name) => format!("job:{name}"),
+        }
+    }
+}
+
+/// What a run answers. Only `Changed` dirties the jobs that read this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Changed,
+    Unchanged,
+    /// The body is not built: the duty that owns it.
+    NotImplemented(Option<u8>),
+    /// The owner dropped the job (`Registration::dropped`): its divergence and his words. Nothing ran.
+    Dropped(String),
+    /// A mapped job whose divergence names the service that already does its work.
+    ServedElsewhere(String),
+    /// A release-gated body this front deliberately does not mount (a test front, `Bones::note_test_front_gated`):
+    /// the gate names the front, not a duty debt. task/13744.
+    NotMounted(String),
+    Failed(String),
+}
+
+impl Outcome {
+    pub fn text(&self) -> String {
+        match self {
+            Outcome::Changed => "changed".into(),
+            Outcome::Unchanged => "unchanged".into(),
+            Outcome::NotImplemented(Some(d)) => {
+                format!("not_implemented: duty {d} has not built this body")
+            }
+            Outcome::NotImplemented(None) => {
+                "not_implemented: no duty owns this body yet".into()
+            }
+            Outcome::Dropped(why) => format!("dropped: {why}"),
+            Outcome::ServedElsewhere(by) => format!("served by {by}: no job of its own"),
+            Outcome::NotMounted(why) if why.is_empty() => "not mounted in a test front".into(),
+            Outcome::NotMounted(why) => format!("not mounted in a test front: {why}"),
+            Outcome::Failed(why) => format!("failed: {why}"),
+        }
+    }
+}
+
+/// One event in the kernel's ring (`fleet q events`).
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub seq: u64,
+    pub at: SystemTime,
+    pub etype: String,
+    pub key: String,
+    pub data: Value,
+    pub source: String,
+}
+
+/// What one run is handed and may answer besides its outcome.
+pub struct Ctx {
+    /// The input id, `deadline`, `start`, `asked` or `more` that caused this run.
+    pub trigger: String,
+    pub now: SystemTime,
+    /// Each ledger input's appended whole lines since the last run (only inputs that gained bytes or restarted).
+    pub deltas: Vec<(PathBuf, Delta)>,
+    /// The events of each `Input::Event` kind it declared, posted or emitted since its last run, in their order.
+    heard: Vec<Event>,
+    wake: Option<Duration>,
+    retire: bool,
+    events: Vec<(String, String, Value, Option<SystemTime>)>,
+    more: Option<String>,
+    revalidate: bool,
+    /// This run's job-budget end (`bones.job_budget_s`, armed at the run's start on the one clock; `None` on the look
+    /// clock's readings, which are never budgeted, and when the setting is 0 — gen3 d20fc3bdaf44 `Kernel.over_budget`).
+    /// A body that walks many items asks `job_budget_until.is_some_and(|u| Instant::now() > u)` between two and stops
+    /// with `more` past it; the clock runs it again at its next turn.
+    pub job_budget_until: Option<Instant>,
+}
+
+impl Ctx {
+    /// After this run the clock re-stats every file input it holds, and one whose stat key moved with no event (a
+    /// filesystem mounted over a parent, a parent symlink repointed) fires its jobs (gen3 watched.py `_sweep`).
+    pub fn revalidate(&mut self) {
+        self.revalidate = true;
+    }
+
+    /// Hold a deadline: run again `after` from now (the trigger reads `deadline`), unless an input comes first.
+    pub fn wake_in(&mut self, after: Duration) {
+        self.wake = Some(after);
+    }
+
+    /// This job has nothing left to watch: its inputs and deadline are dropped after this run.
+    pub fn retire(&mut self) {
+        self.retire = true;
+    }
+
+    /// The events this run was handed: every event of a kind it declared (`Input::Event`) since its last run, with its key,
+    /// data and source, oldest first (gen3 kernel.py `emit` folds each into the projections naming its type).
+    pub fn events(&self) -> &[Event] {
+        &self.heard
+    }
+
+    /// An event into the ring, handed to every other job that declared its kind (`Input::Event`), which then runs.
+    pub fn emit(&mut self, etype: &str, key: &str, data: Value) {
+        self.events.push((etype.into(), key.into(), data, None));
+    }
+
+    /// An event at its record's own instant (a ledger row's time), not the run's: gen3 `Kernel.emit(at=)`.
+    pub fn emit_at(&mut self, etype: &str, key: &str, data: Value, at: SystemTime) {
+        self.events.push((etype.into(), key.into(), data, Some(at)));
+    }
+
+    /// This run stopped with work left (gen3 d20fc3bdaf44 `More`): the clock runs it again at its next turn, after what
+    /// else is due now, its trigger `more`. The clock says it for a ledger read cut at `bones.ledger_read_max_bytes`
+    /// (`Clock::run_one`); a body keeps its own progress, the clock only re-runs it.
+    pub fn more(&mut self, why: impl Into<String>) {
+        self.more = Some(why.into());
+    }
+
+    /// Whether this run is already owed another (a ledger read cut at its bound, or the body's own `more`): a body that
+    /// must not act on part of a record waits for the run that reads the rest.
+    pub fn more_due(&self) -> bool {
+        self.more.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(now: SystemTime) -> Ctx {
+        Ctx {
+            trigger: "test".into(),
+            now,
+            deltas: Vec::new(),
+            heard: Vec::new(),
+            wake: None,
+            retire: false,
+            events: Vec::new(),
+            more: None,
+            revalidate: false,
+            job_budget_until: None,
+        }
+    }
+}
+
+/// A job's body. Runs on the clock thread, never under a lock a reader takes.
+pub trait Body: Send {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome;
+
+    /// Cheap pre-run filter for `file:` triggers: a body whose watched JSONL ledger (e.g. `follow.jsonl`) grew with
+    /// unrelated rows may inspect only the appended bytes and answer `false` so the clock skips the run entirely
+    /// (zero `runs`, zero `cost.calls`, zero full scan). Only called for `file:` triggers when no events are queued;
+    /// `start`, `deadline`, `asked`, `dir:`, `job:`, `event:`, `ledger:`, and look-clock jobs always run.
+    fn wants(&mut self, _trigger: &str) -> bool {
+        true
+    }
+
+    /// A projection answers `fleet q <name> [ARGS]` here; None is not a projection.
+    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
+        None
+    }
+
+    /// `query`, or the `Type: text` of the exception gen3's read raised (gen3 kernel.py `q`: `fleet q <name>: <error>`,
+    /// rc 1). A projection whose read cannot fail answers through `query` alone.
+    fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
+        self.query(args).map(Ok)
+    }
+
+    /// What this body keeps between runs (a fold, a cursor's retained rows, a memo), for the front's heap census. A body
+    /// that keeps nothing reports nothing. Read on the census thread with the body's cell held, never during a run.
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        Vec::new()
+    }
+}
+
+/// A body and what it declares, handed to `Bones::mount`.
+pub struct Mount {
+    pub inputs: Vec<Input>,
+    /// A first deadline, from the mount.
+    pub due_in: Option<Duration>,
+    /// Run once at mount, before any change (a fold of a record that is already on disk).
+    pub at_start: bool,
+    pub doc: String,
+    pub body: Box<dyn Body>,
+}
+
+/// One pass of one job, as the per-pass counter records it (batch 70, meta 7ece4618): the pass's name, the bytes its
+/// thread read during the pass (`/proc/thread-self/io` at start and end, None while procfs cannot say), and the pass's
+/// wall time in milliseconds. One record per pass, kept in [`Shared::pass_records`]; the top five by name are read off it.
+#[derive(Clone, Debug)]
+pub struct PassRecord {
+    pub name: String,
+    pub read_bytes: Option<u64>,
+    pub millis: f64,
+}
+
+/// One clock job's cost: CPU, calls, wall time and bytes read (gen3 `Cost`). Read is None while procfs cannot say.
+#[derive(Clone, Debug, Default)]
+pub struct Cost {
+    pub cpu: Duration,
+    pub max: Duration,
+    pub last: Duration,
+    pub wall: Duration,
+    pub calls: u64,
+    pub read: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub at: SystemTime,
+    pub trigger: String,
+    pub outcome: Outcome,
+}
+
+/// A job as the readers see it.
+#[derive(Clone, Debug)]
+pub struct JobBook {
+    pub duty: Option<u8>,
+    pub kind: String,
+    pub doc: String,
+    pub mounted: bool,
+    pub ledgered: bool,
+    pub inputs: Vec<String>,
+    pub runs: u64,
+    pub last: Option<Run>,
+    pub cost: Cost,
+    pub due: Option<SystemTime>,
+    /// The armed interval (`ctx.wake_in` / `due_in`), kept while a periodic job is scheduled or mid-run.
+    pub period: Option<Duration>,
+    /// When the job's body was mounted (or when a held clock opened), for initial-grace staleness before its first run.
+    pub mounted_at: Option<SystemTime>,
+    pub queryable: bool,
+    /// The ledger puts it on the look clock (`Registration::looks`).
+    pub look: bool,
+    /// Why its last run stopped at its job budget with work left (`Ctx::more`), until a run finishes.
+    pub more: Option<String>,
+    /// The ledger's disposition, if the job has no body of its own.
+    pub(crate) no_body: Option<Outcome>,
+}
+
+impl JobBook {
+    /// What an unmounted job answers when asked: the ledger's disposition or the body its duty owes.
+    pub fn unbuilt(&self) -> Outcome {
+        self.no_body.clone().unwrap_or(Outcome::NotImplemented(self.duty))
+    }
+
+    pub(crate) fn unbuilt_schedule(&self) -> &'static str {
+        unbuilt_schedule(self.no_body.as_ref())
+    }
+}
+
+pub(crate) fn unbuilt_schedule(no_body: Option<&Outcome>) -> &'static str {
+    match no_body {
+        Some(Outcome::Dropped(_)) => "dropped",
+        Some(Outcome::ServedElsewhere(_)) => "served",
+        _ => "not built",
+    }
+}
+
+/// An input as the readers see it: what it has signalled and why it is not read, if it is not.
+#[derive(Clone, Debug, Default)]
+pub struct InputBook {
+    pub why: Option<String>,
+    pub signals: u64,
+    pub jobs: Vec<String>,
+}
+
+/// Everything the clock tells its readers. Held only for a bookkeeping step, never across a job's run.
+pub struct Book {
+    pub jobs: BTreeMap<String, JobBook>,
+    pub inputs: BTreeMap<String, InputBook>,
+    pub ring: VecDeque<Event>,
+    pub seq: u64,
+    pub wakeups: u64,
+    pub runs: u64,
+    pub clock_tid: Option<u32>,
+    pub started: Instant,
+    /// When the clock last finished a wake, and its thread's CPU then: the start of the current rest.
+    pub rested_at: Instant,
+    pub rest_cpu_from: Option<Duration>,
+    pub error: Option<String>,
+    /// The jobs a clock thread is running now (the one clock's and the look clock's).
+    pub running: BTreeSet<String>,
+}
+
+impl Book {
+    pub fn emit(&mut self, cap: usize, etype: String, key: String, data: Value, source: &str) -> Event {
+        self.emit_at(cap, etype, key, data, source, None)
+    }
+
+    /// `emit` at `at` (None: now).
+    pub fn emit_at(&mut self, cap: usize, etype: String, key: String, data: Value, source: &str, at: Option<SystemTime>) -> Event {
+        self.seq += 1;
+        let event = Event { seq: self.seq, at: at.unwrap_or_else(now_system_time), etype, key, data, source: source.into() };
+        self.ring.push_back(event.clone());
+        while self.ring.len() > cap {
+            self.ring.pop_front();
+        }
+        event
+    }
+}
+
+type Cell = Arc<Mutex<Box<dyn Body>>>;
+
+pub(crate) enum Command {
+    Mount {
+        id: String,
+        inputs: Vec<Input>,
+        due_in: Option<Duration>,
+        at_start: bool,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Ask(String),
+    /// Events already in the ring, handed to the jobs that declared their kinds; never to the job that emitted one.
+    Heard(Vec<Event>),
+    /// A look clock job's result changed: the jobs that read it run.
+    Changed(String),
+    /// A look clock job retired: its inputs are dropped.
+    Retire(String),
+    /// A mounted job gained inputs after its mount (a deferred source bound its path on a later pass): each is
+    /// subscribed as at mount, deduped against the job's declared inputs, and the job runs once with trigger `inputs`.
+    Inputs { id: String, inputs: Vec<Input> },
+    /// The front serves: a held clock runs what came due while it was held, and runs as usual from now on.
+    Open,
+    Stop,
+}
+
+/// What the clock thread and its readers share.
+pub struct Shared {
+    pub settings: Settings,
+    pub book: Mutex<Book>,
+    /// Rung when a run ends, for a reader waiting on that job.
+    pub idle: Condvar,
+    pub(crate) bodies: Mutex<HashMap<String, Cell>>,
+    pub(crate) commands: Mutex<Vec<Command>>,
+    pub(crate) waker: Waker,
+    /// One record per pass of a timer or duty (batch 70): its name, bytes read, milliseconds, from
+    /// `/proc/thread-self/io` at start and end. Bounded; the oldest records fall off the front.
+    pub(crate) pass_records: Mutex<VecDeque<PassRecord>>,
+    /// A composed kernel no clock serves (gen3 ff40bdc557a2 `compose(kernel=False)`): mounts are booked and answered
+    /// at once, commands are taken by nobody, and no thread ever runs a pass. `fleet q` still reads the book.
+    pub(crate) muted: bool,
+    /// A held clock (`Bones::start_held`) whose start pass has not finished: the runs held while the front composed have
+    /// not each run once. The front's warm mark waits on it (`Duty::warm`), so its phase record says ready-not-warm,
+    /// a start a hook waits out, through the start pass (12-12 18:55Z: a front said warm 8 ms after ready, then answered
+    /// no hello for 5 s of its 16 s start pass, and 12 hooks went dial_failed).
+    pub(crate) warming: std::sync::atomic::AtomicBool,
+}
+
+/// Lock, taking over a lock a panicking holder left: the book is plain data, and a reader must still answer.
+pub fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    pub(crate) fn command(&self, c: Command) -> Result<(), String> {
+        hold(&self.commands).push(c);
+        self.waker
+            .wake()
+            .map_err(|e| format!("bones clock: wake: {e}"))
+    }
+
+    /// Every mounted body's census, each read with its cell held, and the clock's own book: its event ring and its jobs.
+    /// A body in a run is never waited for (12-07: the census waited out 10-21 s runs): it reads `skipped: busy` under
+    /// its job's name.
+    pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        use fleetd_infra::heap::{bytes_of, peek, shallow_tree, Reading};
+        let cells: Vec<(String, Cell)> = match peek(&self.bodies) {
+            Ok(bodies) => bodies.iter().map(|(job, cell)| (job.clone(), Arc::clone(cell))).collect(),
+            Err(why) => return vec![Reading::new("bones.bodies", "clock.rs:Shared::bodies", "mounted jobs").skipped(why)],
+        };
+        let mut out: Vec<Reading> = Vec::new();
+        for (job, cell) in &cells {
+            match peek(cell) {
+                Ok(body) => out.extend(body.census()),
+                Err(why) => out.push(Reading::new(&format!("bones.body.{job}"), "clock.rs:Shared::bodies", "a body's own census").skipped(why)),
+            }
+        }
+        let book = match peek(&self.book) {
+            Ok(book) => book,
+            Err(why) => {
+                out.push(Reading::new("bones.book", "clock.rs:Book", "bones.ring_events").skipped(why));
+                return out;
+            }
+        };
+        let ring_bytes = book.ring.iter().map(|e| bytes_of(&e.data) + (e.etype.capacity() + e.key.capacity() + e.source.capacity()) as u64).sum::<u64>()
+            + (book.ring.capacity() * std::mem::size_of::<Event>()) as u64;
+        out.push(Reading::new("bones.book.ring", "clock.rs:Book::ring", "bones.ring_events").entries(book.ring.len()).bytes(ring_bytes).bound(self.settings.ring_events));
+        out.push(
+            Reading::new("bones.book.jobs", "clock.rs:Book::jobs", "mounted jobs")
+                .entries(book.jobs.len() + book.inputs.len())
+                .bytes((shallow_tree(&book.jobs) + shallow_tree(&book.inputs)) as u64),
+        );
+        out
+    }
+
+    /// The body of a mounted job, once no run of it is in flight, waiting at most `wait`. None: it stayed busy.
+    pub fn body_when_idle(&self, job: &str, wait: Duration) -> Option<Option<Cell>> {
+        let until = add_instant(Instant::now(), wait);
+        let mut book = hold(&self.book);
+        while book.running.contains(job) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            book = self
+                .idle
+                .wait_timeout(book, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(book);
+        Some(hold(&self.bodies).get(job).cloned())
+    }
+}
+
+/// Start the clock thread over a book that already lists every registration.
+pub(crate) fn start(
+    settings: Settings,
+    book: Book,
+    held: bool,
+) -> Result<(Arc<Shared>, std::thread::JoinHandle<()>), String> {
+    let waiter =
+        Waiter::new(settings.inotify_buffer_bytes).map_err(|e| format!("bones clock: {e}"))?;
+    let shared = Arc::new(Shared {
+        settings,
+        book: Mutex::new(book),
+        idle: Condvar::new(),
+        bodies: Mutex::new(HashMap::new()),
+        commands: Mutex::new(Vec::new()),
+        waker: waiter.waker(),
+        pass_records: Mutex::new(VecDeque::new()),
+        muted: false,
+        warming: std::sync::atomic::AtomicBool::new(held),
+    });
+    let mut clock = Clock {
+        shared: Arc::clone(&shared),
+        waiter,
+        files: HashMap::new(),
+        dirs: HashMap::new(),
+        keys: HashMap::new(),
+        paths: HashMap::new(),
+        tails: HashMap::new(),
+        by_input: HashMap::new(),
+        tokens: HashMap::new(),
+        next_token: 0,
+        wheel: BTreeSet::new(),
+        due: HashMap::new(),
+        inputs_of: HashMap::new(),
+        again: Vec::new(),
+        inbox: HashMap::new(),
+        looked: HashSet::new(),
+        look: None,
+        waiting: HashMap::new(),
+        held: held.then(Vec::new),
+    };
+    if shared.settings.look_clock {
+        clock.looked = hold(&shared.book)
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.look)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let mut look = LookClock {
+            shared: Arc::clone(&shared),
+            rx,
+            wheel: BTreeSet::new(),
+            due: HashMap::new(),
+            again: Vec::new(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("bones-look".into())
+            .spawn(move || look.serve())
+            .map_err(|e| format!("bones look clock: spawn: {e}"))?;
+        clock.look = Some((tx, thread));
+    }
+    let thread = std::thread::Builder::new()
+        .name("bones-clock".into())
+        .spawn(move || clock.serve())
+        .map_err(|e| format!("bones clock: spawn: {e}"))?;
+    Ok((shared, thread))
+}
+
+/// The shared half of a kernel with no clock (gen3 ff40bdc557a2): the same book, bodies and command queue, but no
+/// bones-clock or bones-look thread is ever spawned, so a composed test or tool front mounts no kernel unless it asks.
+/// Mounts are booked by `mount_body` without a clock's answer; nothing runs, and `ask` refuses.
+pub(crate) fn compose(settings: Settings, book: Book) -> Result<Arc<Shared>, String> {
+    let waiter =
+        Waiter::new(settings.inotify_buffer_bytes).map_err(|e| format!("bones clock: {e}"))?;
+    Ok(Arc::new(Shared {
+        settings,
+        book: Mutex::new(book),
+        idle: Condvar::new(),
+        bodies: Mutex::new(HashMap::new()),
+        commands: Mutex::new(Vec::new()),
+        waker: waiter.waker(),
+        pass_records: Mutex::new(VecDeque::new()),
+        muted: true,
+        warming: std::sync::atomic::AtomicBool::new(false),
+    }))
+}
+
+/// Test fixture (debug builds only): a held clock that reads this many milliseconds here holds its start pass that long
+/// once the front serves, before the held runs run, as a slow first pass does on the hub (tests/reload_swap.rs).
+#[cfg(debug_assertions)]
+pub const START_PASS_HOLD_ENV: &str = "FLEETD_START_PASS_HOLD_MS";
+
+/// The fixture's hold: see [`START_PASS_HOLD_ENV`]. Nothing in a release build.
+fn start_pass_fixture_hold() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(START_PASS_HOLD_ENV).ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+struct Clock {
+    shared: Arc<Shared>,
+    waiter: Waiter,
+    /// (directory, entry name) -> the file and ledger inputs it is.
+    files: HashMap<(PathBuf, OsString), Vec<String>>,
+    /// directory -> the dir inputs on it.
+    dirs: HashMap<PathBuf, Vec<String>>,
+    /// A file or ledger input's last stat key: an event that leaves it as it was is no change.
+    keys: HashMap<String, Option<StatKey>>,
+    paths: HashMap<String, PathBuf>,
+    /// (job, ledger path) -> its cursor.
+    tails: HashMap<(String, PathBuf), Tail>,
+    by_input: HashMap<String, Vec<String>>,
+    tokens: HashMap<u64, String>,
+    next_token: u64,
+    wheel: BTreeSet<(Instant, String)>,
+    due: HashMap<String, Instant>,
+    inputs_of: HashMap<String, Vec<Input>>,
+    /// Jobs that answered `more`: they run again at the clock's next turn, after what is due now.
+    again: Vec<(String, String)>,
+    /// Each job's events not yet handed to a run (`Ctx::events`).
+    inbox: HashMap<String, Vec<Event>>,
+    /// The jobs the look clock runs (empty while `bones.look_clock` is off: they run here).
+    looked: HashSet<String>,
+    /// The look clock's door and thread.
+    look: Option<(mpsc::Sender<Look>, std::thread::JoinHandle<()>)>,
+    /// A watched ancestor -> the (missing directory, input) pairs waiting on it to appear.
+    waiting: HashMap<PathBuf, Vec<(PathBuf, String)>>,
+    /// Until `Command::Open` (the front serves), the runs that came due: mounts are answered at once and nothing runs, so
+    /// no mount waits on a pass's first run. None once open, and for a clock started open.
+    held: Option<Vec<(String, String)>>,
+}
+
+impl Clock {
+    fn serve(&mut self) {
+        let tid = proc::thread_id();
+        {
+            let mut book = hold(&self.shared.book);
+            book.clock_tid = tid;
+            book.rest_cpu_from = proc::thread_cpu();
+        }
+        loop {
+            let timeout = if self.again.is_empty() {
+                self.wheel
+                    .first()
+                    .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+            } else {
+                Some(Duration::ZERO)
+            };
+            let signals = match self.waiter.wait(timeout) {
+                Ok(s) => s,
+                Err(e) => {
+                    hold(&self.shared.book).error =
+                        Some(format!("the clock's wait failed, so it stopped: {e}"));
+                    return;
+                }
+            };
+            hold(&self.shared.book).wakeups += 1;
+            let mut dirty: Vec<(String, String)> = std::mem::take(&mut self.again);
+            let mut opened: Option<(usize, Instant)> = None;
+            let commands = std::mem::take(&mut *hold(&self.shared.commands));
+            for c in commands {
+                match c {
+                    Command::Stop => {
+                        if let Some((tx, thread)) = self.look.take() {
+                            let _ = tx.send(Look::Stop);
+                            let _ = thread.join();
+                        }
+                        return;
+                    }
+                    Command::Open => {
+                        let held = self.held.take().unwrap_or_default();
+                        let opened_at = now_system_time();
+                        for job in hold(&self.shared.book).jobs.values_mut() {
+                            if job.mounted && job.last.is_none() {
+                                job.mounted_at = Some(opened_at);
+                            }
+                        }
+                        opened = Some((held.len(), Instant::now()));
+                        dirty.extend(held);
+                        start_pass_fixture_hold();
+                    }
+                    Command::Changed(job) => self.fire(&format!("job:{job}"), &mut dirty),
+                    Command::Retire(job) => self.unmount(&job),
+                    Command::Mount {
+                        id,
+                        inputs,
+                        due_in,
+                        at_start,
+                        reply,
+                    } => {
+                        let answer = self.mount(&id, inputs, due_in);
+                        if answer.is_ok() && at_start {
+                            dirty.push((id, "start".into()));
+                        }
+                        let _ = reply.send(answer);
+                    }
+                    Command::Ask(id) => dirty.push((id, "asked".into())),
+                    Command::Heard(events) => self.hear(events, &mut dirty),
+                    Command::Inputs { id, inputs } => {
+                        if self.add_inputs(&id, inputs) {
+                            dirty.push((id, "inputs".into()));
+                        }
+                    }
+                }
+            }
+            for s in signals {
+                match s {
+                    Signal::Dir { dir, name, settled } => self.on_dir(&dir, name, settled, &mut dirty),
+                    Signal::Overflow => {
+                        let all: Vec<String> = self.paths.keys().cloned().collect();
+                        for input in all {
+                            self.on_path(&input, &mut dirty);
+                        }
+                        let dirs: Vec<String> = self.dirs.values().flatten().cloned().collect();
+                        for input in dirs {
+                            self.fire(&input, &mut dirty);
+                        }
+                        let waits: Vec<PathBuf> = self.waiting.keys().cloned().collect();
+                        for anc in waits {
+                            self.retry(&anc, None, &mut dirty);
+                        }
+                    }
+                    Signal::Exited(t) | Signal::Pressure(t) => {
+                        if let Some(input) = self.tokens.get(&t).cloned() {
+                            if matches!(s, Signal::Exited(_)) {
+                                self.tokens.remove(&t);
+                            }
+                            self.fire(&input, &mut dirty);
+                        }
+                    }
+                    Signal::Woken => {}
+                }
+            }
+            let now = Instant::now();
+            while let Some((at, job)) = self.wheel.first().cloned() {
+                if at > now {
+                    break;
+                }
+                self.wheel.remove(&(at, job.clone()));
+                self.due.remove(&job);
+                if let Some(j) = hold(&self.shared.book).jobs.get_mut(&job) {
+                    j.due = None;
+                }
+                dirty.push((job, "deadline".into()));
+            }
+            match &mut self.held {
+                Some(held) => held.append(&mut dirty),
+                None => self.run_all(dirty),
+            }
+            if let Some((runs, began)) = opened {
+                // The start pass is done: the runs held while the front composed have each run once (gen3's
+                // kernel.start_done, fleetd/bones/kernel.py:853). A reader that needs the start folds' records, as a
+                // test that diffs the estate around one call does, waits for this line.
+                eprintln!("fleetd-bones: start pass: {runs} held runs in {:.2} s", began.elapsed().as_secs_f64());
+                self.shared.warming.store(false, std::sync::atomic::Ordering::Release);
+            }
+            let mut book = hold(&self.shared.book);
+            book.rested_at = Instant::now();
+            book.rest_cpu_from = proc::thread_cpu();
+        }
+    }
+
+    fn mount(
+        &mut self,
+        id: &str,
+        inputs: Vec<Input>,
+        due_in: Option<Duration>,
+    ) -> Result<(), String> {
+        if self.looked.contains(id) && inputs.iter().any(|i| matches!(i, Input::Ledger(_))) {
+            return Err(format!(
+                "{id} runs on the look clock, which hands no ledger lines: declare the record as a File"
+            ));
+        }
+        let mut ids = Vec::new();
+        for input in &inputs {
+            let iid = input.id();
+            self.by_input
+                .entry(iid.clone())
+                .or_default()
+                .push(id.to_string());
+            hold(&self.shared.book)
+                .inputs
+                .entry(iid.clone())
+                .or_default()
+                .jobs
+                .push(id.to_string());
+            if let Err(why) = self.subscribe(input, id) {
+                self.say(&iid, Some(why));
+            }
+            ids.push(iid);
+        }
+        self.inputs_of.insert(id.to_string(), inputs);
+        if let Some(after) = due_in {
+            self.arm(id, after);
+        }
+        let mut book = hold(&self.shared.book);
+        let job = book
+            .jobs
+            .get_mut(id)
+            .ok_or_else(|| format!("{id}: no such job"))?;
+        job.inputs = ids;
+        Ok(())
+    }
+
+    /// Subscribe inputs a mounted job gained after its mount (gen3 `Deferred`'s children appearing on a later pass):
+    /// each input the job does not already declare is subscribed exactly as `mount` does, and the job's input list grows.
+    /// Answers whether any input was new (the caller then runs the job once, as gen3's Deferred polls its children in the
+    /// same pass). An unknown or retired job takes nothing.
+    fn add_inputs(&mut self, id: &str, inputs: Vec<Input>) -> bool {
+        if !hold(&self.shared.book).jobs.contains_key(id) {
+            return false;
+        }
+        let mut seen: HashSet<String> = self
+            .inputs_of
+            .get(id)
+            .map(|have| have.iter().map(Input::id).collect())
+            .unwrap_or_default();
+        let mut added = Vec::new();
+        for input in inputs {
+            let iid = input.id();
+            if !seen.insert(iid.clone()) {
+                continue;
+            }
+            self.by_input.entry(iid.clone()).or_default().push(id.to_string());
+            hold(&self.shared.book)
+                .inputs
+                .entry(iid.clone())
+                .or_default()
+                .jobs
+                .push(id.to_string());
+            if let Err(why) = self.subscribe(&input, id) {
+                self.say(&iid, Some(why));
+            }
+            added.push((iid, input));
+        }
+        if added.is_empty() {
+            return false;
+        }
+        let ids: Vec<String> = added.iter().map(|(i, _)| i.clone()).collect();
+        self.inputs_of
+            .entry(id.to_string())
+            .or_default()
+            .extend(added.into_iter().map(|(_, i)| i));
+        if let Some(job) = hold(&self.shared.book).jobs.get_mut(id) {
+            job.inputs.extend(ids);
+        }
+        true
+    }
+
+    /// Subscribe one input of `job` with the kernel. An input that cannot be watched answers why; it is listed so.
+    fn subscribe(&mut self, input: &Input, job: &str) -> Result<(), String> {
+        let iid = input.id();
+        match input {
+            Input::File(path) | Input::Ledger(path) => {
+                let (dir, name) = split(path)?;
+                let at = self.files.entry((dir.clone(), name)).or_default();
+                if !at.contains(&iid) {
+                    at.push(iid.clone());
+                }
+                if !self.keys.contains_key(&iid) {
+                    self.keys.insert(iid.clone(), stat_key(path).ok().flatten());
+                }
+                self.paths.insert(iid.clone(), path.clone());
+                if let Input::Ledger(path) = input {
+                    self.tails
+                        .entry((job.to_string(), path.clone()))
+                        .or_insert_with(|| Tail::new(path));
+                }
+                self.watch(&dir, &iid)?;
+            }
+            Input::Dir(dir) => {
+                let at = self.dirs.entry(dir.clone()).or_default();
+                if !at.contains(&iid) {
+                    at.push(iid.clone());
+                }
+                self.watch(dir, &iid)?;
+            }
+            Input::Process(pid) => {
+                let t = self.token(&iid);
+                self.waiter
+                    .watch_exit(*pid, t)
+                    .map_err(|e| format!("not watched: {e}"))?;
+            }
+            Input::Pressure {
+                resource,
+                stall,
+                window,
+            } => {
+                let t = self.token(&iid);
+                self.waiter
+                    .watch_pressure(resource, *stall, *window, t)
+                    .map_err(|e| format!("no pressure trigger: {e}"))?;
+            }
+            Input::Event(_) | Input::Job(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Watch `dir` for `iid`; while it is missing, wait for it through its nearest existing ancestor (`waiting`).
+    /// Answers whether the real watch is armed.
+    fn watch(&mut self, dir: &Path, iid: &str) -> Result<bool, String> {
+        let not = |e: std::io::Error| format!("{}: not watched: {e}", dir.display());
+        let mut held: Option<PathBuf> = None;
+        // Each pass that finds a deeper directory than the last ends nearer `dir`, so its depth bounds the passes.
+        for _ in 0..=dir.components().count() {
+            let anc = dir
+                .ancestors()
+                .find_map(|a| match self.waiter.watch_dir(a) {
+                    Ok(()) => Some(Ok(a.to_path_buf())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()))
+                .map_err(not)?;
+            if let Some(old) = held.replace(anc.clone()).filter(|o| *o != anc) {
+                self.release(&old);
+            }
+            if anc == dir {
+                self.say(iid, None);
+                return Ok(true);
+            }
+            // A directory made below `anc` before its watch began sent it no event: look again from there.
+            let next = dir
+                .strip_prefix(&anc)
+                .ok()
+                .and_then(|r| r.components().next());
+            if !next.is_some_and(|c| anc.join(c).is_dir()) {
+                break;
+            }
+        }
+        let anc = held.expect("the loop ran once");
+        self.say(
+            iid,
+            Some(format!(
+                "waiting for {} (watching {})",
+                dir.display(),
+                anc.display()
+            )),
+        );
+        let at = self.waiting.entry(anc).or_default();
+        if !at.iter().any(|(d, i)| d == dir && i == iid) {
+            at.push((dir.to_path_buf(), iid.to_string()));
+        }
+        Ok(false)
+    }
+
+    /// True when some process holds `path` open. The clock's catch-up of a directory that just
+    /// appeared would otherwise run a write that has not closed, and the close would run it again.
+    fn file_held_open(path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let (dev, ino) = (meta.dev(), meta.ino());
+        let Ok(proc) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for ent in proc.flatten() {
+            let Some(name) = ent.file_name().into_string().ok() else {
+                continue;
+            };
+            if !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(ent.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                let Ok(held) = std::fs::metadata(fd.path()) else {
+                    continue;
+                };
+                if held.dev() == dev && held.ino() == ino {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Drop the watch on `dir` when no input reads it and nothing waits through it.
+    fn release(&mut self, dir: &Path) {
+        let used = self.dirs.contains_key(dir)
+            || self.waiting.contains_key(dir)
+            || self.files.keys().any(|(d, _)| d == dir);
+        if !used {
+            self.waiter.unwatch_dir(dir);
+        }
+    }
+
+    /// Set what `fleet q sources` says of an input: None reads it.
+    fn say(&self, iid: &str, why: Option<String>) {
+        hold(&self.shared.book)
+            .inputs
+            .entry(iid.to_string())
+            .or_default()
+            .why = why;
+    }
+
+    /// Something moved in `anc`, a directory inputs wait through (`name` None: the directory itself, or every entry).
+    /// Each input whose path runs through that entry tries its real watch again; one armed reads what it missed.
+    fn retry(&mut self, anc: &Path, name: Option<&OsString>, dirty: &mut Vec<(String, String)>) {
+        let Some(all) = self.waiting.remove(anc) else {
+            return;
+        };
+        let (now, later): (Vec<_>, Vec<_>) = all.into_iter().partition(|(dir, _)| {
+            name.is_none_or(|n| {
+                dir.strip_prefix(anc)
+                    .ok()
+                    .and_then(|r| r.components().next())
+                    == Some(std::path::Component::Normal(n.as_os_str()))
+            })
+        });
+        if !later.is_empty() {
+            self.waiting.insert(anc.to_path_buf(), later);
+        }
+        for (dir, iid) in now {
+            match self.watch(&dir, &iid) {
+                Ok(true) if iid.starts_with("dir:") => self.fire(&iid, dirty),
+                Ok(true) => {
+                    // The create and the close of one write are two turns when the directory appears
+                    // under load. A file somebody still holds is that write, so the catch-up is not a
+                    // run: the close is. A file nobody holds is already complete, and its close was
+                    // lost when this watch armed, so the catch-up is the one run. A ledger still reads
+                    // now, because an append may not close.
+                    let open = iid.starts_with("file:")
+                        && self.paths.get(&iid).is_some_and(|p| Self::file_held_open(p));
+                    if !open {
+                        self.on_path(&iid, dirty);
+                    }
+                }
+                Ok(false) => {}
+                Err(why) => self.say(&iid, Some(why)),
+            }
+        }
+        self.release(anc);
+    }
+
+    fn token(&mut self, iid: &str) -> u64 {
+        self.next_token += 1;
+        self.tokens.insert(self.next_token, iid.to_string());
+        self.next_token
+    }
+
+    fn arm(&mut self, job: &str, after: Duration) {
+        if self.looked.contains(job) {
+            if let Some((tx, _)) = &self.look {
+                let _ = tx.send(Look::Arm(job.to_string(), after));
+            }
+            return;
+        }
+        if let Some(old) = self.due.remove(job) {
+            self.wheel.remove(&(old, job.to_string()));
+        }
+        let at = add_instant(Instant::now(), after);
+        self.wheel.insert((at, job.to_string()));
+        self.due.insert(job.to_string(), at);
+        if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
+            j.due = Some(add_system_time(now_system_time(), after));
+            if after > Duration::ZERO {
+                j.period = Some(after);
+            }
+        }
+    }
+
+    fn on_dir(&mut self, dir: &Path, name: Option<OsString>, settled: bool, dirty: &mut Vec<(String, String)>) {
+        self.retry(dir, name.as_ref(), dirty);
+        if !settled {
+            // The create and the modify are one write still open. A file waits for the close, so the two kernel
+            // events are one run even when load puts them on different turns. A ledger still reads the modify:
+            // an append may not close. No timer. The close is the event.
+            if let Some(name) = &name {
+                if let Some(inputs) = self.files.get(&(dir.to_path_buf(), name.clone())).cloned() {
+                    for input in inputs {
+                        if input.starts_with("ledger:") {
+                            self.on_path(&input, dirty);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(name) = name {
+            if let Some(inputs) = self.files.get(&(dir.to_path_buf(), name)).cloned() {
+                for input in inputs {
+                    self.on_path(&input, dirty);
+                }
+            }
+        } else {
+            let inputs: Vec<String> = self
+                .files
+                .iter()
+                .filter(|((d, _), _)| d == dir)
+                .flat_map(|(_, v)| v.clone())
+                .collect();
+            for input in inputs {
+                self.on_path(&input, dirty);
+            }
+            if !self.waiter.watching(dir) {
+                // The directory went away: wait for it again through what is left of its path.
+                let gone: Vec<String> = self
+                    .files
+                    .iter()
+                    .filter(|((d, _), _)| d == dir)
+                    .flat_map(|(_, v)| v.clone())
+                    .chain(self.dirs.get(dir).cloned().unwrap_or_default())
+                    .collect();
+                for iid in gone {
+                    if let Err(why) = self.watch(dir, &iid) {
+                        self.say(&iid, Some(why));
+                    }
+                }
+            }
+        }
+        if let Some(inputs) = self.dirs.get(dir).cloned() {
+            for input in inputs {
+                self.fire(&input, dirty);
+            }
+        }
+    }
+
+    /// A file or ledger input saw an event: a change only when its stat key moved.
+    fn on_path(&mut self, input: &str, dirty: &mut Vec<(String, String)>) {
+        let Some(path) = self.paths.get(input) else {
+            return;
+        };
+        let now = stat_key(path).ok().flatten();
+        if self.keys.get(input) == Some(&now) {
+            return;
+        }
+        self.keys.insert(input.to_string(), now);
+        self.fire(input, dirty);
+    }
+
+    /// Hand each event to the jobs that declared its kind (never the job that emitted it), which then run.
+    fn hear(&mut self, events: Vec<Event>, dirty: &mut Vec<(String, String)>) {
+        for event in events {
+            let input = format!("event:{}", event.etype);
+            let jobs = self.by_input.get(&input).cloned().unwrap_or_default();
+            if let Some(ib) = hold(&self.shared.book).inputs.get_mut(&input) {
+                ib.signals += 1;
+            }
+            for job in jobs.into_iter().filter(|j| *j != event.source) {
+                self.inbox.entry(job.clone()).or_default().push(event.clone());
+                dirty.push((job, input.clone()));
+            }
+        }
+    }
+
+    fn fire(&mut self, input: &str, dirty: &mut Vec<(String, String)>) {
+        let jobs = self.by_input.get(input).cloned().unwrap_or_default();
+        if let Some(ib) = hold(&self.shared.book).inputs.get_mut(input) {
+            ib.signals += 1;
+        }
+        for job in jobs {
+            dirty.push((job, input.to_string()));
+        }
+    }
+
+    fn job_wants(&self, job: &str, trigger: &str) -> bool {
+        let Some(cell) = hold(&self.shared.bodies).get(job).cloned() else {
+            return true;
+        };
+        catch_unwind(AssertUnwindSafe(|| hold(&cell).wants(trigger))).unwrap_or(true)
+    }
+
+    fn run_all(&mut self, dirty: Vec<(String, String)>) {
+        let mut queue: VecDeque<(String, String)> = dirty.into();
+        let mut ran: HashSet<String> = HashSet::new();
+        while let Some((job, trigger)) = queue.pop_front() {
+            if ran.contains(&job) {
+                // An event handed to a job after its run this turn is not lost: it runs again at the next turn.
+                if self.inbox.get(&job).is_some_and(|e| !e.is_empty()) && !self.again.iter().any(|(j, _)| *j == job) {
+                    self.again.push((job, trigger));
+                }
+                continue;
+            }
+            if trigger.starts_with("file:")
+                && !self.looked.contains(&job)
+                && self.inbox.get(&job).is_none_or(Vec::is_empty)
+                && !self.job_wants(&job, &trigger)
+            {
+                continue;
+            }
+            ran.insert(job.clone());
+            let heard = self.inbox.remove(&job).unwrap_or_default();
+            if self.looked.contains(&job) {
+                // Its run is the look clock's, never queued behind this clock's jobs; a change it makes comes back as
+                // `Command::Changed`.
+                if let Some((tx, _)) = &self.look {
+                    let _ = tx.send(Look::Run(job, trigger, heard));
+                }
+                continue;
+            }
+            let (outcome, said) = self.run_one(&job, trigger, heard);
+            let mut more = Vec::new();
+            self.hear(said, &mut more);
+            queue.extend(more);
+            if outcome == Outcome::Changed {
+                let downstream = format!("job:{job}");
+                for d in self.by_input.get(&downstream).cloned().unwrap_or_default() {
+                    if d == job {
+                        continue;
+                    }
+                    if ran.contains(&d) {
+                        // Upstream changed after downstream already ran this turn (e.g. start-pass order): run downstream next turn.
+                        if !self.again.iter().any(|(j, _)| *j == d) {
+                            self.again.push((d, downstream.clone()));
+                        }
+                    } else {
+                        queue.push_back((d, downstream.clone()));
+                    }
+                }
+                if let Some(ib) = hold(&self.shared.book).inputs.get_mut(&downstream) {
+                    ib.signals += 1;
+                }
+            }
+        }
+    }
+
+    fn run_one(&mut self, job: &str, trigger: String, heard: Vec<Event>) -> (Outcome, Vec<Event>) {
+        let mut deltas = Vec::new();
+        let mut failed = None;
+        let ledgers: Vec<PathBuf> = self
+            .tails
+            .keys()
+            .filter(|(j, _)| j == job)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let max = self.shared.settings.ledger_read_max_bytes;
+        let mut left = None;
+        for path in ledgers {
+            let tail = self
+                .tails
+                .get_mut(&(job.to_string(), path.clone()))
+                .expect("listed");
+            match tail.read(max) {
+                Ok(d) => {
+                    // Rule 4: the rest of a read cut at the cap comes on the next run, which the clock asks for itself
+                    // (`more`); waiting for the next append would leave a backlog unread until the record moved again.
+                    let start = tail.at() - d.bytes.len() as u64;
+                    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+                    if size.saturating_sub(start) > max {
+                        left = Some(format!(
+                            "ledger {}: {} bytes past bones.ledger_read_max_bytes",
+                            path.display(),
+                            size - tail.at()
+                        ));
+                    }
+                    if !d.bytes.is_empty() || d.reset {
+                        deltas.push((path, d));
+                    }
+                }
+                Err(e) => failed = Some(format!("ledger {}: {e}", path.display())),
+            }
+        }
+        let began = Instant::now();
+        let budget = self.shared.settings.job_budget;
+        let budget_until = (budget > Duration::ZERO).then(|| began + budget);
+        let said = trigger.clone();
+        let ran = run_body(&self.shared, job, trigger, deltas, heard, Before { failed, left, budget_until });
+        if began.elapsed() >= crate::SLOW {
+            eprintln!("fleetd-bones: {job} ran ({said}) for {:.2} s", began.elapsed().as_secs_f64());
+        }
+        if let Some(after) = ran.wake {
+            self.arm(job, after);
+        } else if !matches!(ran.outcome, Outcome::Failed(_)) {
+            if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
+                j.period = None;
+            }
+        }
+        if ran.retire {
+            self.unmount(job);
+        } else if ran.more {
+            self.again.push((job.to_string(), "more".into()));
+        }
+        if ran.revalidate {
+            let mut moved = Vec::new();
+            for input in self.paths.keys().cloned().collect::<Vec<_>>() {
+                self.on_path(&input, &mut moved);
+            }
+            self.again.extend(moved);
+        }
+        (ran.outcome, ran.said)
+    }
+
+    /// Drop a retired job's inputs and deadline; its body and book stay for the readers.
+    fn unmount(&mut self, job: &str) {
+        self.inbox.remove(job);
+        self.again.retain(|(j, _)| j != job);
+        if let Some(at) = self.due.remove(job) {
+            self.wheel.remove(&(at, job.to_string()));
+        }
+        for input in self.inputs_of.remove(job).unwrap_or_default() {
+            let iid = input.id();
+            if let Some(jobs) = self.by_input.get_mut(&iid) {
+                jobs.retain(|j| j != job);
+            }
+            if let Some(ib) = hold(&self.shared.book).inputs.get_mut(&iid) {
+                ib.jobs.retain(|j| j != job);
+            }
+            if let Input::Ledger(p) = &input {
+                self.tails.remove(&(job.to_string(), p.clone()));
+            }
+        }
+    }
+}
+
+
+/// What one run answered besides its outcome.
+struct Ran {
+    outcome: Outcome,
+    wake: Option<Duration>,
+    retire: bool,
+    more: bool,
+    /// The run asked for the file inputs to be re-statted (`Ctx::revalidate`).
+    revalidate: bool,
+    /// The events the run emitted, as the ring holds them.
+    said: Vec<Event>,
+}
+
+/// What the clock already knows of a run before its body starts: a failed ledger read, a ledger read cut at
+/// `bones.ledger_read_max_bytes` (the run answers `more`), and the job-budget end the one clock armed — `None` on the
+/// look clock, whose readings are never budgeted (gen3 kernel.py `_look`).
+struct Before {
+    failed: Option<String>,
+    left: Option<String>,
+    budget_until: Option<Instant>,
+}
+
+/// Run one job's body on the calling clock thread, under its job budget, and book the run: its trigger, outcome, cost
+/// and events. The one clock and the look clock both run their jobs through here.
+fn run_body(
+    shared: &Shared,
+    job: &str,
+    trigger: String,
+    deltas: Vec<(PathBuf, Delta)>,
+    heard: Vec<Event>,
+    before: Before,
+) -> Ran {
+    let cell = hold(&shared.bodies).get(job).cloned();
+    let cap = shared.settings.ring_events;
+    let Some(cell) = cell else {
+        let mut book = hold(&shared.book);
+        let outcome = match book.jobs.get_mut(job) {
+            Some(j) => {
+                let outcome = j.unbuilt();
+                j.runs += 1;
+                j.last = Some(Run {
+                    at: now_system_time(),
+                    trigger,
+                    outcome: outcome.clone(),
+                });
+                book.runs += 1;
+                outcome
+            }
+            None => Outcome::Unchanged,
+        };
+        return Ran { outcome, wake: None, retire: false, more: false, revalidate: false, said: Vec::new() };
+    };
+    hold(&shared.book).running.insert(job.to_string());
+    let (cpu0, read0, wall0) = (
+        proc::thread_cpu(),
+        proc::thread_read_bytes(),
+        Instant::now(),
+    );
+    let mut ctx = Ctx {
+        trigger: trigger.clone(),
+        now: now_system_time(),
+        deltas,
+        heard,
+        wake: None,
+        retire: false,
+        events: Vec::new(),
+        more: None,
+        revalidate: false,
+        job_budget_until: before.budget_until,
+    };
+    if let Some(why) = before.left {
+        ctx.more(why);
+    }
+    let outcome = match before.failed {
+        Some(why) => Outcome::Failed(why),
+        None => catch_unwind(AssertUnwindSafe(|| hold(&cell).run(&mut ctx)))
+            .unwrap_or_else(|_| Outcome::Failed("the body panicked".into())),
+    };
+    let spent = match (cpu0, proc::thread_cpu()) {
+        (Some(a), Some(b)) => b.saturating_sub(a),
+        _ => Duration::ZERO,
+    };
+    let read = match (read0, proc::thread_read_bytes()) {
+        (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+        _ => None,
+    };
+    let wall = wall0.elapsed();
+    // The per-pass counter (batch 70): one record per pass of a timer or duty — its name, the bytes its thread read
+    // during the pass, and the pass's milliseconds. Bounded: the oldest fall off the front.
+    {
+        let mut records = hold(&shared.pass_records);
+        records.push_back(PassRecord {
+            name: job.to_string(),
+            read_bytes: read,
+            millis: wall.as_secs_f64() * 1000.0,
+        });
+        while records.len() > PASS_RECORDS_MAX {
+            records.pop_front();
+        }
+    }
+    let mut book = hold(&shared.book);
+    let said: Vec<Event> = ctx.events.into_iter().map(|(etype, key, data, at)| book.emit_at(cap, etype, key, data, job, at)).collect();
+    book.runs += 1;
+    book.running.remove(job);
+    if let Some(j) = book.jobs.get_mut(job) {
+        j.runs += 1;
+        j.last = Some(Run {
+            at: now_system_time(),
+            trigger,
+            outcome: outcome.clone(),
+        });
+        j.more = ctx.more.clone();
+        let c = &mut j.cost;
+        c.cpu += spent;
+        c.last = spent;
+        c.max = c.max.max(spent);
+        c.wall += wall;
+        c.calls += 1;
+        c.read = match (c.read, read) {
+            (Some(a), Some(b)) => Some(a + b),
+            (None, Some(b)) if c.calls == 1 => Some(b),
+            _ => None,
+        };
+        if ctx.retire {
+            j.mounted = false;
+            j.inputs.clear();
+            j.due = None;
+            j.period = None;
+        }
+    }
+    drop(book);
+    shared.idle.notify_all();
+    Ran {
+        outcome,
+        wake: ctx.wake,
+        retire: ctx.retire,
+        more: ctx.more.is_some(),
+        revalidate: ctx.revalidate,
+        said,
+    }
+}
+
+/// How many per-pass records the clock keeps: the newest `PASS_RECORDS_MAX` passes, oldest falling off the front.
+const PASS_RECORDS_MAX: usize = 4096;
+
+/// Maximum newly appended bytes [`JsonlCursor::any_relevant`] inspects in one delta check before
+/// failing open and waking the job.
+const JSONL_FILTER_MAX_BYTES: u64 = 256 * 1024;
+
+/// Lightweight byte-offset cursor over an append-only JSONL ledger (e.g. `follow.jsonl` or `tasks.jsonl`),
+/// used from [`Body::wants`] to skip `file:` wakes whose newly appended task rows cannot affect a consumer.
+///
+/// Fail-open by construction: unsynced state, file creation/truncation/rotation/inode change, identical-length
+/// overwrite (new mtime/ctime), read error, burst above [`JSONL_FILTER_MAX_BYTES`], incomplete trailing line,
+/// or any line that is not a valid JSON object carrying a non-empty string `"id"` returns `true` so the job
+/// runs normally.
+#[derive(Debug, Default)]
+pub struct JsonlCursor {
+    id: Option<(u64, u64)>,
+    offset: u64,
+    last_key: Option<StatKey>,
+}
+
+fn meta_stat_key(m: &std::fs::Metadata) -> StatKey {
+    StatKey {
+        dev: m.dev(),
+        ino: m.ino(),
+        size: m.size(),
+        mtime_ns: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+        ctime_ns: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
+    }
+}
+
+impl JsonlCursor {
+    /// Snapshot `(dev, ino, size)` of `path` BEFORE a full read so any append landing during or after the read
+    /// is inspected on the next `file:` wake (never skipped).
+    pub fn sync(&mut self, path: &Path) {
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                self.id = Some((m.dev(), m.ino()));
+                self.offset = m.size();
+                self.last_key = None;
+            }
+            _ => {
+                self.id = None;
+                self.offset = 0;
+                self.last_key = None;
+            }
+        }
+    }
+
+    /// Inspect only the bytes appended to `path` past the cursor. Returns `false` (skip the wake and advance the
+    /// cursor) ONLY when the file strictly grew on the same inode with complete newline-terminated JSON objects
+    /// carrying a non-empty string `"id"` and `relevant` returned `false` for every one of them — or when the
+    /// exact `StatKey` was already inspected and rejected on the immediately preceding coalesced event.
+    pub fn any_relevant(
+        &mut self,
+        path: &Path,
+        relevant: impl Fn(&serde_json::Map<String, Value>) -> bool,
+    ) -> bool {
+        let Some(prev_id) = self.id else {
+            return true;
+        };
+        let Ok(Some(cur_key)) = stat_key(path) else {
+            return true;
+        };
+        if self.last_key == Some(cur_key) {
+            return false;
+        }
+        if (cur_key.dev, cur_key.ino) != prev_id || cur_key.size <= self.offset {
+            return true;
+        }
+        if cur_key.size - self.offset > JSONL_FILTER_MAX_BYTES {
+            return true;
+        }
+        // fail-open-allow: returning true wakes the job so its canonical reader surfaces UNKNOWN on any open error
+        let Ok(mut file) = fleetd_infra::fs::open_no_follow(
+            path,
+            std::fs::OpenOptions::new().read(true),
+            true,
+        ) else {
+            return true;
+        };
+        let Ok(opened) = file.metadata() else {
+            return true;
+        };
+        if !opened.is_file() {
+            return true;
+        }
+        let opened_key = meta_stat_key(&opened);
+        if (opened_key.dev, opened_key.ino) != prev_id || opened_key.size <= self.offset {
+            return true;
+        }
+        let delta = opened_key.size - self.offset;
+        if delta > JSONL_FILTER_MAX_BYTES {
+            return true;
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return true;
+        }
+        let mut buf = Vec::with_capacity(delta as usize);
+        if Read::by_ref(&mut file).take(delta).read_to_end(&mut buf).is_err() {
+            return true;
+        }
+        if buf.len() as u64 != delta || buf.is_empty() || *buf.last().unwrap_or(&0) != b'\n' {
+            return true;
+        }
+        for raw in buf.split(|b| *b == b'\n') {
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(map)) = fleetd_infra::json::decode::<Value>(raw) else {
+                return true;
+            };
+            if !map.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                return true;
+            }
+            if relevant(&map) {
+                return true;
+            }
+        }
+        self.offset += delta;
+        let after_key = file.metadata().ok().map(|m| meta_stat_key(&m));
+        self.last_key = (after_key == Some(opened_key)).then_some(opened_key);
+        false
+    }
+}
+
+pub const FILE_WATCH: &str = "timer:pass:file-watch";
+
+/// gen3 watched.py's thread: once each `fleetd.watch_revalidate_s` every held file is re-statted, and one whose identity
+/// moved with no inotify event to say so is dropped (here: its jobs run, as for an event).
+struct FileWatch(Duration);
+
+impl Body for FileWatch {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.revalidate();
+        ctx.wake_in(self.0);
+        Outcome::Unchanged
+    }
+}
+
+/// The file-watch pass, mounted by the kernel itself on its own clock, first due one interval after start.
+pub(crate) fn file_watch(every: Duration) -> Mount {
+    let doc = "re-stats each watched file for a move no inotify event reports".into();
+    Mount { inputs: Vec::new(), due_in: Some(every), at_start: false, doc, body: Box::new(FileWatch(every)) }
+}
+
+/// What the one clock hands the look clock.
+enum Look {
+    /// Run this job now (an input it declared moved, or it was asked), its trigger named, with the events it was handed.
+    Run(String, String, Vec<Event>),
+    /// Hold this job's deadline.
+    Arm(String, Duration),
+    Stop,
+}
+
+/// THE LOOK CLOCK (gen3 d20fc3bdaf44, kernel.py `_look`): the jobs the ledger puts on it (the stack's hub and fab looks)
+/// run on this thread on their own deadlines, never queued behind the one clock's jobs. 12-03 on gen3's hub the first
+/// pass after a front start ran about 24 min (sub:wall-custody-handoff 613.6 s, source:lane-end 155 s, ...) and the hub
+/// look, one job of that serial pass, went dark that long, and with it the hook p99 sensor ANDON judges on. Its inputs are
+/// the one clock's to watch; it hands their runs here, and a run here that changes its result is handed back so the
+/// jobs that read it run there. With nothing due and nothing handed, it waits with no timeout.
+struct LookClock {
+    shared: Arc<Shared>,
+    rx: mpsc::Receiver<Look>,
+    wheel: BTreeSet<(Instant, String)>,
+    due: HashMap<String, Instant>,
+    /// Jobs that answered `more`, run again at this clock's next turn.
+    again: Vec<String>,
+}
+
+impl LookClock {
+    fn serve(&mut self) {
+        loop {
+            let wait = if self.again.is_empty() {
+                self.wheel.first().map(|(at, _)| at.saturating_duration_since(Instant::now()))
+            } else {
+                Some(Duration::ZERO)
+            };
+            let first = match wait {
+                Some(w) => match self.rx.recv_timeout(w) {
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+                None => match self.rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => return,
+                },
+            };
+            let mut runs: Vec<(String, String, Vec<Event>)> =
+                std::mem::take(&mut self.again).into_iter().map(|j| (j, "more".into(), Vec::new())).collect();
+            let handed: Vec<Look> = first.into_iter().chain(std::iter::from_fn(|| self.rx.try_recv().ok())).collect();
+            for m in handed {
+                match m {
+                    Look::Stop => return,
+                    Look::Arm(job, after) => self.arm(&job, after),
+                    Look::Run(job, trigger, heard) => runs.push((job, trigger, heard)),
+                }
+            }
+            let now = Instant::now();
+            while let Some((at, job)) = self.wheel.first().cloned() {
+                if at > now {
+                    break;
+                }
+                self.wheel.remove(&(at, job.clone()));
+                self.due.remove(&job);
+                if let Some(j) = hold(&self.shared.book).jobs.get_mut(&job) {
+                    j.due = None;
+                }
+                runs.push((job, "deadline".into(), Vec::new()));
+            }
+            // A job handed twice this turn runs once, with every event either hand carried.
+            let mut merged: Vec<(String, String, Vec<Event>)> = Vec::new();
+            for (job, trigger, heard) in runs {
+                match merged.iter_mut().find(|(j, _, _)| *j == job) {
+                    Some((_, _, all)) => all.extend(heard),
+                    None => merged.push((job, trigger, heard)),
+                }
+            }
+            for (job, trigger, heard) in merged {
+                self.run(&job, trigger, heard);
+            }
+        }
+    }
+
+    fn arm(&mut self, job: &str, after: Duration) {
+        if let Some(old) = self.due.remove(job) {
+            self.wheel.remove(&(old, job.to_string()));
+        }
+        let at = add_instant(Instant::now(), after);
+        self.wheel.insert((at, job.to_string()));
+        self.due.insert(job.to_string(), at);
+        if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
+            j.due = Some(add_system_time(now_system_time(), after));
+            if after > Duration::ZERO {
+                j.period = Some(after);
+            }
+        }
+    }
+
+    fn run(&mut self, job: &str, trigger: String, heard: Vec<Event>) {
+        let ran = run_body(
+            &self.shared,
+            job,
+            trigger,
+            Vec::new(),
+            heard,
+            Before { failed: None, left: None, budget_until: None },
+        );
+        if let Some(after) = ran.wake {
+            self.arm(job, after);
+        } else if !matches!(ran.outcome, Outcome::Failed(_)) {
+            if let Some(j) = hold(&self.shared.book).jobs.get_mut(job) {
+                j.period = None;
+            }
+        }
+        if ran.retire {
+            if let Some(at) = self.due.remove(job) {
+                self.wheel.remove(&(at, job.to_string()));
+            }
+            let _ = self.shared.command(Command::Retire(job.to_string()));
+        } else if ran.more {
+            self.again.push(job.to_string());
+        }
+        if !ran.said.is_empty() {
+            let _ = self.shared.command(Command::Heard(ran.said));
+        }
+        if ran.outcome == Outcome::Changed {
+            let _ = self.shared.command(Command::Changed(job.to_string()));
+        }
+    }
+}
+
+fn split(path: &Path) -> Result<(PathBuf, OsString), String> {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if !dir.as_os_str().is_empty() => {
+            Ok((dir.to_path_buf(), name.to_os_string()))
+        }
+        _ => Err(format!(
+            "{}: a watched file is named by its full path",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmount_clears_inbox_for_retired_job() {
+        let waiter = Waiter::new(4096).unwrap();
+        let shared = Arc::new(Shared {
+            settings: Settings::defaults(),
+            book: Mutex::new(Book {
+                jobs: BTreeMap::new(),
+                inputs: BTreeMap::new(),
+                ring: VecDeque::new(),
+                seq: 0,
+                wakeups: 0,
+                runs: 0,
+                clock_tid: None,
+                started: Instant::now(),
+                rested_at: Instant::now(),
+                rest_cpu_from: None,
+                error: None,
+                running: BTreeSet::new(),
+            }),
+            idle: Condvar::new(),
+            bodies: Mutex::new(HashMap::new()),
+            commands: Mutex::new(Vec::new()),
+            waker: waiter.waker(),
+            pass_records: Mutex::new(VecDeque::new()),
+            muted: false,
+            warming: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut clock = Clock {
+            shared,
+            waiter,
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+            keys: HashMap::new(),
+            paths: HashMap::new(),
+            tails: HashMap::new(),
+            by_input: HashMap::new(),
+            tokens: HashMap::new(),
+            next_token: 0,
+            wheel: BTreeSet::new(),
+            due: HashMap::new(),
+            inputs_of: HashMap::new(),
+            again: Vec::new(),
+            inbox: HashMap::new(),
+            looked: HashSet::new(),
+            look: None,
+            waiting: HashMap::new(),
+            held: None,
+        };
+        let ev = Event {
+            seq: 1,
+            at: now_system_time(),
+            etype: "land.pushed".into(),
+            key: "k".into(),
+            data: Value::Null,
+            source: "src".into(),
+        };
+        clock.inbox.insert("job:retired".into(), vec![ev]);
+        clock.unmount("job:retired");
+        assert!(
+            !clock.inbox.contains_key("job:retired"),
+            "unmount leaked queued inbox events for retired job"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn body_when_idle_and_arm_do_not_panic_on_overflowing_duration() {
+        let waiter = Waiter::new(4096).unwrap();
+        let shared = Arc::new(Shared {
+            settings: Settings::defaults(),
+            book: Mutex::new(Book {
+                jobs: BTreeMap::new(),
+                inputs: BTreeMap::new(),
+                ring: VecDeque::new(),
+                seq: 0,
+                wakeups: 0,
+                runs: 0,
+                clock_tid: None,
+                started: Instant::now(),
+                rested_at: Instant::now(),
+                rest_cpu_from: None,
+                error: None,
+                running: BTreeSet::new(),
+            }),
+            idle: Condvar::new(),
+            bodies: Mutex::new(HashMap::new()),
+            commands: Mutex::new(Vec::new()),
+            waker: waiter.waker(),
+            pass_records: Mutex::new(VecDeque::new()),
+            muted: false,
+            warming: std::sync::atomic::AtomicBool::new(false),
+        });
+        assert!(shared.body_when_idle("job:missing", Duration::MAX).is_some());
+
+        let mut clock = Clock {
+            shared: Arc::clone(&shared),
+            waiter,
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+            keys: HashMap::new(),
+            paths: HashMap::new(),
+            tails: HashMap::new(),
+            by_input: HashMap::new(),
+            tokens: HashMap::new(),
+            next_token: 0,
+            wheel: BTreeSet::new(),
+            due: HashMap::new(),
+            inputs_of: HashMap::new(),
+            again: Vec::new(),
+            inbox: HashMap::new(),
+            looked: HashSet::new(),
+            look: None,
+            waiting: HashMap::new(),
+            held: None,
+        };
+        clock.arm("job:huge", Duration::MAX);
+        assert!(clock.due.contains_key("job:huge"));
+
+        let (_tx, rx) = mpsc::channel();
+        let mut look = LookClock {
+            shared,
+            rx,
+            wheel: BTreeSet::new(),
+            due: HashMap::new(),
+            again: Vec::new(),
+        };
+        look.arm("job:look-huge", Duration::MAX);
+        assert!(look.due.contains_key("job:look-huge"));
+    }
+
+    #[test]
+    fn jsonl_cursor_skips_unrelated_appends_and_fails_open_on_non_appends_and_sentinels() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("g5-jcursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("follow.jsonl");
+        std::fs::write(&path, "{\"id\":\"task/1\",\"refs\":[]}\n").unwrap();
+
+        let mut cur = JsonlCursor::default();
+        // Unsynced cursor always fails open.
+        assert!(cur.any_relevant(&path, |_| false));
+
+        cur.sync(&path);
+        // Appending unrelated valid task rows returns false and advances offset.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"id\":\"task/2\",\"refs\":[]}\n{\"id\":\"task/3\",\"refs\":[\"other\"]}\n").unwrap();
+        }
+        assert!(!cur.any_relevant(&path, |m| {
+            m.get("refs").and_then(Value::as_array).is_some_and(|a| a.iter().any(|r| r == "match"))
+        }));
+        // Coalesced repeat check with identical StatKey still returns false.
+        assert!(!cur.any_relevant(&path, |_| true));
+
+        // Appending a matching row returns true.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"id\":\"task/4\",\"refs\":[\"match\"]}\n").unwrap();
+        }
+        assert!(cur.any_relevant(&path, |m| {
+            m.get("refs").and_then(Value::as_array).is_some_and(|a| a.iter().any(|r| r == "match"))
+        }));
+        cur.sync(&path);
+
+        // Sentinel line without "id" (e.g. "{}\n" in bnw tests) fails open.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{}\n").unwrap();
+        }
+        assert!(cur.any_relevant(&path, |_| false));
+        cur.sync(&path);
+
+        // Partial line without trailing newline fails open.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"id\":\"task/5\"}").unwrap();
+        }
+        assert!(cur.any_relevant(&path, |_| false));
+
+        // Truncation / rewrite fails open.
+        std::fs::write(&path, "start\n").unwrap();
+        assert!(cur.any_relevant(&path, |_| false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

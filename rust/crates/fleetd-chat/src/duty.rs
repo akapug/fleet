@@ -1,0 +1,909 @@
+//! Duty 9 (`fleetd-chat`) on the front's shared [`Duty`] seam (`fleetd_infra::duty`).
+//!
+//! Serves only the Duty 9 routes backed by complete native implementations; all other Duty 9
+//! routes remain `not_implemented` in `ledger/routes-duty1.jsonl` until their native handlers land.
+//!
+//! Who may act as whom is gen3's: a mutating op acts as the CALLER's enrolled identity (gen3 `context["name"]`), and a
+//! request that names another seat refuses `join_refused` with gen3's sentence (fleetd/chatread/parts/join.py:191-193,
+//! 274-276; parts/joinrename.py rename). `chat.pending` is gen3's sender view of its own outbound rows
+//! (pending.rs; ops.py pending_op; client/cmd/fleet/main.go:1642-1644).
+
+
+use crate::error::ChatError;
+use crate::nativejoin::{roster_write, RosterAuthority, RosterWrite};
+use crate::readop::{self, Reader};
+use crate::roster;
+use crate::rotate_flush;
+use crate::settings::Settings;
+use crate::store::{dm_room, slug, ChatStore};
+use crate::wait::WakePlane;
+use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// The Duty 9 ops answered natively by [`ChatDuty`].
+/// `ledger/routes-duty1.jsonl` marks exactly these rows `"serve":"duty"`.
+pub const SERVED_OPS: [&str; 30] = [
+    "chat.ack",
+    "chat.caught_up",
+    "chat.delivered",
+    "chat.disown",
+    "chat.index",
+    "chat.join",
+    "chat.log_flush",
+    "chat.meld",
+    "chat.pending",
+    "chat.post",
+    "chat.post_prepare",
+    "chat.rapid_wait",
+    "chat.read",
+    "chat.redact",
+    "chat.rename",
+    "chat.restore_journal",
+    "chat.rooms",
+    "chat.rows",
+    "chat.rung",
+    "chat.search",
+    "chat.transport",
+    "chat.verify",
+    "chat.wait",
+    "chat.wait_carry",
+    "chat.wait_down",
+    "machine.key.rotate",
+    "meld.agreement",
+    "meld.block",
+    "meld.signer",
+    "room.relay",
+];
+
+/// Duty 9 on the front's seam, serving the chat store at `chat_dir` with keys/journal under `global`.
+pub struct ChatDuty {
+    pub(crate) store: ChatStore,
+    pub(crate) wake: Arc<WakePlane>,
+    pub(crate) watch: OnceLock<crate::wake::RoomWatch>,
+    pub(crate) publisher: OnceLock<crate::agreement::Publisher>,
+    pub(crate) root: PathBuf,
+    pub(crate) settings: Settings,
+    /// `fleet beacons`: the seat-reachability census, once the front binds duty 2's reads ([`ChatDuty::with_census`]).
+    pub(crate) census: Option<crate::beaconcensus::Beacons>,
+    /// `fleet chat retire-rooms`: bound by `fleetd-front` to duty 13's gc loop ([`ChatDuty::with_retire_rooms`]).
+    pub(crate) retire_rooms: Option<crate::chat_verbs::RetireRoomsFn>,
+    /// The room outbox's drain (crate::outbox), started by [`Duty::serving`] when `<root>/outbox.json` exists.
+    outbox: OnceLock<crate::outbox::Watch>,
+    /// The pane side the post door types a pane seat's read through ([`ChatDuty::with_pane`], gen3 compose.py
+    /// `posttime.bind_pane_wake(waker)`); None where the front binds none.
+    pub(crate) pane: Option<Arc<dyn crate::beaconpass::PaneSide + Send + Sync>>,
+}
+
+/// The `cli.run` verbs duty 9 answers (`ledger/rows.jsonl` `09-chat-melds`).
+pub const VERBS: [&str; 13] = [
+    "beacons",
+    "chat claims",
+    "chat council",
+    "chat council-abort",
+    "chat council-status",
+    "chat log-flush",
+    "chat restore-journal",
+    "chat retire-rooms",
+    "chat reveal",
+    "chat roster",
+    "chat seats",
+    "chat standup",
+    "chat verdict",
+];
+
+impl Drop for ChatDuty {
+    fn drop(&mut self) {
+        if let Some(publisher) = self.publisher.get() {
+            publisher.stop();
+        }
+        if let Some(outbox) = self.outbox.get() {
+            outbox.stop();
+        }
+        crate::rotate::settle();
+    }
+}
+
+impl ChatDuty {
+    fn build(chat_dir: &Path, root: &Path, publisher: OnceLock<crate::agreement::Publisher>) -> Self {
+        Self {
+            store: ChatStore::new(chat_dir, root),
+            wake: Arc::new(WakePlane::new()),
+            watch: OnceLock::new(),
+            publisher,
+            root: root.to_path_buf(),
+            settings: Settings::new(root),
+            census: None,
+            retire_rooms: None,
+            outbox: OnceLock::new(),
+            pane: None,
+        }
+    }
+
+    /// Construct over `chat_dir` (the front's `fleetd.chat_dir` under its state root, as gen3's
+    /// fleetd/chatread/_home.py:144-149 resolves it) and `root`, the front's state root: gen3 binds the chat store's
+    /// "global dir" to the state root (ops.py build: `_home.bind(chat_dir, state_root, lookup)`), so the key ring
+    /// (`<root>/keys`), the machine key, the registry and the settings are read there. Nothing is read or created at
+    /// construction time so Duty 9 never blocks the front's startup.
+    pub fn new(chat_dir: &Path, root: &Path) -> Self {
+        let publisher = OnceLock::new();
+        // Resume durable pending retractions/agreements in agreement-sent.json on resident startup
+        // without waiting for an incoming meld.block/meld.agreement RPC (gen3 compose.py / Publisher.__init__).
+        if root.join(crate::agreement::SENT_FILE).is_file() {
+            let _ = publisher.set(crate::agreement::Publisher::new(root));
+        }
+        Self::build(chat_dir, root, publisher)
+    }
+
+    /// Bind Duty 13's `retire-rooms` step so Duty 9 serves `fleet chat retire-rooms`.
+    pub fn with_retire_rooms(mut self, f: crate::chat_verbs::RetireRoomsFn) -> Self {
+        self.retire_rooms = Some(f);
+        self
+    }
+
+    /// Override the directory `settings.json` is read from (the estate's `_global` directory when `root`
+    /// is `<global>/fleetd-front`), updating the store, duty settings and any already-bound census together.
+    pub fn with_settings_root(mut self, settings_root: &Path) -> Self {
+        self.store = self.store.clone().with_settings_root(settings_root);
+        self.settings = Settings::new(settings_root);
+        if let Some(census) = self.census.as_mut() { census.set_settings(self.store.clone(), self.settings.clone()); }
+        self
+    }
+
+    /// Both roster doors use this front's one dispatch fold. No seat or chat duty is retained by the reader.
+    pub fn bind_review_view(&self, seats: &fleetd_seats::SeatsDuty, rows: Arc<crate::meld::review::ReadRows>) {
+        let (store, settings) = (self.store.clone(), self.settings.clone());
+        seats.bind_review_view(Arc::new(move |duty, call, args| {
+            crate::chat_read::serve_review(&store, &settings, duty, call, args, rows.as_ref())
+        }));
+    }
+
+    /// The same duty with `fleet beacons` served: the census over this store, duty 2's reads through `seats`, registry
+    /// pids proved under `proc_root`, and this duty's own wait plane as a wake path.
+    pub fn with_census(mut self, seats: Arc<dyn crate::beaconcensus::SeatSide>, proc_root: &Path) -> Self {
+        let census = crate::beaconcensus::Beacons::new(self.store.clone(), self.settings.clone(), seats, proc_root)
+            .with_plane(Arc::clone(&self.wake));
+        self.census = Some(census);
+        self
+    }
+
+    /// The same duty with the post door typing a pane seat's read into its idle pane at post time, through `side` and the
+    /// bound census's waker (the once-per-row ledger and pane cooldown the beacon pass shares).
+    pub fn with_pane(mut self, side: Arc<dyn crate::beaconpass::PaneSide + Send + Sync>) -> Self {
+        self.pane = Some(side);
+        self
+    }
+
+    /// One attended beacon pass fleet-wide (`fleet beacons --post` on fleetd's clock, crate::beaconpass), typing each seat
+    /// with no live beacon its way back through `side`; None when this duty serves no census. Its census rows are what the
+    /// pass's DEAF wake reads (crate::deafwake).
+    pub fn beacon_post(&self, side: &dyn crate::beaconpass::PaneSide) -> Option<crate::beaconpass::Posted> {
+        Some(self.census.as_ref()?.post(None, Some(side)))
+    }
+
+    /// Fresh held `/proc` census from the last `census.walk`, without triggering a new walk (`None` if absent/stale).
+    pub fn cached_seat_census(&self, seat: &str) -> Option<Arc<fleetd_seats::census::Census>> {
+        self.census.as_ref()?.seats().cached_census_for(seat)
+    }
+
+    /// Duty 2's seat side the bound census reads (the meeting-stall wake's reach check binds the same one); None when
+    /// this duty serves no census.
+    pub fn seat_side(&self) -> Option<Arc<dyn crate::beaconcensus::SeatSide>> {
+        self.census.as_ref().map(|c| Arc::clone(c.seats()))
+    }
+
+    /// Construct with an explicit [`crate::agreement::Publisher`] (for tests or shared resident wiring).
+    pub fn with_publisher(chat_dir: &Path, root: &Path, publisher: crate::agreement::Publisher) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(publisher);
+        Self::build(chat_dir, root, cell)
+    }
+
+    /// Lazily initialized off-request-path agreement publisher owned by this duty.
+    pub fn agreement_publisher(&self) -> &crate::agreement::Publisher {
+        self.publisher
+            .get_or_init(|| crate::agreement::Publisher::new(&self.root))
+    }
+
+    pub fn room_watch(&self) -> &crate::wake::RoomWatch {
+        self.watch.get_or_init(|| {
+            let w = crate::wake::RoomWatch::new(
+                &self.store.chat_dir,
+                Arc::new(crate::wake::PlaneSink(Arc::clone(&self.wake))),
+            );
+            let _ = w.start();
+            w
+        })
+    }
+
+    pub fn wake(&self) -> &Arc<WakePlane> {
+        &self.wake
+    }
+
+    pub(crate) fn reader<'a>(&'a self, seat: &'a str) -> Reader<'a> {
+        Reader { store: &self.store, settings: &self.settings, seat, root: &self.root }
+    }
+
+    pub fn store(&self) -> &ChatStore {
+        &self.store
+    }
+
+    /// Duty 9's settings view, for the resident passes the front mounts on duty 5's clock (`flushwatch::Pass`).
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Whether a wait of `seat` is parked on this resident now (gen3 `native.armed`).
+    pub fn parked(&self, seat: &str) -> bool {
+        self.wake.parked(seat)
+    }
+
+    /// The rooms the seat's waits here cannot read past (`WakePlane::blind`); empty when its scans advance everywhere.
+    pub fn blind(&self, seat: &str) -> Vec<String> {
+        self.wake.blind(seat)
+    }
+
+    /// One pass of the reach and review-wait clocks (crate::reach), acting through `seams`; the front's beacon pass runs it.
+    pub fn sweep_reach(&self, now: f64, seams: &dyn crate::deafwake::Seams) -> Result<crate::reach::Swept, String> {
+        crate::reach::sweep(&self.store, &self.settings, &self.root, now, seams)
+    }
+}
+
+/// Request-level write classifier for `chat.pending` (`writes_by_request: true`).
+/// Any non-empty `withdraw` or `expire_older` mutates ack state; otherwise the call is a read.
+pub fn chat_pending_writes(request: &Map<String, Value>) -> bool {
+    is_present_mutation(request.get("withdraw")) || is_present_mutation(request.get("expire_older"))
+}
+
+/// Request-level write classifier for `chat.post_prepare` (`writes_by_request: true`).
+/// A keyed prepare reserves/checks an operation key, matching Gen3 `writes=lambda r: "key" in r`.
+pub fn chat_post_prepare_writes(request: &Map<String, Value>) -> bool {
+    is_present_mutation(request.get("key"))
+}
+
+fn is_present_mutation(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Bool(true)) | Some(Value::Number(_)) => true,
+    }
+}
+
+impl Duty for ChatDuty {
+    fn number(&self) -> u8 {
+        9
+    }
+
+    /// A node front with a rooms' writer named (`<root>/outbox.json`) starts its outbox drain (gen3 compose.py:1232).
+    fn serving(&self) {
+        if self.root.join(crate::outbox::SETTINGS_FILE).exists() {
+            let key_of = crate::outbox::keys_in(self.store.settings_root().to_path_buf(), self.settings.foreign("seats.key_dir"));
+            self.outbox.get_or_init(|| crate::outbox::Watch::new(self.root.clone(), key_of)).start();
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(outbox) = self.outbox.get() {
+            outbox.stop();
+        }
+        crate::rotate::settle();
+    }
+
+    /// The chat duty's resident state: the rooms held parsed, the row-id index parses, the wake plane, the agreement
+    /// publisher and the beacon census. The crate's other process-wide memos are crate::heap_census's.
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        let mut out = crate::rows::census(&self.store);
+        out.extend(crate::rowindex::census(&self.store));
+        out.extend(self.wake.census());
+        if let Some(publisher) = self.publisher.get() {
+            out.extend(publisher.census());
+        }
+        if let Some(beacons) = &self.census {
+            out.extend(beacons.heap_census());
+        }
+        out
+    }
+
+    fn ops(&self) -> &[&'static str] {
+        &SERVED_OPS
+    }
+
+    fn verbs(&self) -> &[&'static str] {
+        &VERBS
+    }
+
+    fn writes(&self, op: &str) -> Option<Writes> {
+        match op {
+            WORDS_OP => Some(crate::chat_verbs::chat_words_writes as Writes),
+            "chat.pending" => Some(chat_pending_writes as Writes),
+            "chat.post_prepare" => Some(chat_post_prepare_writes as Writes),
+            _ => None,
+        }
+    }
+
+    fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        if call.caller.is_none() {
+            return Err(Refusal::new("authentication_required"));
+        }
+        match call.op {
+            WORDS_OP => Ok(self.words(call).to_value()),
+            "chat.rooms" => self.op_rooms(call),
+            "chat.read" => self.op_read(call),
+            "chat.pending" => self.op_pending(call),
+            "chat.verify" => self.op_verify(call),
+            "chat.search" => self.op_search(call),
+            "chat.join" => self.op_join(call),
+            "chat.disown" => self.op_disown(call),
+            "chat.rename" => self.op_rename(call),
+            "chat.log_flush" => self.op_log_flush(call),
+            "chat.restore_journal" => self.op_restore_journal(),
+            "chat.post_prepare" => self.op_post_prepare(call),
+            "chat.post" => self.op_post(call),
+            "chat.ack" => self.op_ack(call),
+            "chat.caught_up" => self.op_caught_up(call),
+            "chat.delivered" => self.op_delivered(call),
+            "chat.redact" => self.op_redact(call),
+            "chat.wait" => self.op_wait(call),
+            "chat.rung" => self.op_rung(call),
+            "chat.wait_down" => self.op_wait_down(call),
+            "chat.wait_carry" => self.op_wait_carry(call),
+            "chat.rapid_wait" => self.op_rapid_wait(call),
+            "chat.rows" => self.op_rows(call),
+            "chat.index" => self.op_index(),
+            "chat.transport" => self.op_transport(call),
+            "chat.meld" => self.op_meld(call),
+            "meld.block" => self.op_meld_block(call),
+            "meld.agreement" => self.op_meld_agreement(call),
+            "meld.signer" => self.op_meld_signer(call),
+            "machine.key.rotate" => self.op_machine_key_rotate(call),
+            "room.relay" => self.op_room_relay(call),
+            _ => Err(Refusal::new("unsupported_operation")),
+        }
+    }
+}
+
+impl ChatDuty {
+    /// `cli.run` verbs owned by duty 9: `fleet beacons`, `fleet chat seats|roster|claims|log-flush|restore-journal|retire-rooms|standup|council*|reveal|verdict`.
+    fn words(&self, call: &Call<'_>) -> CliAnswer {
+        let words = call.words();
+        let seats_side = self.census.as_ref().map(|c| c.seats.as_ref());
+        match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+            (Some("beacons"), _) => match &self.census {
+                Some(census) => census.serve(&words[1..]),
+                None => CliAnswer::refuse(2, "fleet beacons: duty 2's seat reads are not bound to this front's chat duty".to_owned()),
+            },
+            // gen3 client/cmd/fleet/route.go:200-202 routes both `fleet chat seats` and the `fleet chat roster`
+            // alias to serveChatSeats, and commandusage.go:113 says "fleet chat roster is the same": one handler.
+            (Some("chat"), Some("seats" | "roster")) => {
+                if fleetd_seats::SeatsDuty::requests_review(&words[2..]) {
+                    return match seats_side.and_then(|side| side.review_duty()) {
+                        Some(duty) => duty.review_view(call, &words[2..]),
+                        None => CliAnswer::refuse(2, "fleet chat seats: review eligibility UNKNOWN: seat register unbound".into()),
+                    };
+                }
+                crate::chat_read::serve_seats(&self.store, &self.settings, seats_side, &words[2..])
+            }
+            // gen3 client/cmd/fleet/route.go:1880 serveChatLogFlush: the verb forwards the raw words to the op's
+            // `chat.log_flush`; duty 9 serves them here on the same flush the resident's timer runs (one cursor).
+            (Some("chat"), Some("log-flush")) => crate::rotate_flush::serve_log_flush(&self.store, &words[2..]),
+            (Some("chat"), Some("restore-journal")) => {
+                crate::bootsettle::serve_restore_journal(&self.store, &words[2..])
+            }
+            (Some("chat"), Some("claims")) => {
+                let actor = call.caller_text("name").filter(|s| !s.is_empty());
+                crate::chat_read::serve_claims(&self.store, seats_side, actor, &words[2..])
+            }
+            (Some("chat"), Some("standup")) => crate::chat_verbs::serve_standup(&words[2..]),
+            (Some("chat"), Some(sub @ ("council" | "council-abort" | "council-status" | "reveal" | "verdict"))) => {
+                crate::chat_verbs::serve_council(sub, &words[2..])
+            }
+            (Some("chat"), Some("retire-rooms")) => {
+                crate::chat_verbs::serve_retire_rooms(self.retire_rooms.as_ref(), &words[2..])
+            }
+            _ => CliAnswer::refuse(2, format!("duty 9 claims no verb fleet {}", words.join(" "))),
+        }
+    }
+
+    /// gen3 fleetd/chatread/ops.py rooms_answer: rooms only, one line each (with --show-last, the room's last row as a
+    /// read prints it); DM lanes are never listed, a note says so.
+    fn op_rooms(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let me = caller_name(call)?;
+        let show_last = crate::render::truthy(call.request.get("show_last"));
+        Ok(Value::Object(readop::rooms_answer(&self.reader(&me), show_last, Some(readop::rooms_deadline(call.deadline)))))
+    }
+
+    /// gen3 fleetd/chatread/ops.py read_op: the lines a read prints, its notes and exit code, and the receipt per room
+    /// the client hands back through chat.delivered once the lines are written.
+    fn op_read(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let me = caller_name(call)?;
+        let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
+        readop::read_op(&self.reader(&me), call.request, any).map(Value::Object)
+    }
+
+    /// ops.py verify_op over signing.verify_answer: the room's payload and key-signature tally as gen3 prints it.
+    fn op_verify(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let me = caller_name(call)?;
+        let room = match call.request.get("room") {
+            None | Some(Value::Null) => readop::home_room(&self.reader(&me), call.request.get("client"))
+                .map_err(|why| Refusal::with("internal_error", format!("chat.verify: the caller's checkout does not read ({why})")))?,
+            Some(Value::String(r)) if !r.is_empty() => r.clone(),
+            Some(_) => return Err(Refusal::with("invalid_request", "chat.verify takes a string room")),
+        };
+        let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
+        let auth = readop::authorize_room_read(&self.reader(&me), &room, any)?;
+        let t = self.store.verify_room(&auth.target, Some(&auth.path));
+        let note = |f: &crate::types::VerifyRowResult, what: String| format!("fleet chat [{room}] row {} ({}) {what}", f.n, f.from);
+        let mut notes: Vec<String> = t.findings.iter().filter(|f| f.ksig == crate::store::STATE_BAD_SIG).map(|f| note(f, format!("BAD-SIG: {}", f.ksig_detail.as_deref().unwrap_or("?")))).collect();
+        notes.extend(t.findings.iter().filter(|f| f.state == "MISMATCH").map(|f| {
+            let stored = f.stored.clone().unwrap_or_else(|| "(no payload \u{2014} STRIPPED from a signed reply)".into());
+            let reply = f.reply_to.as_ref().map(|r| format!(" \u{2014} reply_to {r}")).unwrap_or_default();
+            note(f, format!("MISMATCH: signed {stored}, recomputes {}{reply}", f.payload))
+        }));
+        let mut lines = vec![
+            format!("fleet chat [{room}] verify: {} row{} \u{2014} {} ok, {} mismatch, {} legacy (signed pre-payload), {} unsigned", t.rows, if t.rows == 1 { "" } else { "s" }, t.ok, t.mismatch, t.legacy, t.chain_unsigned),
+            "  (self-consistency only \u{2014} the node cannot yet disclose a turn's payload, so a signed row's REMOTE binding stays 'turn observed', never re-verified)".into(),
+            format!("fleet chat [{room}] key signatures: {} VERIFIED, {} UNSIGNED, {} BAD-SIG (each row's stored bytes under its sender's own profile key)", t.verified, t.unsigned, t.bad_sig),
+        ];
+        let rc = if t.mismatch > 0 || t.bad_sig > 0 { crate::RC_FINDING } else if t.fault.is_some() { crate::RC_UNKNOWN } else { crate::RC_CLEAN };
+        if let Some(fault) = &t.fault {
+            let head = if rc == crate::RC_UNKNOWN { "UNKNOWN \u{2014} " } else { "" };
+            lines.push(format!("fleet chat [{room}] verify: {head}the room read reported {fault}, so a row it could not read is not checked"));
+        }
+        Ok(Value::Object(readop::answer(lines, notes, i64::from(rc))))
+    }
+
+    /// gen3 fleetd/chatread/ops.py search_op + search_lane_owed: stream live rooms and answer `{lines, notes, rc}`.
+    fn op_search(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let (me, req) = (caller_name(call)?, call.request);
+        let bad = || Refusal::with("invalid_request", "chat.search needs a pattern and string room, seat and since");
+        let pattern = match req.get("pattern") { Some(Value::String(s)) if !s.is_empty() => s.as_str(), _ => return Err(bad()) };
+        let opt_s = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(None), Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())), _ => Err(bad()) };
+        let opt_b = |k: &str| match req.get(k) { None | Some(Value::Null) => Ok(false), Some(Value::Bool(b)) => Ok(*b), _ => Err(bad()) };
+        let (room, seat, since, full, literal) = (opt_s("room")?, opt_s("seat")?, opt_s("since")?, opt_b("full")?, opt_b("literal")?);
+        let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
+        let pinned: Vec<(String, PathBuf)> = readop::authorize_search_rooms(&self.reader(&me), room, any)?
+            .into_iter()
+            .map(|a| (a.target, a.path))
+            .collect();
+        let (lines, notes, rc) = crate::search::search_answer(
+            &self.store, &self.settings, pattern, None, Some(&pinned), seat, since, full, literal, Some(call.deadline),
+        );
+        Ok(Value::Object(readop::answer(lines, notes, rc)))
+    }
+
+    fn signed_roster_write(&self, call: &Call<'_>, seat: &str) -> Result<RosterWrite, Refusal> {
+        let proof = RosterAuthority::Key {
+            public_key: call.caller_text("public_key_hex").unwrap_or_default(),
+            session: Some(call.caller_text("session_id").unwrap_or_default()),
+        };
+        roster_write(&self.store, seat, proof, Some(call.deadline)).map_err(refused_as_join)
+    }
+
+    fn op_join(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let started = std::time::Instant::now();
+        let me = caller_name(call)?;
+        if let Some(named) = opt_str(call.request, "seat")? {
+            if !named.trim().eq_ignore_ascii_case(&me) {
+                return Err(join_refused("--seat disagrees with the enrolled identity; use seat rename"));
+            }
+        }
+        let room = opt_join_str(call.request, "room", |r| !r.is_empty() && slug(r) == r, "room must be its canonical slug")?;
+        let room_source = opt_join_str(call.request, "room_source", |s| matches!(s, "explicit" | "derived" | "cleared"), "room source is invalid")?;
+        let cwd = opt_join_str(call.request, "cwd", |c| Path::new(c).is_absolute(), "cwd must be absolute")?;
+        let runtime = match call.request.get("runtime") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(obj)) if obj.is_empty() => None,
+            Some(rt) => match crate::nativejoin::runtime_metadata(rt) {
+                Ok(parsed) => Some(parsed),
+                Err(why) if why == crate::nativejoin::RUNTIME_NO_BACKEND => None,
+                Err(why) => return Err(join_refused(&why)),
+            },
+        };
+        let write = self.signed_roster_write(call, &me)?;
+        let entry = roster::join_held_with(&self.store, &me, roster::JoinOpts { room, room_source, cwd, runtime }, write)
+            .map_err(refused_as_join)?;
+        self.wake.notify();
+        let banner_room = entry.extra.get("home_room").and_then(Value::as_str).filter(|r| !r.is_empty())
+            .or(room).unwrap_or("main").to_string();
+        let spent_ms = started.elapsed().as_millis();
+        let budget_ms = self.store.settings().usize("chat.join_budget_ms") as u128;
+        let notes = (spent_ms > budget_ms).then(|| {
+            format!("fleet chat: note: this join took {spent_ms} ms, past chat.join_budget_ms ({budget_ms})")
+        }).into_iter().collect::<Vec<_>>();
+        let banner = format!(
+            "[fleet chat] seat '{}' in room {} \u{2014} mentions, DMs and @all wake you between tool calls. First action: arm your beacon with `fleet chat wait`.",
+            entry.seat, banner_room
+        );
+        let mut out = to_json(&entry)?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.extend([("lines".into(), json!([banner])), ("notes".into(), json!(notes)), ("rc".into(), json!(0)), ("room".into(), json!(banner_room))]);
+            if let Some(sid) = call.caller_text("session_id").filter(|s| !s.is_empty()) {
+                obj.insert("session".into(), json!(sid));
+            }
+        }
+        Ok(out)
+    }
+
+    fn op_disown(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let me = caller_name(call)?;
+        let named = opt_str(call.request, "seat")?.map(str::trim).unwrap_or(me.as_str());
+        if !named.eq_ignore_ascii_case(&me) {
+            return Err(join_refused("disown may only detach this exact native seat/session"));
+        }
+        let write = self.signed_roster_write(call, &me)?;
+        to_json(&roster::disown_held(&self.store, &me, write).map_err(refused_as_join)?)
+    }
+
+    /// gen3 parts/joinrename.py rename(): a stable operation key is required, the rename relabels only the caller's
+    /// own identity, and the new name is a seat token no other seat holds, checked before anything is written.
+    fn op_rename(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let me = caller_name(call)?;
+        let new = req_str(call.request, "new")?.trim();
+        if !matches!(opt_str(call.request, "key")?, Some(k) if !k.is_empty()) {
+            return Err(join_refused("rename needs a stable operation key"));
+        }
+        if let Some(old) = opt_str(call.request, "old")? {
+            if !old.trim().eq_ignore_ascii_case(&me) && new != me {
+                return Err(join_refused("rename may only relabel this enrolled identity"));
+            }
+        }
+        roster::seat_name(&self.store, new).map_err(refused_as_join)?;
+        if new == me {
+            return Ok(json!({"unchanged": true, "old_seat": me, "new_seat": new}));
+        }
+        if opt_bool(call.request, "dry_run")?.unwrap_or(false) {
+            return Ok(json!({
+                "dry_run": true, "old_seat": me, "new_seat": new,
+                "dm_redirect_from": dm_room(&me), "dm_redirect_to": dm_room(new),
+            }));
+        }
+        let write = self.signed_roster_write(call, &me)?;
+        to_json(&roster::rename_held(&self.store, &me, new, write).map_err(refused_as_join)?)
+    }
+
+    fn op_log_flush(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        // The op's own grammar: args[0] is a date override, rooms all (the verb's `--room R` filter is
+        // `rotate_flush::serve_log_flush`'s; gen3 keeps the two apart the same way, logflush.py parse_flush_args).
+        let date_override = opt_args_first(call.request)?;
+        to_json(&rotate_flush::log_flush(&self.store, date_override.as_deref(), None).map_err(map_err)?)
+    }
+
+    fn op_restore_journal(&self) -> Result<Value, Refusal> {
+        to_json(&rotate_flush::restore_journal(&self.store).map_err(map_err)?)
+    }
+}
+
+/// `chat.pending --seat S` for a seat other than the caller: the outbound view lists S's DM rows with their text, so
+/// naming another seat reads S's private lanes and holds to the lane rule `read --dm --seat S` holds to. Returns the
+/// full authorized alias set so projection and diagnostics stay aligned with the gate.
+pub(crate) fn pending_seat_owed(
+    duty: &ChatDuty,
+    me: &str,
+    seat: &str,
+    call: &Call<'_>,
+) -> Result<readop::AuthorizedSeat, Refusal> {
+    let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
+    readop::authorize_pending_seat(&duty.reader(me), seat, any)
+}
+
+/// Held pilot ops (gen3 `PHASE1_NATIVE_PILOT_OPS`): a route may hold these only for a verified seat.
+const HELD_PILOT_OPS: &[&str] = &["chat.rapid_wait", "chat.rung", "chat.wait"];
+
+/// A held pilot op's caller is not a verified seat (gen3 `NativeOpsGuard::intercept` refusal). Carried verbatim from
+/// gen3, where `op_not_native` is the native front's typed zero-side-effect hand-back. Gen5 asks no second front for
+/// it, but it is still this refusal's word: a seat's own long poll is the only one gen5 serves, so anything else is
+/// not native to this front's chat duty rather than a malformed request. The kept client treats the word as a
+/// deferral (`sock.IsNativeDeferral`), and a gen5 estate beside a gen3 native route must not turn it into a request
+/// fault.
+fn not_a_held_pilot_seat() -> Refusal {
+    Refusal::with("op_not_native", "a held pilot op is served only for a verified seat (a non-blank name and seat_id)")
+}
+
+/// The caller's enrolled identity name (gen3 `context["name"]`): every mutating op acts as it, never as a name the
+/// request carries. A held pilot admits only a verified seat (Call::seat: a name beside a seat_id): a name alone is not
+/// a seat, and a seat id alone is not a name (gen3 `0dbe0c73`). Other ops take the name with or without a seat, so a
+/// name with no seat still reaches that op's own refusal (`meld.block` says `not_a_seat`); a seat_id is never a name.
+pub(crate) fn caller_name(call: &Call<'_>) -> Result<String, Refusal> {
+    if HELD_PILOT_OPS.contains(&call.op) {
+        return call.seat().map(str::to_string).ok_or_else(not_a_held_pilot_seat);
+    }
+    let name = call.caller_text("name").map(str::trim).filter(|s| !s.is_empty());
+    name.map(str::to_string)
+        .ok_or_else(|| Refusal::with("invalid_request", "the caller's identity names no seat (no default identity)"))
+}
+
+/// gen3's refusal for a join, disown or rename it will not do (parts/join.py:333-334: `join_refused` with the reason).
+fn join_refused(why: &str) -> Refusal {
+    Refusal::with("join_refused", why)
+}
+
+fn refused_as_join(err: ChatError) -> Refusal {
+    match err {
+        ChatError::InvalidInput(msg) | ChatError::Conflict(msg) | ChatError::NotFound(msg) => join_refused(&msg),
+        other => map_err(other),
+    }
+}
+
+/// The seat an op acts as: always the caller's enrolled identity (`caller_name`). A request's `seat` never names
+/// whom a mutation acts as (gen3 acts as `context["name"]`: parts/join.py:191-193, ops.py pending_op).
+pub(crate) fn resolve_seat(call: &Call<'_>) -> Result<String, Refusal> {
+    caller_name(call)
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, Refusal> {
+    serde_json::to_value(value).map_err(|e| Refusal::with("internal_error", e.to_string()))
+}
+
+fn invalid(msg: impl Into<String>) -> Refusal {
+    Refusal::with("invalid_request", msg)
+}
+
+fn opt_join_str<'a>(map: &'a Map<String, Value>, key: &str, ok: impl FnOnce(&str) -> bool, why: &str) -> Result<Option<&'a str>, Refusal> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if ok(s) => Ok(Some(s.as_str())),
+        Some(_) => Err(join_refused(why)),
+    }
+}
+
+fn opt_field<'a, T>(map: &'a Map<String, Value>, key: &str, what: &str, parse: impl FnOnce(&'a Value) -> Option<T>) -> Result<Option<T>, Refusal> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => parse(v).map(Some).ok_or_else(|| invalid(format!("field '{key}' must be {what}"))),
+    }
+}
+
+pub(crate) fn req_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Refusal> {
+    opt_str(map, key)?.filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid(format!("missing required string field '{key}'")))
+}
+
+pub(crate) fn opt_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, Refusal> {
+    opt_field(map, key, "a string", Value::as_str)
+}
+
+pub(crate) fn opt_bool(map: &Map<String, Value>, key: &str) -> Result<Option<bool>, Refusal> {
+    opt_field(map, key, "a boolean", Value::as_bool)
+}
+
+pub(crate) fn opt_usize(map: &Map<String, Value>, key: &str) -> Result<Option<usize>, Refusal> {
+    opt_field(map, key, "a non-negative integer", |v| v.as_u64().and_then(|u| usize::try_from(u).ok()))
+}
+
+pub(crate) fn opt_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, Refusal> {
+    opt_field(map, key, "a non-negative integer", Value::as_u64)
+}
+
+fn opt_args_first(map: &Map<String, Value>) -> Result<Option<String>, Refusal> {
+    let Some(arr) = opt_field(map, "args", "an array", Value::as_array)? else { return Ok(None) };
+    let Some(first) = arr.first() else { return Ok(None) };
+    let s = first.as_str().ok_or_else(|| invalid("args entries must be strings"))?;
+    Ok((!s.trim().is_empty()).then(|| s.to_string()))
+}
+
+pub(crate) fn map_err(err: ChatError) -> Refusal {
+    let (code, msg) = match err {
+        ChatError::InvalidInput(m) | ChatError::RedirectLoop(m) | ChatError::RedirectDepth(m) => ("invalid_request", m),
+        ChatError::Unauthorized(m) => ("unauthorized", m),
+        ChatError::NotFound(m) => ("not_found", m),
+        ChatError::Conflict(m) | ChatError::KeyReused(m) => ("conflict", m),
+        ChatError::UnknownStorage(m) | ChatError::FlushFault(m) => ("storage_error", m),
+        ChatError::BadKey(m) | ChatError::SigningRequired(m) => ("signing_error", m),
+        ChatError::EvidenceRequired(m) => ("act_evidence_required", m),
+        ChatError::MeldProtocol(m) => ("meld_protocol", m),
+        ChatError::Io(e) => ("io_error", e.to_string()),
+        ChatError::Json(e) => ("invalid_request", e.to_string()),
+    };
+    Refusal::with(code, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::post::{post, PostOptions};
+    use fleetd_infra::duty::Roster;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    struct Nobody;
+    impl Roster for Nobody {
+        fn known(&self, _name: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let suffix = fleetd_infra::crypto::hex_encode(
+                &fleetd_infra::crypto::random_bytes::<8>().unwrap(),
+            );
+            let dir = std::env::temp_dir().join(format!("fleetd-chat-duty-{tag}-{suffix}"));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_call(duty: &ChatDuty, op: &str, req: Value, caller: Option<&Value>) -> Result<Value, Refusal> {
+        let map = req.as_object().cloned().unwrap_or_default();
+        duty.call(&Call {
+            op,
+            request: &map,
+            caller,
+            roster: &Nobody,
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+        })
+    }
+
+    #[test]
+    fn writes_classifier_covers_chat_pending() {
+        let scratch = Scratch::new("writes");
+        let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+        assert_eq!(duty.number(), 9);
+        assert!(duty.writes("chat.read").is_none());
+        let classify = duty.writes("chat.pending").expect("chat.pending must have writes classifier");
+        assert!(!classify(json!({"seat": "alpha"}).as_object().unwrap()));
+        assert!(!classify(json!({"seat": "alpha", "withdraw": null, "expire_older": ""}).as_object().unwrap()));
+        assert!(classify(json!({"seat": "alpha", "withdraw": "main:abc"}).as_object().unwrap()));
+        assert!(classify(json!({"seat": "alpha", "expire_older": "2026-12-03T00:00:00Z"}).as_object().unwrap()));
+    }
+
+    #[test]
+    fn refuses_unauthenticated_and_missing_seat_identity() {
+        let scratch = Scratch::new("auth");
+        let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+        assert_eq!(
+            run_call(&duty, "chat.rooms", json!({}), None).unwrap_err().reason,
+            "authentication_required"
+        );
+        let nameless = json!({"principal_id": "p-1"});
+        assert_eq!(
+            run_call(&duty, "chat.disown", json!({}), Some(&nameless))
+                .unwrap_err()
+                .reason,
+            "invalid_request"
+        );
+    }
+
+    /// A held pilot (`chat.wait`) admits a verified seat only. A name with no seat_id, and a seat_id
+    /// with no name, are the class gen3 `0dbe0c73` closed: a named principal is not a seat, and the refusal is
+    /// gen3's `op_not_native` (the native front's typed hand-back, carried so the kept client still reads it as a
+    /// deferral rather than a request fault).
+    /// gen3 chatread/ops.py `_keeper_wait` (tests/fleetd/test_recut.py): a seat has one waiter, its own session's. The old
+    /// session of a seat moved by `fleet seat fold --switch` arms none and is answered with its role; the lead's session,
+    /// on the same key, still waits.
+    #[test]
+    fn a_switchs_keeper_session_arms_no_waiter_and_is_told_its_role() {
+        let scratch = Scratch::new("keeper-wait");
+        let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+        std::fs::create_dir_all(scratch.0.join(".state/recuts")).unwrap();
+        let record = json!({"seat": "pilot-seat", "keeper_session": "sess-old", "lead_session": "sess-new", "ended": null,
+                            "keeper_file": "/k/pilot-seat.md", "running": [{"id": "b1", "kind": "shell", "what": "cargo build", "task": null}]});
+        std::fs::write(scratch.0.join(".state/recuts/pilot-seat.json"), record.to_string()).unwrap();
+        let seated = json!({"principal_id": "p-seat", "name": "pilot-seat", "seat_id": "seat-a"});
+        let err = run_call(&duty, "chat.wait", json!({"hold_ms": 0, "session": "sess-old"}), Some(&seated)).expect_err("keeper");
+        assert_eq!(err.reason, "keeper_session");
+        let brief = err.detail.unwrap_or_default();
+        assert!(brief.contains("session sess-old") && brief.contains("sess-new") && brief.contains("cargo build"), "{brief}");
+        assert!(run_call(&duty, "chat.wait", json!({"hold_ms": 0, "session": "sess-new"}), Some(&seated)).is_ok(), "the lead waits");
+    }
+
+    #[test]
+    fn a_held_pilot_wait_refuses_a_nameless_or_seatless_caller() {
+        let scratch = Scratch::new("pilot-seat");
+        let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+        let wait = json!({"hold_ms": 0});
+        for (case, caller) in [
+            ("nameless", json!({"principal_id": "p-nameless", "seat_id": "seat-a"})),
+            ("seatless named", json!({"principal_id": "p-named", "name": "pilot-seat"})),
+            ("empty seat id", json!({"principal_id": "p-1", "name": "pilot-seat", "seat_id": ""})),
+            ("blank seat id", json!({"principal_id": "p-1", "name": "pilot-seat", "seat_id": " \t"})),
+            ("empty name", json!({"principal_id": "p-1", "name": "", "seat_id": "seat-a"})),
+            ("blank name", json!({"principal_id": "p-1", "name": " \t", "seat_id": "seat-a"})),
+        ] {
+            let err = run_call(&duty, "chat.wait", wait.clone(), Some(&caller)).expect_err(case);
+            assert_eq!(err.reason, "op_not_native", "{case}");
+            assert!(
+                err.detail.as_deref().is_some_and(|d| !d.trim().is_empty()),
+                "{case}: a refusal names why: {err:?}"
+            );
+        }
+        let seated = json!({"principal_id": "p-seat", "name": "pilot-seat", "seat_id": "seat-a"});
+        assert!(
+            run_call(&duty, "chat.wait", wait.clone(), Some(&seated)).is_ok(),
+            "a verified seat still waits"
+        );
+        // The rule is the held class, not chat.wait alone: the other long polls refuse the same caller the same way.
+        let seatless = json!({"principal_id": "p-named", "name": "pilot-seat"});
+        for (op, req) in [
+            ("chat.rapid_wait", json!({"room": "main", "hold_ms": 0})),
+            ("chat.rung", json!({"ring": "no-such-ring"})),
+        ] {
+            let err = run_call(&duty, op, req, Some(&seatless)).expect_err(op);
+            assert_eq!(err.reason, "op_not_native", "{op}: {err:?}");
+        }
+    }
+
+    /// The identity store keys a seat by a fresh id beside its name (fleetd-seats identity/store/write.rs): a caller
+    /// acts as its name, and a seat_id with no name beside it is no name to act as.
+    #[test]
+    fn a_caller_acts_as_its_name_never_its_seat_id() {
+        let scratch = Scratch::new("seat-name");
+        let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+        let seated = json!({"principal_id": "p-a", "name": "seat-a", "seat_id": "4b1d9e0c2f7a4e3b"});
+        let joined = run_call(&duty, "chat.join", json!({"room": "ops"}), Some(&seated)).unwrap();
+        assert_eq!(joined["seat"], "seat-a");
+        let nameless = json!({"principal_id": "p-b", "seat_id": "9e8d7c6b5a4f3e2d"});
+        let err = run_call(&duty, "chat.join", json!({"room": "ops"}), Some(&nameless))
+            .expect_err("a seat_id alone is no name to join as");
+        assert_eq!(err.reason, "invalid_request", "{err:?}");
+    }
+
+    #[test]
+    fn end_to_end_duty_ops_work_on_real_store() {
+        let scratch = Scratch::new("e2e");
+        let duty = ChatDuty::new(&scratch.0.join("chat"), &scratch.0);
+        let caller = json!({"principal_id": "p-1", "name": "alice", "seat_id": "alice"});
+
+        let joined = run_call(&duty, "chat.join", json!({"room": "ops"}), Some(&caller)).unwrap();
+        assert_eq!(joined["seat"], "alice");
+
+        let seed = [7u8; 32];
+        let pk_hex = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::ed25519_public_key(&seed));
+        duty.store().install_public_key("bob", &pk_hex, false).unwrap();
+        let posted = post(
+            duty.store(),
+            "ops",
+            "bob",
+            "hello @alice check status",
+            &PostOptions {
+                sign_seed: Some(seed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(posted.id.is_some());
+
+        let rooms = run_call(&duty, "chat.rooms", json!({}), Some(&caller)).unwrap();
+        assert_eq!(rooms["lines"], json!(["  ops  1 msg"]));
+
+        let read_out = run_call(&duty, "chat.read", json!({"room": "ops", "since": "0"}), Some(&caller)).unwrap();
+        let lines = read_out["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = lines[0].as_str().unwrap();
+        assert!(line.ends_with("bob: hello @alice check status"), "a verified row prints clean: {line}");
+
+        let ver = run_call(&duty, "chat.verify", json!({"room": "ops"}), Some(&caller)).unwrap();
+        assert_eq!(ver["rc"], 0, "{ver}");
+        assert_eq!(ver["lines"][2], "fleet chat [ops] key signatures: 1 VERIFIED, 0 UNSIGNED, 0 BAD-SIG (each row's stored bytes under its sender's own profile key)");
+
+        let search = run_call(&duty, "chat.search", json!({"pattern": "status"}), Some(&caller)).unwrap();
+        assert_eq!(search["rc"], 0, "{search}");
+        let search_lines = search["lines"].as_array().unwrap();
+        assert_eq!(search_lines.len(), 1, "{search}");
+        assert!(search_lines[0].as_str().unwrap().contains("hello @alice check status"), "{search}");
+
+        let flush = run_call(&duty, "chat.log_flush", json!({}), Some(&caller)).unwrap();
+        assert!(flush["rows_flushed"].as_u64().unwrap() >= 1);
+
+        let disowned = run_call(&duty, "chat.disown", json!({}), Some(&caller)).unwrap();
+        assert_eq!(disowned["disowned"], true);
+
+        let renamed = run_call(
+            &duty,
+            "chat.rename",
+            json!({"old": "alice", "new": "alice-2", "key": "k-1", "dry_run": true}),
+            Some(&caller),
+        )
+        .unwrap();
+        assert_eq!(renamed["dry_run"], true);
+    }
+}

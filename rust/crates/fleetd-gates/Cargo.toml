@@ -1,0 +1,18 @@
+[package]
+name = "fleetd-gates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+# Duty 5's clock: the trunk keeper's watches are bodies this duty owns on it (src/watch.rs).
+fleetd-bones = { path = "../fleetd-bones" }
+# The canonical project registry read (registry_read: merge, authored_entry), which the declared gate's authority binds.
+fleetd-store = { path = "../fleetd-store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

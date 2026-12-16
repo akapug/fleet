@@ -1,0 +1,1399 @@
+//! Seat, session, compaction, directives, interrupts, beacon, clock, mood,
+//! owed-asks, chat-delivery and per-session state fact readers (said-done's are facts/saiddone.rs, mood-ask's facts/mood.rs).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::time::{civil_from_days, days_from_civil, UtcTimestamp, Zone};
+use serde_json::{json, Map, Value};
+
+use super::{read_json_opt, LiveFactContext, LiveReader};
+
+/// The seat, session, compaction, directives, interrupts, beacon, clock, mood, owed-asks, chat-delivery, said-done and
+/// session-state readers, by fact name ([`super::live_reader`]).
+pub(crate) static READERS: &[(&str, LiveReader)] = &[
+    ("seat.of", read_seat_of), ("seat.chat_name", read_seat_chat_name), ("seat.chat_session", read_seat_chat_session),
+    ("seat.record", read_seat_record), ("seat.names", read_seat_names), ("seat.sessions", read_seat_sessions),
+    ("spawn.roles", read_spawn_roles), ("prompt.provenance", read_prompt_provenance),
+    ("sessionstart.answer", read_sessionstart_answer), ("compaction.carry", read_compaction_carry),
+    ("directives.scope_note", read_directives_scope_note), ("directives.prompt_lines", read_directives_prompt_lines),
+    ("refocus.turn", read_refocus_turn), ("ownerask.prompt_lines", read_ownerask_prompt_lines),
+    ("interrupts.take", read_interrupts_take), ("beacon.stopped", read_beacon_stopped),
+    ("beacon.wake_state", read_beacon_wake_state), ("clock.time", |c, _| Ok(json!(c.now_epoch))),
+    ("clock.owner_tomorrow", read_clock_owner_tomorrow), ("mood.checkin", super::mood::read_checkin),
+    ("mood.asked", super::mood::read_asked), ("owedasks.due", read_owedasks_due),
+    ("owedasks.reviews", read_owed_source), ("owedasks.invites", read_owed_source),
+    ("chatdelivery.entry", read_chatdelivery_entry), ("chatdelivery.heads", read_chatdelivery_heads),
+    ("chatdelivery.rest", read_chatdelivery_rest), ("saecho.pending", read_saecho_pending),
+    ("saiddone.turn", super::saiddone::read_turn), ("saiddone.state", super::saiddone::read_state),
+    ("state.session", read_state_session),
+];
+
+fn req_seat<'a>(fact: &str, args: &'a Value) -> Result<&'a str, String> {
+    args.as_str().filter(|s| !s.is_empty()).ok_or_else(|| format!("{fact} wants a seat string"))
+}
+
+fn single_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+}
+
+fn valid_chat_name(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > fleetd_infra::seat_name::SEAT_NAME_MAX { return None; }
+    let recut = t.strip_suffix(".keeper").unwrap_or(t);
+    fleetd_infra::seat_name::valid_name(recut).then(|| recut.to_string())
+}
+
+pub(crate) fn resolved_seat(ctx: &LiveFactContext) -> Option<String> {
+    seat_of(ctx.scalars.seat.as_deref(), &ctx.environ, ctx.session_id(), &ctx.state_root, &ctx.chat_dir(), &ctx.global_dir)
+}
+
+/// `seat.of` (gen3 `rungs::seat_of_checked`): the seat the call names (its authenticated context), else the one the chat
+/// roster binds to its session (`seatwho.seat_for_session`: a current binding wins over one of the seat's past sessions,
+/// ties by name), else the environment's, else the one its session record binds; then the keeper step (gen3
+/// `home.keeper_or`, rungs/_seat.py `of`): the old session of a seat moved by `fleet seat fold --switch` is
+/// `<seat>.keeper`, which has no inbox, no waiter and no stop hold (fleetd_seats::foldswitch::as_keeper).
+pub(crate) fn seat_of(named: Option<&str>, environ: &std::collections::BTreeMap<String, String>, session: Option<&str>,
+                      state_root: &std::path::Path, chat_dir: &std::path::Path, global_dir: &std::path::Path) -> Option<String> {
+    let seat = seat_named(named, environ, session, state_root, chat_dir)?;
+    Some(match session {
+        Some(sid) if !seat.ends_with(fleetd_seats::foldswitch::KEEPER_SUFFIX) => fleetd_seats::foldswitch::as_keeper(global_dir, &seat, sid),
+        _ => seat,
+    })
+}
+
+fn seat_named(named: Option<&str>, environ: &std::collections::BTreeMap<String, String>, session: Option<&str>,
+              state_root: &std::path::Path, chat_dir: &std::path::Path) -> Option<String> {
+    if let Some(s) = named.filter(|s| !s.is_empty()) { return Some(s.to_string()); }
+    if let Some(found) = session.and_then(|sid| roster_seat(chat_dir, sid)) { return Some(found); }
+    for key in ["FLEET_SEAT", "FLEET_CHAT_NAME", "MELD_CHAT_NAME"] {
+        if let Some(val) = environ.get(key).and_then(|v| valid_chat_name(v)) { return Some(val); }
+    }
+    session
+        .filter(|sid| single_path_segment(sid))
+        .and_then(|sid| read_json_opt(&state_root.join("sessions").join(format!("{sid}.json"))).ok().flatten())
+        .and_then(|d| d.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// `seatwho.seat_for_session`: the roster's seat whose current session is `session`, else one that held it.
+pub(crate) fn roster_seat(chat_dir: &std::path::Path, session: &str) -> Option<String> {
+    fleetd_chat::roster::seat_for_session(chat_dir, session)
+}
+
+/// `chat_delivery.rest_sig`: the seat's rest record's lstat sig with full-ns epochs (gen3 `hold.path`, the seat domain's
+/// one rest path, `fleetd_seats::lifecycle::rest_path`), None when there is none; Err when it cannot be read.
+pub(crate) fn rest_sig(global_dir: &std::path::Path, seat: &str) -> Result<Option<String>, ()> {
+    if !fleetd_infra::seat_name::valid_name(seat) {
+        return Ok(None);
+    }
+    match fs::symlink_metadata(fleetd_seats::lifecycle::rest_path(global_dir, seat)) {
+        Ok(m) => {
+            let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
+            let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+            Ok(Some(format!("{}:{}:{}:{mtime_ns}:{ctime_ns}", m.dev(), m.ino(), m.len())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// gen3 `hold.held` (Rust: `stopguard.rs` `delivery_held`): the seat's rest stands. A record that is ended, or whose
+/// `until` has passed, holds nothing (the seat-rest directory keeps every ended record); one that will not read holds, as
+/// UNREADABLE OWNER INTENT HOLDS WAKERS. [`rest_sig`] only says whether the record changed; this says whether it rests.
+pub(crate) fn rest_held(global_dir: &std::path::Path, seat: &str, now: f64) -> bool {
+    match fleetd_seats::lifecycle::read_rest(global_dir, seat) {
+        fleetd_seats::lifecycle::RestReading::Unreadable(_) => true,
+        reading => reading.standing(now).is_some(),
+    }
+}
+
+/// `sessionstart.answer` (`crate::sessionstart::answer`): the caller the duty read natively, through the front's seam; a
+/// context with none read answers as a caller with no key.
+fn read_sessionstart_answer(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let (caller, seam) = ctx.session_start();
+    let unread;
+    let caller = match caller {
+        Some(caller) => caller,
+        None => {
+            unread = crate::sessionstart::Caller::read(&ctx.environ, &crate::sessionstart::Reading { key_dir: None, fleet_home: None, seam: None, authenticated: None });
+            &unread
+        }
+    };
+    Ok(crate::sessionstart::answer(&crate::sessionstart::Answering {
+        payload: &ctx.payload,
+        caller,
+        seam,
+        global_dir: &ctx.global_dir,
+        settings: &ctx.settings,
+        daemon_home: ctx.session_start_home.as_deref(),
+    }))
+}
+
+fn read_seat_of(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> { Ok(json!({ "seat": resolved_seat(ctx) })) }
+
+/// The caller's declared seat name (gen3 `home.chat_name`): FLEET_CHAT_NAME, else MELD_CHAT_NAME, when it is a seat name.
+pub(crate) fn chat_name(environ: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    environ.get("FLEET_CHAT_NAME").or_else(|| environ.get("MELD_CHAT_NAME")).and_then(|v| valid_chat_name(v))
+}
+
+fn read_seat_chat_name(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    Ok(chat_name(&ctx.environ).map_or(Value::Null, Value::String))
+}
+
+fn read_seat_chat_session(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let s = ctx.environ.get("FLEET_CHAT_SESSION").filter(|v| !v.is_empty()).map(String::as_str).or_else(|| ctx.session_id());
+    Ok(s.map_or(Value::Null, |v| Value::String(v.to_string())))
+}
+
+const SEAT_RECORD_CACHE_MAX: usize = 512;
+const SEAT_RECORD_CACHE_MAX_BYTES: usize = 16 << 20;
+const SEAT_RECORD_ENTRY_MAX_BYTES: usize = 256 << 10;
+const SEAT_RECORD_MAX_BYTES: u64 = 1 << 20;
+const SEAT_RECORD_RACY_NS: i64 = 2_000_000_000;
+
+type SeatStamp = (u64, u64, u64, i64, i64);
+type SeatRecordSlot = (u64, SeatStamp, usize, Arc<Value>);
+
+#[derive(Default)]
+struct SeatRecordCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<PathBuf, SeatRecordSlot>,
+    order: BTreeMap<u64, PathBuf>,
+}
+
+impl SeatRecordCache {
+    fn entry_bytes(path: &Path, val: &Value) -> usize {
+        use fleetd_infra::heap::bytes_of;
+        let path_bytes = bytes_of(path) as usize;
+        let val_bytes = bytes_of(val) as usize;
+        let slot_overhead = std::mem::size_of::<(PathBuf, SeatRecordSlot)>()
+            + std::mem::size_of::<(u64, PathBuf)>();
+        path_bytes
+            .saturating_mul(2)
+            .saturating_add(val_bytes)
+            .saturating_add(slot_overhead)
+    }
+
+    fn remove_path(&mut self, path: &Path) {
+        if let Some((old_tick, _, old_bytes, _)) = self.entries.remove(path) {
+            self.order.remove(&old_tick);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+    }
+
+    fn insert_bounded(
+        &mut self,
+        path: PathBuf,
+        stamp: SeatStamp,
+        arc: Arc<Value>,
+        max_entries: usize,
+        max_total_bytes: usize,
+        max_entry_bytes: usize,
+    ) -> bool {
+        self.remove_path(&path);
+        let cost = Self::entry_bytes(&path, &arc);
+        if cost > max_entry_bytes || cost > max_total_bytes || max_entries == 0 {
+            return false;
+        }
+        while self.entries.len() >= max_entries
+            || self.total_bytes.saturating_add(cost) > max_total_bytes
+        {
+            let Some((_, oldest)) = self.order.pop_first() else { break };
+            if let Some((_, _, old_bytes, _)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.order.insert(tick, path.clone());
+        self.entries.insert(path, (tick, stamp, cost, arc));
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+        true
+    }
+}
+
+static SEAT_RECORD_CACHE: OnceLock<Mutex<SeatRecordCache>> = OnceLock::new();
+
+fn seat_record_cache() -> &'static Mutex<SeatRecordCache> {
+    SEAT_RECORD_CACHE.get_or_init(Default::default)
+}
+
+/// Bounded seat-record, live-settings, vendor-comms, and waiter-hint caches for the front's heap census.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::{bytes_of, Reading};
+    let mut out = Vec::new();
+    if let Some(cache) = SEAT_RECORD_CACHE.get() {
+        out.push(Reading::new(
+            "hooks.seat.records",
+            "facts/seat.rs:SEAT_RECORD_CACHE",
+            "SEAT_RECORD_CACHE_MAX / SEAT_RECORD_CACHE_MAX_BYTES",
+        )
+            .bound(SEAT_RECORD_CACHE_MAX)
+            .bound_bytes(SEAT_RECORD_CACHE_MAX_BYTES as u64)
+            .read(cache, |r, held| {
+                r.entries(held.entries.len()).bytes(held.total_bytes as u64)
+            }));
+    }
+    if let Some(cache) = LIVE_SETTINGS_CACHE.get() {
+        out.push(Reading::new("hooks.seat.live_settings", "facts/seat.rs:LIVE_SETTINGS_CACHE", "LIVE_SETTINGS_CACHE_MAX")
+            .bound(LIVE_SETTINGS_CACHE_MAX)
+            .read(cache, |r, held| {
+                let bytes: usize = held
+                    .iter()
+                    .map(|(k, _, v)| bytes_of(k) as usize + bytes_of(&**v) as usize)
+                    .sum();
+                r.entries(held.len()).bytes(bytes as u64)
+            }));
+    }
+    out.extend(fleetd_seats::record::vendor_comms_census());
+    out.extend(fleetd_seats::census::waiter_hint_census());
+    out.extend(fleetd_seats::foldswitch::census());
+    out.extend(super::state_claim::host_dts_census());
+    out.extend(crate::settle::runtime_session::census());
+    out
+}
+
+fn settled_seat_stamp(meta: &fs::Metadata) -> Option<SeatStamp> {
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_ns = meta.mtime().checked_mul(1_000_000_000)?.checked_add(meta.mtime_nsec())?;
+    let ctime_ns = meta.ctime().checked_mul(1_000_000_000)?.checked_add(meta.ctime_nsec())?;
+    let now = fleetd_infra::time::unix_now_ns()?;
+    (now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(SEAT_RECORD_RACY_NS))
+        .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
+}
+
+pub(super) fn read_json_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
+    read_seat_record_cached(path)
+}
+
+fn read_seat_record_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
+    let pre_stamp = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => settled_seat_stamp(&m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(()),
+    };
+    if let Some(stamp) = pre_stamp {
+        if let Ok(mut guard) = seat_record_cache().lock() {
+            if let Some((old_tick, cached_stamp, _, cached_val)) = guard.entries.get_mut(path) {
+                if *cached_stamp == stamp {
+                    let prev = *old_tick;
+                    let hit = Arc::clone(cached_val);
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let next = guard.tick;
+                    if let Some(entry) = guard.entries.get_mut(path) {
+                        entry.0 = next;
+                    }
+                    if let Some(p) = guard.order.remove(&prev) {
+                        guard.order.insert(next, p);
+                    }
+                    return Ok(Some(hit));
+                }
+            }
+        }
+    }
+    let (bytes, _, meta) = match fleetd_infra::fs::read_no_follow_meta(path, SEAT_RECORD_MAX_BYTES, false) {
+        Ok(got) => got,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let val: Value = fleetd_infra::json::decode(&bytes).map_err(|_| ())?;
+    let arc = Arc::new(val);
+    if bytes.len() > SEAT_RECORD_ENTRY_MAX_BYTES {
+        if let Ok(mut guard) = seat_record_cache().lock() {
+            guard.remove_path(path);
+        }
+    } else if let Some(stamp) = settled_seat_stamp(&meta) {
+        if let Ok(mut guard) = seat_record_cache().lock() {
+            guard.insert_bounded(
+                path.to_path_buf(),
+                stamp,
+                Arc::clone(&arc),
+                SEAT_RECORD_CACHE_MAX,
+                SEAT_RECORD_CACHE_MAX_BYTES,
+                SEAT_RECORD_ENTRY_MAX_BYTES,
+            );
+        }
+    } else if let Ok(mut guard) = seat_record_cache().lock() {
+        guard.remove_path(path);
+    }
+    Ok(Some(arc))
+}
+
+/// `seat.record`: the seat register's record (`<front state root>/seats/<seat>.json`), with `family_word` beside its own fields:
+/// the canonical model-family word the seat-naming canon resolves for it (`fleetd_seats::record::family_word` over the
+/// `seats.name_families` setting: model, upstream model, family, provider, harness). A native Claude seat's record names
+/// no family (12-12: cred-steward-seat-next, fleet-seats-expert carry `family: null`, `model: claude-opus-5-5`), and a qwen
+/// seat's says `qwen4` where the owner says qwen; both read their family through this word. None resolves: no
+/// `family_word`, never a guess.
+fn read_seat_record(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let seat = req_seat("seat.record", args)?;
+    if !fleetd_infra::seat_name::valid_name(seat) {
+        return Ok(Value::Null);
+    }
+    let path = ctx.front_state_root().join("seats").join(format!("{seat}.json"));
+    match read_seat_record_cached(&path) {
+        Ok(Some(raw)) => match &*raw {
+            Value::Object(map) => {
+                let mut map = map.clone();
+                let key = fleetd_seats::record::NAME_FAMILIES_KEY;
+                let words = fleetd_seats::record::name_families_of(ctx.settings.get(key).or_else(|| super::catalog_default(key)));
+                if let Ok(word) = fleetd_seats::record::family_word(&fleetd_seats::record::NameFacts::of_map(&map), &words) {
+                    map.insert("family_word".into(), Value::String(word));
+                }
+                Ok(Value::Object(map))
+            }
+            v => Ok(v.clone()),
+        },
+        Ok(None) => Ok(Value::Null),
+        Err(()) => Ok(json!({ "not_moved": "seat.record_unreadable" })),
+    }
+}
+
+/// `seat.names`: every seat the register holds a record for (`<front state root>/seats/<seat>.json`, a valid seat name), sorted.
+fn read_seat_names(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let mut out: Vec<String> = fs::read_dir(ctx.front_state_root().join("seats")).ok().into_iter().flatten().flatten()
+        .filter_map(|e| { let p = e.path(); (p.extension().and_then(|s| s.to_str()) == Some("json")).then(|| p.file_stem()?.to_str().map(str::to_string)).flatten() })
+        .filter(|s| fleetd_infra::seat_name::valid_name(s))
+        .collect();
+    out.sort();
+    Ok(Value::Array(out.into_iter().map(Value::String).collect()))
+}
+
+/// `prompt.provenance`: whose this UserPromptSubmit prompt is, by what the hook can know when it runs. `"owner"`: its own
+/// transcript record is written, holds these words, and is the owner's (`owner_provenance::hook_prompt`, the reader the
+/// owner-ask and posture lanes share). `"typed"`: typed at the pane (gen3 moments' TYPED: no machine stamp, no machine
+/// frame; `prompt_lanes::classify_prompt_arrival`) with its record not yet written, which is the usual case at hook time
+/// (the harness writes the record after UserPromptSubmit; 12-08 measured). `"relayed"`: anything else, a framed or
+/// stamped arrival or a written record that proves another writer (fleet typed it).
+fn read_prompt_provenance(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    use crate::settle::owner_provenance::{hook_prompt, HookPrompt};
+    let prompt = ctx.payload.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let said = if crate::prompt_lanes::classify_prompt_arrival(&ctx.payload, prompt) != "typed" {
+        "relayed"
+    } else {
+        match hook_prompt(&ctx.payload, prompt, &ctx.global_dir, &ctx.settings) {
+            HookPrompt::Owner => "owner",
+            HookPrompt::Unwritten => "typed",
+            HookPrompt::Other => "relayed",
+        }
+    };
+    Ok(Value::String(said.into()))
+}
+
+fn read_seat_sessions(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let mut out: Vec<String> = fs::read_dir(ctx.state_root.join("sessions")).ok().into_iter().flatten().flatten()
+        .filter_map(|e| { let p = e.path(); (p.extension().and_then(|s| s.to_str()) == Some("json")).then(|| p.file_stem()?.to_str().map(str::to_string)).flatten() })
+        .collect();
+    out.sort();
+    Ok(Value::Array(out.into_iter().map(Value::String).collect()))
+}
+
+fn read_spawn_roles(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    if let Some(arr) = ctx.settings.get("culture.roles").or_else(|| ctx.settings.get("spawn.roles")).and_then(Value::as_array) {
+        return Ok(Value::Array(arr.iter().filter_map(|v| v.as_str().map(|s| Value::String(s.to_string()))).collect()));
+    }
+    Ok(read_json_opt(&ctx.global_dir.join(".state/culture/roles.json")).ok().flatten().filter(Value::is_array).unwrap_or_else(|| json!([])))
+}
+
+const LIVE_SETTINGS_CACHE_MAX: usize = 16;
+type LiveSettingsStamp = (u64, u64, u64, i64, i64, i64, i64);
+type LiveSettingsEntry = (PathBuf, LiveSettingsStamp, Arc<Value>);
+
+static LIVE_SETTINGS_CACHE: OnceLock<Mutex<Vec<LiveSettingsEntry>>> = OnceLock::new();
+
+fn live_settings_stamp(meta: &fs::Metadata) -> LiveSettingsStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+/// Stat-validated, symlink-refusing, 2s-settle-guarded cache of `<global_dir>/settings.json` shared
+/// by `live_setting`, `live_carry_settings`, `owed_by::setting`, and `powercompact::Knobs`.
+pub(crate) fn live_settings_doc(global_dir: &Path) -> Option<Arc<Value>> {
+    let path = global_dir.join("settings.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            if let Some(cache) = LIVE_SETTINGS_CACHE.get() {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != &path);
+            }
+            return None;
+        }
+    };
+    let stamp = live_settings_stamp(&meta);
+    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let settled = fleetd_infra::time::unix_now_ns().is_some_and(|now| now - mtime_ns.max(ctime_ns) >= 2_000_000_000);
+    let cache = LIVE_SETTINGS_CACHE.get_or_init(Default::default);
+    if settled {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
+            let doc = Arc::clone(&held[pos].2);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            return Some(doc);
+        }
+    }
+    let bytes = fleetd_infra::fs::read_regular(&path).ok()?;
+    let doc = Arc::new(fleetd_infra::json::decode::<Value>(&bytes).ok()?);
+    let post_ok = settled
+        && fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .is_some_and(|m| live_settings_stamp(&m) == stamp);
+    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(p, _, _)| p != &path);
+    if post_ok {
+        while held.len() >= LIVE_SETTINGS_CACHE_MAX {
+            held.remove(0);
+        }
+        held.push((path, stamp, Arc::clone(&doc)));
+    }
+    Some(doc)
+}
+
+pub(crate) fn live_setting(ctx: &LiveFactContext, key: &str) -> Option<Value> {
+    if let Some(doc) = live_settings_doc(&ctx.global_dir) {
+        if let Some(m) = doc.as_object() {
+            if let Some(val) = m.get(key) {
+                return Some(val.clone());
+            }
+        }
+    }
+    ctx.settings.get(key).cloned()
+}
+
+/// The settings a card rendered now reads: the call's loaded settings under the fleet global's `settings.json` as it
+/// stands at this start, because the standing-grants card is what the owner has pinned *now*, never at load time (gen3's
+/// render reads `settings.get`, live). A read that fails keeps the loaded value.
+fn live_carry_settings(ctx: &LiveFactContext) -> std::collections::BTreeMap<String, Value> {
+    let mut settings = (*ctx.settings).clone();
+    if let Some(doc) = live_settings_doc(&ctx.global_dir) {
+        if let Some(m) = doc.as_object() {
+            for k in [fleetd_store::grants::RECORDS_SETTING, fleetd_store::grants::MAX_CHARS_SETTING] {
+                if let Some(v) = m.get(k) { settings.insert(k.to_string(), v.clone()); }
+            }
+        }
+    }
+    settings
+}
+
+/// gen3 `workingset`: the PreCompact handoff notice's file under the session dir, its head, how long it describes this
+/// compaction, its line cut and how many of its lines ride (`NAG_FILE`, `NAG_HEAD`, `NAG_FRESH_S`, `LINE_CHARS`, `CAPS["nag"]`).
+const NAG_FILE: &str = "precompact-nag.txt";
+const NAG_HEAD: &str = "The PreCompact handoff check said:";
+const NAG_FRESH_S: f64 = 3600.0;
+const NAG_LINE_CHARS: usize = 220;
+const NAG_LINES: usize = 4;
+/// A start that is no power-compaction fold carries no composed block (gen3's `compaction.block`: goal, working set,
+/// promises, rules); gen3's Rust carry said so in these words when no composer answered (r1_facts.rs NO_FRONT_CARRY_HEAD).
+pub const UNCOMPOSED_CARRY_HEAD: &str = "[fleet carry] The after-compaction carry (goal, working set, promises, rules) is composed only \
+     for a power-compaction fold, and this start is none; the lines below are all it carries.";
+
+/// gen3 `workingset.take_nag(sid, consume=False)` + `nag_text`: the pending handoff notice under the session dir, fresh
+/// for an hour, as the carry shows it, with the (dev, ino, size, mtime_ns) stamp `consume_nag` removes it by. None when
+/// the file is absent, unreadable, stale or blank.
+fn pending_nag(ctx: &LiveFactContext, sid: &str) -> Option<(String, Value)> {
+    let path = crate::settle::session_dir(&ctx.global_dir, sid).join(NAG_FILE);
+    // fail-open-allow: gen3 workingset.take_nag answers [] on any OSError; no notice is the absent file's meaning
+    let (raw, meta) = fleetd_infra::fs::capture_no_follow(&path).ok()?;
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    if ctx.now_epoch - (mtime_ns as f64 / 1e9) >= NAG_FRESH_S { return None; }
+    let text = String::from_utf8_lossy(&raw);
+    let cut = |s: String| if s.chars().count() <= NAG_LINE_CHARS { s } else { s.chars().take(NAG_LINE_CHARS - 3).collect::<String>() + "..." };
+    let lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(NAG_LINES).map(|l| cut(format!("  {l}"))).collect();
+    if lines.is_empty() { return None; }
+    let stamp = json!({"session": sid, "dev": meta.dev() as i64, "ino": meta.ino() as i64, "size": meta.len() as i64, "mtime_ns": mtime_ns});
+    Some((std::iter::once(NAG_HEAD.to_string()).chain(lines).collect::<Vec<_>>().join("\n"), stamp))
+}
+
+/// `compaction.carry` (gen3 `compaction.for_hook`, its Rust twin r1_facts.rs `read_compaction_carry`): a power-compact
+/// seat's SessionStart(compact) carries its fold; every other compact or resume start carries the recovery pointer (with
+/// `inject.enabled` off, only while it fits `min(200, inject.max_bytes)` bytes; on, under the uncomposed head and after
+/// the pending handoff notice), the standing-grants card, and on a compact the delegated results. Nothing here reads a
+/// per-session carry document: no gen5 or gen3 code ever wrote one (prebug-cascade-1209 row 5).
+fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    // gen3 for_hook: a carry is composed only for a session whose transcript is a .jsonl.
+    let carried = ctx.session_id().filter(|s| !s.is_empty()).filter(|_| {
+        ctx.payload.get("transcript_path").and_then(Value::as_str).is_some_and(|t| t.ends_with(".jsonl"))
+    });
+    // gen3 for_hook's carry arm: a power-compact seat's SessionStart(compact) carries its fold (crate::powercompact), only
+    // while the hook injects at all (`inject.enabled`).
+    let inject_on = ctx.settings.get("inject.enabled").and_then(Value::as_bool).unwrap_or(false);
+    let session = ctx.session_id().unwrap_or("");
+    let caller_seat = crate::powercompact::caller_seat(ctx.bound.as_ref(), session, || resolved_seat(ctx));
+    let (chat_dir, fab_home) = (ctx.chat_dir(), ctx.fab_home());
+    // The STANDING GRANTS card (gen3 cf5730477f62, fleetd_store::grants) rides the carry into the seat's user
+    // channel on every compaction, independent of power-compact and of `inject.enabled`: a standing grant is the owner's
+    // own words, not a fold artifact, and the harness ranks hook text under its own "commit or push only when the user
+    // asks" where this typed text binds. Rendered fresh each start from the setting and the owner-words record as they
+    // stand; "" when the seat has none, so the carry is unchanged for every seat the owner has not granted.
+    let card = match &caller_seat {
+        crate::powercompact::CallerSeat::Seat(seat) => {
+            fleetd_store::grants::card(&ctx.global_dir, &live_carry_settings(ctx), seat.as_deref())
+        }
+        crate::powercompact::CallerSeat::Mismatch { .. } => String::new(),
+    };
+    // What the same SessionStart(compact) answer carries beside this note: the session-start line (the
+    // `sessionstart.answer` fact, read again here; it plans the join and writes nothing). The whole answer is held
+    // inside the seat's inline cap, never this note alone (crate::powercompact::fold_carry).
+    let compact = ctx.payload.get("source").and_then(Value::as_str) == Some("compact");
+    let beside = if inject_on && compact {
+        read_sessionstart_answer(ctx, &Value::Null)
+            .ok()
+            .and_then(|v| v.get("line").and_then(Value::as_str).map(str::len))
+            .map_or(0, |n| if n == 0 { 0 } else { n + 2 })
+    } else {
+        0
+    };
+    // gen3 f3ad2b5c3eac: the start's rules restore is rebuilt THERE from the host's pinned lane (the same lane the
+    // PreCompact arm's rebuild reads); a lane this host cannot read is a `not_moved:` deferral of the whole fact, and
+    // the bound state root is where the fold fallback's rules file is rewritten once the answer has left.
+    let fold = if inject_on {
+        crate::powercompact::fold_carry(
+            &ctx.global_dir,
+            &ctx.settings,
+            &ctx.environ,
+            &ctx.payload,
+            &caller_seat,
+            &card,
+            Some(&chat_dir),
+            Some(&fab_home),
+            ctx.lane.as_deref(),
+            ctx.fallback_root.get().map(std::path::PathBuf::as_path),
+            beside,
+        )?
+    } else {
+        None
+    };
+    if let Some(fold) = fold {
+        if let Some(staged) = ctx.staged.as_ref() {
+            if let Ok(mut staged) = staged.lock() {
+                staged.extend(fold.consume.into_iter().chain(fold.score).chain(fold.rules_file));
+            }
+        }
+        return Ok(json!({"text": fold.text, "digest": sha256_hex(fold.text.as_bytes())}));
+    }
+    let mut nag_consume = None;
+    let plain = match carried {
+        None => String::new(),
+        Some(sid) if !inject_on => {
+            let limit = ctx.settings.get("inject.max_bytes").and_then(Value::as_i64).unwrap_or(200).clamp(0, 200) as usize;
+            Some(crate::powercompact::recovery_line(sid)).filter(|p| p.len() <= limit).unwrap_or_default()
+        }
+        Some(sid) => {
+            let nag = pending_nag(ctx, sid).map(|(text, stamp)| { nag_consume = Some(stamp); text });
+            [Some(UNCOMPOSED_CARRY_HEAD.to_string()), nag, Some(crate::powercompact::recovery_line(sid))].into_iter().flatten().collect::<Vec<_>>().join("\n")
+        }
+    };
+    // The whole answer stays inside the seat's inline cap, as fold_carry holds a power seat's (c915dc4b0): the start line
+    // beside this note, the pointer (with its head and notice) and the card take their room first, DELEGATED RESULTS
+    // yield what is left.
+    let folded = [plain.as_str(), card.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let delegated = if inject_on && compact {
+        let knobs = crate::powercompact::Knobs::new(&ctx.global_dir, &ctx.settings);
+        let budget = knobs.delegated_results_bytes();
+        match &caller_seat {
+            crate::powercompact::CallerSeat::Seat(Some(s)) if budget > 0 => {
+                let render = |b: usize| crate::powercompact::delegated::render_for_seat(&ctx.global_dir, &chat_dir, &fab_home, &ctx.settings, &ctx.environ, &ctx.payload, s, b);
+                let left = match knobs.inline_max_bytes(Some(s)) {
+                    0 => None,
+                    cap => Some(cap as i64 - beside as i64 - folded.len() as i64),
+                };
+                crate::powercompact::delegated_within(render(budget), left, |b| render(b.min(budget)))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let text = [Some(folded), delegated].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let digest = if text.is_empty() { Value::Null } else { Value::String(sha256_hex(text.as_bytes())) };
+    let mut out = Map::from_iter([("text".into(), Value::String(text)), ("digest".into(), digest)]);
+    if let Some(stamp) = nag_consume { out.insert("nag_consume".into(), stamp); }
+    Ok(Value::Object(out))
+}
+
+fn read_directives_scope_note(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let seat = resolved_seat(ctx);
+    if let Some(doc) = seat.as_deref().and_then(|s| read_json_opt(&ctx.global_dir.join(".state/directives").join(format!("{s}.scope.json"))).ok().flatten()) {
+        return Ok(doc);
+    }
+    Ok(super::ownerwords::directives_scope_note(ctx, seat.as_deref()))
+}
+
+fn read_directives_prompt_lines(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let seat = resolved_seat(ctx);
+    if let Some(doc) = seat.as_deref().and_then(|s| read_json_opt(&ctx.global_dir.join(".state/directives").join(format!("{s}.prompt.json"))).ok().flatten()) {
+        let mut out = Map::from_iter([
+            ("text".into(), Value::String(doc.get("text").and_then(Value::as_str).unwrap_or("").to_string())),
+            ("ids".into(), Value::Array(doc.get("ids").and_then(Value::as_array).cloned().unwrap_or_default())),
+        ]);
+        for k in ["teach", "bind"] { if let Some(b) = doc.get(k).and_then(Value::as_bool) { out.insert(k.into(), Value::Bool(b)); } }
+        return Ok(Value::Object(out));
+    }
+    Ok(super::ownerwords::directives_prompt_lines(ctx, seat.as_deref()))
+}
+
+fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let Some(sid) = ctx.session_id() else { return Ok(json!({ "line": "", "turn_count": 0, "goal_digest": null })); };
+    let enabled = live_setting(ctx, "refocus.enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let every = live_setting(ctx, "refocus.every_turns").and_then(|v| v.as_i64()).unwrap_or(15);
+    if !enabled || every <= 0 || ctx.sidechain_agent().is_some() { return Ok(json!({ "line": "", "turn_count": 0, "goal_digest": null })); }
+    let seg: String = sid.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+    let cpath = ctx.state_root.join(".state/counters").join(format!("{}.json", match seg.trim_matches('.') { "" => "default", s => s }));
+    let turns = match read_json_opt(&cpath) { Ok(Some(d)) => d.get("counters").and_then(|c| c.get("refocus.turns")).and_then(Value::as_i64).unwrap_or(0), Ok(None) => 0, Err(_) => return Err("not_moved:refocus.counter".into()) };
+    let due = turns + 1 >= every;
+    let write = json!({ "session": sid, "expect": turns, "value": if due { 0 } else { turns + 1 } });
+    // gen3 refocus_turn: a prompt short of the due count says nothing.
+    if !due { return Ok(json!({ "line": "", "turn_count": turns, "goal_digest": null, "write": write })); }
+    let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let scan = live_setting(ctx, "carry.scan_bytes").and_then(|v| v.as_i64()).unwrap_or(2_097_152).max(0) as u64;
+    let cap = live_setting(ctx, "compaction.owner_last_chars").and_then(|v| v.as_i64()).unwrap_or(600).max(0) as usize;
+    // gen3 5268199cce74: the goal resolves natively, the harness `/goal` by its warm cursor, else the task ledger's
+    // goal row, and the line ends with `refocus.question` (the frame question); the cursor rides the answer for the
+    // `keep_goal_cursor` effect. A ledger that cannot prove its answer says no line (gen3 goal_of's UNKNOWN).
+    let resolved = super::refocus_goal::resolve_goal(ctx, sid, transcript, scan, cap);
+    // 12-12: the due line also names what the seat started or sent that waits on it (facts/owed_by.rs), goal or no goal.
+    let owed = resolved_seat(ctx).and_then(|s| {
+        let max = live_setting(ctx, "refocus.owed_line_chars").and_then(|v| v.as_i64()).unwrap_or(700).max(0) as usize;
+        super::owed_by::owed_by(&ctx.global_dir, &ctx.chat_dir(), &ctx.settings, &ctx.environ, &s, ctx.now_epoch).line(max)
+    });
+    let goal_line = resolved.goal.as_ref().map(|g| g.line.clone());
+    let line = [goal_line, owed].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    let mut out = Map::from_iter([
+        ("line".into(), Value::String(line)),
+        ("turn_count".into(), Value::from(turns)),
+        ("goal_digest".into(), resolved.goal.as_ref().and_then(|g| g.goal_digest.clone()).map_or(Value::Null, Value::String)),
+        ("write".into(), write),
+    ]);
+    if let Some((session, cursor)) = resolved.cursor {
+        out.insert("cursor".into(), json!({ "session": session, "cursor": cursor }));
+    }
+    Ok(Value::Object(out))
+}
+
+fn read_ownerask_prompt_lines(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    crate::settle::ownerask::prompt_lines(ctx)
+}
+
+/// `interrupts.take`'s read (gen3 interrupts.py `peek`): the notes fleet left the seat in
+/// `<global>/.state/interrupt-notes/<seat>.json`, each rendered with gen3's `text` by duty 2's own reader
+/// ([`fleetd_seats::notes::peek`]), and the ids the rule's `consume_note` claim names. A file that will not read is
+/// `{"unreadable"}`, never "no notes".
+fn read_interrupts_take(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let seat = req_seat("interrupts.take", args)?;
+    match fleetd_seats::notes::peek(&ctx.global_dir, seat) {
+        Ok(seen) => {
+            let ids: Vec<Value> = seen.iter().map(|(id, _)| id.clone()).collect();
+            let notes: Vec<Value> = seen.into_iter().filter_map(|(_, line)| line.map(Value::String)).collect();
+            Ok(json!({ "notes": notes, "ids": ids }))
+        }
+        Err(why) => Ok(json!({ "unreadable": why })),
+    }
+}
+
+/// `beacon.stopped` (gen3 `registry.stopped`): the seat's STOPPED record inside its TTL, from the registry the waiter's exit
+/// and the census write (`<global>/.state/beacons/<key>.stopped.json`). Until 12-07 this read `.state/beacon/`, a folder
+/// nothing writes, so beacon-stopped never spoke.
+fn read_beacon_stopped(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let seat = req_seat("beacon.stopped", args)?;
+    let val = fleetd_chat::beacons::stopped(&ctx.global_dir, seat, ctx.now_epoch).unwrap_or(Value::Null);
+    if let Ok(mut guard) = ctx.beacon_stopped_cache.lock() {
+        *guard = Some((seat.to_string(), val.clone()));
+    }
+    Ok(val)
+}
+
+fn beacon_mark_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(false) => String::new(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Number(n) => if n.as_f64() == Some(0.0) { String::new() } else { n.to_string() },
+        Value::String(s) => s.clone(),
+        Value::Array(a) if a.is_empty() => String::new(),
+        Value::Object(m) if m.is_empty() => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Parity with `rules/beacon_stopped.ts::same`: JS `===` plus numeric/boolean equality.
+fn beacon_same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(_) | Value::Bool(_), Value::Number(_) | Value::Bool(_)) => {
+            let as_num = |v: &Value| match v {
+                Value::Bool(true) => Some(1.0),
+                Value::Bool(false) => Some(0.0),
+                Value::Number(n) => n.as_f64(),
+                _ => None,
+            };
+            matches!((as_num(a), as_num(b)), (Some(x), Some(y)) if x == y)
+        }
+        _ => false,
+    }
+}
+
+/// True when `beacon-stopped`'s per-session state already latches `(seat, session, stopped.at)`.
+/// In that state `rules/beacon_stopped.ts` is guaranteed to abstain regardless of live wake state,
+/// so `beacon.wake_state` can short-circuit before running `/proc` or `Register::vendor_comms()`.
+/// Malformed state returns `false` so the rule still reads `state.session` and surfaces its TypeError.
+fn beacon_stopped_already_latched(ctx: &LiveFactContext, seat: &str, session: &str) -> bool {
+    let path = session_state_path(ctx, "beacon-stopped");
+    let Ok(Some(doc_arc)) = read_seat_record_cached(&path) else {
+        return false;
+    };
+    let Some(doc) = doc_arc.as_object() else {
+        return false;
+    };
+    let Some(Value::Object(state)) = doc.get("state") else {
+        return false;
+    };
+    let Some(Value::Array(said)) = state.get("said") else {
+        return false;
+    };
+    if said.is_empty() || !said.iter().all(|m| matches!(m, Value::Array(items) if items.len() == 3)) {
+        return false;
+    }
+    let has_pair = said.iter().any(|m| {
+        matches!(m, Value::Array(items) if beacon_mark_text(&items[0]) == seat && beacon_mark_text(&items[1]) == session)
+    });
+    if !has_pair {
+        return false;
+    }
+    let stopped = ctx
+        .beacon_stopped_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(s, _)| s == seat).map(|(_, v)| v.clone()))
+        .unwrap_or_else(|| {
+            fleetd_chat::beacons::stopped(&ctx.global_dir, seat, ctx.now_epoch).unwrap_or(Value::Null)
+        });
+    let Value::Object(row) = stopped else {
+        return false;
+    };
+    let at = row.get("at").unwrap_or(&Value::Null);
+    said.iter().any(|m| {
+        matches!(
+            m,
+            Value::Array(items)
+                if beacon_mark_text(&items[0]) == seat
+                    && beacon_mark_text(&items[1]) == session
+                    && beacon_same(&items[2], at)
+        )
+    })
+}
+
+/// `beacon.wake_state(seat, session)` (gen3 `registry.wake_state`): "waking" when a live waiter of the seat reaches it
+/// (`census::seat_waiter`), else "registered" when registry waits of the seat are running but none reaches it, else
+/// "none"; `standing` the running registered waits as [pid, start] pairs. Where the seat may be told to re-arm, `arm` is its
+/// own beacon in words (fleetd-seats `Arm::said` over its register record; the `*` one-shot when no record names a harness).
+fn read_beacon_wake_state(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let proc = fleetd_seats::census::RealProc::default();
+    Ok(beacon_wake_state_with(ctx, args, &proc, &proc.root))
+}
+
+pub fn beacon_wake_state_with(
+    ctx: &LiveFactContext,
+    args: &Value,
+    proc: &dyn fleetd_seats::census::ProcFs,
+    proc_root: &Path,
+) -> Value {
+    let seat = args.as_array().and_then(|a| a.first()).and_then(Value::as_str).or_else(|| args.as_str()).unwrap_or("");
+    if seat.is_empty() { return json!({ "state": "unread", "standing": [] }); }
+    if let Some(session) = args.as_array().and_then(|a| a.get(1)).and_then(Value::as_str) {
+        if beacon_stopped_already_latched(ctx, seat, session) {
+            return json!({ "state": "waking", "standing": [] });
+        }
+    }
+    let settings = fleetd_chat::settings::Settings::new(&ctx.global_dir);
+    let standing_pairs = fleetd_chat::beacons::registered_waits(&fleetd_chat::beacons::registry_dir(&ctx.global_dir), seat, ctx.now_epoch, proc_root, &settings);
+    // The walk needs the register's vendor comms: without them a vendor-cli seat's main is not a row, its live waiter
+    // reads DEAF, and wake_state says "none" for a seat that is in fact waking (a false "No beacon armed" Stop hold).
+    // Evaluated lazily only when a candidate waiter prints to a terminal (`FdKind::Char`), live-verified against cached
+    // and registered waiter PID hints first, with a bounded 2 s negative-miss memo for this advisory wake_state read.
+    let register = fleetd_seats::record::Register::new(ctx.front_state_root().join("seats"), ctx.global_dir.join("seats")).with_global_dir(ctx.global_dir.clone());
+    let hint_pids: Vec<(i32, u64)> = standing_pairs
+        .iter()
+        .filter_map(|&(pid, start)| Some((i32::try_from(pid).ok()?, start?)))
+        .collect();
+    let Ok(waiter) = fleetd_seats::census::seat_waiter_with_hints(
+        proc,
+        proc_root,
+        seat,
+        &hint_pids,
+        std::time::Duration::from_secs(2),
+        || register.walk_options(),
+    ) else {
+        return json!({ "state": "unread", "standing": [], "arm": seat_arm_said(ctx, &register, seat) });
+    };
+    if waiter.is_some() { return json!({ "state": "waking", "standing": [] }); }
+    let standing: Vec<Value> = standing_pairs
+        .into_iter()
+        .map(|(pid, start)| json!([pid, start]))
+        .collect();
+    let state = if standing.is_empty() { "none" } else { "registered" };
+    json!({ "state": state, "standing": standing, "arm": seat_arm_said(ctx, &register, seat) })
+}
+
+fn seat_arm_said(ctx: &LiveFactContext, register: &fleetd_seats::record::Register, seat: &str) -> String {
+    let names = register.get_map(seat).ok().flatten().as_ref().map(fleetd_seats::recipe::arm_names).unwrap_or_default();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    fleetd_seats::wake::waiters::beacon_arm(&names, seat, &|k| ctx.settings.get(k).cloned()).said()
+}
+
+fn read_clock_owner_tomorrow(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let now_s = UtcTimestamp::now().map(|t| t.unix_parts().0).unwrap_or(ctx.now_epoch as i64);
+    let tz = ctx.settings.get("owner.timezone").and_then(Value::as_str).or_else(|| ctx.environ.get("TZ").map(String::as_str)).unwrap_or("UTC");
+    let zone = Zone::load(Path::new("/usr/share/zoneinfo"), tz).unwrap_or_else(|_| Zone::utc());
+    let (y, m, d) = zone.date_at(now_s);
+    let (ty, tm, td) = civil_from_days(days_from_civil(y, m, d) + 1);
+    Ok(Value::String(format!("{ty:04}-{tm:02}-{td:02}")))
+}
+
+/// `owedasks.due` (gen3 owed_asks.py:68 -> fleetd/chatread/owedasks.py:436 `due(seat, scan_first=False, report=said)`): the
+/// seat's due rows from its ledger in the call's chat store, and whether a scan is owed; a ledger `due` would raise on is
+/// the raise, which the rule says as the chat source's UNKNOWN line (`obligations.aggregate`).
+fn read_owedasks_due(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    use fleetd_chat::{deliverable, delivery, owedasks, store::ChatStore};
+    let seat = req_seat("owedasks.due", args)?;
+    let store = ChatStore::new(ctx.chat_dir(), &ctx.global_dir);
+    let names = || {
+        let mut set = deliverable::seat_names(seat, &delivery::seat_scope(&store, seat));
+        set.extend(fleetd_chat::ackop::recut_led_names(&store.global_dir, seat));
+        set
+    };
+    match owedasks::due(&store, seat, names, ctx.now_epoch, &owedasks::Settings::of(&store)) {
+        Ok((rows, stale)) => Ok(json!({ "rows": rows.into_iter().map(|(id, line)| json!([id, line])).collect::<Vec<_>>(), "stale": stale })),
+        Err(raise) => {
+            let (raised, text) = raise.split_once(": ").unwrap_or(("Exception", raise.as_str()));
+            Ok(json!({ "stale": false, "raised": raised, "text": text }))
+        }
+    }
+}
+
+/// `owedasks.reviews` / `owedasks.invites`: the empty Snapshot every gen3 resident binds (fleetd/obligations.py
+/// `resident_sources` through fleetd/compose.py; meeting invites ride `owedasks.due`, and review rows were retired by the
+/// 2026-11-15 R1 ruling; gen3 owed_facts.rs `read_empty_source`).
+fn read_owed_source(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    req_seat("owedasks", args)?;
+    Ok(json!({ "debts": [], "why": null, "ended": [] }))
+}
+
+fn read_chatdelivery_entry(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let entry = ctx
+        .session_id()
+        .and_then(|sid| read_seat_record_cached(&crate::chatdelivery::entry_path(&ctx.global_dir, sid)).ok().flatten())
+        .map(|arc| (*arc).clone());
+    Ok(json!({ "entry": entry, "now": ctx.now_epoch, "chat_dir": ctx.chat_dir().to_str() }))
+}
+
+fn read_chatdelivery_heads(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let heads = args.as_str().filter(|s| !s.is_empty()).and_then(|d| crate::chatdelivery::heads(Path::new(d)));
+    Ok(json!({ "heads": heads }))
+}
+
+fn read_chatdelivery_rest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let seat = req_seat("chatdelivery.rest", args)?;
+    match rest_sig(&ctx.global_dir, seat) {
+        Ok(sig) => Ok(json!({ "sig": sig })),
+        Err(()) => Ok(json!({ "not_moved": "chat-delivery.rest" })),
+    }
+}
+
+/// `saecho.pending`: the lines past the echo sweep's cursor in the transcript the sweep would read, so the rule runs
+/// the sweep exactly when it has something to read. The transcript and the cursor are the sweep's own
+/// (settle::lifecycle `echo_transcript`, `open_transcript`, `echo_cursor`): an alias resolves as the sweep resolves it,
+/// only a regular file reads, the open never blocks, and the cursor is the one the sweep writes in the chat dir the rule
+/// hands (`host.fact("saecho.pending", entry.chat_dir)`). No chat dir, no agent or no transcript: nothing pending.
+fn read_saecho_pending(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    use crate::settle::lifecycle::{echo_cursor, echo_transcript, scan_transcript_lines};
+    let none = || Ok(json!({ "lines": 0 }));
+    let Some(chat_dir) = args.as_str().filter(|s| !s.is_empty()).map(Path::new) else { return none(); };
+    let text = |k: &str| ctx.payload.get(k).and_then(Value::as_str);
+    let Some(agent) = text("agent_id").map(str::trim).filter(|s| !s.is_empty()) else { return none(); };
+    let session = text("session_id").unwrap_or("");
+    let Some(path) = echo_transcript(agent, session, text("transcript_path"), text("agent_transcript_path")) else { return none(); };
+    let mut lines = 0usize;
+    if scan_transcript_lines(&path, echo_cursor(chat_dir, agent, session), |_| lines += 1).is_none() { return none(); }
+    Ok(json!({ "lines": lines }))
+}
+
+fn session_state_path(ctx: &LiveFactContext, rule: &str) -> PathBuf {
+    let sid = ctx.session_id().unwrap_or("anon");
+    let raw = ctx.sidechain_agent().map_or_else(|| sid.to_string(), |a| format!("{sid}__{a}"));
+    let safe: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+    ctx.state_root.join("session-state").join(rule).join(format!("{safe}.json"))
+}
+
+fn read_state_session(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let rule = args.as_str().filter(|s| !s.is_empty()).ok_or("state.session wants a rule id")?;
+    if !single_path_segment(rule) {
+        return Err("state.session rule id must be a single path segment".to_owned());
+    }
+    match read_seat_record_cached(&session_state_path(ctx, rule)) {
+        Ok(Some(arc)) => match arc.as_object() {
+            Some(m) => Ok(json!({ "version": m.get("version").and_then(Value::as_u64).unwrap_or(0), "now": ctx.now_epoch, "state": m.get("state").cloned().unwrap_or(Value::Null) })),
+            None => Ok(json!({ "version": 0, "now": ctx.now_epoch, "state": null })),
+        },
+        _ => Ok(json!({ "version": 0, "now": ctx.now_epoch, "state": null })),
+    }
+}
+
+#[cfg(test)]
+mod rest_record_tests {
+    use super::rest_sig;
+    use serde_json::{json, Map};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fleetd-hooks-rest-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The prompt hold reads the record `fleet seat rest` writes (fleetd-seats duty.rs `seat_rest` ->
+    /// wake::rest::mark): one rest path for both, never two literals (gen5 read `.state/hold/` while every
+    /// writer wrote `.state/seat-rest/`, so a resting seat's hooks never held its prompts).
+    #[test]
+    fn a_rest_fleet_seat_rest_writes_is_the_one_the_hooks_rest_reader_sees() {
+        let global = scratch("seen");
+        assert_eq!(rest_sig(&global, "Napper"), Ok(None), "no rest yet: nothing to hold");
+        fleetd_seats::wake::rest::mark(&global, "napper", "lunch", "owner", "owner", None, 100.0).expect("the rest writes");
+        assert!(matches!(rest_sig(&global, "Napper"), Ok(Some(_))), "the hooks' rest reader must see the rest fleet seat rest wrote");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    /// The hook engine's own state root is its journal, not the seat register: once the front binds its root,
+    /// `seat.record` and `seat.names` read the register there and never the hook root's stale mirror.
+    #[test]
+    fn seat_record_and_names_read_the_front_register_when_roots_split() {
+        let global = scratch("front-register");
+        let hooks = global.join(".state/hooks");
+        let front = global.join("fleetd-front");
+        std::fs::create_dir_all(hooks.join("seats")).unwrap();
+        std::fs::create_dir_all(front.join("seats")).unwrap();
+        let front_register = fleetd_seats::record::Register::new(front.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        let mut front_record = Map::new();
+        front_record.insert("harness".to_owned(), json!("vendor-cli"));
+        front_record.insert("family".to_owned(), json!("devin"));
+        fleetd_seats::record::put_map(&front_register, "front-seat", &mut front_record).unwrap();
+        let hooks_register = fleetd_seats::record::Register::new(hooks.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        let mut stale_record = Map::new();
+        stale_record.insert("harness".to_owned(), json!("claude-proxy"));
+        fleetd_seats::record::put_map(&hooks_register, "stale-only", &mut stale_record).unwrap();
+        let fallback = std::sync::Arc::new(std::sync::OnceLock::new());
+        fallback.set(front).unwrap();
+        let ctx = crate::facts::LiveFactContext::new(
+            global.clone(),
+            hooks,
+            crate::facts::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &crate::Object::new(), None),
+            crate::Object::new(),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            crate::facts::FactCaps::default(),
+            None,
+        )
+        .with_fallback_root(fallback);
+        let record = super::read_seat_record(&ctx, &serde_json::json!("front-seat")).expect("seat.record answers");
+        assert_eq!(record["harness"], serde_json::json!("vendor-cli"), "the front register's record answers: {record}");
+        assert_eq!(super::read_seat_record(&ctx, &serde_json::json!("stale-only")), Ok(serde_json::Value::Null));
+        assert_eq!(super::read_seat_names(&ctx, &serde_json::Value::Null), Ok(serde_json::json!(["front-seat"])));
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn roster_seat_does_not_reread_settled_roster_and_invalidates_on_change() {
+        let dir = scratch("roster-seat-speed");
+        let pad = "p".repeat(1_800);
+        let mut map = serde_json::Map::new();
+        for i in 0..60 {
+            let sid = format!("sess-{i:04}");
+            map.insert(
+                format!("seat-{i:02}"),
+                serde_json::json!({
+                    "session": sid,
+                    "sessions": [sid, format!("hist-{i:04}")],
+                    "pad": pad,
+                }),
+            );
+        }
+        let roster_path = dir.join(".roster.json");
+        std::fs::write(&roster_path, serde_json::to_string_pretty(&serde_json::Value::Object(map.clone())).unwrap()).unwrap();
+        let clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        assert_eq!(super::roster_seat(&dir, "sess-0005").as_deref(), Some("seat-05"));
+        assert_eq!(super::roster_seat(&dir, "hist-0005").as_deref(), Some("seat-05"));
+        assert_eq!(super::roster_seat(&dir, "unknown-sess"), None);
+
+        let rchar = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .expect("/proc/thread-self/io")
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:"))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("rchar")
+        };
+        let b0 = rchar();
+        for _ in 0..20 {
+            assert_eq!(super::roster_seat(&dir, "sess-0005").as_deref(), Some("seat-05"));
+            assert_eq!(super::roster_seat(&dir, "hist-0005").as_deref(), Some("seat-05"));
+        }
+        let delta = rchar() - b0;
+        assert!(
+            delta < 32_000,
+            "40x roster_seat on settled 120 KB roster read {delta} bytes (expected < 32 KB; uncached reads > 4.8 MB)"
+        );
+
+        // Mutate roster and confirm immediate invalidation (current beats historical, tie by sorted seat name).
+        drop(clk);
+        map.insert("seat-00".into(), serde_json::json!({ "session": "shared", "sessions": ["shared"] }));
+        map.insert("seat-99".into(), serde_json::json!({ "session": "other", "sessions": ["shared"] }));
+        let tmp = dir.join(".roster.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap()).unwrap();
+        std::fs::rename(&tmp, &roster_path).unwrap();
+        assert_eq!(super::roster_seat(&dir, "shared").as_deref(), Some("seat-00"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seat_name_validation_and_path_joins_refuse_dots_slashes_and_empty_keeper() {
+        for bad in ["", ".", "..", ".keeper", "..keeper", "...keeper", "a/b", "../x"] {
+            assert_eq!(super::valid_chat_name(bad), None, "valid_chat_name({bad:?}) must refuse");
+        }
+        assert_eq!(super::valid_chat_name("alpha.keeper").as_deref(), Some("alpha"));
+        assert_eq!(super::valid_chat_name(".hidden-ok").as_deref(), Some(".hidden-ok"));
+
+        let global = scratch("seat-join-escape");
+        let rest_dir = fleetd_seats::lifecycle::rest_dir(&global);
+        std::fs::create_dir_all(&rest_dir).unwrap();
+        std::fs::write(global.join(".state/escape.json"), "{}").unwrap();
+        std::fs::write(rest_dir.join("...json"), "{}").unwrap();
+        assert_eq!(rest_sig(&global, "../escape"), Ok(None), "rest_sig must refuse path traversal");
+        assert_eq!(rest_sig(&global, ".."), Ok(None), "rest_sig must refuse dotdot");
+
+        let state_root = global.join("state");
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        std::fs::write(state_root.join("escape.json"), r#"{"leaked":true}"#).unwrap();
+        std::fs::write(state_root.join("seats/...json"), r#"{"leaked":true}"#).unwrap();
+        let ctx = crate::facts::LiveFactContext::new(
+            global.clone(),
+            state_root,
+            crate::facts::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &crate::Object::new(), None),
+            crate::Object::new(),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            crate::facts::FactCaps::default(),
+            None,
+        );
+        for bad in ["../escape", "..", "."] {
+            assert_eq!(
+                super::read_seat_record(&ctx, &serde_json::json!(bad)),
+                Ok(serde_json::Value::Null),
+                "read_seat_record({bad:?}) must refuse traversal and dot names"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn state_session_saecho_and_seat_of_reject_path_traversal_and_symlinks() {
+        let dir = scratch("path-guard");
+        let global = dir.join("global");
+        let state = dir.join("state");
+        std::fs::create_dir_all(global.join(".state/saecho")).unwrap();
+        std::fs::create_dir_all(state.join("sessions")).unwrap();
+        std::fs::create_dir_all(state.join("session-state/my-rule")).unwrap();
+
+        // Write a decoy file outside .state/saecho and sessions/ that traversal would hit.
+        std::fs::write(global.join(".state/escape.cursor"), "999999\n").unwrap();
+        std::fs::write(state.join("escape.json"), r#"{"seat":"leaked"}"#).unwrap();
+        std::fs::write(state.join("session-state/my-rule/s1.json"), r#"{"version":3,"state":"ok"}"#).unwrap();
+
+        let transcript = dir.join("t.jsonl");
+        std::fs::write(&transcript, "a\nb\nc\n").unwrap();
+        let sym_transcript = dir.join("t-link.jsonl");
+        std::os::unix::fs::symlink(&transcript, &sym_transcript).unwrap();
+
+        // seat_of must reject traversal in session id.
+        let empty_env = std::collections::BTreeMap::new();
+        assert_eq!(super::seat_of(None, &empty_env, Some("../escape"), &state, &dir.join("chat"), &global), None);
+
+        let make_ctx = |sid: &str, tpath: &std::path::Path| {
+            let mut payload = serde_json::Map::new();
+            payload.insert("session_id".into(), serde_json::json!(sid));
+            payload.insert("transcript_path".into(), serde_json::json!(tpath.to_string_lossy()));
+            let scalars = crate::facts::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &payload, None);
+            crate::facts::LiveFactContext::new(
+                global.clone(),
+                state.clone(),
+                scalars,
+                payload,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+                crate::facts::FactCaps::default(),
+                None,
+            )
+        };
+
+        // state.session rejects traversal rule ids and serves normal rule ids.
+        let ctx_ok = make_ctx("s1", &transcript);
+        for bad_rule in ["..", ".", "../escape", "a/b", "/etc", "a\\b"] {
+            assert!(
+                super::read_state_session(&ctx_ok, &serde_json::json!(bad_rule)).is_err(),
+                "must reject traversal rule id {bad_rule:?}"
+            );
+        }
+        let ok_state = super::read_state_session(&ctx_ok, &serde_json::json!("my-rule")).unwrap();
+        assert_eq!(ok_state["version"], 3);
+        assert_eq!(ok_state["state"], "ok");
+
+        // saecho.pending: see saecho_pending_reads_the_sweeps_transcript_and_cursor (it reads what the sweep reads).
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// saecho.pending answers from what the sweep reads: the same approved transcript (a regular-file alias resolves as
+    /// the sweep resolves it) and the sweep's own cursor in the chat dir it is handed; a FIFO or a directory reads zero
+    /// without blocking. Codex read-after on eb9631111c: a pending zero for an alias the sweep accepts skipped the sweep
+    /// (rules/chat_delivery.ts:294).
+    #[test]
+    fn saecho_pending_reads_the_sweeps_transcript_and_cursor() {
+        let dir = scratch("saecho-shared");
+        let global = dir.join("global");
+        let chat = dir.join("chat");
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        let real = dir.join("real-agent.jsonl");
+        std::fs::write(&real, "a\nb\nc\n").unwrap();
+        let alias = dir.join("agent-ag1.jsonl");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let pending = |atpath: &std::path::Path| {
+            let mut payload = serde_json::Map::new();
+            payload.insert("session_id".into(), serde_json::json!("s1"));
+            payload.insert("agent_id".into(), serde_json::json!("ag1"));
+            payload.insert("agent_transcript_path".into(), serde_json::json!(atpath.to_string_lossy()));
+            let scalars = crate::facts::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &payload, None);
+            let ctx = crate::facts::LiveFactContext::new(
+                global.clone(),
+                dir.join("state"),
+                scalars,
+                payload,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+                crate::facts::FactCaps::default(),
+                None,
+            );
+            super::read_saecho_pending(&ctx, &serde_json::json!(chat.to_string_lossy())).unwrap()["lines"].clone()
+        };
+        let sweep = || crate::settle::lifecycle::saecho_sweep(&chat, "ag1", "s1", None, Some(alias.to_str().unwrap()), "seat-a").unwrap();
+        assert_eq!(pending(&alias), 3, "a regular transcript alias the sweep accepts must not read as zero");
+        sweep();
+        assert_eq!(pending(&alias), 0, "pending reads the cursor the sweep wrote");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&real).unwrap();
+        std::io::Write::write_all(&mut f, b"d\n").unwrap();
+        assert_eq!(pending(&alias), 1, "a line past the sweep's cursor is pending");
+        sweep();
+        // The first unread row crosses the former 256 KiB limit; its newline, not just its bytes, makes it pending.
+        let row = serde_json::json!({"data": "x".repeat(300 << 10)}).to_string();
+        std::io::Write::write_all(&mut f, row.as_bytes()).unwrap();
+        assert_eq!(pending(&alias), 0, "a partial row is not pending");
+        std::io::Write::write_all(&mut f, b"\n").unwrap();
+        assert_eq!(pending(&alias), 1, "the sweep can consume the complete large row");
+        sweep();
+        assert_eq!(pending(&alias), 0, "the sweep consumed exactly the large row");
+        let fifo = dir.join("fifo.jsonl");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert_eq!(pending(&fifo), 0, "a FIFO reads zero without blocking");
+        assert_eq!(pending(&dir), 0, "a directory reads zero");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod keeper_step {
+    /// gen3 tests/fleetd/test_recut.py `test_the_hook_derivation_folds_the_keeper_step_in`: the old session of a seat moved
+    /// by `fleet seat fold --switch` derives as `<seat>.keeper`; the new one, and any call naming no session, as the seat.
+    #[test]
+    fn the_hook_derivation_folds_the_keeper_step_in() {
+        let root = std::env::temp_dir().join(format!("gen5-hooks-keeper-step-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state/recuts")).unwrap();
+        let doc = serde_json::json!({"seat": "me", "keeper_session": "old", "lead_session": "new", "ended": null});
+        std::fs::write(root.join(".state/recuts/me.json"), doc.to_string()).unwrap();
+        let env: std::collections::BTreeMap<String, String> = [("FLEET_CHAT_NAME".to_owned(), "me".to_owned())].into();
+        let of = |named: Option<&str>, session: Option<&str>| super::seat_of(named, &env, session, &root, &root.join("chat"), &root);
+        assert_eq!(of(None, Some("old")).as_deref(), Some("me.keeper"));
+        assert_eq!(of(Some("me"), Some("old")).as_deref(), Some("me.keeper"), "an authenticated seat's keeper session too");
+        assert_eq!(of(None, Some("new")).as_deref(), Some("me"), "the new session IS the seat");
+        assert_eq!(of(None, None).as_deref(), Some("me"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    static SEAT_RECORD_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seat_record_cache_cuts_rchar_and_invalidates_on_change() {
+        let _serial = SEAT_RECORD_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("gen5-hooks-seat-record-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let rec_path = root.join("seats/bench-seat.json");
+        let pad = "p".repeat(12_000);
+        let write_rec = |model: &str| {
+            let tmp = root.join("seats/bench-seat.json.tmp");
+            std::fs::write(&tmp, serde_json::json!({"seat": "bench-seat", "model": model, "pad": pad}).to_string()).unwrap();
+            std::fs::rename(&tmp, &rec_path).unwrap();
+        };
+        write_rec("claude-opus-5-5");
+        let clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        let ctx = crate::facts::LiveFactContext::new(
+            root.clone(),
+            root.clone(),
+            crate::facts::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &serde_json::Map::new(), Some("bench-seat")),
+            serde_json::Map::new(),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            crate::facts::FactCaps::default(),
+            None,
+        );
+        // Warm cache
+        let first = super::read_seat_record(&ctx, &serde_json::json!("bench-seat")).unwrap();
+        assert_eq!(first["model"], "claude-opus-5-5");
+
+        let thread_io = || -> (u64, u64) {
+            let text = std::fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io");
+            let get = |k: &str| -> u64 {
+                text.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse().ok()).expect(k)
+            };
+            (get("rchar:"), get("syscr:"))
+        };
+        let (r0, s0) = thread_io();
+        for _ in 0..50 {
+            let got = super::read_seat_record(&ctx, &serde_json::json!("bench-seat")).unwrap();
+            assert_eq!(got["model"], "claude-opus-5-5");
+        }
+        let (r1, s1) = thread_io();
+        let dr = r1 - r0;
+        let ds = s1 - s0;
+        eprintln!("MEASURE seat_record_50x_cached: rchar={dr} B syscr={ds}");
+        assert!(
+            dr < 8_192,
+            "50x read_seat_record on settled 12 KB record read {dr} bytes / {ds} syscr (expected < 8 KB; uncached > 600 KB)"
+        );
+
+        // Mutate and verify immediate invalidation (inside racy window too).
+        drop(clk);
+        write_rec("gpt-5.4");
+        let after = super::read_seat_record(&ctx, &serde_json::json!("bench-seat")).unwrap();
+        assert_eq!(after["model"], "gpt-5.4");
+
+        // Census must report both entry and byte bounds.
+        let readings = super::census();
+        assert!(readings.iter().any(|r| {
+            r.owner == "hooks.seat.records"
+                && r.bound == Some(super::SEAT_RECORD_CACHE_MAX)
+                && r.bound_bytes == Some(super::SEAT_RECORD_CACHE_MAX_BYTES as u64)
+        }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seat_record_cache_bounds_total_bytes_and_skips_oversized_values() {
+        let _serial = SEAT_RECORD_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("gen5-hooks-seat-record-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let oversized = root.join("oversized.json");
+        let big_pad = "b".repeat(280 << 10);
+        std::fs::write(&oversized, serde_json::json!({"kind": "oversized", "pad": big_pad}).to_string()).unwrap();
+
+        // 85 files * ~220 KiB = ~18.7 MiB (> 16 MiB byte bound) while 85 < 512 entry bound.
+        let count = 85usize;
+        let pad = "p".repeat(220 << 10);
+        let mut paths = Vec::with_capacity(count);
+        for idx in 0..count {
+            let p = root.join(format!("entry-{idx:03}.json"));
+            std::fs::write(&p, serde_json::json!({"idx": idx, "pad": pad}).to_string()).unwrap();
+            paths.push(p);
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        // Values over 256 KiB still decode and return normally, but are not retained in the cache.
+        let big_val = super::read_json_cached(&oversized).unwrap().expect("oversized file decodes");
+        assert_eq!(big_val["kind"], "oversized");
+        {
+            let guard = super::seat_record_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!guard.entries.contains_key(&oversized), "values > 256 KiB must not be kept in SEAT_RECORD_CACHE");
+        }
+
+        for (idx, p) in paths.iter().enumerate() {
+            let val = super::read_json_cached(p).unwrap().expect("entry decodes");
+            assert_eq!(val["idx"], idx);
+        }
+
+        {
+            let guard = super::seat_record_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                guard.total_bytes <= super::SEAT_RECORD_CACHE_MAX_BYTES,
+                "total_bytes={} exceeded cap {}",
+                guard.total_bytes,
+                super::SEAT_RECORD_CACHE_MAX_BYTES
+            );
+            assert!(
+                guard.total_bytes > 14 << 20,
+                "expected cache filled near 16 MiB bound, got {} bytes",
+                guard.total_bytes
+            );
+            assert!(
+                guard.entries.len() < count,
+                "byte bound must evict before 512-entry cap: entries={} count={count}",
+                guard.entries.len()
+            );
+            assert!(!guard.entries.contains_key(&paths[0]), "oldest entry must be evicted first");
+            assert!(guard.entries.contains_key(&paths[count - 1]), "newest entry must remain cached");
+        }
+
+        let readings = super::census();
+        let rec = readings
+            .iter()
+            .find(|r| r.owner == "hooks.seat.records")
+            .expect("hooks.seat.records census reading");
+        assert_eq!(rec.bound, Some(super::SEAT_RECORD_CACHE_MAX));
+        assert_eq!(rec.bound_bytes, Some(super::SEAT_RECORD_CACHE_MAX_BYTES as u64));
+        let reported = rec.bytes.expect("census bytes");
+        assert!(
+            reported > 0 && reported <= super::SEAT_RECORD_CACHE_MAX_BYTES as u64,
+            "census bytes={reported} must stay within bound_bytes={}",
+            super::SEAT_RECORD_CACHE_MAX_BYTES
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

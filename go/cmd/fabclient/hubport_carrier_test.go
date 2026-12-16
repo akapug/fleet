@@ -1,0 +1,283 @@
+package main
+
+// The attached client's own hub-port carrier (gen3 fabd/hubports.py Carrier, ported to go/fabclient/hubports.go): a
+// job that asks --hub-port P reaches the listener its client serves on the client's 127.0.0.1:P. The client asks
+// job.preview for the node, opens one confirmed SSH reverse forward to it (fake ssh on PATH here: the "node" is this
+// host, so its loopback is the client's), proves the node-side listener loopback-only from the node's kernel tables,
+// pins the submit to that node, holds the forward while the job runs and ends it when the job ends. Before this, gen5's
+// client sent hub_ports and opened nothing (12-15: fab-console-follow's node walk read "console unreachable on
+// 127.0.0.1:7433: Connection refused").
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+)
+
+// fakeSSH writes an ssh that records its argv and pid, runs the remote command here (this host plays the node), and
+// records its exit once the remote command ends (the client closed its stdin, or killed it).
+const fakeSSH = "#!/bin/sh\n" +
+	"d=\"$FAKE_SSH_DIR\"\n" +
+	"printf '%s\\n' \"$@\" > \"$d/argv\"\n" +
+	"echo $$ > \"$d/pid\"\n" +
+	"eval \"remote=\\${$#}\"\n" +
+	"sh -c \"$remote\"\n" +
+	"rc=$?\n" +
+	"echo \"$rc\" > \"$d/closed\"\n" +
+	"exit $rc\n"
+
+// closedPort is a loopback port nothing listens on.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+type hubPortRig struct {
+	sshDir string
+	ports  []int
+}
+
+// newHubPortRig serves n loopback listeners (each answers "hub-console") and puts the fake ssh first on PATH.
+func newHubPortRig(t *testing.T, n int) *hubPortRig {
+	t.Helper()
+	rig := &hubPortRig{sshDir: t.TempDir()}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(fakeSSH), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_SSH_DIR", rig.sshDir)
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = c.Write([]byte("hub-console\n"))
+				_ = c.Close()
+			}
+		}()
+		rig.ports = append(rig.ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+	slices.Sort(rig.ports)
+	return rig
+}
+
+func (r *hubPortRig) file(name string) (string, bool) {
+	raw, err := os.ReadFile(filepath.Join(r.sshDir, name))
+	return strings.TrimSpace(string(raw)), err == nil
+}
+
+// sshAlive is whether the fake ssh this client started still runs.
+func (r *hubPortRig) sshAlive() bool {
+	raw, ok := r.file("pid")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(raw)
+	if err != nil {
+		return false
+	}
+	if _, closed := r.file("closed"); closed {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
+// dialHub is the job on its node dialing the hub port: through the forward, the client's own listener answers.
+func dialHub(port int) string {
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return "dial: " + err.Error()
+	}
+	defer c.Close()
+	line, _ := bufio.NewReader(c).ReadString('\n')
+	return strings.TrimSpace(line)
+}
+
+type hubPortFabd struct {
+	mu       sync.Mutex
+	order    []string
+	previews []map[string]any
+	submits  []map[string]any
+	reached  []string
+	aliveAt  []bool
+}
+
+func (h *hubPortFabd) start(t *testing.T, rootDir, tree string, ports []int, rig *hubPortRig) {
+	rcpt, _ := json.Marshal(map[string]any{"outcome": "ACCEPTED", "receipt_id": "rcpt_hub_1", "commit_seq": 1})
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		op := fmt.Sprint(req["op"])
+		h.order = append(h.order, op)
+		switch op {
+		case "source.check":
+			return map[string]any{"ok": true, "held": true, "tree": tree}, true
+		case "job.preview", "hub.port.preview":
+			h.previews = append(h.previews, req)
+			return map[string]any{"ok": true, "host": "node-a", "transport_host": "node-a", "hub_port_place_wait_s": 1800}, true
+		case "job.submit":
+			h.submits = append(h.submits, req)
+			h.aliveAt = append(h.aliveAt, rig.sshAlive())
+			return map[string]any{"ok": true, "job": "job_hub_1", "project_id": "demo", "state": "ACCEPTED",
+				"receipt": string(rcpt), "replayed": false}, true
+		case "job.wait":
+			for _, p := range ports {
+				h.reached = append(h.reached, dialHub(p))
+			}
+			h.aliveAt = append(h.aliveAt, rig.sshAlive())
+			return map[string]any{"ok": true, "job": map[string]any{"job_id": "job_hub_1", "state": "SUCCEEDED",
+				"node": "node-a", "terminal": true, "exit_code": 0, "revision": 2}}, true
+		case "job.log":
+			return map[string]any{"ok": true, "text": "", "next": 0, "eof": true, "total": 0, "stored": 0}, true
+		default:
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": op}, true
+		}
+	})
+}
+
+func hubPortEnv(t *testing.T) string {
+	home := t.TempDir()
+	t.Setenv("FAB_HOME", home)
+	t.Setenv("FLEET_CHAT_NAME", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	for _, name := range []string{"FAB_HUB_PORT_ALLOWED", "FAB_HUB_PORT_MIN", "FAB_HUB_PORT_MAX", "FAB_HUB_PORT_WAIT_S", "FAB_HUB_PORT_PROC_NET"} {
+		t.Setenv(name, "")
+		_ = os.Unsetenv(name)
+	}
+	return home
+}
+
+func TestHubPortCarrierForwardsToThePlacedNodeAndEndsWithTheJob(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fabd := &hubPortFabd{}
+	fabd.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(port), "--quiet", "--", "true"})
+	if code != 0 {
+		t.Fatalf("fab test --hub-port exit = %d, want 0; stderr=%q", code, stderr)
+	}
+	fabd.mu.Lock()
+	defer fabd.mu.Unlock()
+	if len(fabd.previews) != 1 || len(fabd.submits) != 1 {
+		t.Fatalf("previews=%d submits=%d, want 1 and 1 (order %v)", len(fabd.previews), len(fabd.submits), fabd.order)
+	}
+	if slices.Index(fabd.order, "job.preview") > slices.Index(fabd.order, "job.submit") {
+		t.Fatalf("the preview must pick the node before the submit: %v", fabd.order)
+	}
+	argv, ok := rig.file("argv")
+	if !ok {
+		t.Fatal("no ssh carrier was started")
+	}
+	words := strings.Split(argv, "\n")
+	for _, want := range []string{"-T", "BatchMode=yes", "ExitOnForwardFailure=yes", "ControlMaster=no", "ControlPath=none",
+		fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", port, port), "node-a"} {
+		if !slices.Contains(words, want) {
+			t.Fatalf("ssh argv lacks %q: %q", want, words)
+		}
+	}
+	placement, _ := fabd.submits[0]["placement"].(map[string]any)
+	if placement["host"] != "node-a" || strings.TrimSpace(fmt.Sprint(placement["strict"])) == "" || placement["strict"] == nil {
+		t.Fatalf("submit placement = %#v, want a strict pin to the previewed node-a", placement)
+	}
+	if ports, _ := fabd.submits[0]["hub_ports"].([]any); len(ports) != 1 || int(ports[0].(float64)) != port {
+		t.Fatalf("submit hub_ports = %#v, want [%d]", fabd.submits[0]["hub_ports"], port)
+	}
+	if len(fabd.reached) != 1 || fabd.reached[0] != "hub-console" {
+		t.Fatalf("the job's dial of 127.0.0.1:%d read %q, want the client's hub-console", port, fabd.reached)
+	}
+	if len(fabd.aliveAt) != 2 || !fabd.aliveAt[0] || !fabd.aliveAt[1] {
+		t.Fatalf("the carrier must run from before the submit until the job ends: alive at submit, wait = %v", fabd.aliveAt)
+	}
+	if _, closed := rig.file("closed"); !closed {
+		t.Fatal("the carrier still runs after the job ended: the forward must end with the job")
+	}
+}
+
+func TestHubPortCarrierRefusesANonLoopbackNodeListener(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	// The node's kernel table shows the forwarded port bound on every address (0.0.0.0), as a GatewayPorts sshd would.
+	procNet := t.TempDir()
+	table := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		fmt.Sprintf("   0: 00000000:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0 100 0 0 10 0\n", port)
+	if err := os.WriteFile(filepath.Join(procNet, "tcp"), []byte(table), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAB_HUB_PORT_PROC_NET", procNet)
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fabd := &hubPortFabd{}
+	fabd.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(port), "--quiet", "--", "true"})
+	if code != 1 || !strings.Contains(stderr, "not loopback-only") || !strings.Contains(stderr, "nothing was submitted") {
+		t.Fatalf("exit=%d stderr=%q, want 1 naming a node forward that is not loopback-only", code, stderr)
+	}
+	fabd.mu.Lock()
+	defer fabd.mu.Unlock()
+	if len(fabd.submits) != 0 {
+		t.Fatalf("a refused carrier submitted %d jobs, want 0", len(fabd.submits))
+	}
+	if rig.sshAlive() {
+		t.Fatal("a refused carrier left its ssh running")
+	}
+}
+
+func TestHubPortAllowedFalseRefusesBeforeSubmit(t *testing.T) {
+	home := hubPortEnv(t)
+	if err := os.MkdirAll(filepath.Join(home, "_global"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "_global", "settings.json"), []byte(`{"dispatch.hub_port_allowed": false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fabd := &hubPortFabd{}
+	fabd.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(rig.ports[0]), "--quiet", "--", "true"})
+	if code != 1 || !strings.Contains(stderr, "dispatch.hub_port_allowed") {
+		t.Fatalf("exit=%d stderr=%q, want 1 naming dispatch.hub_port_allowed", code, stderr)
+	}
+	fabd.mu.Lock()
+	defer fabd.mu.Unlock()
+	if len(fabd.submits) != 0 || len(fabd.previews) != 0 {
+		t.Fatalf("a disabled hub port sent previews=%d submits=%d, want none", len(fabd.previews), len(fabd.submits))
+	}
+	if _, started := rig.file("argv"); started {
+		t.Fatal("a disabled hub port started an ssh carrier")
+	}
+}

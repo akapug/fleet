@@ -1,0 +1,479 @@
+use super::*;
+
+/// gen3 `verbs.py` `fleet seat list` usage (the words this slice takes; `--review` is retired in 0.1 and
+/// `--missing-paths` is its own audit, so neither is claimed here yet).
+const LIST_USAGE: &str = "usage: fleet seat list [--json]";
+const CHAT_SEATS_USAGE: &str = "usage: fleet chat seats [--all] [--room R] [--json]";
+
+/// gen3 `verbs.py:601` `fleet seat where` usage.
+const WHERE_USAGE: &str = "usage: fleet seat where <seat> [--json]";
+
+/// `chat.roster_quiet_s`'s shipped default (settings/shipped_fleet.json): a seat whose chat presence beat is younger is
+/// seated, `fleet chat seats`'s QUIET_S.
+pub(super) const ROSTER_QUIET_DEFAULT_S: f64 = 900.0;
+
+pub(super) fn seat_sessions(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+    let (mut cv_exe, mut limit, mut all_view, mut poll, mut json_out, mut i) = ("cv", None::<usize>, false, false, false, 0);
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--cv-exe" => { cv_exe = rest.get(i + 1).map(String::as_str).unwrap_or("cv"); i += 2; }
+            "--limit" => { limit = rest.get(i + 1).and_then(|s| s.parse().ok()); i += 2; }
+            "--all" => { all_view = true; i += 1; }
+            "--poll" => { poll = true; i += 1; }
+            "--json" => { json_out = true; i += 1; }
+            _ => return CliAnswer::refuse(2, "usage: fleet sessions [--limit N] [--all] [--poll] [--json]".into()),
+        }
+    }
+    let settings = match read_settings_map(&duty.global_dir) { Ok(s) => s, Err(e) => return CliAnswer::refuse(1, format!("fleet sessions: {e}")) };
+    let n = limit.unwrap_or(settings.get(if all_view { "console.sessions_all" } else { "console.sessions_shown" }).and_then(Value::as_u64).unwrap_or(if all_view { 20_000 } else { 60 }) as usize);
+    let tmpdir = settings.get("sessions.cv_tmpdir").and_then(Value::as_str);
+    let result = if poll {
+        crate::sessions::cv_poll(&duty.state_root.join("cv-sessions-seen.json"), cv_exe, n, tmpdir).map(|edges| json!({"edges": edges}))
+    } else {
+        crate::sessions::cv_list(cv_exe, n, all_view, tmpdir).map(|rows| json!({"rows": rows, "all": all_view}))
+    };
+    match result {
+        Ok(doc) if json_out => CliAnswer::out(0, vec![doc.to_string()]),
+        Ok(doc) => CliAnswer::out(0, pretty_lines(&doc)),
+        Err(err) => CliAnswer::refuse(1, format!("fleet sessions: {err}")),
+    }
+}
+
+/// This boot's live set and the last pre-boot one: the seat names each holds that still count (`sets`), and the members
+/// carried past `seats.live_set_carry_s` that no longer do, each with why (`stale`, wake::live_set::carried_past).
+#[derive(Debug, Clone, Default)]
+pub(super) struct LiveSetNames {
+    pub(super) sets: Vec<std::collections::BTreeSet<String>>,
+    pub(super) stale: BTreeMap<String, String>,
+}
+
+pub(super) fn live_sets(global_dir: &Path) -> Option<LiveSetNames> {
+    let live = global_dir.join(".state").join("resume-live-set");
+    let names = match std::fs::read_dir(&live) {
+        Ok(entries) => entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return None,
+    };
+    let mut records: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for name in names.into_iter().filter(|n| n.ends_with(".json")) { records.push((std::fs::metadata(live.join(&name)).ok()?.modified().ok()?, name)); }
+    records.sort();
+    records.reverse();
+    // fail-open-allow: inherited read of the kernel boot label; an unread label does not authorize or perform a write.
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|id| id.trim().to_owned()).unwrap_or_default();
+    let boot_name = (!boot.is_empty()).then(|| format!("{boot}.json"));
+    let before = records.iter().map(|(_, n)| n).find(|n| n.trim_end_matches(".json") != boot).cloned();
+    let bound = crate::wake::live_set::carry_bound(read_setting(global_dir, crate::wake::live_set::CARRY_KEY).as_ref());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let mut out = LiveSetNames::default();
+    for name in boot_name.into_iter().chain(before) {
+        let bytes = match fleetd_infra::fs::read_regular(&live.join(&name)) { Ok(b) => b, Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, Err(_) => return None };
+        let doc = serde_json::from_slice::<Value>(&bytes).ok()?;
+        let mut names = std::collections::BTreeSet::new();
+        match doc.get("seats").or_else(|| doc.get("live")) {
+            Some(Value::Array(items)) => names.extend(items.iter().filter_map(Value::as_str).map(str::to_owned)),
+            Some(Value::Object(map)) => {
+                for (seat, entry) in map {
+                    match crate::wake::live_set::carried_past(entry, now, bound) {
+                        Some(why) => { out.stale.entry(seat.clone()).or_insert(why); }
+                        None => { names.insert(seat.clone()); }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.sets.push(names);
+    }
+    Some(out)
+}
+
+/// A value's shape for a reason line, never its content.
+pub(super) fn shape_of(value: &Value) -> &'static str {
+    match value { Value::Null => "null", Value::Bool(_) => "a boolean", Value::Number(_) => "a number", Value::String(_) => "a string", Value::Array(_) => "a list", Value::Object(_) => "an object" }
+}
+
+pub(super) type ReviewView = Arc<dyn Fn(&SeatsDuty, &Call<'_>, &[String]) -> CliAnswer + Send + Sync>;
+
+impl SeatsDuty {
+    /// The chat duty lends its reader, not a second roster or a back-reference to this duty.
+    pub fn bind_review_view(&self, view: ReviewView) {
+        self.review_view.get_or_init(|| view);
+    }
+
+    /// Same option boundary as the client's serveChatSeats. Never fall back to presence for a review.
+    pub fn requests_review(args: &[String]) -> bool {
+        args.iter().take_while(|w| *w != "--").any(|w| w == "--for" || w.starts_with("--for="))
+    }
+
+    pub fn review_view(&self, call: &Call<'_>, args: &[String]) -> CliAnswer {
+        match self.review_view.get() {
+            Some(view) => view(self, call, args),
+            None => CliAnswer::refuse(2, "fleet chat seats: review eligibility UNKNOWN: no review reader bound".into()),
+        }
+    }
+}
+
+/// `seats.list` socket op (gen3 96e3edc7..d1267cbe): serves `seat list` and `chat seats` from one resident read.
+pub(super) fn seats_list_op(duty: &SeatsDuty, call: &Call<'_>) -> Result<Value, Refusal> {
+    let request = call.request;
+    let Some(words) = fleetd_infra::duty::words(request) else {
+        return Err(Refusal::with("invalid_request", "seats.list needs its words"));
+    };
+    if ["cwd", "session", "stdin"].iter().any(|k| !request.get(*k).is_none_or(|v| v.is_null() || v.is_string())) {
+        return Err(Refusal::with("invalid_request", "cwd, session and stdin are strings"));
+    }
+    match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+        (Some("seat"), Some("list")) => Ok(as_help(&words, seat_list(duty, &words[2..])).to_value()),
+        (Some("chat"), Some("seats")) => {
+            if SeatsDuty::requests_review(&words[2..]) {
+                return Ok(duty.review_view(call, &words[2..]).to_value());
+            }
+            Ok(as_help(&words, chat_seats(duty, &words[2..])).to_value())
+        }
+        _ => Err(Refusal::with("invalid_request", "seats.list answers `seat list` and `chat seats` words only")),
+    }
+}
+
+/// gen3 `verbs.py:1010` `status`'s usage.
+const STATUS_USAGE: &str = "usage: fleet seat status [<seat>] [--json]";
+
+/// `fleet seat status [<seat>] [--json]` (gen3 `verbs.py:960-1034` `_status_rows` + `status`, basic): the register crossed
+/// with the live verdict, the rest and what the seat asked for since it, one row per seat, from the same one-read views
+/// `seat list` answers from. The request reading (gen3 `activity.reading` over each sidecar's proxy.log) has no gen5 reader
+/// yet, so each row's `requests` is gen3's own named UNMEASURED with that reason, never a count.
+pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+    let (words, flags) = match parse(rest, &["--json"]) {
+        Scan::Words(words, flags) if words.len() <= 1 => (words, flags),
+        _ => return CliAnswer::refuse(2, STATUS_USAGE.into()),
+    };
+    let views = match words.first() {
+        Some(want) => match observations::view_one(duty, want) {
+            Ok(Some(v)) => vec![v],
+            Ok(None) => return CliAnswer::refuse(1, format!("fleet seat status: no seat named {want}")),
+            Err(err) => return CliAnswer::refuse(1, format!("fleet seat status: {err}")),
+        },
+        None => match views(duty) {
+            Ok(views) => views,
+            Err(err) => return CliAnswer::refuse(1, format!("fleet seat status: {err}")),
+        },
+    };
+    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    // The stale-binary bound's last readings (crate::harnessver, one look per `bones.seat_harness.look_s`): a seat
+    // behind the installed harness release says so here, and a seat it read current says nothing.
+    let harness = crate::harnessver::readings(&duty.global_dir);
+    let mut rows: Vec<Value> = Vec::new();
+    for v in &views {
+        if words.first().is_some_and(|w| *w != v.seat) { continue; }
+        let (rested, rest_error) = match crate::wake::read::rest_record(&duty.global_dir, &v.seat) {
+            crate::wake::Reader::Read(r) => (Some(r), None),
+            crate::wake::Reader::Absent => (None, None),
+            crate::wake::Reader::Unknown(why) => (None, Some(why)),
+        };
+        let live = rested.as_ref().filter(|r| !crate::wake::rest::over(r, now));
+        let basis = if rest_error.is_some() { "rest window unknown" } else if live.is_some() { "since rest" } else { "last hour" };
+        let why = match &rest_error {
+            Some(err) => format!("rest record unreadable ({err}): the rest window is UNKNOWN, not the last hour"),
+            None => "fleet 0.1 does not read sidecar proxy logs for this verb yet, so its requests are UNKNOWN, not zero".to_owned(),
+        };
+        let requests = json!({"seat": v.seat, "state": "NOT MEASURED", "requests": null, "basis": basis, "resting": live.is_some(),
+            "why": why, "senders": [], "last_24h": {"state": "NOT MEASURED", "requests": null, "why": "fleet 0.1 does not read sidecar proxy logs for this verb yet, so its requests are UNKNOWN, not zero", "senders": []}});
+        rows.push(json!({"seat": v.seat, "harness": v.record.get("harness"), "family": v.record.get("family"), "state": v.state,
+            "reason": v.reason, "handle": v.record.get("handle"), "role": v.record.get("role"), "worktree": v.record.get("worktree"),
+            "rest": live.map(crate::wake::rest::phrase), "requests": requests,
+            "stale_binary": harness.get(&v.seat).and_then(crate::harnessver::behind_phrase),
+            "maintenance": rested.as_ref().and_then(|r| crate::nodedrain::status_phrase(r, now)),
+            "relaunch": crate::relaunchqueue::read(&duty.state_root.join("seats"), &v.seat).map(|q| crate::relaunchqueue::phrase(&q))}));
+    }
+    if let Some(want) = words.first() {
+        if rows.is_empty() { return CliAnswer::refuse(1, format!("fleet seat status: no seat named {want}")); }
+    }
+    if flags.contains("--json") {
+        return CliAnswer::out(0, vec![json!({"seats": rows, "basic": true}).to_string()]);
+    }
+    if rows.is_empty() {
+        return CliAnswer::out(0, vec!["fleet seat status: no seats yet (basic: register, verdict, rest and requests only)".into()]);
+    }
+    let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
+    let wide = rows.iter().filter_map(|r| text(r, "seat")).map(|s| s.chars().count()).max().unwrap_or(0);
+    let mut lines = vec!["fleet seat status (basic: register, verdict, rest and requests; no family, proxy or credential table)".to_owned()];
+    for r in &rows {
+        let req = &r["requests"];
+        let clause = |w: &Value, label: &str| format!("{label} NOT MEASURED ({})", w["why"].as_str().unwrap_or(""));
+        let phrase = format!("{}; {}", clause(req, req["basis"].as_str().unwrap_or("")), clause(&req["last_24h"], "last 24h"));
+        let resting = text(r, "rest").map(|p| format!(" [resting: {p}]")).unwrap_or_default();
+        let queued = text(r, "relaunch").map(|p| format!(" [relaunch {p}]")).unwrap_or_default();
+        let maintenance = text(r, "maintenance").map(|p| format!(" [{p}]")).unwrap_or_default();
+        let stale = text(r, "stale_binary").map(|p| format!(" [{p}]")).unwrap_or_default();
+        lines.push(format!("{:<wide$}  {:<13} {:<13} {}{maintenance}{resting}{queued}{stale} | {phrase}", text(r, "seat").unwrap_or_default(),
+            text(r, "harness").unwrap_or_else(|| "-".into()), text(r, "state").unwrap_or_default(), text(r, "reason").unwrap_or_default(), wide = wide));
+    }
+    CliAnswer::out(0, lines)
+}
+
+/// gen3 `verbs.py:1036` `board`'s usage.
+const BOARD_USAGE: &str = "usage: fleet seat board [--json]";
+
+/// `fleet seat board [--json]` (gen3 fleetd/seats/verbs.py:1032-1058 `board`, 799b0c45aa, basic): seats counted and listed
+/// by their live state, from the one-read views `seat list` and `seat status` answer from. gen3's board also read each
+/// seat's MCP line (verbs.py:2449 `_mcp_line`, the silently-poorer-seat warning), which has no gen5 reader yet: the board
+/// says so once, and each JSON row's `mcp` is null, never an empty server set. WHY (12-13): the verb went unanswered
+/// (fleetd-front hooks-unanswered.jsonl, route_no_answer from fleet-rebuild-qwen-2 at 23:01Z), its row naming duty 8.
+pub(super) fn seat_board(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+    let flags = match parse(rest, &["--json"]) {
+        Scan::Words(words, flags) if words.is_empty() => flags,
+        _ => return CliAnswer::refuse(2, BOARD_USAGE.into()),
+    };
+    let views = match views(duty) {
+        Ok(views) => views,
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat board: {err}")),
+    };
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for v in &views { *counts.entry(v.state.to_string()).or_default() += 1; }
+    const MCP_UNREAD: &str = "MCP: not read by this board in fleet 0.1 yet";
+    if flags.contains("--json") {
+        let seats: Vec<Value> = views.iter().map(|v| json!({"seat": v.seat, "harness": v.record.get("harness"), "state": v.state,
+            "reason": v.reason, "mcp": null})).collect();
+        return CliAnswer::out(0, vec![json!({"counts": counts, "seats": seats, "basic": true, "mcp_unread": MCP_UNREAD}).to_string()]);
+    }
+    let mut lines = vec!["fleet seat board (basic: seats by state; no scorecard, load or lane math)".to_owned()];
+    lines.extend(counts.iter().map(|(state, n)| format!("  {state}: {n}")));
+    lines.extend(views.iter().map(|v| format!("  {} {}", v.seat, v.state)));
+    lines.push(format!("  {MCP_UNREAD}"));
+    CliAnswer::out(0, lines)
+}
+
+/// `fleet seat list [--json]` (gen3 `verbs.py:861-893`, the plain form): every seat's harness, state and reason.
+pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+    let (words, flags) = match parse(rest, &["--json"]) {
+        Scan::Help => return CliAnswer::refuse(2, LIST_USAGE.into()),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat list: {flag} is not a flag it takes")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if !words.is_empty() {
+        return CliAnswer::refuse(2, LIST_USAGE.into());
+    }
+    let views = match views(duty) {
+        Ok(views) => views,
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat list: {err}")),
+    };
+    if flags.contains("--json") {
+        let rows: Vec<Value> = views.iter().map(|v| json!({"seat": v.seat, "harness": v.record.get("harness"), "pane_host": v.record.get("pane_host"), "family": v.record.get("family"), "state": v.state, "reason": v.reason, "handle": v.record.get("handle"), "role": v.record.get("role"), "worktree": v.record.get("worktree")})).collect();
+        return CliAnswer::out(0, vec![json!({"seats": rows}).to_string()]);
+    }
+    if views.is_empty() { return CliAnswer::out(0, vec!["fleet seat: no seats yet".into()]); }
+    let wide = views.iter().map(|v| v.seat.chars().count()).max().unwrap_or(0);
+    CliAnswer::out(0, views.iter().map(|v| format!("{:<wide$}  {:<13} {:<13} {}", v.seat, v.record.get("harness").and_then(Value::as_str).unwrap_or("-"), v.state, v.reason, wide = wide)).collect())
+}
+
+/// Bare `fleet chat seats [--all] [--room R] [--json]` over `seats.list` (gen3 1db519f5, ba75d5f5).
+fn chat_seats(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+    if asks_help(rest) {
+        return CliAnswer::refuse(2, CHAT_SEATS_USAGE.into());
+    }
+    let (mut show_all, mut as_json, mut room_filter, mut i) = (false, false, None::<String>, 0usize);
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--all" => { show_all = true; i += 1; }
+            "--json" => { as_json = true; i += 1; }
+            "--room" => {
+                let Some(r) = rest.get(i + 1) else { return CliAnswer::refuse(2, format!("{CHAT_SEATS_USAGE}\n--room requires a value")); };
+                room_filter = Some(r.clone());
+                i += 2;
+            }
+            flag if flag.starts_with("--") => return CliAnswer::refuse(2, format!("fleet chat seats: {flag} is not a flag it takes")),
+            _ => return CliAnswer::refuse(2, CHAT_SEATS_USAGE.into()),
+        }
+    }
+    let Some(chat_dir) = duty.chat_dir.as_deref() else {
+        return CliAnswer::refuse(1, "fleet chat seats: no chat dir bound on this front".into());
+    };
+    // Stat-keyed (filecache): an unchanged roster's repeat `fleet chat seats` reads move 0 bytes;
+    // the bound matches the record reader's, far past any real roster.
+    let roster_bytes = fleetd_infra::filecache::read_bounded(&chat_dir.join(".roster.json"), 16 << 20);
+    let roster_map = match roster_bytes {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CliAnswer::out(0, vec!["fleet chat: no seats yet — sessions join on their next start".into()]),
+        Ok(bytes) => match fleetd_infra::json::decode::<Value>(&bytes).ok().and_then(|v| v.as_object().cloned()) {
+            Some(map) => map,
+            None => return CliAnswer::out(0, vec!["fleet chat: THE SEAT LIST IS UNKNOWN, not empty — the roster did not validate".into()]),
+        },
+        Err(_) => return CliAnswer::out(0, vec!["fleet chat: THE SEAT LIST IS UNKNOWN, not empty — the roster did not validate".into()]),
+    };
+    if roster_map.is_empty() {
+        return CliAnswer::out(0, vec!["fleet chat: no seats yet — sessions join on their next start".into()]);
+    }
+    let by_seat: BTreeMap<String, SeatView> = match views(duty) {
+        Ok(v) => v.into_iter().map(|sv| (sv.seat.clone(), sv)).collect(),
+        Err(err) => return CliAnswer::refuse(1, format!("fleet chat seats: {err}")),
+    };
+    let mut rows = Vec::new();
+    for (seat, meta) in &roster_map {
+        let view = by_seat.get(seat);
+        let room = meta.get("room").and_then(Value::as_str)
+            .or_else(|| view.and_then(|v| v.record.get("room").and_then(Value::as_str)))
+            .unwrap_or("");
+        if let Some(want) = room_filter.as_deref() {
+            if room != want { continue; }
+        }
+        let (state, reason) = match view {
+            Some(v) => (v.state, v.reason.as_str()),
+            None => (crate::state::GONE, "no seat record"),
+        };
+        if !show_all && matches!(state, crate::state::GONE | crate::state::RETIRED | crate::state::ARCHIVED) {
+            continue;
+        }
+        let family = view.and_then(|v| v.record.get("family").and_then(Value::as_str))
+            .or_else(|| meta.get("family").and_then(Value::as_str))
+            .unwrap_or("-");
+        rows.push((seat.as_str(), family, room, state, reason));
+    }
+    if as_json {
+        let items: Vec<Value> = rows.iter().map(|(s, f, r, st, why)| json!({"seat": s, "family": f, "room": r, "state": st, "reason": why})).collect();
+        return CliAnswer::out(0, vec![json!({"seats": items}).to_string()]);
+    }
+    if rows.is_empty() {
+        return CliAnswer::out(0, vec!["fleet chat: no live seats (use --all to include absent)".into()]);
+    }
+    let mut lines = Vec::with_capacity(rows.len() * 2);
+    for (seat, family, room, state, reason) in rows {
+        let rm = if room.is_empty() { String::new() } else { format!(" [{room}]") };
+        lines.push(format!("  {seat} {family}{rm}"));
+        lines.push(format!("  state: {state} ({reason})"));
+    }
+    CliAnswer::out(0, lines)
+}
+
+/// `fleet seat where <seat> [--json]` (gen3 `verbs.py:599-660`, the record arm): the seat's record, its liveness and
+/// its state. A seat with no record is refused by name, as gen3 refuses it, rather than invented from a process.
+pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
+    let register = duty.register();
+    let (words, flags) = match parse(rest, &["--json", "--owner"]) {
+        Scan::Help => return CliAnswer::refuse(2, WHERE_USAGE.into()),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat where: {flag} is not a flag it takes")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if words.len() != 1 { return CliAnswer::refuse(2, WHERE_USAGE.into()); }
+    let asked = words[0].as_str();
+    if flags.contains("--owner") {
+        let holder = match record::resolve_owner(&duty.global_dir, asked, &duty.roster_view()) {
+            Ok(h) => h,
+            Err(err) => return CliAnswer::refuse(1, format!("fleet seat where --owner: {err}")),
+        };
+        let orphaned = !holder.known;
+        if flags.contains("--json") {
+            return CliAnswer::out(0, vec![json!({"owner": asked, "holder": holder.current, "renamed": holder.renamed, "known": holder.known, "orphaned": orphaned}).to_string()]);
+        }
+        return CliAnswer::out(0, vec![format!("{asked} -> {} (known={}, orphaned={orphaned})", holder.current, holder.known)]);
+    }
+    let mut renamed: Option<String> = None;
+    let (bound, record) = match duty.resolve_record(&register, asked) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let roster = duty.seams.chat.as_ref().and_then(|chat| chat.roster().ok());
+            let moved = match roster {
+                Some(view) => record::renamed_to(&duty.global_dir, asked, &view).ok().flatten(),
+                None => record::lineage_name(&duty.global_dir, asked),
+            };
+            match moved.and_then(|m| register.get_map(&m).ok().flatten().map(|r| (m, r))) {
+                Some((m, r)) => { renamed = Some(asked.to_owned()); (m, r) }
+                None => return CliAnswer::refuse(1, format!("fleet seat: unknown seat '{asked}': no record and no live process or pane under that name")),
+            }
+        }
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat where: the register did not read: {err}")),
+    };
+    // The one verdict `seat state` reads (gen3 verbs.py:626 `self.seats.verdict(seat)`; `seat list` reads its state word);
+    // `alive` is the program fact under it.
+    let facts = named_seat_facts(duty, asked, &bound, &record);
+    let alive = match facts.program.as_word() { Some(crate::state::RUNNING) => Some(true), Some(crate::state::NOT_RUNNING) => Some(false), _ => None };
+    let crate::state::Verdict { state, reason, .. } = facts.classify();
+    if flags.contains("--json") {
+        let mut doc = record.clone();
+        doc.insert("alive".into(), alive.map(Value::Bool).unwrap_or(Value::Null));
+        doc.insert("state".into(), Value::from(state));
+        doc.insert("state_reason".into(), Value::from(reason));
+        // The session's newest assistant model, else the record's (gen3 `seat_facts_publish` `model_of`; f359df1fc715).
+        let settings_map = read_settings_map(&duty.global_dir).unwrap_or_default();
+        let tail = settings_map.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(65_536);
+        doc.insert("session_model".into(), crate::facts::session_model(&record, tail).map(Value::String).unwrap_or(Value::Null));
+        return CliAnswer::out(0, vec![Value::Object(doc).to_string()]);
+    }
+    let role = record.get("role").and_then(Value::as_str).unwrap_or("UNKNOWN");
+    let live = match alive { Some(true) => "LIVE", Some(false) => "not running", None => "liveness UNKNOWN" };
+    let head = match record.get("handle").and_then(Value::as_str) {
+        Some(h) => format!("orca handle {h}"), None => "no pane handle on its record".into(),
+    };
+    let prefix = match &renamed { Some(f) => format!("{f} was renamed {bound}"), None => asked.to_owned() };
+    let mut line = format!("{prefix}: {head} — {live}; role {role}; state {state}");
+    for k in ["harness", "worktree", "room"] {
+        if let Some(v) = record.get(k).and_then(Value::as_str) { line.push_str(&format!("; {k} {v}")); }
+    }
+    CliAnswer::out(0, vec![line])
+}
+
+/// `fleet seat catalog [--json]` (gen3 `verbs.py:1056-1075`): the families and harnesses the register actually holds,
+/// grouped by `family or harness or "unknown"`. A complete, pure read of the register.
+pub(super) fn catalog(register: &Register, rest: &[String]) -> CliAnswer {
+    let (words, flags) = match parse(rest, &["--json"]) {
+        Scan::Help => return CliAnswer::refuse(2, CATALOG_USAGE.into()),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat catalog: {flag} is not a flag it takes")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if !words.is_empty() { return CliAnswer::refuse(2, CATALOG_USAGE.into()); }
+    let names = match register.names() {
+        Ok(names) => names,
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat catalog: the register did not read: {err}")),
+    };
+    let mut groups: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+    for seat in names {
+        let record = register.get_map(&seat).ok().flatten().unwrap_or_default();
+        let (family, harness) = (str_field(&record, "family"), str_field(&record, "harness"));
+        let key = family.clone().or_else(|| harness.clone()).unwrap_or_else(|| "unknown".to_owned());
+        let entry = groups.entry(key).or_default();
+        entry.0.insert(harness.unwrap_or_else(|| "unknown".to_owned()));
+        entry.1.push(seat);
+    }
+    let rows: Vec<Value> = groups.into_iter().map(|(family, (harnesses, mut seats))| {
+        seats.sort();
+        json!({"family": family, "harnesses": harnesses.into_iter().collect::<Vec<_>>(), "seats": seats})
+    }).collect();
+    if flags.contains("--json") { return CliAnswer::out(0, pretty_lines(&json!({"families": rows, "basic": true}))); }
+    if rows.is_empty() { return CliAnswer::out(0, vec!["fleet seat catalog: no seats yet (basic: register families only; no model registry)".into()]); }
+    let mut lines = vec!["fleet seat catalog (basic: register families only; no model registry, cost or window table)".to_owned()];
+    for row in &rows {
+        lines.push(format!("  {}: {} ({})", row["family"].as_str().unwrap_or(""), join_strings(&row["seats"]), join_strings(&row["harnesses"])));
+    }
+    CliAnswer::out(0, lines)
+}
+
+/// `fleet seat names [--check] [--json]` (gen3 `verbs.py` / `cli_seat.rs` `names`): every seat beside its
+/// canonical `<project>-<family>` name, read from its record (no account table).
+pub(super) fn seat_names(global_dir: &Path, register: &Register, rest: &[String]) -> CliAnswer {
+    let (words, flags) = match parse(rest, &["--check", "--json"]) {
+        Scan::Help => return CliAnswer::refuse(2, NAMES_USAGE.into()),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat names: {flag} is not a flag it takes")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if !words.is_empty() { return CliAnswer::refuse(2, NAMES_USAGE.into()); }
+    let rows = match record::name_rows(global_dir, register) {
+        Ok(rows) => rows,
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat names: {err}")),
+    };
+    let drift: Vec<&record::NameRow> = rows.iter().filter(|r| r.class != record::CANONICAL).collect();
+    let check = flags.contains("--check");
+    if flags.contains("--json") {
+        let to_val = |r: &record::NameRow| json!({"seat": r.seat, "family": r.family, "proposed": r.proposed, "detail": r.detail, "class": r.class, "why": r.why});
+        let doc = json!({"rows": rows.iter().map(to_val).collect::<Vec<_>>(), "drift": drift.iter().copied().map(to_val).collect::<Vec<_>>()});
+        return CliAnswer::out(if check && !drift.is_empty() { 1 } else { 0 }, pretty_lines(&doc));
+    }
+    if check {
+        if drift.is_empty() { return CliAnswer::out(0, vec!["fleet seat names: every seat reads CANONICAL".into()]); }
+        let lines = drift.iter().map(|r| match r.proposed.as_deref() {
+            Some(name) if r.why.is_empty() => format!("{} -> {name} (rename at next relaunch)", r.seat),
+            _ => format!("{} -> UNKNOWN ({})", r.seat, r.why.chars().filter(|&c| c == '\t' || !c.is_control()).collect::<String>()),
+        }).collect();
+        return CliAnswer::out(1, lines);
+    }
+    let lines = rows.iter().map(|r| {
+        let family = r.family.as_deref().filter(|s| !s.is_empty()).unwrap_or("?");
+        format!("{:<9} {:<28} {:<12} {:<28} {}", r.class, r.seat, family, r.proposed.as_deref().unwrap_or("?"), r.detail.as_deref().unwrap_or(""))
+    }).collect();
+    CliAnswer::out(0, lines)
+}

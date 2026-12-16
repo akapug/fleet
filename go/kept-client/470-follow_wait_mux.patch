@@ -1,0 +1,2471 @@
+This patch restores gen3's wait-mux client, lost when go/client was vendored at the gen3 pin b0f0e5a8 (12-03 01:12 PT),
+the day before its client half landed in gen3: 0709e5f81b (waitmux.go, rungwait.go: one authenticated job.wait.mux
+stream per push-test rung), c4edbf8d8f (red: a follow of N revisions starts one ssh client and one door bridge),
+6fc186f1a2 (FollowScope: every follow's waits, and the waits of fab tail, ride one stream) and 302c356e23 (a follower
+opens a stream only where fabd's hello names job-wait-mux-follow/1). fabd's half has been live since 0cefa22e92
+(wait.mux_max_jobs 16 on the hub), but without this patch every fab test/job wait/tail started a new ssh channel and
+a forced fabd --door-bridge on the hub for each job revision: 12-12 23:20Z, 72 door bridges in 6 s, 101 gateway ssh
+clients in 15 s from 40 waiting clients. It also makes fab tail's wait a setting (client.tail_wait_ms, 5000; it was a
+hard-coded 1000, one job.log channel a second per tail). It sits last: it touches cmd/fabc/main.go's submit and fabd.go's dial, which earlier patches reshape (renumbered from 330
+on 12-12, cut over 400-450; renumbered 460 -> 470 on 12-13 and cut over main's 380-390 cushions, whose sinkTo/SinkFull
+bound now rides the restructured dialContext/exchange, and over 460-land_lease_words; the 12-13 03:33Z pre-gate red
+job_76721c918fa239c8ef32613e was this patch no longer applying to cmd/fabc/main.go and client-settings.json).
+
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+index 47050eccd229dcc54c15b7ee5c35328b16d55881..aeba7da5900bd9d08ffe7523df3ede01a67a575e 100644
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -1228,6 +1228,41 @@ from `input.put`), `artifacts` (literal relative paths) and
+ retry increments the job revision and wakes this same wait after commit, even
+ when the state stays ACCEPTED; a timed-out wait also refreshes queue age.
+ 
++**Multiplexed waits (`job-wait-mux/1`, task/13450).** An opted-in follower on the
++existing forced-command SSH gateway can use one connection for several independent
++waits. Only a successful `hello` that advertises `job-wait-mux/1` permits the
++client to send `{"op":"job.wait.mux","project":"..."}`. The opener pins that
++project and the SSH identity; success is `{"ok":true,"max_jobs":N}`. The
++service policy `wait.mux_max_jobs` accepts 0 through 128 and defaults to 0 (not
++advertised). To roll back, set it to 0 and restart fabd so it reads the new
++policy; ordinary `job.wait` is unchanged.
++
++After the opener, client frames are at most 4 KiB and are either
++`{"op":"wait","id":1,"job":"job_...","seen_revision":null,"timeout_ms":30000}`
++or `{"op":"cancel","id":1}`. IDs are positive integers, unique in flight;
++each canonical job ID can have only one wait in flight on the stream. Revision
++and timeout have the ordinary `job.wait` semantics. Replies carry the same `id`
++and either `{"ok":true,"job":...}` or `{"ok":false,"error":"...","detail":"..."}`;
++later waits can answer first. Each member needs its own `job.read` grant,
++rechecked with the credential before returning a job. `cancel` drops only the
++waiting read, with no acknowledgement; it never cancels the job.
++
++An idle stream may close after `wait.max_ms`. Drain or loss permits a read-only
++reconnect from each job's last seen revision, within the existing follow
++patience; it never resubmits work. A protocol or credential error can be
++uncorrelated and close the stream. Refusal is not a fallback signal: legacy
++waits are used only when a successful hello does not advertise the feature.
++
++**A stream per follower (`job-wait-mux-follow/1`).** A fabd that advertises it
++moves the stream's own connection out of its principal's
++`stream.max_connections_per_principal` count once the opener arrives, as a
++`job.wait` moves its charge to its job; each member stays charged to
++(principal, job). Every follow of the compiled client (`fab test`/`build`/`run`,
++`fab job wait`, `fab land`, the waits of `fab tail`) then holds one stream for
++its job instead of a new channel per revision, and opens it only where the hello
++names both features; elsewhere its waits stay legacy, so a fabd without the
++charge move never sees one stream per waiting client of a key.
++
+ `job.get`, `job.wait`, `job.list`, and the queued rows of `status.read` and
+ `capacity.read` expose the existing queue evidence as `queue`: `waited_s`
+ is elapsed seconds since submission (including retries, not a measurement of
+diff --git a/cmd/fabc/main.go b/cmd/fabc/main.go
+index be16eb7c78240d707178a8af690d8457ca9c4a95..e3238c359a06a82b08fd73c7c2a0fd01b514cc83 100644
+--- a/cmd/fabc/main.go
++++ b/cmd/fabc/main.go
+@@ -20,6 +20,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"math"
++	"net"
+ 	"os"
+ 	"regexp"
+ 	"slices"
+@@ -449,9 +450,29 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 	// Everything after the FIRST "--" is the remote command argv; it is
+ 	// never flag-parsed.
+ 	var command []string
+-	if i := slices.Index(argv, "--"); i >= 0 {
+-		command = foldModules(argv[i+1:], fabd.ShippedArgvItems())
+-		argv = argv[:i]
++	separator := slices.Index(argv, "--")
++	if separator >= 0 {
++		command = foldModules(argv[separator+1:], fabd.ShippedArgvItems())
++		argv = argv[:separator]
++	}
++	if slices.Contains(argv, rungWaitBrokerFlag) {
++		if defaultKind != "TEST" || observed || separator >= 0 || !isRungWaitBrokerArgs(argv) {
++			return die("fab: invalid rung wait broker invocation")
++		}
++		return cmdRungWaitBroker()
++	}
++	attached, argv := flag(argv, rungWaitClientFlag)
++	var rungConn *net.UnixConn
++	if attached {
++		if defaultKind != "TEST" || observed || slices.Contains(argv, rungWaitClientFlag) {
++			return die("fab: invalid rung wait client invocation")
++		}
++		conn, err := inheritedRungWait()
++		if err != nil {
++			return die("fab: " + err.Error())
++		}
++		rungConn = conn
++		defer conn.Close()
+ 	}
+ 	clientRoot, _, argv, err := take(argv, "--client-root")
+ 	if err != nil {
+@@ -764,6 +785,23 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 			return code
+ 		}
+ 	}
++	wait := fabd.CallFollowing
++	if rungConn != nil {
++		if detach || plan {
++			return die("fab: a rung wait client needs an attached job")
++		}
++		if binding.Gateway == nil {
++			rungConn.Close()
++			rungConn = nil
++		} else {
++			if err := matchRungWait(rungConn, binding, project); err != nil {
++				return die("fab: " + err.Error())
++			}
++			wait = func(_ *fabd.Binding, request proto.Request) (map[string]any, error) {
++				return callRungWait(rungConn, request)
++			}
++		}
++	}
+ 
+ 	// repo_dir = _git(repo_dir, "rev-parse", "--show-toplevel") if ref is
+ 	// None or isdir(repo_dir) else None. "ref is None" is --ref ABSENT —
+@@ -1005,6 +1043,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 		fields["secrets"] = secretNames
+ 	}
+ 
++	if rungConn != nil && !rungWaitIdle(rungConn) {
++		return die("fab: rung wait broker closed or sent unexpected data before submit; no job submitted")
++	}
+ 	reply, err := submitRetrying(binding, withDrainCanary(fields), key)
+ 	if err != nil {
+ 		return classifyTestErr(err, key)
+@@ -1117,8 +1158,11 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 		return 0
+ 	}
+ 	held := holdJob(binding, projectID, jobID, key, os.Stdout, cancelOnExit)
+-	job, err := fabd.FollowSeeing(binding, projectID, jobID, quiet, see)
++	job, err := fabd.FollowSeeingVia(binding, projectID, jobID, quiet, see, wait)
+ 	held.release()
++	if rungConn != nil {
++		rungConn.Close()
++	}
+ 	if err != nil {
+ 		return lost(err)
+ 	}
+diff --git a/cmd/fabc/read.go b/cmd/fabc/read.go
+index c16b668ae31f6d7a609916ac0843c68740170f08..99da53daa23b5ad31cf8fbc4fa09c26378a04b54 100644
+--- a/cmd/fabc/read.go
++++ b/cmd/fabc/read.go
+@@ -367,7 +367,7 @@ func printNodeLog(b *fabd.Binding, project, jobID, offsetArg, countArg string, h
+ // interleave log pages between waits. seen starts nil, like follow().
+ func waitOnce(b *fabd.Binding, project, jobID string, seen any) (map[string]any, any, error) {
+ 	reply, err := fabd.CallFollowing(b, proto.Request{Op: "job.wait", Fields: map[string]any{
+-		"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": 1000,
++		"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": fabd.TailWaitMS(b),
+ 	}})
+ 	if err != nil {
+ 		return nil, seen, err
+@@ -481,8 +481,11 @@ func cmdTail(argv []string) int {
+ 	}
+ 	var seen any
+ 	var final map[string]any
++	// The waits share one job.wait.mux stream (fabd.FollowScope); the log pages between them stay calls of their own.
++	waits, end := fabd.FollowScope(binding, project)
++	defer end()
+ 	for {
+-		doc, rev, werr := waitOnce(binding, project, id, seen)
++		doc, rev, werr := waitOnce(waits, project, id, seen)
+ 		if werr != nil {
+ 			return classifyJobErr(werr)
+ 		}
+diff --git a/cmd/fabc/rungwait.go b/cmd/fabc/rungwait.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..50b3218f4ae1627f1be26e8baff0eb3ffcd25308
+--- /dev/null
++++ b/cmd/fabc/rungwait.go
+@@ -0,0 +1,428 @@
++package main
++
++// Private IPC for one push rung. The parent sends an already-connected Unix
++// stream endpoint per child; there is no address, discovery, or general RPC.
++// On each stream: one hello to pin project and door, then serial job.waits.
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/fabd"
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++const (
++	rungWaitBrokerFlag = "--rung-wait-broker"
++	rungWaitClientFlag = "--rung-wait-client"
++	rungWaitFDEnv      = "FAB_RUNG_WAIT_FD"
++	rungWaitVersion    = 1
++	rungWaitClients    = 128
++	rungWaitInput      = 4 << 10
++	rungWaitOutput     = proto.MaxFrameBytes
++	rungWaitIO         = 5 * time.Second
++	rungWaitMaxPollMS  = 30_000 // FollowSeeingVia's job.wait timeout.
++)
++
++type rungWaitBinding struct {
++	Version int    `json:"version"`
++	Project string `json:"project"`
++	Door    string `json:"door"`
++}
++
++func rungWaitScope(b *fabd.Binding, project string) (rungWaitBinding, error) {
++	// Door is the resolved, credential-free configuration (including the paths,
++	// not the contents, of the identity and known_hosts files). Hash the entire
++	// value so new route, tuning, or authentication-path fields cannot be missed.
++	if b.Gateway == nil || project == "" {
++		return rungWaitBinding{}, errors.New("rung wait needs a bound project and SSH door")
++	}
++	body, err := json.Marshal(b.Gateway)
++	if err != nil {
++		return rungWaitBinding{}, errors.New("cannot fingerprint rung wait SSH door")
++	}
++	return rungWaitBinding{rungWaitVersion, project, fmt.Sprintf("%x", sha256.Sum256(body))}, nil
++}
++
++type rungWaitRequest struct {
++	Job          string `json:"job"`
++	SeenRevision *int64 `json:"seen_revision"`
++	TimeoutMS    int64  `json:"timeout_ms"`
++}
++
++func (r rungWaitRequest) valid() bool {
++	if !strings.HasPrefix(r.Job, "job_") || len(r.Job) != len("job_")+24 ||
++		r.TimeoutMS <= 0 || r.TimeoutMS > rungWaitMaxPollMS || (r.SeenRevision != nil && *r.SeenRevision < 0) {
++		return false
++	}
++	_, err := hex.DecodeString(r.Job[len("job_"):])
++	return err == nil && r.Job == strings.ToLower(r.Job)
++}
++
++type rungWaitRefusal struct {
++	Code   string `json:"code"`
++	Detail string `json:"detail"`
++}
++
++type rungWaitReply struct {
++	Ready       bool              `json:"ready,omitempty"`
++	Doc         map[string]any    `json:"doc,omitempty"`
++	Refused     *rungWaitRefusal  `json:"refused,omitempty"`
++	Unreachable *fabd.Unreachable `json:"unreachable,omitempty"`
++	Failed      bool              `json:"failed,omitempty"`
++}
++
++type rungWaitCall func(context.Context, *fabd.Binding, proto.Request) (map[string]any, error)
++
++func isRungWaitBrokerArgs(argv []string) bool {
++	return len(argv) == 3 && argv[0] == "--repo" && filepath.IsAbs(argv[1]) && argv[2] == rungWaitBrokerFlag
++}
++
++func cmdRungWaitBroker() int {
++	ctl, parent, err := rungWaitSocket(os.Stdin, syscall.SOCK_SEQPACKET, nil)
++	if err != nil {
++		return die("fab: " + err.Error())
++	}
++	defer ctl.Close()
++	b, err := fabd.Bind("") // The regular front already routed this --repo's environment.
++	if err != nil {
++		return die("fab: cannot bind rung wait broker")
++	}
++	var scope rungWaitBinding
++	if b.Gateway != nil {
++		scope, err = rungWaitScope(b, b.Project)
++		if err != nil {
++			return die("fab: " + err.Error())
++		}
++		if err := b.EnableWaitMux(scope.Project); err != nil {
++			return die("fab: " + err.Error())
++		}
++		defer b.CloseWaitMux()
++	}
++	if err := serveRungWaitBroker(ctl, parent, b, scope, fabd.CallFollowingContext); err != nil {
++		return die("fab: rung wait broker lost its control socket")
++	}
++	return 0
++}
++
++// rungWaitSocket consumes file, returning a pollable CLOEXEC duplicate only
++// for a connected Unix socket of the requested kind. SO_PEERCRED describes
++// the creator of a Linux socketpair, even after its other end is inherited.
++func rungWaitSocket(file *os.File, kind int, parent *syscall.Ucred) (*net.UnixConn, *syscall.Ucred, error) {
++	defer file.Close()
++	fd := int(file.Fd())
++	socketType, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_TYPE)
++	if err != nil || socketType != kind {
++		return nil, nil, errors.New("rung wait descriptor has the wrong socket type")
++	}
++	addr, err := syscall.Getpeername(fd)
++	if _, ok := addr.(*syscall.SockaddrUnix); err != nil || !ok {
++		return nil, nil, errors.New("rung wait descriptor is not a connected Unix socket")
++	}
++	peer, err := syscall.GetsockoptUcred(fd, syscall.SOL_SOCKET, syscall.SO_PEERCRED)
++	if err != nil || peer == nil || (parent != nil && *peer != *parent) {
++		return nil, nil, errors.New("rung wait descriptor does not belong to the control peer")
++	}
++	conn, err := net.FileConn(file)
++	if err != nil {
++		return nil, nil, err
++	}
++	local, ok := conn.(*net.UnixConn)
++	if !ok {
++		conn.Close()
++		return nil, nil, errors.New("rung wait descriptor is not Unix")
++	}
++	return local, peer, nil
++}
++
++func inheritedRungWait() (*net.UnixConn, error) {
++	fd, err := strconv.ParseUint(os.Getenv(rungWaitFDEnv), 10, 31)
++	if err != nil || fd < 3 {
++		return nil, errors.New("invalid inherited rung wait descriptor")
++	}
++	syscall.CloseOnExec(int(fd))
++	conn, _, err := rungWaitSocket(os.NewFile(uintptr(fd), "rung-wait-client"), syscall.SOCK_STREAM, nil)
++	return conn, err
++}
++
++// The idle read itself has no timer: a child can still be uploading before
++// its first wait. Once a peer starts a frame, it has a bounded assembly time.
++func readRungWait(conn *net.UnixConn, dst any, max uint32, timeFrame bool) error {
++	var header [4]byte
++	if _, err := io.ReadFull(conn, header[:1]); err != nil {
++		return err
++	}
++	if timeFrame {
++		conn.SetReadDeadline(time.Now().Add(rungWaitIO))
++		defer conn.SetReadDeadline(time.Time{})
++	}
++	if _, err := io.ReadFull(conn, header[1:]); err != nil {
++		return err
++	}
++	size := binary.BigEndian.Uint32(header[:])
++	if size == 0 || size > max {
++		return errors.New("invalid rung wait frame size")
++	}
++	body := make([]byte, size)
++	if _, err := io.ReadFull(conn, body); err != nil {
++		return err
++	}
++	dec := json.NewDecoder(bytes.NewReader(body))
++	dec.DisallowUnknownFields()
++	dec.UseNumber()
++	if err := dec.Decode(dst); err != nil {
++		return err
++	}
++	if err := dec.Decode(new(any)); err != io.EOF {
++		return errors.New("trailing rung wait frame data")
++	}
++	return nil
++}
++
++func writeRungWait(conn *net.UnixConn, value any, max uint32) error {
++	body, err := json.Marshal(value)
++	if err != nil {
++		return err
++	}
++	if len(body) == 0 || len(body) > int(max) {
++		return errors.New("invalid rung wait frame size")
++	}
++	var header [4]byte
++	binary.BigEndian.PutUint32(header[:], uint32(len(body)))
++	conn.SetWriteDeadline(time.Now().Add(rungWaitIO))
++	defer conn.SetWriteDeadline(time.Time{})
++	parts := net.Buffers{header[:], body}
++	_, err = parts.WriteTo(conn)
++	return err
++}
++
++// recvRungWaitFD gets one w packet and exactly one fd. ReadMsgUnix sets
++// MSG_CMSG_CLOEXEC on Linux; even rejected rights are closed before returning.
++func recvRungWaitFD(ctl *net.UnixConn) (int, error) {
++	var packet [1]byte
++	oob := make([]byte, syscall.CmsgSpace(4*8))
++	n, oobn, flags, _, err := ctl.ReadMsgUnix(packet[:], oob)
++	if err != nil {
++		return -1, err
++	}
++	if n == 0 && oobn == 0 {
++		return -1, io.EOF
++	}
++	messages, err := syscall.ParseSocketControlMessage(oob[:oobn])
++	valid := err == nil && len(messages) == 1 && n == 1 && packet[0] == 'w' && flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) == 0
++	var rights []int
++	for _, m := range messages {
++		fds, err := syscall.ParseUnixRights(&m)
++		valid = valid && err == nil
++		rights = append(rights, fds...)
++	}
++	if valid && len(rights) == 1 {
++		return rights[0], nil
++	}
++	for _, fd := range rights {
++		syscall.Close(fd)
++	}
++	return -1, nil
++}
++
++func serveRungWaitBroker(ctl *net.UnixConn, parent *syscall.Ucred, b *fabd.Binding, scope rungWaitBinding, wait rungWaitCall) error {
++	ctx, cancel := context.WithCancel(context.Background())
++	var children sync.WaitGroup
++	defer func() { cancel(); children.Wait() }()
++	lim := make(chan struct{}, rungWaitClients)
++	for {
++		fd, err := recvRungWaitFD(ctl)
++		if errors.Is(err, io.EOF) {
++			return nil
++		}
++		if err != nil {
++			return err
++		}
++		if fd < 0 {
++			continue
++		}
++		if b.Gateway == nil {
++			// Local children close/ignore their endpoints and use ordinary waits.
++			syscall.Close(fd)
++			continue
++		}
++		select {
++		case lim <- struct{}{}:
++		default:
++			syscall.Close(fd)
++			continue
++		}
++		conn, _, err := rungWaitSocket(os.NewFile(uintptr(fd), "rung-wait-peer"), syscall.SOCK_STREAM, parent)
++		if err != nil {
++			<-lim
++			continue
++		}
++		children.Add(1)
++		go func() {
++			defer children.Done()
++			defer func() { <-lim }()
++			serveRungWaitChild(ctx, conn, b, scope, wait)
++		}()
++	}
++}
++
++func serveRungWaitChild(ctx context.Context, conn *net.UnixConn, b *fabd.Binding, scope rungWaitBinding, wait rungWaitCall) {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	defer conn.Close()
++	stop := context.AfterFunc(ctx, func() { conn.Close() })
++	defer stop()
++	conn.SetReadDeadline(time.Now().Add(rungWaitIO))
++	var offered rungWaitBinding
++	if readRungWait(conn, &offered, rungWaitInput, false) != nil || offered != scope {
++		return
++	}
++	if writeRungWait(conn, rungWaitReply{Ready: true}, rungWaitInput) != nil {
++		return
++	}
++	conn.SetReadDeadline(time.Time{})
++
++	// Reading remains armed during the remote call: EOF, a malformed frame,
++	// or over-pipelining cancels only this child's wait, without a timer poll.
++	requests, stopped := make(chan rungWaitRequest, 1), make(chan struct{})
++	go func() {
++		defer close(stopped)
++		defer cancel()
++		for {
++			var req rungWaitRequest
++			if readRungWait(conn, &req, rungWaitInput, true) != nil || !req.valid() {
++				return
++			}
++			select {
++			case requests <- req:
++			default:
++				return
++			}
++		}
++	}()
++	defer func() { conn.Close(); <-stopped }()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case req := <-requests:
++			if ctx.Err() != nil {
++				return
++			}
++			// The message has no op, project, or auth; only the matched binding
++			// names the job.read scope, and its SSH peer authorizes every wait.
++			var seen any
++			if req.SeenRevision != nil {
++				seen = *req.SeenRevision
++			}
++			doc, err := wait(ctx, b, proto.Request{Op: "job.wait", Fields: map[string]any{
++				"project": scope.Project, "job": req.Job, "seen_revision": seen, "timeout_ms": req.TimeoutMS,
++			}})
++			var refuse *fabd.Refused
++			var unreachable *fabd.Unreachable
++			var reply rungWaitReply
++			switch {
++			case err == nil:
++				reply.Doc = doc
++			case errors.As(err, &refuse):
++				reply.Refused = &rungWaitRefusal{refuse.Code, refuse.Detail}
++			case errors.As(err, &unreachable):
++				reply.Unreachable = unreachable
++			default:
++				reply.Failed = true
++			}
++			if ctx.Err() != nil || writeRungWait(conn, reply, rungWaitOutput) != nil {
++				return
++			}
++		}
++	}
++}
++
++func matchRungWait(conn *net.UnixConn, b *fabd.Binding, project string) error {
++	scope, err := rungWaitScope(b, project)
++	if err != nil {
++		return err
++	}
++	if err := writeRungWait(conn, scope, rungWaitInput); err == nil {
++		conn.SetReadDeadline(time.Now().Add(rungWaitIO))
++		defer conn.SetReadDeadline(time.Time{})
++		var reply rungWaitReply
++		if readRungWait(conn, &reply, rungWaitInput, false) == nil && reply.Ready &&
++			reply.Doc == nil && reply.Refused == nil && reply.Unreachable == nil && !reply.Failed {
++			return nil
++		}
++	}
++	return errors.New("no matching rung wait broker for the bound project and SSH door; no job submitted")
++}
++
++// A matched broker can die while source or input is being shipped. Check for
++// already-observable loss once more just before submit; an idle broker has no
++// unsolicited data. This cannot promise liveness after the submit starts.
++func rungWaitIdle(conn *net.UnixConn) bool {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return false
++	}
++	idle := false
++	err = raw.Control(func(fd uintptr) {
++		var peek [1]byte
++		_, _, err := syscall.Recvfrom(int(fd), peek[:], syscall.MSG_DONTWAIT|syscall.MSG_PEEK)
++		idle = errors.Is(err, syscall.EAGAIN)
++	})
++	return err == nil && idle
++}
++
++func callRungWait(conn *net.UnixConn, request proto.Request) (map[string]any, error) {
++	job, _ := request.Fields["job"].(string)
++	lost := func() error {
++		conn.Close()
++		return &fabd.Unreachable{Msg: "rung wait broker gave no complete answer; `fab job wait " + job + "` follows the job again"}
++	}
++	req := rungWaitRequest{Job: job, TimeoutMS: fabd.NumInt(request.Fields["timeout_ms"])}
++	if seen := request.Fields["seen_revision"]; seen != nil {
++		n, ok := fabd.NumIntOK(seen)
++		if !ok {
++			return nil, errors.New("invalid rung wait revision")
++		}
++		req.SeenRevision = &n
++	}
++	if request.Op != "job.wait" || !req.valid() {
++		return nil, errors.New("invalid rung wait request")
++	}
++	if writeRungWait(conn, req, rungWaitInput) != nil {
++		return nil, lost()
++	}
++	// Arrival can take all of fabd's configured follow patience (possibly
++	// unlimited). EOF is immediate; only a partial response has a local timer.
++	var reply rungWaitReply
++	if readRungWait(conn, &reply, rungWaitOutput, true) != nil || reply.Ready {
++		return nil, lost()
++	}
++	switch {
++	case reply.Doc != nil && reply.Refused == nil && reply.Unreachable == nil && !reply.Failed:
++		return reply.Doc, nil
++	case reply.Doc == nil && reply.Refused != nil && reply.Refused.Code != "" && reply.Unreachable == nil && !reply.Failed:
++		return nil, &fabd.Refused{Code: reply.Refused.Code, Detail: reply.Refused.Detail}
++	case reply.Doc == nil && reply.Refused == nil && reply.Unreachable != nil && reply.Unreachable.Msg != "" && !reply.Failed:
++		return nil, reply.Unreachable
++	case reply.Doc == nil && reply.Refused == nil && reply.Unreachable == nil && reply.Failed:
++		return nil, errors.New("rung wait failed before producing a job document")
++	default:
++		return nil, lost()
++	}
++}
+diff --git a/cmd/fabc/rungwait_test.go b/cmd/fabc/rungwait_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac164236845e71f14c2722adfe9ff0fc54370ca7
+--- /dev/null
++++ b/cmd/fabc/rungwait_test.go
+@@ -0,0 +1,348 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/fabd"
++	"github.com/akapug/fleet/client/internal/fabdtest"
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++const (
++	rungJobA = "job_aaaaaaaaaaaaaaaaaaaaaaaa"
++	rungJobB = "job_bbbbbbbbbbbbbbbbbbbbbbbb"
++)
++
++func rungTestPair(t *testing.T, kind int) (*os.File, *os.File) {
++	t.Helper()
++	fds, err := syscall.Socketpair(syscall.AF_UNIX, kind|syscall.SOCK_CLOEXEC, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a, b := os.NewFile(uintptr(fds[0]), "rung-test-a"), os.NewFile(uintptr(fds[1]), "rung-test-b")
++	t.Cleanup(func() { a.Close(); b.Close() })
++	return a, b
++}
++
++func rungTestConn(t *testing.T, f *os.File, kind int) (*net.UnixConn, *syscall.Ucred) {
++	t.Helper()
++	conn, peer, err := rungWaitSocket(f, kind, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close() })
++	return conn, peer
++}
++
++func startRungTestBroker(t *testing.T, b *fabd.Binding, wait rungWaitCall) (*net.UnixConn, <-chan error) {
++	t.Helper()
++	a, other := rungTestPair(t, syscall.SOCK_SEQPACKET)
++	parent, _ := rungTestConn(t, a, syscall.SOCK_SEQPACKET)
++	ctl, peer := rungTestConn(t, other, syscall.SOCK_SEQPACKET)
++	scope, err := rungWaitScope(b, b.Project)
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- serveRungWaitBroker(ctl, peer, b, scope, wait); close(done) }()
++	t.Cleanup(func() {
++		parent.Close()
++		if err := rungReceive(t, done); err != nil {
++			t.Error(err)
++		}
++	})
++	return parent, done
++}
++
++func rungReceive[T any](t *testing.T, ch <-chan T) T {
++	t.Helper()
++	select {
++	case item := <-ch:
++		return item
++	case <-time.After(3 * time.Second):
++		t.Fatal("timed out waiting for local IPC event")
++		var zero T
++		return zero
++	}
++}
++
++func sendRungTestFD(t *testing.T, parent *net.UnixConn, files ...*os.File) {
++	t.Helper()
++	var rights []int
++	for _, f := range files {
++		rights = append(rights, int(f.Fd()))
++	}
++	if n, _, err := parent.WriteMsgUnix([]byte{'w'}, syscall.UnixRights(rights...), nil); n != 1 || err != nil {
++		t.Fatalf("send w and SCM_RIGHTS: %d, %v", n, err)
++	}
++	for _, f := range files {
++		f.Close()
++	}
++}
++
++func rungTestChild(t *testing.T, parent *net.UnixConn) *net.UnixConn {
++	t.Helper()
++	a, b := rungTestPair(t, syscall.SOCK_STREAM)
++	sendRungTestFD(t, parent, b)
++	conn, _ := rungTestConn(t, a, syscall.SOCK_STREAM)
++	return conn
++}
++
++func rungRequest(job string, rev any) proto.Request {
++	return proto.Request{Op: "job.wait", Fields: map[string]any{
++		"project": "prj_returned_by_submit", "job": job, "seen_revision": rev, "timeout_ms": 30_000,
++	}}
++}
++
++func TestRungWaitPinsBindingAndPreservesAnswers(t *testing.T) {
++	b := &fabd.Binding{Project: "proj", Gateway: &fabd.Door{Host: "door.invalid", IPQoS: "none"}}
++	calls := make(chan proto.Request, 3)
++	parent, _ := startRungTestBroker(t, b, func(_ context.Context, got *fabd.Binding, req proto.Request) (map[string]any, error) {
++		if got != b {
++			return nil, errors.New("wait did not reuse the broker's binding")
++		}
++		calls <- req
++		switch req.Fields["seen_revision"] {
++		case nil:
++			return map[string]any{"job": fabdtest.Job("RUNNING", map[string]any{"job_id": rungJobA, "revision": int64(9007199254740993), "terminal": false})}, nil
++		case int64(9007199254740993):
++			return nil, &fabd.Refused{Code: "DENIED", Detail: "fixture grant revoked"}
++		default:
++			return nil, &fabd.Unreachable{Msg: "fixture lost the door", Unsent: true}
++		}
++	})
++	if err := matchRungWait(rungTestChild(t, parent), b, "different-project"); err == nil {
++		t.Fatal("broker accepted a different project")
++	}
++	other := *b.Gateway
++	other.Tuned = map[string]int64{"mux_answer_s": 1}
++	if err := matchRungWait(rungTestChild(t, parent), &fabd.Binding{Gateway: &other}, b.Project); err == nil {
++		t.Fatal("broker accepted a different door configuration with the same host")
++	}
++	conn := rungTestChild(t, parent)
++	if err := matchRungWait(conn, b, b.Project); err != nil {
++		t.Fatal(err)
++	}
++	reply, err := callRungWait(conn, rungRequest(rungJobA, nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	doc, _ := reply["job"].(map[string]any)
++	if doc["job_id"] != rungJobA || doc["revision"] != json.Number("9007199254740993") {
++		t.Fatalf("wrong wait document: %v", doc)
++	}
++	_, err = callRungWait(conn, rungRequest(rungJobA, doc["revision"]))
++	var refused *fabd.Refused
++	if !errors.As(err, &refused) || refused.Code != "DENIED" || refused.Detail != "fixture grant revoked" {
++		t.Fatalf("lost typed refusal: %v", err)
++	}
++	_, err = callRungWait(conn, rungRequest(rungJobA, int64(10)))
++	var lost *fabd.Unreachable
++	if !errors.As(err, &lost) || !lost.Unsent || lost.Msg != "fixture lost the door" {
++		t.Fatalf("lost typed unreachability: %v", err)
++	}
++	for range 3 {
++		got := rungReceive(t, calls)
++		if got.Op != "job.wait" || got.Fields["project"] != b.Project || got.Fields["job"] != rungJobA {
++			t.Fatalf("unexpected broker operation: %+v", got)
++		}
++	}
++}
++
++func TestRungWaitEOFSeparatesChildren(t *testing.T) {
++	b := &fabd.Binding{Project: "proj", Gateway: &fabd.Door{Host: "door.invalid"}}
++	started := make(chan string, 2)
++	canceled := make(chan string, 2)
++	parent, done := startRungTestBroker(t, b, func(ctx context.Context, _ *fabd.Binding, req proto.Request) (map[string]any, error) {
++		job := req.Fields["job"].(string)
++		started <- job
++		<-ctx.Done()
++		canceled <- job
++		return nil, ctx.Err()
++	})
++	conns := map[string]*net.UnixConn{}
++	results := make(chan error, 2)
++	for _, job := range []string{rungJobA, rungJobB} {
++		conn := rungTestChild(t, parent)
++		conns[job] = conn
++		if err := matchRungWait(conn, b, b.Project); err != nil {
++			t.Fatal(err)
++		}
++		go func() { _, err := callRungWait(conn, rungRequest(job, nil)); results <- err }()
++		if got := rungReceive(t, started); got != job {
++			t.Fatalf("wait entered for %q, want %q", got, job)
++		}
++	}
++	conns[rungJobA].Close()
++	if got := rungReceive(t, canceled); got != rungJobA {
++		t.Fatalf("child EOF canceled %q instead of %q", got, rungJobA)
++	}
++	select {
++	case got := <-canceled:
++		t.Fatalf("child EOF also canceled %q", got)
++	default:
++	}
++	parent.Close()
++	if got := rungReceive(t, canceled); got != rungJobB {
++		t.Fatalf("control EOF did not cancel %q: %q", rungJobB, got)
++	}
++	for range 2 {
++		var un *fabd.Unreachable
++		if err := rungReceive(t, results); !errors.As(err, &un) {
++			t.Fatalf("cut IPC lost its unreachable classification: %v", err)
++		}
++	}
++	if err := rungReceive(t, done); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestRungWaitMalformedDescriptorsAndNonWaitAreClosed(t *testing.T) {
++	b := &fabd.Binding{Project: "proj", Gateway: &fabd.Door{Host: "door.invalid"}}
++	called := make(chan struct{}, 1)
++	parent, _ := startRungTestBroker(t, b, func(context.Context, *fabd.Binding, proto.Request) (map[string]any, error) {
++		called <- struct{}{}
++		return nil, errors.New("unexpected wait")
++	})
++	assertClosed := func(conn *net.UnixConn) {
++		t.Helper()
++		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
++			t.Fatalf("invalid IPC peer was not closed: %v", err)
++		}
++	}
++	a, p := rungTestPair(t, syscall.SOCK_STREAM)
++	bFile, q := rungTestPair(t, syscall.SOCK_STREAM)
++	sendRungTestFD(t, parent, p, q)
++	x, _ := rungTestConn(t, a, syscall.SOCK_STREAM)
++	y, _ := rungTestConn(t, bFile, syscall.SOCK_STREAM)
++	assertClosed(x)
++	assertClosed(y)
++	conn := rungTestChild(t, parent)
++	if err := matchRungWait(conn, b, b.Project); err != nil {
++		t.Fatal(err)
++	}
++	if err := writeRungWait(conn, map[string]any{"op": "job.cancel", "job": rungJobA, "timeout_ms": 30_000}, rungWaitInput); err != nil {
++		t.Fatal(err)
++	}
++	assertClosed(conn)
++	select {
++	case <-called:
++		t.Fatal("non-wait IPC reached the transport")
++	default:
++	}
++}
++
++func TestRungWaitUnixBindingKeepsItsOriginalCalls(t *testing.T) {
++	repo := makeGitRepo(t)
++	s := setupEnv(t, (&canned{t: t, jobID: rungJobA, project: "proj_env"}).handle)
++	fd, peer := rungTestPair(t, syscall.SOCK_STREAM)
++	peer.Close()
++	setRungTestClientFD(t, fd)
++	rc, _, stderr := captureLogCommand(t, "test", "--repo", repo, "--quiet", rungWaitClientFlag, "--", "true")
++	if rc != 0 {
++		t.Fatalf("local binding depended on a broker: rc=%d stderr=%q", rc, stderr)
++	}
++	var ops []string
++	for _, call := range s.Seen() {
++		ops = append(ops, call.Op)
++	}
++	if got, want := strings.Join(ops, " "), "source.check job.submit job.wait job.log"; got != want {
++		t.Fatalf("local binding made %q, want %q", got, want)
++	}
++}
++
++func rungTestGateway(t *testing.T) string {
++	t.Helper()
++	root := t.TempDir()
++	config := `{"project":"proj","repo":"repo","gateway":{"host":"door.invalid","port":22,"user":"test","identity":"fixture","known_hosts":"fixture"}}`
++	if err := os.WriteFile(filepath.Join(root, "fabd-client.json"), []byte(config), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"FABD_PROJECT", "FABD_REPO", "FABD_SOCKET", "FABD_TOKEN_FILE"} {
++		t.Setenv(name, "")
++	}
++	t.Setenv("FABD_CLIENT_ROOT", root)
++	return root
++}
++
++func TestRungWaitBrokerEntryPoint(t *testing.T) {
++	const helper = "FABC_TEST_RUNG_ENTRYPOINT"
++	if root := os.Getenv(helper); root != "" {
++		os.Exit(run([]string{"test", "--repo", root, rungWaitBrokerFlag}))
++	}
++	root := rungTestGateway(t) // deliberately not a checkout: this mode must not enter test parsing/work
++	binding, err := fabd.Bind("")
++	if err != nil {
++		t.Fatal(err)
++	}
++	a, child := rungTestPair(t, syscall.SOCK_SEQPACKET)
++	parent, _ := rungTestConn(t, a, syscall.SOCK_SEQPACKET)
++	proc := exec.Command(os.Args[0], "-test.run=^TestRungWaitBrokerEntryPoint$")
++	proc.Env = append(os.Environ(), helper+"="+root)
++	proc.Stdin = child
++	var output bytes.Buffer
++	proc.Stdout, proc.Stderr = &output, &output
++	if err := proc.Start(); err != nil {
++		t.Fatal(err)
++	}
++	child.Close()
++	waited := make(chan error, 1)
++	go func() { waited <- proc.Wait() }()
++	t.Cleanup(func() {
++		parent.Close()
++		if err := rungReceive(t, waited); err != nil || output.Len() != 0 {
++			t.Errorf("broker exit=%v output=%q", err, output.String())
++		}
++	})
++	conn := rungTestChild(t, parent)
++	if err := matchRungWait(conn, binding, binding.Project); err != nil {
++		t.Fatal(err)
++	}
++	if !rungWaitIdle(conn) {
++		t.Fatal("an idle matched broker should permit submit")
++	}
++	parent.Close()
++	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
++		t.Fatalf("broker subprocess did not close the child socket on control EOF: %v", err)
++	}
++	if rungWaitIdle(conn) {
++		t.Fatal("a broker that died after matching must not permit submit")
++	}
++}
++
++func TestRungWaitDeadBrokerRefusesBeforeSubmit(t *testing.T) {
++	root := rungTestGateway(t)
++	fd, peer := rungTestPair(t, syscall.SOCK_STREAM)
++	peer.Close()
++	setRungTestClientFD(t, fd)
++	errText, rc := captureStderr(t, []string{"test", "--repo", root, rungWaitClientFlag, "--", "fixture"})
++	if rc != 1 || !strings.Contains(errText, "no matching rung wait broker") || !strings.Contains(errText, "no job submitted") {
++		t.Fatalf("dead broker did not fail closed before checkout/submit: rc=%d stderr=%q", rc, errText)
++	}
++}
++
++func setRungTestClientFD(t *testing.T, file *os.File) {
++	t.Helper()
++	// cmdTest takes full ownership without leaving an os.File wrapper for the
++	// inherited descriptor number that the kernel might subsequently reuse.
++	owned, err := syscall.Dup(int(file.Fd()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(rungWaitFDEnv, strconv.Itoa(owned))
++}
+diff --git a/cmd/fleet/computeroute.go b/cmd/fleet/computeroute.go
+index 7e55cb111a311cafab3e602d32b5698de05aace3..84a376161888b7c3e94af6673bcc7a56f54ef5ec 100644
+--- a/cmd/fleet/computeroute.go
++++ b/cmd/fleet/computeroute.go
+@@ -565,6 +565,12 @@ func (s *routeState) onboard(project, root, name string) string {
+ 
+ // resolve is routewrap.py resolve: (root, the binding it is used under, refusal) for a project's call.
+ func (s *routeState) resolve(project string, onboardProject bool) (string, map[string]string, string, error) {
++	return s.resolveBinding(project, onboardProject, onboardProject)
++}
++
++// A rung's wait broker needs the same canonical project as its test clients, without onboarding the project or
++// opening a separate gateway channel. The clients' regular submit route still owns onboarding.
++func (s *routeState) resolveBinding(project string, canonicalName, onboardProject bool) (string, map[string]string, string, error) {
+ 	route, err := s.text(routeKey, project)
+ 	if err != nil {
+ 		return "", nil, "", err
+@@ -588,15 +594,17 @@ func (s *routeState) resolve(project string, onboardProject bool) (string, map[s
+ 			"once (`python3 -I scripts/fabd_enroll.py enroll --fleet-home FLEET_HOME` from the release, with "+
+ 			"fabd_node.onboard_fleets naming its fleet), or enroll %s by hand", project, own, box, routeClientFile, project), nil
+ 	}
+-	if !onboardProject {
++	if !canonicalName {
+ 		return box, nil, "", nil
+ 	}
+ 	name, err := s.boxName(project, box)
+ 	if err != nil {
+ 		return "", nil, "", err
+ 	}
+-	if refused := s.onboard(project, box, name); refused != "" {
+-		return "", nil, refused, nil
++	if onboardProject {
++		if refused := s.onboard(project, box, name); refused != "" {
++			return "", nil, refused, nil
++		}
+ 	}
+ 	return box, map[string]string{"FABD_PROJECT": name, "FABD_REPO": name}, "", nil
+ }
+@@ -911,7 +919,8 @@ func (s *routeState) dispatch(line []string) {
+ 	var root, refused string
+ 	var bound map[string]string
+ 	if err == nil {
+-		root, bound, refused, err = s.resolve(project, true)
++		broker := len(line) == 4 && line[0] == "test" && line[1] == "--repo" && line[3] == "--rung-wait-broker"
++		root, bound, refused, err = s.resolveBinding(project, true, !broker)
+ 	}
+ 	if err != nil {
+ 		routeRefuse(2, "fab: REFUSED: the front could not read this call's project, route or client root (%v); nothing was sent", err)
+diff --git a/internal/fabd/client-settings.json b/internal/fabd/client-settings.json
+index dc59868ddf92538c893165f6fccf0d932298a721..3fc58c671bab8e48249098119a7000de86f48f2e 100644
+--- a/internal/fabd/client-settings.json
++++ b/internal/fabd/client-settings.json
+@@ -11,6 +11,7 @@
+  "client.submit_full_backoff_s": 2,
+  "client.artifact_cushion_bytes": 2147483648,
+  "client.artifact_max_bytes": 0,
++ "client.tail_wait_ms": 5000,
+  "wait.max_ms": 30000,
+  "operation.max_argv_items": 512
+ }
+diff --git a/internal/fabd/doorhosts.go b/internal/fabd/doorhosts.go
+index bb9a9eb0c784e39db4bbc33ed705218f9b69b608..0012031f72797eeffce05e563e9c52f718a1ee99 100644
+--- a/internal/fabd/doorhosts.go
++++ b/internal/fabd/doorhosts.go
+@@ -192,7 +192,8 @@ func unsent(err error) error {
+ // callHosts is transport.py's _call_hosts: through the address pickHost gives, and when no answer came before the
+ // request went out, through the next in order. Once the request went out, no answer is UNKNOWN and is never sent down
+ // a second address. Any no-answer forgets the remembered address, so the next call probes again.
+-func callHosts(b *Binding, one func(*Binding) (map[string]any, error)) (map[string]any, error) {
++func callHosts[T any](b *Binding, one func(*Binding) (T, error)) (T, error) {
++	var zero T
+ 	var failed []lostHost
+ 	var drained *Unreachable // a stopping fabd at one address: the caller dials again through its stop
+ 	for {
+@@ -202,7 +203,7 @@ func callHosts(b *Binding, one func(*Binding) (map[string]any, error)) (map[stri
+ 			if drained != nil && errors.As(err, &un) {
+ 				un.Draining, un.DrainWait = true, drained.DrainWait
+ 			}
+-			return nil, err
++			return zero, err
+ 		}
+ 		at := *b
+ 		at.Gateway = atHost(b.Gateway, host)
+@@ -213,7 +214,7 @@ func callHosts(b *Binding, one func(*Binding) (map[string]any, error)) (map[stri
+ 		}
+ 		forgetHost(b.Gateway)
+ 		if !un.Unsent {
+-			return nil, err
++			return zero, err
+ 		}
+ 		if un.Draining && (drained == nil || un.DrainWait > drained.DrainWait) {
+ 			drained = un
+diff --git a/internal/fabd/fabd.go b/internal/fabd/fabd.go
+index 07ce0437dacaedcbd2a3e7f89b8261f85e2c716d..5ee35e6a9e6501a93972559292c99f987015d152 100644
+--- a/internal/fabd/fabd.go
++++ b/internal/fabd/fabd.go
+@@ -10,6 +10,7 @@ package fabd
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"encoding/binary"
+ 	"encoding/json"
+ 	"errors"
+@@ -115,6 +116,7 @@ type Binding struct {
+ 	Project  string
+ 	Repo     string
+ 	Gateway  *Door
++	waitMux  *waitMuxBinding
+ }
+ 
+ // errLine is client.py's _err: one "fab: ..." line on stderr.
+@@ -278,13 +280,37 @@ var (
+ // holds for every op. When the next fabd answers, one line says so (transport.py _answered_after_drain): the refusal's line
+ // is otherwise a follower's last, and a follow whose job then ran an hour with no new state read as an hour in this wait.
+ func dial(b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
++	return dialContext(context.Background(), b, request, streamPath, offset, length, to, timeout)
++}
++
++func dialContext(ctx context.Context, b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
++	if timeout <= 0 {
++		timeout = callTimeout
++	}
++	return throughDrain(ctx, request.Op, func() (map[string]any, error) {
++		return routeCall(b, func(one *Binding) (map[string]any, error) {
++			c, err := openCall(ctx, one, request.Op, timeout)
++			if err != nil {
++				return nil, err
++			}
++			defer c.close()
++			return c.exchange(ctx, one, request, streamPath, offset, length, to, timeout)
++		})
++	})
++}
++
++func throughDrain[T any](ctx context.Context, op string, once func() (T, error)) (T, error) {
++	var zero T
+ 	var deadline, began time.Time
+ 	for {
+-		reply, err := call(b, request, streamPath, offset, length, to, timeout)
++		if err := ctx.Err(); err != nil {
++			return zero, err
++		}
++		reply, err := once()
+ 		var un *Unreachable
+ 		if err == nil || !errors.As(err, &un) || !un.Unsent || (!un.Draining && deadline.IsZero()) {
+ 			if !began.IsZero() && (err == nil || !errors.As(err, &un)) {
+-				errLine("the next fabd answered %s %d s after the stopping one refused it", request.Op,
++				errLine("the next fabd answered %s %d s after the stopping one refused it", op,
+ 					int64(time.Since(began)/time.Second))
+ 			}
+ 			return reply, err
+@@ -298,10 +324,12 @@ func dial(b *Binding, request proto.Request, streamPath string, offset, length i
+ 			deadline, began = now.Add(un.DrainWait+drainStart), now
+ 		}
+ 		if !now.Before(deadline) {
+-			return nil, &Unreachable{Msg: fmt.Sprintf("%s; fabd was stopping, and no fabd answered by the end of its drain and %d s more; %s was never sent",
+-				un.Msg, int64(drainStart/time.Second), request.Op), Unsent: true}
++			return zero, &Unreachable{Msg: fmt.Sprintf("%s; fabd was stopping, and no fabd answered by the end of its drain and %d s more; %s was never sent",
++				un.Msg, int64(drainStart/time.Second), op), Unsent: true}
++		}
++		if err := followSleep(ctx, min(drainRedial, deadline.Sub(now))); err != nil {
++			return zero, err
+ 		}
+-		time.Sleep(min(drainRedial, deadline.Sub(now)))
+ 	}
+ }
+ 
+@@ -354,11 +382,19 @@ func (e *silentMaster) Error() string {
+ 	return fmt.Sprintf("a shared ssh master gave no hello in %d s (client.ssh_mux_answer_s)", e.after)
+ }
+ 
+-// call is transport.py's call(): one connection, and when its channel rode a silent shared master, that master ended
+-// (ssh -O exit) and one more dial on a connection of its own. Worst case on a dead route: mux_answer_s for the hello,
+-// dropMasterWait for the exit, then the fresh dial's ConnectTimeout before ssh says why.
+-func call(b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
+-	reply, err := callOnce(b, request, streamPath, offset, length, to, timeout)
++// routeCall shares host selection and stale-master recovery between ordinary
++// calls and wait-stream negotiation. Only a missed hello can drop a master.
++func routeCall[T any](b *Binding, once func(*Binding) (T, error)) (T, error) {
++	if b.Gateway != nil && len(b.Gateway.Hosts) > 1 {
++		return callHosts(b, func(one *Binding) (T, error) {
++			return onUsableMaster(one, once)
++		})
++	}
++	return onUsableMaster(b, once)
++}
++
++func onUsableMaster[T any](b *Binding, once func(*Binding) (T, error)) (T, error) {
++	reply, err := once(b)
+ 	var silent *silentMaster
+ 	if !errors.As(err, &silent) {
+ 		return reply, err
+@@ -368,25 +404,42 @@ func call(b *Binding, request proto.Request, streamPath string, offset, length i
+ 	door.NoMux = true
+ 	fresh := *b
+ 	fresh.Gateway = &door
+-	reply, err = callOnce(&fresh, request, streamPath, offset, length, to, timeout)
++	reply, err = once(&fresh)
+ 	var un *Unreachable
+ 	if errors.As(err, &un) {
+-		return nil, &Unreachable{Msg: fmt.Sprintf("%s; %s, was dropped, and a fresh dial failed too: check the route to the door", un.Msg, silent.Error())}
++		var zero T
++		return zero, &Unreachable{Msg: fmt.Sprintf("%s; %s, was dropped, and a fresh dial failed too: check the route to the door", un.Msg, silent.Error())}
+ 	}
+ 	return reply, err
+ }
+ 
+-func callOnce(b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
+-	if timeout <= 0 {
+-		timeout = callTimeout
++// callConn owns an authenticated channel and the hello exchanged on it.
++// The owner must close it, including when negotiation selects legacy wait.
++type callConn struct {
++	gw   *gateway
++	raw  net.Conn
++	conn net.Conn
++	ack  map[string]any
++	stop func() bool
++}
++
++func (c *callConn) close() {
++	if c.stop != nil {
++		c.stop()
+ 	}
+-	if b.Gateway != nil && len(b.Gateway.Hosts) > 1 {
+-		return callHosts(b, func(one *Binding) (map[string]any, error) {
+-			return call(one, request, streamPath, offset, length, to, timeout)
+-		})
++	if c.gw != nil {
++		c.gw.close()
++	} else {
++		c.raw.Close()
++	}
++}
++
++func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration) (*callConn, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
+ 	}
+ 	var gw *gateway
+-	var raw, conn net.Conn
++	var raw net.Conn
+ 	// A channel on a master that already stands answers fabd's hello at once; one that does not within mux_answer_s is
+ 	// on a master whose route is gone. A call that makes the master (or shares none) waits its own timeout.
+ 	shared, answerIn := "", time.Duration(0)
+@@ -405,22 +458,26 @@ func callOnce(b *Binding, request proto.Request, streamPath string, offset, leng
+ 		raw = g.conn
+ 	} else {
+ 		d := net.Dialer{Timeout: timeout}
+-		c, err := d.Dial("unix", b.Socket)
++		c, err := d.DialContext(ctx, "unix", b.Socket)
+ 		if err != nil {
+ 			return nil, &Unreachable{Msg: fmt.Sprintf("connect %s: %v", b.Socket, err), Unsent: true} // no connection, no request
+ 		}
+ 		raw = c
+ 	}
+-	conn = deadlineConn{Conn: raw, timeout: timeout}
+-	greet := conn
++	c := &callConn{gw: gw, raw: raw, conn: deadlineConn{Conn: raw, timeout: timeout}}
++	if ctx.Done() != nil {
++		c.stop = context.AfterFunc(ctx, func() { raw.Close() })
++	}
++	opened := false
++	defer func() {
++		if !opened {
++			c.close()
++		}
++	}()
++	greet := c.conn
+ 	if answerIn > 0 && answerIn < timeout {
+ 		greet = deadlineConn{Conn: raw, timeout: answerIn}
+ 	}
+-	if gw != nil {
+-		defer gw.close()
+-	} else {
+-		defer conn.Close()
+-	}
+ 	silent := func(err error) bool {
+ 		if answerIn > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+ 			gw.cmd.Process.Kill() // close() reaps it
+@@ -429,12 +486,14 @@ func callOnce(b *Binding, request proto.Request, streamPath string, offset, leng
+ 		return false
+ 	}
+ 
+-	op := request.Op
+ 	hello := map[string]any{"op": "hello", "proto": Proto, "client": ClientName}
+ 	if b.Token != nil {
+ 		hello["token"] = *b.Token
+ 	}
+ 	if err := proto.WriteFrame(greet, hello); err != nil {
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
+ 		if silent(err) {
+ 			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+ 		}
+@@ -442,6 +501,9 @@ func callOnce(b *Binding, request proto.Request, streamPath string, offset, leng
+ 	}
+ 	ack, err := readDoc(greet)
+ 	if err != nil {
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
+ 		if silent(err) {
+ 			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+ 		}
+@@ -454,8 +516,22 @@ func callOnce(b *Binding, request proto.Request, streamPath string, offset, leng
+ 		}
+ 		return nil, refused
+ 	}
++	c.ack, opened = ack, true
++	return c, nil
++}
++
++func (c *callConn) exchange(ctx context.Context, b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
++	gw, conn, raw, ack := c.gw, c.conn, c.raw, c.ack
++	op := request.Op
++	failure := func(err error) error {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		return callFailure(gw, op, err)
++	}
+ 	request = fitted(request, ack)
+ 	var frame any = request
++	var err error
+ 	if b.Identity != "" {
+ 		auth, err := prove(b.Identity, ack, timeout)
+ 		if err != nil {
+@@ -464,7 +540,7 @@ func callOnce(b *Binding, request proto.Request, streamPath string, offset, leng
+ 		frame = provedRequest{Request: request, Auth: auth}
+ 	}
+ 	if err := proto.WriteFrame(conn, frame); err != nil {
+-		return nil, callFailure(gw, op, err)
++		return nil, failure(err)
+ 	}
+ 	var reply map[string]any
+ 	if streamPath != "" {
+@@ -477,7 +553,7 @@ func callOnce(b *Binding, request proto.Request, streamPath string, offset, leng
+ 	}
+ 	if reply == nil {
+ 		if reply, err = readDoc(conn); err != nil {
+-			return nil, callFailure(gw, op, err)
++			return nil, failure(err)
+ 		}
+ 	}
+ 	if !replyOK(reply) {
+@@ -490,7 +566,7 @@ func callOnce(b *Binding, request proto.Request, streamPath string, offset, leng
+ 		if full, err := to.drain(conn); full {
+ 			return nil, &SinkFull{Op: op, Limit: to.max}
+ 		} else if err != nil {
+-			return nil, callFailure(gw, op, err)
++			return nil, failure(err)
+ 		}
+ 		if cut := streamCut(gw, op); cut != nil {
+ 			return nil, cut
+@@ -623,18 +699,44 @@ func connectionsFull(err error) *Refused {
+ // answers again; past the window it is Unreachable naming the read that follows the job again. A call that answers
+ // costs nothing here.
+ func CallFollowing(b *Binding, request proto.Request) (map[string]any, error) {
++	return CallFollowingContext(context.Background(), b, request)
++}
++
++// CallFollowingContext is CallFollowing with a caller-controlled lifetime.
++// Canceling releases only this read; it never cancels the Fab job.
++func CallFollowingContext(ctx context.Context, b *Binding, request proto.Request) (map[string]any, error) {
++	once := func(ctx context.Context) (map[string]any, error) {
++		return dialContext(ctx, b, request, "", 0, -1, sinkTo{}, callTimeout)
++	}
++	if scope := b.waitMux; scope != nil && request.Op == "job.wait" {
++		return scope.follow(ctx, request)
++	}
++	return followAnswered(ctx, b, request, once)
++}
++
++func followAnswered(ctx context.Context, b *Binding, request proto.Request, once func(context.Context) (map[string]any, error)) (map[string]any, error) {
+ 	patience := FollowPatience(b)
+ 	job := PyStr(request.Fields["job"])
+ 	var began time.Time
+ 	misses := 0
+ 	for {
+-		reply, err := dial(b, request, "", 0, -1, sinkTo{}, callTimeout)
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		reply, err := once(ctx)
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
+ 		if err == nil {
+ 			if !began.IsZero() {
+ 				errLine("fabd answers again after %d s; following job %s", int64(time.Since(began)/time.Second), job)
+ 			}
+ 			return reply, nil
+ 		}
++		var answer waitMuxAnswer
++		if errors.As(err, &answer) {
++			return nil, answer.Refused
++		}
+ 		var un *Unreachable
+ 		if full := connectionsFull(err); full != nil {
+ 			un = &Unreachable{Msg: fmt.Sprintf("%s: %s", request.Op, full.Error())}
+@@ -658,7 +760,20 @@ func CallFollowing(b *Binding, request proto.Request) (map[string]any, error) {
+ 			delay = min(delay, max(0, began.Add(seconds(patience)).Sub(now)))
+ 		}
+ 		misses++
+-		time.Sleep(delay)
++		if err := followSleep(ctx, delay); err != nil {
++			return nil, err
++		}
++	}
++}
++
++func followSleep(ctx context.Context, delay time.Duration) error {
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-timer.C:
++		return nil
+ 	}
+ }
+ 
+diff --git a/internal/fabd/follow.go b/internal/fabd/follow.go
+index ea54925d06e2c113576937c910a364257a945c81..4e5b26f8d0564f5d518ca0d3c58a4a881e93a5bf 100644
+--- a/internal/fabd/follow.go
++++ b/internal/fabd/follow.go
+@@ -181,10 +181,22 @@ func Follow(b *Binding, project, jobID string, quiet bool) (map[string]any, erro
+ // FollowSeeing is Follow that hands each job doc it reads to see (client.py's
+ // follow(..., see=)), before the terminal check; nil sees nothing.
+ func FollowSeeing(b *Binding, project, jobID string, quiet bool, see func(map[string]any)) (map[string]any, error) {
++	return FollowSeeingVia(b, project, jobID, quiet, see, CallFollowing)
++}
++
++// FollowSeeingVia follows with a caller-supplied wait transport. Job rendering
++// and the last seen revision remain owned by the follower.
++//
++// Every job.wait of one follow rides one job.wait.mux stream (FollowScope): one gateway channel, so one ssh client and
++// one forced door bridge, for the whole job rather than one per revision. 12-03: a judging pass's 70 waiting clients
++// started 186 door bridges in 30 s on the hub, each a new channel for the next revision.
++func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, proto.Request) (map[string]any, error)) (map[string]any, error) {
++	b, end := FollowScope(b, project)
++	defer end()
+ 	var seen any // nil sends "seen_revision":null, as client.py does
+ 	var lastLine, saidNote, saidOverrun string
+ 	for {
+-		reply, err := CallFollowing(b, proto.Request{Op: "job.wait", Fields: map[string]any{
++		reply, err := wait(b, proto.Request{Op: "job.wait", Fields: map[string]any{
+ 			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
+ 		}})
+ 		if err != nil {
+diff --git a/internal/fabd/follower_gateway_test.go b/internal/fabd/follower_gateway_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..710a52f326aaa3df755290636ba02c608f5e3d96
+--- /dev/null
++++ b/internal/fabd/follower_gateway_test.go
+@@ -0,0 +1,541 @@
++package fabd
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/fabdtest"
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++func TestOverlappingWaitFollowersShareOneGateway(t *testing.T) {
++	door := newFakeDoor(t, nil)
++	b := door.binding
++	if _, err := Call(b, proto.Request{Op: "ping"}, "", 5*time.Second); err != nil {
++		t.Fatalf("warm fake SSH master: %v", err)
++	}
++	warmDials := len(door.lines(t, "dial"))
++	t.Setenv(PatienceEnv, "1")
++	if err := b.EnableWaitMux("proj"); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(b.CloseWaitMux)
++
++	jobs := []string{"job_aaaaaaaaaaaaaaaaaaaaaaaa", "job_bbbbbbbbbbbbbbbbbbbbbbbb"}
++	states := []string{"QUEUED", "RUNNING", "SUCCEEDED"}
++	type pendingWait struct {
++		job  string
++		seen int64
++		doc  chan map[string]any
++	}
++	pending := make(chan pendingWait)
++	deadline := time.Now().Add(15 * time.Second)
++	cutoff := time.NewTimer(time.Until(deadline))
++	defer cutoff.Stop()
++	var bridges atomic.Int32
++	stopPeer := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
++		if !openFollowerFixture(t, conn) {
++			return
++		}
++		var writes sync.Mutex
++		var members sync.WaitGroup
++		defer members.Wait()
++		ids := make(map[int64]bool)
++		for {
++			var fields map[string]any
++			if proto.ReadFrame(conn, &fields) != nil {
++				return
++			}
++			id := NumInt(fields["id"])
++			if fields["op"] != "wait" || len(fields) != 5 || id <= 0 || ids[id] || NumInt(fields["timeout_ms"]) != waitTimeoutMS {
++				t.Errorf("invalid wait mux frame: %v", fields)
++				return
++			}
++			ids[id] = true
++			wait := pendingWait{Str(fields["job"]), NumInt(fields["seen_revision"]), make(chan map[string]any, 1)}
++			members.Add(1)
++			go func() {
++				defer members.Done()
++				select {
++				case pending <- wait:
++				case <-done:
++					return
++				}
++				select {
++				case doc := <-wait.doc:
++					writes.Lock()
++					defer writes.Unlock()
++					proto.WriteFrame(conn, okReply(map[string]any{"id": id, "job": doc}))
++				case <-done:
++				}
++			}()
++		}
++	})
++
++	var followers sync.WaitGroup
++	t.Cleanup(func() {
++		stopPeer()
++		followers.Wait()
++	})
++	results := make(chan error, len(jobs))
++	initial := make(map[string]int64, len(jobs))
++	for i, job := range jobs {
++		seen := int64((i + 1) * 10)
++		initial[job] = seen
++		followers.Add(1)
++		go func() {
++			defer followers.Done()
++			for i, state := range states {
++				reply, err := CallFollowing(b, proto.Request{Op: "job.wait", Fields: map[string]any{
++					"project": "proj", "job": job, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
++				}})
++				if err != nil {
++					results <- fmt.Errorf("%s after revision %d: %w", job, seen, err)
++					return
++				}
++				doc, _ := reply["job"].(map[string]any)
++				seen++
++				if doc["job_id"] != job || NumInt(doc["revision"]) != seen || doc["state"] != state ||
++					doc["node"] != "node_test" || doc["terminal"] != (i == len(states)-1) ||
++					(i == len(states)-1 && (doc["exit_code"] == nil || NumInt(doc["exit_code"]) != 0)) {
++					results <- fmt.Errorf("%s want its %s doc at revision %d, got %v", job, state, seen, doc)
++					return
++				}
++			}
++			results <- nil
++		}()
++	}
++
++	// Hold every reply until all distinct jobs have reached this revision's wait. This proves overlap
++	// at the peer, not merely that the client started two goroutines at about the same time.
++	for i, state := range states {
++		round := make(map[string]pendingWait, len(jobs))
++		for len(round) < len(jobs) {
++			select {
++			case wait := <-pending:
++				start, known := initial[wait.job]
++				if _, duplicate := round[wait.job]; duplicate || !known || wait.seen != start+int64(i) {
++					t.Fatalf("round %d: unexpected or duplicate job.wait for %q after revision %d", i, wait.job, wait.seen)
++				}
++				round[wait.job] = wait
++			case err := <-results:
++				t.Fatalf("round %d: follower returned before all %d waits overlapped: %v", i, len(jobs), err)
++			case <-cutoff.C:
++				t.Fatalf("round %d: only %d/%d jobs waiting at the peer", i, len(round), len(jobs))
++			}
++		}
++		for _, wait := range round {
++			wait.doc <- fabdtest.Job(state, map[string]any{
++				"job_id": wait.job, "revision": wait.seen + 1, "terminal": i == len(states)-1,
++			})
++		}
++	}
++	for range jobs {
++		select {
++		case err := <-results:
++			if err != nil {
++				t.Fatal(err)
++			}
++		case <-cutoff.C:
++			t.Fatal("followers did not return all job docs")
++		}
++	}
++	dials, accepts := len(door.lines(t, "dial"))-warmDials, bridges.Load()
++	t.Logf("validated %d documents: %d overlapping jobs x %d revisions", len(jobs)*len(states), len(jobs), len(states))
++	if dials != 1 || accepts != 1 {
++		t.Fatalf("one binding started %d fake SSH processes and %d fake bridge connections; want one each", dials, accepts)
++	}
++}
++
++func followerHello(t *testing.T, conn net.Conn, ack map[string]any) bool {
++	t.Helper()
++	var hello map[string]any
++	if err := proto.ReadFrame(conn, &hello); err != nil || hello["op"] != "hello" {
++		t.Errorf("expected hello, got %v (%v)", hello, err)
++		return false
++	}
++	return proto.WriteFrame(conn, ack) == nil
++}
++
++func openFollowerFixture(t *testing.T, conn net.Conn) bool {
++	t.Helper()
++	if !followerHello(t, conn, okReply(map[string]any{"features": []string{"job-wait-mux/1"}})) {
++		return false
++	}
++	var open map[string]any
++	if err := proto.ReadFrame(conn, &open); err != nil || open["op"] != "job.wait.mux" || open["project"] != "proj" || len(open) != 2 {
++		t.Errorf("expected project-scoped mux opener, got %v (%v)", open, err)
++		return false
++	}
++	return proto.WriteFrame(conn, okReply(map[string]any{"max_jobs": 2})) == nil
++}
++
++// serveFollowerPeer counts forced bridge opens independently of fake SSH process starts.
++func serveFollowerPeer(t *testing.T, deadline time.Time, bridges *atomic.Int32,
++	serve func(net.Conn, <-chan struct{})) func() {
++	t.Helper()
++	dir, err := os.MkdirTemp("/tmp", "fabc-waits-") // keep the Unix socket below sun_path
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(dir) })
++	socket := filepath.Join(dir, "fabd.sock")
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("FAKE_FABD", socket)
++	ctx, stop := context.WithCancel(context.Background())
++	var workers sync.WaitGroup
++	workers.Add(1)
++	go func() {
++		defer workers.Done()
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			bridges.Add(1) // fakeSSH opens one socket for each forced bridge it stands in for.
++			workers.Add(1)
++			go func() {
++				defer workers.Done()
++				defer conn.Close()
++				defer context.AfterFunc(ctx, func() { conn.Close() })()
++				conn.SetDeadline(deadline)
++				serve(conn, ctx.Done())
++			}()
++		}
++	}()
++	return func() {
++		stop()
++		listener.Close()
++		workers.Wait()
++	}
++}
++
++func TestWaitMuxLegacyAndRefusals(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		hello   map[string]any
++		op      string
++		answer  map[string]any
++		refused string
++	}{
++		{"legacy", okReply(nil), "job.wait", okReply(map[string]any{"job": map[string]any{"revision": 11}}), ""},
++		{"failed-hello", map[string]any{"ok": false, "error": "UNAUTHENTICATED"}, "", nil, "UNAUTHENTICATED"},
++		{"refused-opener", okReply(map[string]any{"features": []string{"job-wait-mux/1"}}), "job.wait.mux", map[string]any{"ok": false, "error": "DENIED"}, "DENIED"},
++		{"bad-opener", okReply(map[string]any{"features": []string{"job-wait-mux/1"}}), "job.wait.mux", okReply(map[string]any{"max_jobs": 0}), "INVALID"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			b := newFakeDoor(t, nil).binding
++			if err := b.EnableWaitMux("proj"); err != nil {
++				t.Fatal(err)
++			}
++			deadline := time.Now().Add(6 * time.Second)
++			var bridges atomic.Int32
++			stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
++				if !followerHello(t, conn, tc.hello) {
++					return
++				}
++				var request map[string]any
++				err := proto.ReadFrame(conn, &request)
++				if tc.op == "" {
++					if err == nil {
++						t.Errorf("sent %v after failed hello", request)
++					}
++					return
++				}
++				if err != nil || request["op"] != tc.op || request["project"] != "proj" ||
++					(tc.op == "job.wait" && NumInt(request["seen_revision"]) != 10) {
++					t.Errorf("expected %s on the channel that said hello, got %v (%v)", tc.op, request, err)
++					return
++				}
++				proto.WriteFrame(conn, tc.answer)
++				if proto.ReadFrame(conn, &request) == nil {
++					t.Errorf("sent unexpected second op %v", request)
++				}
++			})
++			t.Cleanup(stop)
++			t.Cleanup(b.CloseWaitMux)
++			ctx, cancel := context.WithDeadline(context.Background(), deadline)
++			defer cancel()
++			doc, err := CallFollowingContext(ctx, b, fixtureWait("job_aaaaaaaaaaaaaaaaaaaaaaaa", 10))
++			if tc.refused == "" {
++				job, _ := doc["job"].(map[string]any)
++				if err != nil || NumInt(job["revision"]) != 11 {
++					t.Fatalf("expected legacy result, got %v (%v)", doc, err)
++				}
++			} else {
++				var refused *Refused
++				if !errors.As(err, &refused) || refused.Code != tc.refused {
++					t.Fatalf("expected %s without fallback, got %v (%v)", tc.refused, doc, err)
++				}
++			}
++			if got := bridges.Load(); got != 1 {
++				t.Fatalf("expected one authenticated channel, got %d", got)
++			}
++		})
++	}
++}
++
++func TestWaitMuxLateMemberCancelAndReconnect(t *testing.T) {
++	b := newFakeDoor(t, nil).binding
++	if err := b.EnableWaitMux("proj"); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(10 * time.Second)
++	ctx, stopCalls := context.WithDeadline(context.Background(), deadline)
++	defer stopCalls()
++	parkedCtx, cancelParked := context.WithCancel(ctx)
++	defer cancelParked()
++	const parked = "job_aaaaaaaaaaaaaaaaaaaaaaaa"
++	const later = "job_bbbbbbbbbbbbbbbbbbbbbbbb"
++	awaitParked := make(chan struct{})
++	cancelSeen := make(chan struct{})
++	var bridges, sessions atomic.Int32
++	stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
++		session := sessions.Add(1)
++		if !openFollowerFixture(t, conn) {
++			return
++		}
++		read := func(op, job string, seen int64) (map[string]any, bool) {
++			var doc map[string]any
++			err := proto.ReadFrame(conn, &doc)
++			if err != nil || doc["op"] != op || Str(doc["job"]) != job || NumInt(doc["seen_revision"]) != seen {
++				t.Errorf("session %d: expected %s %s after %d, got %v (%v)", session, op, job, seen, doc, err)
++				return nil, false
++			}
++			return doc, true
++		}
++		answer := func(doc map[string]any, revision int) {
++			proto.WriteFrame(conn, okReply(map[string]any{"id": doc["id"], "job": map[string]any{"job_id": later, "revision": revision}}))
++		}
++		switch session {
++		case 1:
++			p, ok := read("wait", parked, 10)
++			if !ok {
++				return
++			}
++			close(awaitParked)
++			if doc, ok := read("wait", later, 20); ok {
++				answer(doc, 21) // later finishes while the first wait is still parked
++			} else {
++				return
++			}
++			if doc, ok := read("cancel", "", 0); !ok || doc["id"] != p["id"] || len(doc) != 2 {
++				t.Errorf("cancel must retire only ID %v, got %v", p["id"], doc)
++				return
++			}
++			// A response racing a cancel is allowed, but can never satisfy another ID.
++			proto.WriteFrame(conn, okReply(map[string]any{"id": p["id"], "job": map[string]any{"job_id": parked, "revision": 11}}))
++			close(cancelSeen)
++			read("wait", later, 21) // lose this read, not the job or its prior revision
++		case 2:
++			if doc, ok := read("wait", later, 21); ok {
++				answer(doc, 22)
++			} else {
++				return
++			}
++			if doc, ok := read("wait", later, 22); ok {
++				proto.WriteFrame(conn, map[string]any{"ok": false, "id": doc["id"], "error": "BACKPRESSURE", "detail": "stream.max_connections"})
++			}
++		default:
++			t.Errorf("unexpected session %d", session)
++		}
++	})
++	t.Cleanup(stop)
++	t.Cleanup(b.CloseWaitMux)
++	parkedResult := make(chan error, 1)
++	go func() {
++		_, err := CallFollowingContext(parkedCtx, b, fixtureWait(parked, 10))
++		parkedResult <- err
++	}()
++	select {
++	case <-awaitParked:
++	case <-ctx.Done():
++		t.Fatal("first member never parked")
++	}
++	check := func(seen int64) {
++		t.Helper()
++		doc, err := CallFollowingContext(ctx, b, fixtureWait(later, seen))
++		job, _ := doc["job"].(map[string]any)
++		if err != nil || job["job_id"] != later || NumInt(job["revision"]) != seen+1 {
++			t.Fatalf("expected later job's revision %d, got %v (%v)", seen+1, doc, err)
++		}
++	}
++	check(20)
++	cancelParked()
++	select {
++	case err := <-parkedResult:
++		if !errors.Is(err, context.Canceled) {
++			t.Fatalf("parked wait did not report cancellation: %v", err)
++		}
++	case <-ctx.Done():
++		t.Fatal("local cancellation did not release the wait")
++	}
++	select {
++	case <-cancelSeen:
++	case <-ctx.Done():
++		t.Fatal("peer did not see the member cancel")
++	}
++	check(21)
++	_, err := CallFollowingContext(ctx, b, fixtureWait(later, 22))
++	var refused *Refused
++	if !errors.As(err, &refused) || refused.Code != "BACKPRESSURE" || refused.Detail != "stream.max_connections" || NumInt(refused.Reply["id"]) != 2 {
++		t.Fatalf("expected exact correlated refusal, not another negotiation: %v", err)
++	}
++	if got := bridges.Load(); got != 2 {
++		t.Fatalf("expected one bridge and one read-only reconnect, got %d", got)
++	}
++}
++
++func TestWaitMuxLegacyCancelClosesOnlyThatRead(t *testing.T) {
++	b := newFakeDoor(t, nil).binding
++	if err := b.EnableWaitMux("proj"); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(8 * time.Second)
++	ctx, cancel := context.WithDeadline(context.Background(), deadline)
++	defer cancel()
++	var bridges atomic.Int32
++	accepted := make(chan struct{})
++	peerEOF := make(chan error, 1)
++	stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
++		if !followerHello(t, conn, okReply(nil)) {
++			return
++		}
++		var doc map[string]any
++		if err := proto.ReadFrame(conn, &doc); err != nil || doc["op"] != "job.wait" {
++			t.Errorf("expected legacy job.wait, got %v (%v)", doc, err)
++			return
++		}
++		close(accepted)
++		peerEOF <- proto.ReadFrame(conn, &doc)
++	})
++	t.Cleanup(stop)
++	t.Cleanup(b.CloseWaitMux)
++	result := make(chan error, 1)
++	go func() {
++		_, err := CallFollowingContext(ctx, b, fixtureWait("job_aaaaaaaaaaaaaaaaaaaaaaaa", 10))
++		result <- err
++	}()
++	select {
++	case <-accepted:
++		cancel()
++	case <-ctx.Done():
++		t.Fatal("legacy wait never reached peer")
++	}
++	select {
++	case err := <-result:
++		if !errors.Is(err, context.Canceled) {
++			t.Fatalf("canceled legacy read returned %v", err)
++		}
++	case <-time.After(4 * time.Second):
++		t.Fatal("legacy cancellation did not interrupt read")
++	}
++	select {
++	case err := <-peerEOF:
++		if !errors.Is(err, io.EOF) {
++			t.Fatalf("legacy cancellation sent another frame or failed to close the channel: %v", err)
++		}
++	case <-time.After(4 * time.Second):
++		t.Fatal("legacy peer did not see channel close")
++	}
++	if got := bridges.Load(); got != 1 {
++		t.Fatalf("legacy cancellation unexpectedly opened %d channels", got)
++	}
++}
++
++// TestFollowRidesOneGatewayChannel is the per-call cost of a follow: every job.wait of one job's revisions rides one
++// gateway channel, so N revisions start one ssh client and one forced door bridge, never one per revision. The peer
++// serves both forms (legacy job.wait, one per channel, and the job.wait.mux stream), so a follow that dials per wait
++// still finishes and the count alone says which it did. 12-03: a judging pass's waiting clients started 186 door
++// bridges in 30 s on the hub, one per revision.
++func TestFollowRidesOneGatewayChannel(t *testing.T) {
++	t.Run("follow-feature", func(t *testing.T) { followChannels(t, []string{"job-wait-mux/1", WaitMuxFollowFeature}, 1) })
++	// A fabd that offers only the push rung's stream still charges its connection to the principal: a stream per
++	// follower there would fill the key's count, so each wait stays a channel of its own.
++	t.Run("rung-only-feature", func(t *testing.T) { followChannels(t, []string{"job-wait-mux/1"}, 6) })
++}
++
++func followChannels(t *testing.T, features []string, want int32) {
++	door := newFakeDoor(t, nil)
++	b := door.binding
++	if _, err := Call(b, proto.Request{Op: "ping"}, "", 5*time.Second); err != nil {
++		t.Fatalf("warm fake SSH master: %v", err)
++	}
++	warmDials := len(door.lines(t, "dial"))
++	const job = "job_cccccccccccccccccccccccc"
++	const revisions = 6
++	doc := func(revision int64) map[string]any {
++		state := "RUNNING"
++		if revision >= revisions {
++			state = "SUCCEEDED"
++		}
++		return fabdtest.Job(state, map[string]any{"job_id": job, "revision": revision, "terminal": revision >= revisions})
++	}
++	deadline := time.Now().Add(15 * time.Second)
++	var bridges atomic.Int32
++	stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
++		if !followerHello(t, conn, okReply(map[string]any{"features": features})) {
++			return
++		}
++		var first map[string]any
++		if proto.ReadFrame(conn, &first) != nil {
++			return
++		}
++		switch first["op"] {
++		case "job.wait": // legacy: one wait, one answer, the channel ends
++			proto.WriteFrame(conn, okReply(map[string]any{"job": doc(NumInt(first["seen_revision"]) + 1)}))
++			return
++		case "job.wait.mux":
++			if first["project"] != "proj" || proto.WriteFrame(conn, okReply(map[string]any{"max_jobs": 2})) != nil {
++				t.Errorf("bad mux opener %v", first)
++				return
++			}
++		default:
++			t.Errorf("unexpected first op %v", first)
++			return
++		}
++		for {
++			var wait map[string]any
++			if proto.ReadFrame(conn, &wait) != nil {
++				return
++			}
++			if wait["op"] != "wait" || wait["job"] != job {
++				t.Errorf("unexpected mux frame %v", wait)
++				return
++			}
++			proto.WriteFrame(conn, okReply(map[string]any{"id": wait["id"], "job": doc(NumInt(wait["seen_revision"]) + 1)}))
++		}
++	})
++	t.Cleanup(stop)
++
++	final, err := Follow(b, "proj", job, true)
++	if err != nil || NumInt(final["revision"]) != revisions || !Truthy(final["terminal"]) {
++		t.Fatalf("follow want terminal revision %d, got %v (%v)", revisions, final, err)
++	}
++	if b.waitMux != nil {
++		t.Fatal("a follow's scope leaked onto the caller's binding")
++	}
++	dials, accepts := len(door.lines(t, "dial"))-warmDials, bridges.Load()
++	t.Logf("%d revisions followed: %d ssh starts, %d door bridges", revisions, dials, accepts)
++	if int32(dials) != want || accepts != want {
++		t.Fatalf("a follow of %d revisions started %d ssh clients and %d door bridges; want %d each", revisions, dials, accepts, want)
++	}
++}
++
++func fixtureWait(job string, seen int64) proto.Request {
++	return proto.Request{Op: "job.wait", Fields: map[string]any{
++		"project": "proj", "job": job, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
++	}}
++}
+diff --git a/internal/fabd/settings.go b/internal/fabd/settings.go
+index 65afc9ef745c88401032dc82a71a5ae26a171a3d..d2f37baf4796d8043ddc0649b0e23dba2fcd6bcd 100644
+--- a/internal/fabd/settings.go
++++ b/internal/fabd/settings.go
+@@ -17,17 +17,18 @@ var shippedRaw []byte
+ // client at enrollment (transport.py DOOR_SETTINGS, plus client.py's follow_patience_s); a door enrolled before one
+ // existed reads the shipped default.
+ var doorSettings = map[string]string{
+-	"server_alive_s":        "client.ssh_server_alive_s",
+-	"server_alive_count":    "client.ssh_server_alive_count",
+-	"mux_answer_s":          "client.ssh_mux_answer_s",
+-	"follow_patience_s":     "client.follow_patience_s",
+-	"keep_on_loss":          "client.keep_on_loss",
+-	"door_probe_s":          "client.door_probe_s",
+-	"door_remember_s":       "client.door_remember_s",
++	"server_alive_s":         "client.ssh_server_alive_s",
++	"server_alive_count":     "client.ssh_server_alive_count",
++	"mux_answer_s":           "client.ssh_mux_answer_s",
++	"follow_patience_s":      "client.follow_patience_s",
++	"keep_on_loss":           "client.keep_on_loss",
++	"door_probe_s":           "client.door_probe_s",
++	"door_remember_s":        "client.door_remember_s",
+ 	"submit_full_attempts":   "client.submit_full_attempts",
+ 	"submit_full_backoff_s":  "client.submit_full_backoff_s",
+ 	"artifact_cushion_bytes": "client.artifact_cushion_bytes",
+ 	"artifact_max_bytes":     "client.artifact_max_bytes",
++	"tail_wait_ms":           "client.tail_wait_ms",
+ }
+ 
+ var shipped = func() map[string]int64 {
+@@ -70,6 +71,19 @@ func shippedService(key string) int64 {
+ 	return int64(value)
+ }
+ 
++// TailWaitMS is how long one wait of `fab tail`/`fab log` on a running job holds before the tail pages the log again
++// (client.tail_wait_ms, the door's tail_wait_ms when it names one). A revision change ends the wait sooner; log bytes do
++// not, so this is also how stale a tail's output may run. Each round is one job.log call, a gateway channel and a door
++// bridge on the hub of its own: 12-12 23:20Z two tails at the old hard-coded 1 s started 34 of the hub's 101 gateway ssh
++// clients in 15 s.
++func TailWaitMS(b *Binding) int64 {
++	var door *Door
++	if b != nil {
++		door = b.Gateway
++	}
++	return doorSetting(door, "tail_wait_ms")
++}
++
+ // doorSetting is transport.py's door_setting: the door's own whole number when it names one, else the shipped default.
+ // A nil door (a local socket binding) reads the shipped default.
+ func doorSetting(door *Door, name string) int64 {
+diff --git a/internal/fabd/waitmux.go b/internal/fabd/waitmux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..48378e3e6f5172a2823bf2a7c03e29483930b3fb
+--- /dev/null
++++ b/internal/fabd/waitmux.go
+@@ -0,0 +1,450 @@
++package fabd
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"maps"
++	"net"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// WaitMuxFeature is the exact hello capability required before sending the opener.
++const WaitMuxFeature = "job-wait-mux/1"
++
++// WaitMuxFollowFeature is the hello capability a per-follower stream also needs: fabd charges the stream's own
++// connection apart from its principal's count (fabd/waitmux.py FOLLOW_FEATURE). Without it a stream per waiting client
++// would hold one of the key's stream.max_connections_per_principal each, and a judging pass's followers would fill it
++// and refuse its submits (12-02 02:06Z), so FollowScope's waits stay legacy against a fabd that does not say it.
++const WaitMuxFollowFeature = "job-wait-mux-follow/1"
++
++const waitMuxOp = "job.wait.mux"
++
++// A post-hello wire refusal is an answer, not connection admission. In
++// particular it cannot trigger another negotiation that might select legacy.
++type waitMuxAnswer struct{ *Refused }
++
++// EnableWaitMux opts a gateway Binding into one read-only wait stream for
++// project. Call it before sharing or copying b. Only CallFollowing's job.wait
++// uses it; other calls retain their original transport. CloseWaitMux ends the
++// scope for b and any copies made after opt-in.
++func (b *Binding) EnableWaitMux(project string) error {
++	return b.enableWaitMux(project, "")
++}
++
++// enableWaitMux is EnableWaitMux whose stream opens only where the hello also names need ("" needs nothing more);
++// elsewhere each wait goes legacy on the channel that said hello.
++func (b *Binding) enableWaitMux(project, need string) error {
++	if b.Gateway == nil || b.Socket != "" || b.Token != nil || b.Identity != "" || project == "" {
++		return &Refused{Code: "INVALID", Detail: "job.wait.mux requires an SSH gateway binding and a pinned project"}
++	}
++	if b.waitMux != nil {
++		return &Refused{Code: "INVALID", Detail: "job.wait.mux is already scoped to this binding"}
++	}
++	door := *b.Gateway
++	door.Hosts = slices.Clone(door.Hosts)
++	door.Tuned = maps.Clone(door.Tuned)
++	ctx, cancel := context.WithCancel(context.Background())
++	b.waitMux = &waitMuxBinding{
++		binding: Binding{Project: project, Gateway: &door}, ctx: ctx, cancel: cancel,
++		opening: make(chan struct{}, 1), need: need,
++	}
++	return nil
++}
++
++// CloseWaitMux stops new and pending wait reads and reaps the shared channel.
++// It is safe to call concurrently and repeatedly. It does not cancel any job
++// or close the OpenSSH master (which can still serve unrelated calls).
++func (b *Binding) CloseWaitMux() {
++	if scope := b.waitMux; scope != nil {
++		scope.cancel()
++		scope.opening <- struct{}{}
++		defer func() { <-scope.opening }()
++		if s := scope.stream; s != nil {
++			s.conn.raw.Close()
++			<-s.done
++		}
++	}
++}
++
++// FollowScope is b with its job.wait reads on one job.wait.mux stream for project, and the func that ends that stream.
++// A follow's waits then share one authenticated channel instead of dialing a new one each. A binding that cannot carry
++// the stream (no gateway door, a socket, token or identity binding, no project) or is already scoped comes back as it
++// is, with an end that does nothing. b itself is never changed: the scope lives on a copy.
++func FollowScope(b *Binding, project string) (*Binding, func()) {
++	if b == nil || b.waitMux != nil || b.Gateway == nil || b.Socket != "" || b.Token != nil || b.Identity != "" || project == "" {
++		return b, func() {}
++	}
++	scoped := *b
++	if scoped.enableWaitMux(project, WaitMuxFollowFeature) != nil {
++		return b, func() {}
++	}
++	return &scoped, scoped.CloseWaitMux
++}
++
++type waitMuxBinding struct {
++	binding Binding // authentication, host policy, and project snapshotted at opt-in
++	ctx     context.Context
++	cancel  context.CancelFunc
++	opening chan struct{}  // serializes connection negotiation, never a legacy or mux wait
++	need    string         // a hello capability the stream needs besides WaitMuxFeature; "" for none
++	stream  *waitMuxStream // guarded by opening
++}
++
++func waitMuxClosed() *Refused {
++	return &Refused{Code: "WAIT_MUX_CLOSED", Detail: "the binding's job.wait.mux scope is closed"}
++}
++
++func waitMuxProtocol(detail string) *Refused {
++	return &Refused{Code: "INVALID", Detail: waitMuxOp + ": " + detail}
++}
++
++func (m *waitMuxBinding) follow(ctx context.Context, request proto.Request) (map[string]any, error) {
++	if m.ctx.Err() != nil {
++		return nil, waitMuxClosed()
++	}
++	if Str(request.Fields["project"]) != m.binding.Project {
++		return nil, &Refused{Code: "DENIED", Detail: "job.wait project does not match the binding's pinned project"}
++	}
++	if Str(request.Fields["job"]) == "" || request.Auth != nil || request.Event != "" || len(request.Payload) != 0 {
++		return nil, waitMuxProtocol("job.wait must name a job and carry no extra protocol fields")
++	}
++	for k := range request.Fields {
++		switch k {
++		case "project", "job", "seen_revision", "timeout_ms":
++		default:
++			return nil, waitMuxProtocol(fmt.Sprintf("unsupported job.wait field %q", k))
++		}
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	stop := context.AfterFunc(m.ctx, cancel)
++	defer stop()
++	defer cancel()
++	reply, err := followAnswered(ctx, &m.binding, request, func(ctx context.Context) (map[string]any, error) {
++		return m.once(ctx, request)
++	})
++	if m.ctx.Err() != nil && errors.Is(err, context.Canceled) {
++		return nil, waitMuxClosed()
++	}
++	return reply, err
++}
++
++func (m *waitMuxBinding) once(ctx context.Context, request proto.Request) (map[string]any, error) {
++	s, legacy, err := m.acquire(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if legacy != nil {
++		// Use the very channel whose successful hello lacked the capability.
++		// A second dial might reach a different peer; never infer its capabilities.
++		defer legacy.close()
++		reply, err := legacy.exchange(ctx, &m.binding, request, "", 0, -1, sinkTo{}, callTimeout)
++		m.forgetOnLoss(err)
++		return reply, err
++	}
++	return s.wait(ctx, request)
++}
++
++func (m *waitMuxBinding) forgetOnLoss(err error) {
++	var un *Unreachable
++	if len(m.binding.Gateway.Hosts) > 1 && errors.As(err, &un) {
++		forgetHost(m.binding.Gateway)
++	}
++}
++
++type waitNegotiation struct {
++	conn    *callConn
++	maxJobs int64 // zero only when a successful hello did not advertise mux
++}
++
++func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn, error) {
++	select {
++	case m.opening <- struct{}{}:
++		defer func() { <-m.opening }()
++	case <-ctx.Done():
++		return nil, nil, ctx.Err()
++	}
++	if m.ctx.Err() != nil {
++		return nil, nil, waitMuxClosed()
++	}
++	if m.stream != nil {
++		select {
++		case <-m.stream.done:
++			m.stream = nil
++		default:
++			return m.stream, nil, nil
++		}
++	}
++	negotiated, err := throughDrain(ctx, waitMuxOp, func() (*waitNegotiation, error) {
++		return routeCall(&m.binding, func(one *Binding) (*waitNegotiation, error) {
++			return negotiateWait(ctx, one, m.need)
++		})
++	})
++	if err != nil {
++		return nil, nil, err
++	}
++	if negotiated.maxJobs == 0 {
++		return nil, negotiated.conn, nil
++	}
++	// The winning caller's context owned the opening handshake only. From
++	// here on, closing its own wait must not close any other member's read.
++	c := negotiated.conn
++	if !c.stop() {
++		c.close()
++		return nil, nil, ctx.Err()
++	}
++	c.stop = nil
++	if err := c.raw.SetDeadline(time.Time{}); err != nil {
++		c.close()
++		return nil, nil, unreachable(waitMuxOp, err)
++	}
++	s := &waitMuxStream{
++		conn: c, scope: m, maxJobs: negotiated.maxJobs, done: make(chan struct{}),
++		pending: make(map[int64]waitMember), jobs: make(map[string]bool),
++	}
++	m.stream = s
++	go s.readReplies()
++	return s, nil, nil
++}
++
++func negotiateWait(ctx context.Context, b *Binding, need string) (*waitNegotiation, error) {
++	c, err := openCall(ctx, b, waitMuxOp, callTimeout)
++	if err != nil {
++		return nil, err
++	}
++	take := false
++	defer func() {
++		if !take {
++			c.close()
++		}
++	}()
++	named, needed := false, need == ""
++	if features, ok := c.ack["features"]; ok {
++		list, ok := features.([]any)
++		if !ok {
++			return nil, waitMuxProtocol("hello features is not a list")
++		}
++		for _, value := range list {
++			feature, ok := value.(string)
++			if !ok {
++				return nil, waitMuxProtocol("hello feature is not a string")
++			}
++			named = named || feature == WaitMuxFeature
++			needed = needed || feature == need
++		}
++	}
++	if !named || !needed {
++		take = true
++		return &waitNegotiation{conn: c}, nil
++	}
++	reply, err := c.exchange(ctx, b, proto.Request{Op: waitMuxOp, Fields: map[string]any{"project": b.Project}}, "", 0, -1, sinkTo{}, callTimeout)
++	var refused *Refused
++	var unchanged *Unchanged
++	switch {
++	case errors.As(err, &refused):
++		return nil, waitMuxAnswer{refused}
++	case errors.As(err, &unchanged):
++		return nil, waitMuxProtocol("unexpected unchanged opener reply")
++	case err != nil:
++		return nil, err
++	}
++	maxJobs, ok := positiveWireInt(reply["max_jobs"])
++	if !ok {
++		return nil, waitMuxProtocol("opener did not return a positive max_jobs")
++	}
++	take = true
++	return &waitNegotiation{conn: c, maxJobs: maxJobs}, nil
++}
++
++func positiveWireInt(v any) (int64, bool) {
++	n, ok := v.(json.Number)
++	if !ok {
++		return 0, false
++	}
++	i, err := n.Int64()
++	return i, err == nil && i > 0
++}
++
++type waitMuxStream struct {
++	conn    *callConn
++	scope   *waitMuxBinding
++	maxJobs int64
++	done    chan struct{} // closed only after the failed or closed channel is reaped
++
++	writeMu     sync.Mutex // frames must be whole, and a cancel precedes reuse of its job slot
++	writeBroken bool       // guarded by writeMu; the reader classifies the failed channel
++	mu          sync.Mutex // never held across I/O; the sole reader delivers out of order
++	next        int64
++	pending     map[int64]waitMember
++	jobs        map[string]bool
++	err         error // stream failure, published before done closes
++}
++
++type waitMember struct {
++	job   string
++	reply chan waitResult
++}
++
++type waitResult struct {
++	doc map[string]any
++	err error
++}
++
++func (s *waitMuxStream) wait(ctx context.Context, request proto.Request) (map[string]any, error) {
++	id, reply, err := s.sendWait(ctx, request)
++	if err != nil {
++		return nil, err
++	}
++	timer := time.NewTimer(callTimeout)
++	defer timer.Stop()
++	select {
++	case result := <-reply:
++		return result.doc, result.err
++	case <-s.done:
++		// An answer followed by EOF can make both channels ready. The answer wins.
++		select {
++		case result := <-reply:
++			return result.doc, result.err
++		default:
++			return nil, s.err
++		}
++	case <-ctx.Done():
++		s.cancelWait(id)
++		return nil, ctx.Err()
++	case <-timer.C:
++		// A stalled member cannot wait indefinitely behind other healthy
++		// results. Retire the channel and let the reads reconnect, not the jobs.
++		s.conn.raw.Close()
++		<-s.done
++		return nil, s.err
++	}
++}
++
++func (s *waitMuxStream) sendWait(ctx context.Context, request proto.Request) (int64, <-chan waitResult, error) {
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	if err := ctx.Err(); err != nil {
++		return 0, nil, err
++	}
++	if s.writeBroken {
++		return 0, nil, nil // do not write into a cut frame; wait for the reader's verdict
++	}
++
++	s.mu.Lock()
++	if s.err != nil {
++		err := s.err
++		s.mu.Unlock()
++		return 0, nil, err
++	}
++	job := Str(request.Fields["job"])
++	if s.jobs[job] || int64(len(s.pending)) >= s.maxJobs {
++		s.mu.Unlock()
++		return 0, nil, &Refused{Code: "BACKPRESSURE", Detail: "job.wait.mux already holds this job or its maximum number of waits"}
++	}
++	id := s.next + 1
++	// Pre-encode before publishing an ID. Caller data that cannot be encoded
++	// must not damage the stream or leave a member waiting for a reply.
++	frame, err := json.Marshal(map[string]any{"op": "wait", "id": id, "job": job,
++		"seen_revision": request.Fields["seen_revision"], "timeout_ms": request.Fields["timeout_ms"]})
++	if err != nil || len(frame) > proto.MaxFrameBytes {
++		s.mu.Unlock()
++		return 0, nil, waitMuxProtocol("job.wait is not an encodable frame within the size limit")
++	}
++	s.next = id
++	reply := make(chan waitResult, 1)
++	s.pending[id] = waitMember{job: job, reply: reply}
++	s.jobs[job] = true
++	s.mu.Unlock()
++	s.writeFrame(json.RawMessage(frame))
++	return id, reply, nil
++}
++
++func (s *waitMuxStream) cancelWait(id int64) {
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	s.mu.Lock()
++	member, pending := s.pending[id]
++	if s.err != nil || !pending {
++		s.mu.Unlock()
++		return // already answered or closing; the peer removes its own member
++	}
++	delete(s.pending, id)
++	delete(s.jobs, member.job)
++	s.mu.Unlock()
++	if !s.writeBroken {
++		s.writeFrame(map[string]any{"op": "cancel", "id": id})
++	}
++}
++
++func (s *waitMuxStream) writeFrame(frame any) {
++	raw := s.conn.raw
++	raw.SetWriteDeadline(time.Now().Add(cutSendRead))
++	if err := proto.WriteFrame(raw, frame); err != nil {
++		s.writeBroken = true
++		// A peer may have refused and closed while we wrote; let the sole
++		// reader see that refusal before attributing the break to transport.
++		raw.SetReadDeadline(time.Now().Add(cutSendRead))
++	}
++}
++
++func (s *waitMuxStream) readReplies() {
++	err := s.receive()
++	s.scope.forgetOnLoss(err)
++	s.mu.Lock()
++	s.err = err
++	s.pending, s.jobs = nil, nil
++	s.mu.Unlock()
++	s.conn.close()
++	close(s.done)
++}
++
++func (s *waitMuxStream) receive() error {
++	for {
++		doc, err := readDoc(s.conn.raw)
++		if err != nil {
++			if s.scope.ctx.Err() != nil {
++				return waitMuxClosed()
++			}
++			var network net.Error
++			if errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
++				return callFailure(s.conn.gw, waitMuxOp, err)
++			}
++			return waitMuxProtocol(err.Error())
++		}
++		ok, valid := doc["ok"].(bool)
++		if !valid {
++			return waitMuxProtocol("reply is missing its boolean ok")
++		}
++		value, correlated := doc["id"]
++		if !correlated && !ok {
++			if Str(doc["error"]) == codeDraining {
++				return unreachable(waitMuxOp, refusedFrom(doc))
++			}
++			return waitMuxAnswer{refusedFrom(doc)}
++		}
++		id, valid := positiveWireInt(value)
++		s.mu.Lock()
++		if !valid || id > s.next {
++			s.mu.Unlock()
++			return waitMuxProtocol("reply has no issued request ID")
++		}
++		if member, pending := s.pending[id]; pending {
++			delete(s.pending, id)
++			delete(s.jobs, member.job)
++			if ok {
++				member.reply <- waitResult{doc: doc}
++			} else {
++				member.reply <- waitResult{err: waitMuxAnswer{refusedFrom(doc)}}
++			}
++		}
++		// An already retired ID can race a member cancel. Never reuse IDs
++		// on a channel or let a late reply satisfy a different job's wait.
++		s.mu.Unlock()
++	}
++}

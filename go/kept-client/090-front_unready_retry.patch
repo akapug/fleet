@@ -1,0 +1,41 @@
+Gen3 547a5f4e: a retry without an answer must not replace the last front_unready. Remove after re-pinning past it.
+
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index 8f4991ef71..eae324f73c 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -457,7 +457,9 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 		nativePath := c.Path()
+ 		waitFrom := time.Now()
+ 		step := unreadyStep()
+-		for timeout-time.Since(began) > step {
++		// Each retry pauses one step and is sent only while a whole step is still left to hear its answer: a call sent
++		// into the last milliseconds of the caller's bound is one no front can answer in time.
++		for timeout-time.Since(began) >= 2*step {
+ 			c.Close()
+ 			time.Sleep(step)
+ 			tryHello := fullHello
+@@ -470,11 +472,21 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
+ 			}
+ 			c = cNext
+ 			callLeft := timeout - time.Since(began)
+-			if callLeft <= 0 {
++			// The two-step admission holds after the retry's hello too: a slow hello that leaves less
++			// than one whole step sends no call, so the last front_unready answer stands inside the bound.
++			if callLeft < step {
+ 				break
+ 			}
++			last := resp
+ 			resp, err = c.Call(hookRequest(), callLeft)
+-			if err != nil || resp.OK || !sock.IsFrontUnready(resp.Error, resp.Detail) {
++			if err != nil {
++				// A retry that brought no answer changes nothing: the front's last word, front_unready, stands, and the
++				// call is unread as that, with its wait (12-03: a front answering slower than the last window turned a
++				// run of front_unready answers into transport_failed). Nothing is handed on either way.
++				resp, err = last, nil
++				break
++			}
++			if resp.OK || !sock.IsFrontUnready(resp.Error, resp.Detail) {
+ 				break
+ 			}
+ 		}

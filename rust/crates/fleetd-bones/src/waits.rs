@@ -1,0 +1,108 @@
+//! The duty 5 waits view (gen3 `fleetd/bones/waits.py::mount`). Read on demand, never on a clock tick.
+use crate::clock::{Body, Ctx, Mount, Outcome};
+use crate::kernel::secs;
+use crate::work_passes::{checks::{collect_waits, serve_waits, SeatLaneRows}, flag_str};
+use crate::Bones;
+use fleetd_infra::{fs::{read_no_follow, read_no_follow_meta}, json::decode};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+const MIN_S: f64 = 600.0;
+const GATE_HOURS: f64 = 24.0;
+
+pub type Lands = Box<dyn Fn(f64) -> Result<Vec<Value>, String> + Send>;
+pub type Lanes = Arc<dyn Fn(Option<&str>, f64) -> Result<Vec<SeatLaneRows>, String> + Send + Sync>;
+pub type Setting = Box<dyn Fn(&str) -> Value + Send>;
+
+struct View {
+    meter: PathBuf,
+    gates: PathBuf,
+    max_bytes: u64,
+    setting: Setting,
+    lands: Lands,
+    lanes: Lanes,
+}
+
+fn meter_jobs(path: &Path, max_bytes: u64, stale_after_s: u64) -> Result<BTreeMap<String, Value>, String> {
+    let (bytes, _, meta) = read_no_follow_meta(path, max_bytes, false)
+        .map_err(|e| format!("the land meter's kept job record did not read ({e})"))?;
+    // A recent checkpoint is not a live Fab read. An old checkpoint cannot prove a wait is still active.
+    let saved = meta.modified().map_err(|e| format!("the land meter's checkpoint time did not read ({e})"))?;
+    let age = saved.elapsed().map_err(|_| "the land meter's checkpoint time is in the future")?;
+    if age > std::time::Duration::from_secs(stale_after_s) {
+        return Err(format!("the land meter's checkpoint is stale ({}s old, bound {stale_after_s}s)", age.as_secs()));
+    }
+    let mut doc: Value = decode(&bytes).map_err(|e| format!("the land meter's kept job record did not parse ({e})"))?;
+    if !fleetd_infra::json::py_eq_int(doc.get("v"), 1) {
+        return Err("the land meter's kept record is not version 1".into());
+    }
+    if doc.get("errors").and_then(|v| v.get("jobs")).is_some_and(|v| !v.is_null()) {
+        return Err("the land meter recorded a failed job read".into());
+    }
+    let Some(Value::Object(jobs)) = doc.as_object_mut().and_then(|obj| obj.remove("jobs")) else {
+        return Err("the land meter's kept record has no jobs map".into());
+    };
+    Ok(jobs.into_iter().collect())
+}
+
+fn gate_rows(path: &Path, max_bytes: u64) -> Result<Vec<Value>, String> {
+    let (bytes, _) = match read_no_follow(path, max_bytes, false) {
+        Ok(read) => read,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("the gate record did not read ({e})")),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("the gate record is not UTF-8 ({e})"))?;
+    text.lines().filter(|line| !line.trim().is_empty())
+        .map(|line| decode(line.as_bytes()).map_err(|e| format!("the gate record did not parse ({e})")))
+        .collect()
+}
+
+fn read<T>(result: Result<T, String>, class: &str, why: &mut BTreeMap<String, String>) -> Option<T> {
+    result.map_err(|err| why.insert(class.to_owned(), err)).ok()
+}
+
+impl Body for View {
+    fn run(&mut self, _: &mut Ctx) -> Outcome {
+        Outcome::Unchanged
+    }
+
+    fn query(&self, args: &[String]) -> Option<Vec<String>> {
+        let now = secs(SystemTime::now());
+        let hours = flag_str(args, "--hours").and_then(|s| s.parse().ok()).unwrap_or(GATE_HOURS);
+        let seat = flag_str(args, "--seat").filter(|s| !s.is_empty());
+        let floor = (self.setting)("bones.waits.min_s").as_f64().unwrap_or(MIN_S);
+        let mut why = BTreeMap::new();
+        let jobs = if (self.setting)("land.meter.enabled") == Value::Bool(false) {
+            None
+        } else {
+            let stale_after_s = (self.setting)("landproj.stale_after_s").as_u64().unwrap_or(600);
+            read(meter_jobs(&self.meter, self.max_bytes, stale_after_s), "fab-job", &mut why)
+        };
+        let lands = read((self.lands)(now), "land", &mut why);
+        let gates = read(gate_rows(&self.gates, self.max_bytes), "gate", &mut why);
+        let lanes = read((self.lanes)(seat, now), "lane", &mut why);
+        let rows = collect_waits(now, jobs.as_ref(), lands.as_deref(), gates.as_deref(), lanes.as_deref(), &why, hours);
+        // Gen3's mounted view returns just serve's lines, including its diagnostic for a malformed --min.
+        Some(serve_waits(&rows, args, now, floor).0)
+    }
+}
+
+/// Mount the existing ranker as a projection with no inputs or schedule. Duty 4 supplies its measured checkout's
+/// markers and duty 8 its light seat census; the two file sources keep their own global roots.
+pub fn mount(bones: &Bones, global: &Path, fab_global: &Path, setting: Setting, lands: Lands, lanes: Lanes) -> Result<(), String> {
+    let body = View {
+        meter: global.join(".state/land-meter.json"),
+        gates: fab_global.join("gate-jobs.jsonl"),
+        max_bytes: bones.settings().ledger_read_max_bytes,
+        setting, lands, lanes,
+    };
+    bones.project("waits", 5, Mount {
+        inputs: Vec::new(), due_in: None, at_start: false,
+        doc: "blocking waits, longest first [--min SECONDS] [--hours H] [--seat S] [--json]".into(),
+        body: Box::new(body),
+    })
+}

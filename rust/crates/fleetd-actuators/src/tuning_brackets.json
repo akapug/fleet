@@ -1,0 +1,202 @@
+{
+ "schema": 1,
+ "doc": "BRACKETED TUNING (fleet/291). One entry per tunable setting that has oscillated: the value proven too STRICT and the value proven too LOOSE, each with the incident that proved it, so the next change bisects the bracket instead of swinging to an extreme. `looser` names the direction that loosens the knob (higher or lower). An evidence row carrying `superseded` no longer bounds the bracket (a later cure moved the curve); it stays as the record. `sensors.strict` read friction (refusals, waits, wasted rounds) and fire when the knob sits too strict; `sensors.loose` read incidents, hub load and env pressure and fire when it sits too loose. Every sensor must be shown to move WITH its knob (fleet/383): a ledger `match` may name a dotted field (facts.cap_src binds a refusal to the cap door that earned it) and an incident sensor's `bind_re` is the extra predicate the RED detail must carry, or the evidence is not this knob's effect and does not fire. `tunable`: false skips the knob entirely — an owner ruling put it outside tuning. `owner_seat` names the seat a proposal is posted to; a knob without one goes to tuning.lead_seat (the integrator). The owner is never @-named. `fleet tuning` reads this file and the local overlay (tuning.overlay_file in the fleet global dir: {\"knobs\": {id: entry|null}}), notes, and never blocks a change. First set chosen 2026-10-28 by measured oscillation count x cost per swing over both settings ledgers and the shipped-default history.",
+ "knobs": {
+  "land.batch_max": {
+   "key": "land.batch_max",
+   "product": "fab",
+   "looser": "higher",
+   "note": "Both too-loose readings predate cures that repriced a big batch, so walk up from 4 by doubling and let the eject sensor find the loose edge.",
+   "too_strict": [
+    {
+     "value": 1,
+     "at": "2026-10-23T15:51:03Z",
+     "source": "fab settings ledger, fleet-claude",
+     "evidence": "19 fleet land clients queued FIFO on landfast admission slot-0 at about 38 min per focused run: the queue was more than 10 h deep at batch 1"
+    },
+    {
+     "value": 4,
+     "at": "2026-10-28T10:48:35Z",
+     "source": "fab settings ledger, the integrator; commit b934856491",
+     "evidence": "10 fleet train --apply runs queued behind one admission batch at a time (batch cap 4, 25-45 min a batch): the 10th tip waited about 2 h while the hub sat at 7 of 24 cores; b934856491 measured 17 tips waiting 8+ h behind a cap of 4"
+    }
+   ],
+   "too_loose": [
+    {
+     "value": 12,
+     "at": "2026-10-22T12:25:46Z",
+     "source": "fab settings ledger, fabric-claude",
+     "evidence": "a 41-file batch was REFUSED whole by the focus-plan byte cap, so a 12-lane union would trip it",
+     "superseded": "gate.focus_plan_bytes now limits receipt planning only; fast-land keeps every selected module (fab/defaults/settings.d/gate.focus_plan_bytes.json)"
+    },
+    {
+     "value": 4,
+     "at": "2026-10-23T00:41:32Z",
+     "source": "fab settings ledger, fabric-claude relaying the owner",
+     "evidence": "owner SIMPLIFY: batching off tonight; red-in-batch ejects measured on fabric and fleet in the last 5 h",
+     "superseded": "red unions bisect by prefix halves and the 11096 audit-hook crash is cured by default_custody_modules (fab settings ledger 2026-10-23T15:51:03Z, fleet-claude)"
+    }
+   ],
+   "sensors": {
+    "strict": [
+     {
+      "kind": "incident",
+      "id": "land-flow-speed",
+      "detail_re": "stall|p50"
+     }
+    ],
+    "loose": [
+     {
+      "kind": "incident",
+      "id": "land-flow-speed",
+      "detail_re": "eject"
+     }
+    ]
+   }
+  },
+  "land.fast.job_timeout_s": {
+   "key": "land.fast.job_timeout_s",
+   "product": "fab",
+   "looser": "higher",
+   "note": "land.fast.min_effective_throughput is the per-project cure (fleet/176); no min_core_speed floor fits that consumer project. Swings answer throughput, not timeout.",
+   "too_strict": [
+    {
+     "value": 5400,
+     "at": "2026-10-28T05:21:16Z",
+     "source": "fab settings ledger, the integrator for a consumer project's lead",
+     "evidence": "clockdag batch cc11bc35f23a lane and trunk-beside runs both cut at 5406 s under node contention (slots 3/12, 9 jobs); no land in that project for 4 h, 8 approved lanes queued"
+    },
+    {
+     "value": 5400,
+     "at": "2026-10-28T13:12:38Z",
+     "source": "fab settings ledger, the integrator for a consumer project's lead",
+     "evidence": "the slow build node resting: the clockdag gate (~3600 s on it, the primary) fell to the secondary at core_speed 0.35 and timed out at 5400 s (batch 8812c66b90ca)"
+    }
+   ],
+   "too_loose": [],
+   "sensors": {
+    "strict": [],
+    "loose": []
+   }
+  },
+  "subagent_cap.by_family[anthropic]": {
+   "key": "subagent_cap.by_family",
+   "word": "anthropic",
+   "product": "fleet",
+   "looser": "higher",
+   "note": "The owner paces Claude himself (10-23, no-claude-burn-caps-owner-paces): burn is not a reason to lower this family's cap. Historical owner rulings remain evidence; friction still measures strictness. Only refusals the `anthropic=` word itself earned count (facts.cap_src).",
+   "too_strict": [
+    {
+     "value": 0,
+     "at": "2026-10-22T17:00:07Z",
+     "source": "fleet settings ledger, the integrator relaying the owner",
+     "evidence": "owner 17:0xZ: anthropic=0 was an overreaction that piled 100+ rows on walled longtail seats"
+    }
+   ],
+   "too_loose": [
+    {
+     "value": 4,
+     "at": "2026-10-22T09:18:37Z",
+     "source": "fleet settings ledger, the integrator relaying the owner",
+     "evidence": "owner 10-22 09:2xZ: Claude pool 63%/200% with 70 h left, aim 1.5%/h: no new claude subagents"
+    },
+    {
+     "value": 2,
+     "at": "2026-10-22T17:59:30Z",
+     "source": "fleet settings ledger, the integrator's burn watch",
+     "evidence": "Claude 7d sum 111->114 in 59 m (3 pt/h over the 2 pt/h line)",
+     "superseded": "owner 10-23 11:4xZ set every Claude seat to 1 constant, 2 burst max (fleet settings ledger 2026-10-23T11:33:15Z)"
+    }
+   ],
+   "sensors": {
+    "strict": [
+     {
+      "kind": "ledger",
+      "source": "friction",
+      "match": {
+       "reason": "subagent-cap$",
+       "facts.cap_src": "word:anthropic"
+      }
+     }
+    ],
+    "loose": []
+   }
+  },
+  "box_weight.cpu_quota_pct": {
+   "key": "box_weight.cpu_quota_pct",
+   "product": "fleet",
+   "looser": "higher",
+   "tunable": false,
+   "note": "Owner: caps stay runaway backstops and the hub budget is met by removing waste, never by oscillating caps (10-23, 10-28). tunable false: no pass proposes a move on it.",
+   "too_strict": [
+    {
+     "value": 100,
+     "at": "2026-10-23T18:17:43Z",
+     "source": "fleet settings ledger, the integrator relaying the owner",
+     "evidence": "owner 11:19am PT: cutting fleet caps makes his agent panes untypeable"
+    }
+   ],
+   "too_loose": [
+    {
+     "value": 400,
+     "at": "2026-10-23T18:15:44Z",
+     "source": "fleet settings ledger, the integrator relaying the owner",
+     "evidence": "owner 11:13am PT: the hub runs agents only and should never be fully subscribed",
+     "superseded": "owner 11:19am PT reverted the cut: caps stay runaway backstops and the hub budget is met by removing waste (fleet settings ledger 2026-10-23T18:17:43Z)"
+    }
+   ],
+   "sensors": {
+    "strict": [],
+    "loose": [
+     {
+      "kind": "incident",
+      "id": "resource-hog",
+      "detail_re": "\\bcpu [0-9.]+ cores vs"
+     }
+    ]
+   }
+  },
+  "subagent_cap.default": {
+   "key": "subagent_cap.default",
+   "product": "fleet",
+   "looser": "higher",
+   "note": "The 10-15 cut aimed at Claude burn hit codex and kimi too; Claude has read its own family word since 18:21Z that day. Only refusals the default door itself earned count (facts.cap_src); at-rest residue binds loose only when its top-residue segment names a harness program: seats and subagents run in agents-*.slice, counted as work, and the detail lists that work after the residue (fleet/383).",
+   "too_strict": [
+    {
+     "value": 2,
+     "at": "2026-10-15T18:15:51Z",
+     "source": "fleet settings ledger, the integrator",
+     "evidence": "the default also capped codex/kimi (no catalog row) at 2 and refused fleet-codex's helper"
+    }
+   ],
+   "too_loose": [
+    {
+     "value": 6,
+     "at": "2026-10-15T18:11:58Z",
+     "source": "fleet settings ledger, the integrator",
+     "evidence": "baseload Claude burn 4.2%/h (6 h) and 7.1%/h (1 h) against ~2%/h sustainable",
+     "superseded": "Claude reads its own subagent_cap.by_family word since 2026-10-15T18:21:27Z, so the default no longer prices Claude burn"
+    }
+   ],
+   "sensors": {
+    "strict": [
+     {
+      "kind": "ledger",
+      "source": "friction",
+      "match": {
+       "reason": "subagent-cap$",
+       "facts.cap_src": "default"
+      }
+     }
+    ],
+    "loose": [
+     {
+      "kind": "incident",
+      "id": "hub-load-at-rest",
+      "bind_re": "top residue:[^;]*\\b(claude|codex|kimi|gemini|qwen|grok|cursor|opencode|hermes)\\b"
+     }
+    ]
+   }
+  }
+ }
+}

@@ -1,0 +1,514 @@
+//! Duty 3 (`fleetd-fab`) Placement-Health Sensor (`c6df905c69d0`).
+//!
+//! Replaces the manual hourly fab-health loop with six settings-driven checks:
+//! `idle_fast_beside_busy_slow`, `threads_over`, `runaway`, `duplicate`, `stuck`,
+//! and `hold_without_work`. Each newly-latched finding emits one fab event
+//! (`events.jsonl`) and one owner-kind row (`owner_rows.jsonl`) via `event_ledger`,
+//! and executes reversible cures when enabled (`placement_health.cure_enabled`).
+
+use crate::engine::JobEngine;
+use crate::event_ledger::{append_checked, AppendOptions};
+use crate::node_lifecycle::{MAINT_HOLD_PREFIX, POWER_HOLD_PREFIX};
+use crate::store::{AttemptRecord, BookingState, JobRecord, JobState, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
+use crate::FabError;
+use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub const DEFAULT_EVENTS_FILE_NAME: &str = "events.jsonl";
+pub const DEFAULT_OWNER_ROWS_FILE_NAME: &str = "owner_rows.jsonl";
+
+const STUCK_UNKNOWN_REASON: &str = "stuck_no_live_process";
+const P90_QUANTILE: f64 = 0.9;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlacementHealthConfig {
+    pub enabled: bool, pub interval_s: u64, pub cure_enabled: bool,
+    pub idle_fast_speed_ratio: f64, pub idle_fast_max_load_pct: f64, pub idle_fast_duration_s: u64,
+    pub threads_over_pct: f64, pub runaway_p90_mult: f64, pub runaway_min_samples: usize,
+    pub duplicate_enabled: bool, pub stuck_enabled: bool,
+    pub hold_without_work_enabled: bool, pub hold_without_work_grace_s: u64,
+}
+
+impl Default for PlacementHealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true, interval_s: 3600, cure_enabled: true,
+            idle_fast_speed_ratio: 1.2, idle_fast_max_load_pct: 10.0, idle_fast_duration_s: 900,
+            threads_over_pct: 100.0, runaway_p90_mult: 2.0, runaway_min_samples: 3,
+            duplicate_enabled: true, stuck_enabled: true,
+            hold_without_work_enabled: true, hold_without_work_grace_s: 300,
+        }
+    }
+}
+
+fn parse_u64_bound(k: &str, v: &Value, min: u64, max: u64) -> Result<u64, String> {
+    let n = v.as_u64().ok_or_else(|| format!("policy.{k} must be an integer in {min}..={max}"))?;
+    if !(min..=max).contains(&n) { return Err(format!("policy.{k} out of bounds ({min}..={max})")); }
+    Ok(n)
+}
+
+fn parse_f64_bound(k: &str, v: &Value, min: f64, max: f64) -> Result<f64, String> {
+    let f = v.as_f64().filter(|f| f.is_finite()).ok_or_else(|| format!("policy.{k} must be a finite number in {min}..={max}"))?;
+    if !(min..=max).contains(&f) { return Err(format!("policy.{k} out of bounds ({min}..={max})")); }
+    Ok(f)
+}
+
+fn parse_bool(k: &str, v: &Value) -> Result<bool, String> {
+    v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))
+}
+
+/// Apply one `placement_health.*` policy setting; returns `Ok(true)` when handled.
+pub fn apply_policy_entry(cfg: &mut PlacementHealthConfig, k: &str, v: &Value) -> Result<bool, String> {
+    match k {
+        "placement_health.enabled" => cfg.enabled = parse_bool(k, v)?,
+        "placement_health.interval_s" => cfg.interval_s = parse_u64_bound(k, v, 0, 86_400)?,
+        "placement_health.cure_enabled" => cfg.cure_enabled = parse_bool(k, v)?,
+        "placement_health.idle_fast_speed_ratio" => cfg.idle_fast_speed_ratio = parse_f64_bound(k, v, 0.0, 10.0)?,
+        "placement_health.idle_fast_max_load_pct" => cfg.idle_fast_max_load_pct = parse_f64_bound(k, v, 0.0, 100.0)?,
+        "placement_health.idle_fast_duration_s" => cfg.idle_fast_duration_s = parse_u64_bound(k, v, 0, 86_400)?,
+        "placement_health.threads_over_pct" => cfg.threads_over_pct = parse_f64_bound(k, v, 0.0, 1_000.0)?,
+        "placement_health.runaway_p90_mult" => cfg.runaway_p90_mult = parse_f64_bound(k, v, 0.0, 100.0)?,
+        "placement_health.runaway_min_samples" => cfg.runaway_min_samples = parse_u64_bound(k, v, 1, 1_000)? as usize,
+        "placement_health.duplicate_enabled" => cfg.duplicate_enabled = parse_bool(k, v)?,
+        "placement_health.stuck_enabled" => cfg.stuck_enabled = parse_bool(k, v)?,
+        "placement_health.hold_without_work_enabled" => cfg.hold_without_work_enabled = parse_bool(k, v)?,
+        "placement_health.hold_without_work_grace_s" => cfg.hold_without_work_grace_s = parse_u64_bound(k, v, 0, 86_400)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn effective_config(base: &PlacementHealthConfig, runtime: &BTreeMap<String, Value>) -> PlacementHealthConfig {
+    let mut cfg = base.clone();
+    for (k, v) in runtime.iter().filter(|(k, _)| k.starts_with("placement_health.")) { let _ = apply_policy_entry(&mut cfg, k, v); }
+    cfg
+}
+
+#[derive(Debug, Clone)]
+pub struct PlacementHealthState {
+    last_scheduled_ms: u64, idle_fast_since: BTreeMap<String, u64>, active_latches: BTreeSet<String>,
+}
+
+impl PlacementHealthState {
+    pub fn new(now_ms: u64) -> Self {
+        Self { last_scheduled_ms: now_ms, idle_fast_since: BTreeMap::new(), active_latches: BTreeSet::new() }
+    }
+    pub(crate) fn is_due(&self, now_ms: u64, cfg: &PlacementHealthConfig) -> bool {
+        cfg.enabled && cfg.interval_s > 0 && now_ms.saturating_sub(self.last_scheduled_ms) >= cfg.interval_s.saturating_mul(1000)
+    }
+    pub(crate) fn mark_scheduled(&mut self, now_ms: u64) { self.last_scheduled_ms = now_ms; }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementHealthFinding {
+    pub sensor: String, pub cause: String, pub target: String, pub event_id: String,
+    pub owner_row_id: String, pub summary: String, pub cured: bool, pub cure: Option<String>, pub details: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementHealthReport {
+    pub enabled: bool, pub checked_at_ms: u64, pub findings: Vec<PlacementHealthFinding>,
+    pub active_latches: Vec<String>, pub events_emitted: usize, pub owner_rows_emitted: usize, pub cures_applied: usize,
+}
+
+enum CureAction {
+    None, ReplaceQueued, ReleaseBooking(String), ReleaseGameHold(String),
+    MarkStuckUnknown { job_id: String, attempt_id: Option<String> },
+}
+
+struct Candidate { sensor: &'static str, cause: String, target: String, summary: String, details: Value, cure: CureAction }
+
+impl Candidate {
+    fn new(sensor: &'static str, target: String, summary: String, details: Value, cure: CureAction) -> Self {
+        let cause = format!("placement_health:{sensor}:{target}");
+        Self { sensor, cause, target, summary, details, cure }
+    }
+    fn with_cause(sensor: &'static str, cause: String, target: String, summary: String, details: Value, cure: CureAction) -> Self {
+        Self { sensor, cause, target, summary, details, cure }
+    }
+}
+
+fn extra_u32(extra: &BTreeMap<String, Value>, k: &str) -> Option<u32> {
+    extra.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+}
+fn extra_pos_u32(extra: &BTreeMap<String, Value>, k: &str) -> Option<u32> { extra_u32(extra, k).filter(|&n| n > 0) }
+fn current_attempt<'a>(snap: &'a StoreSnapshot, job: &JobRecord) -> Option<&'a AttemptRecord> {
+    job.current_attempt_id.as_deref().and_then(|aid| snap.attempts.get(aid))
+}
+fn lock_or<'a, T>(m: &'a Arc<Mutex<T>>, what: &str) -> Result<MutexGuard<'a, T>, FabError> {
+    m.lock().map_err(|_| FabError::internal(format!("{what} lock poisoned")))
+}
+
+fn node_speed_milli(node: &NodeRecord) -> Option<u32> {
+    node.measured_speed_milli.filter(|&s| s > 0)
+        .or_else(|| node.catalog_speed_milli.filter(|&s| s > 0))
+        .or_else(|| extra_pos_u32(&node.extra, "core_speed_milli"))
+        .or_else(|| node.extra.get("core_speed").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0).map(|f| (f * 1000.0).round() as u32))
+}
+
+fn node_threads(node: &NodeRecord) -> u32 { extra_pos_u32(&node.extra, "threads").unwrap_or(node.total_cores) }
+
+fn node_load_1m(node: &NodeRecord) -> Option<f64> {
+    node.measured_load_1m.or_else(|| node.extra.get("load").and_then(Value::as_f64)).filter(|l| l.is_finite() && *l >= 0.0)
+}
+
+fn node_load_pct(node: &NodeRecord) -> Option<f64> {
+    let threads = node_threads(node);
+    node_load_1m(node).filter(|_| threads > 0).map(|l| (l / f64::from(threads)) * 100.0)
+        .or_else(|| node.measured_idle_pct.filter(|i| i.is_finite()).map(|i| (100.0 - i).clamp(0.0, 100.0)))
+}
+
+fn basename(word: &str) -> &str { word.rsplit('/').next().unwrap_or(word) }
+fn is_env_assign(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+fn command_class(job: &JobRecord) -> String {
+    if let Some(cls) = job.extra.get("command_class").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        return cls.trim().to_owned();
+    }
+    let mut parts = job.command.iter().map(String::as_str).peekable();
+    if parts.peek().is_some_and(|w| basename(w) == "env") { parts.next(); }
+    while parts.peek().is_some_and(|w| is_env_assign(w)) { parts.next(); }
+    let Some(prog) = parts.next().map(basename) else { return "unknown".to_owned(); };
+    if matches!(prog, "cargo" | "git" | "go" | "fab" | "fleet" | "npm" | "pytest") {
+        if let Some(sub) = parts.find(|w| !w.starts_with('-')) { return format!("{prog}:{sub}"); }
+    } else if matches!(prog, "python" | "python3") {
+        let rest: Vec<&str> = parts.collect();
+        if let Some(module) = rest.iter().position(|w| *w == "-m").and_then(|pos| rest.get(pos + 1)) {
+            return format!("{prog}:{module}");
+        }
+    }
+    prog.to_owned()
+}
+
+fn job_tree_key(job: &JobRecord) -> String {
+    job.extra.get("tree").and_then(Value::as_str)
+        .or_else(|| job.extra.get("tip").and_then(Value::as_str))
+        .or(job.workdir.as_deref()).unwrap_or("").to_owned()
+}
+
+/// Whether `pid` names a live process (its group answers a signal-0 probe, or /proc holds it).
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    pid > 0 && (fleetd_infra::isolation::process_group_alive(pid) || Path::new("/proc").join(pid.to_string()).is_dir())
+}
+
+fn is_running_job_live(job: &JobRecord, snap: &StoreSnapshot, engine: &JobEngine) -> Option<bool> {
+    let att = current_attempt(snap, job);
+    if let Some(b) = job.extra.get("process_alive").and_then(Value::as_bool)
+        .or_else(|| att.and_then(|a| a.extra.get("process_alive")).and_then(Value::as_bool)) { return Some(b); }
+    if let Some(pid) = att.and_then(|a| extra_u32(&a.extra, "pid")).or_else(|| extra_u32(&job.extra, "pid")) {
+        return Some(pid_alive(pid));
+    }
+    job.current_attempt_id.as_deref().and_then(|aid| engine.executor_attempt_alive(aid))
+}
+
+fn is_game_mode_hold(hold: &NodeHold) -> bool {
+    if hold.reason.starts_with(POWER_HOLD_PREFIX) || hold.reason.starts_with(MAINT_HOLD_PREFIX) { return false; }
+    [hold.extra.get("kind").and_then(Value::as_str).unwrap_or(""), &hold.reason, &hold.holder]
+        .iter().any(|s| s.to_ascii_lowercase().contains("game"))
+}
+
+fn has_live_job_on_or_pinned(snap: &StoreSnapshot, host: &str, owner: &str) -> bool {
+    snap.jobs.values().any(|j| {
+        matches!(j.state, JobState::Accepted | JobState::Dispatched | JobState::Running)
+            && j.submitted_by == owner
+            && (j.assigned_host.as_deref() == Some(host) || j.pin_host.as_deref() == Some(host))
+    })
+}
+
+fn extra_backing_alive(extra: &BTreeMap<String, Value>) -> bool {
+    extra.get("work_active").or_else(|| extra.get("game_active")).and_then(Value::as_bool) == Some(true)
+        || extra_u32(extra, "pid").is_some_and(pid_alive)
+}
+
+fn purpose_names_cards(purpose: &str) -> bool {
+    purpose.split(|c: char| c.is_whitespace() || c == ';').any(|tok| {
+        tok.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("cards") && v.split(',').any(|card| !card.is_empty()))
+    })
+}
+
+fn booking_purpose<'a>(reason: &'a str, extra: &'a BTreeMap<String, Value>) -> &'a str {
+    extra.get("purpose").and_then(Value::as_str).filter(|p| !p.is_empty())
+        .unwrap_or_else(|| reason.strip_prefix("book: ").unwrap_or(if reason == "book" { "" } else { reason }))
+}
+
+fn hold_has_backing(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, host: &str, owner: &str, purpose: Option<&str>, extra: &BTreeMap<String, Value>) -> bool {
+    let busy = snap.nodes.get(host).and_then(node_load_pct).is_some_and(|p| p >= cfg.idle_fast_max_load_pct);
+    purpose.is_some_and(purpose_names_cards) || has_live_job_on_or_pinned(snap, host, owner) || extra_backing_alive(extra) || busy
+}
+
+fn is_whole_node_booked(snap: &StoreSnapshot, host: &str, now_ms: u64) -> bool {
+    snap.bookings.get(host).is_some_and(|b| b.is_live_at(now_ms) && b.extra.get("cores").and_then(Value::as_u64).is_none_or(|c| c == 0))
+}
+fn is_node_held(snap: &StoreSnapshot, host: &str, now_ms: u64) -> bool {
+    snap.node_holds.get(host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now_ms))
+}
+
+fn check_idle_fast(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEngine, state: &mut PlacementHealthState, now_ms: u64, out: &mut Vec<Candidate>) {
+    if cfg.idle_fast_speed_ratio <= 0.0 || cfg.idle_fast_duration_s == 0 { state.idle_fast_since.clear(); return; }
+    let waiting_queue = snap.jobs.values().filter(|j| j.state == JobState::Accepted && j.assigned_host.is_none() && j.displaced_by.is_none()).count();
+    let mut busy_jobs: BTreeMap<&str, usize> = BTreeMap::new();
+    for j in snap.jobs.values().filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running)) {
+        if let Some(h) = j.assigned_host.as_deref() { *busy_jobs.entry(h).or_default() += 1; }
+    }
+    let dur_ms = cfg.idle_fast_duration_s.saturating_mul(1000);
+    let mut active_fast_hosts = BTreeSet::new();
+    for fast in snap.nodes.values() {
+        if fast.status != NodeStatus::Online || engine.is_quarantined(&fast.host) || is_node_held(snap, &fast.host, now_ms) || is_whole_node_booked(snap, &fast.host, now_ms) { continue; }
+        let (Some(fast_spd), Some(fast_load)) = (node_speed_milli(fast), node_load_pct(fast)) else { continue; };
+        if fast_load >= cfg.idle_fast_max_load_pct { continue; }
+        let matched_slow = snap.nodes.values().filter_map(|slow| {
+            if slow.host == fast.host { return None; }
+            let slow_spd = node_speed_milli(slow)?;
+            let ratio = f64::from(fast_spd) / f64::from(slow_spd);
+            let slow_jobs = busy_jobs.get(slow.host.as_str()).copied().unwrap_or(0);
+            (ratio >= cfg.idle_fast_speed_ratio && (slow_jobs > 0 || waiting_queue > 0)).then(|| (ratio, slow.host.clone(), slow_spd, slow_jobs))
+        }).max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if let Some((ratio, slow_host, slow_spd, slow_jobs)) = matched_slow {
+            active_fast_hosts.insert(fast.host.clone());
+            let elapsed_ms = now_ms.saturating_sub(*state.idle_fast_since.entry(fast.host.clone()).or_insert(now_ms));
+            if elapsed_ms >= dur_ms {
+                out.push(Candidate::new(
+                    "idle_fast_beside_busy_slow", fast.host.clone(),
+                    format!("fast node {} ({:.2}x faster than {}) sat at {:.1}% load (<{:.1}%) for {}s while {} holds {} jobs and {} queued", fast.host, ratio, slow_host, fast_load, cfg.idle_fast_max_load_pct, elapsed_ms / 1000, slow_host, slow_jobs, waiting_queue),
+                    json!({ "fast_host": fast.host, "fast_speed_milli": fast_spd, "fast_load_pct": fast_load, "slow_host": slow_host, "slow_speed_milli": slow_spd, "speed_ratio": ratio, "slow_jobs": slow_jobs, "waiting_queue": waiting_queue, "elapsed_s": elapsed_ms / 1000 }),
+                    CureAction::ReplaceQueued,
+                ));
+            }
+        }
+    }
+    state.idle_fast_since.retain(|h, _| active_fast_hosts.contains(h));
+}
+
+fn check_threads_over(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, out: &mut Vec<Candidate>) {
+    if cfg.threads_over_pct <= 0.0 { return; }
+    for node in snap.nodes.values().filter(|n| n.status == NodeStatus::Online) {
+        let (threads, Some(load)) = (node_threads(node), node_load_1m(node)) else { continue; };
+        if threads == 0 { continue; }
+        let pct = (load / f64::from(threads)) * 100.0;
+        if pct > cfg.threads_over_pct {
+            out.push(Candidate::new(
+                "threads_over", node.host.clone(),
+                format!("node {} load {:.2} exceeds {:.0}% of {} threads ({:.1}%)", node.host, load, cfg.threads_over_pct, threads, pct),
+                json!({ "host": node.host, "load_1m": load, "threads": threads, "load_pct": pct, "threshold_pct": cfg.threads_over_pct }),
+                CureAction::None,
+            ));
+        }
+    }
+}
+
+fn check_runaway(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, now_ms: u64, out: &mut Vec<Candidate>) {
+    if cfg.runaway_p90_mult <= 0.0 { return; }
+    let mut class_walls: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for job in snap.jobs.values().filter(|j| j.state == JobState::Succeeded) {
+        let wall_ms = current_attempt(snap, job).and_then(|a| a.finished_ms.map(|f| f.saturating_sub(a.started_ms)))
+            .or_else(|| job.finished_ms.map(|f| f.saturating_sub(job.created_ms))).filter(|&w| w > 0);
+        if let Some(w) = wall_ms { class_walls.entry(command_class(job)).or_default().push(w); }
+    }
+    let class_p90: BTreeMap<String, (u64, usize)> = class_walls.into_iter().filter_map(|(cls, mut walls)| {
+        if walls.len() < cfg.runaway_min_samples { return None; }
+        walls.sort_unstable();
+        let idx = ((walls.len() as f64 * P90_QUANTILE).ceil() as usize).saturating_sub(1).min(walls.len() - 1);
+        Some((cls, (walls[idx].max(1), walls.len())))
+    }).collect();
+    for job in snap.jobs.values().filter(|j| j.state == JobState::Running) {
+        let cls = command_class(job);
+        let Some(&(p90_ms, samples)) = class_p90.get(&cls) else { continue; };
+        let elapsed_ms = now_ms.saturating_sub(current_attempt(snap, job).map_or(job.created_ms, |a| a.started_ms));
+        if elapsed_ms as f64 > p90_ms as f64 * cfg.runaway_p90_mult {
+            out.push(Candidate::new(
+                "runaway", job.job_id.clone(),
+                format!("job {} ({cls}) elapsed {}ms exceeds {:.1}x class p90 ({}ms over {} samples)", job.job_id, elapsed_ms, cfg.runaway_p90_mult, p90_ms, samples),
+                json!({ "job_id": job.job_id, "host": job.assigned_host, "command_class": cls, "elapsed_ms": elapsed_ms, "p90_ms": p90_ms, "samples": samples, "multiplier": cfg.runaway_p90_mult }),
+                CureAction::None,
+            ));
+        }
+    }
+}
+
+type DupGroupKey = (String, String, String, Vec<String>);
+
+fn check_duplicate(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, out: &mut Vec<Candidate>) {
+    if !cfg.duplicate_enabled { return; }
+    let mut groups: BTreeMap<DupGroupKey, Vec<(u64, String)>> = BTreeMap::new();
+    for job in snap.jobs.values().filter(|j| matches!(j.state, JobState::Accepted | JobState::Dispatched | JobState::Running)) {
+        groups.entry((job.project.clone(), job.repo.clone(), job_tree_key(job), job.command.clone())).or_default().push((job.created_ms, job.job_id.clone()));
+    }
+    for ((project, repo, tree, command), mut members) in groups {
+        if members.len() < 2 { continue; }
+        members.sort();
+        let job_ids: Vec<String> = members.into_iter().map(|(_, id)| id).collect();
+        let cmd_digest = sha256_hex(command.join("\0").as_bytes());
+        let target = format!("{project}/{repo}:{tree}:{}", &cmd_digest[..12.min(cmd_digest.len())]);
+        out.push(Candidate::new(
+            "duplicate", target,
+            format!("{} live jobs on {project}/{repo} tree '{tree}' with identical command: {}", job_ids.len(), job_ids.join(", ")),
+            json!({ "project": project, "repo": repo, "tree": tree, "command": command, "job_ids": job_ids }),
+            CureAction::None,
+        ));
+    }
+}
+
+/// A RUNNING job no attempt thread will finish and whose process is gone. One whose attempt is in flight (read with the
+/// snapshot, under the store lock) is its thread's to end, even when its process has just exited.
+fn check_stuck(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEngine, in_flight: &BTreeSet<String>, out: &mut Vec<Candidate>) {
+    if !cfg.stuck_enabled { return; }
+    for job in snap.jobs.values().filter(|j| j.state == JobState::Running) {
+        if job.current_attempt_id.as_ref().is_some_and(|aid| in_flight.contains(aid)) { continue; }
+        if is_running_job_live(job, snap, engine) == Some(false) {
+            out.push(Candidate::new(
+                "stuck", job.job_id.clone(),
+                format!("running job {} on {:?} has no live process", job.job_id, job.assigned_host),
+                json!({ "job_id": job.job_id, "attempt_id": job.current_attempt_id, "host": job.assigned_host }),
+                CureAction::MarkStuckUnknown { job_id: job.job_id.clone(), attempt_id: job.current_attempt_id.clone() },
+            ));
+        }
+    }
+}
+
+fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, now_ms: u64, out: &mut Vec<Candidate>) {
+    if !cfg.hold_without_work_enabled { return; }
+    let grace_ms = cfg.hold_without_work_grace_s.saturating_mul(1000);
+    let mut check = |host: &str, owner: &str, reason: &str, purpose: Option<&str>, extra: &BTreeMap<String, Value>, since_ms: u64, kind: (&str, &str, &str, &str), cure: CureAction| {
+        let age_ms = now_ms.saturating_sub(since_ms);
+        if age_ms < grace_ms || hold_has_backing(snap, cfg, host, owner, purpose, extra) { return; }
+        let (cause_tag, label, hold_type, owner_key) = kind;
+        out.push(Candidate::with_cause(
+            "hold_without_work", format!("placement_health:hold_without_work:{cause_tag}:{host}"), host.to_owned(),
+            format!("{label} on {host} by {owner} ('{reason}') has no backing work after {}s", age_ms / 1000),
+            json!({ "host": host, "hold_type": hold_type, owner_key: owner, "reason": reason, "age_s": age_ms / 1000 }), cure,
+        ));
+    };
+    for (host, b) in &snap.bookings {
+        if b.state == BookingState::Active && b.is_live_at(now_ms) && !b.is_yielded() && !b.extra.contains_key("started") {
+            check(host, &b.owner, &b.reason, Some(booking_purpose(&b.reason, &b.extra)), &b.extra, b.active_since_ms.unwrap_or(b.created_ms), ("booking", "booking", "booking", "owner"), CureAction::ReleaseBooking(host.clone()));
+        }
+    }
+    for (host, h) in &snap.node_holds {
+        if h.expires_ms.is_none_or(|e| e > now_ms) && is_game_mode_hold(h) {
+            check(host, &h.holder, &h.reason, None, &h.extra, h.created_ms, ("game_hold", "game-mode hold", "game_mode", "holder"), CureAction::ReleaseGameHold(host.clone()));
+        }
+    }
+}
+
+fn commit_store_cure(engine: &JobEngine, mutate: impl FnOnce(&mut StoreSnapshot) -> bool) -> bool {
+    engine.store_ref().lock().ok().is_some_and(|mut g| mutate(g.snapshot_mut()) && g.commit().is_ok())
+}
+
+fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &mut Value) -> (bool, Option<String>) {
+    match action {
+        CureAction::None => (false, None),
+        CureAction::ReplaceQueued => {
+            let replaced = engine.dispatch_queued().ok().and_then(|v| v.get("replaced").and_then(Value::as_array).map(Vec::len)).unwrap_or(0);
+            engine.ring_dispatch();
+            if let Some(obj) = details.as_object_mut() { obj.insert("replaced_jobs".to_owned(), json!(replaced)); }
+            (true, Some(format!("nudged_placement:replaced={replaced}")))
+        }
+        CureAction::ReleaseBooking(host) => {
+            let why = format!("placement_health: hold_without_work after {}s", details.get("age_s").and_then(Value::as_u64).unwrap_or(0));
+            if engine.release_booking(host, "fabd/placement_health", Some(&why), Some("hold_without_work")).ok().and_then(|r| r.get("released").and_then(Value::as_bool)) == Some(true) {
+                engine.ring_dispatch();
+                return (true, Some("released_booking".to_owned()));
+            }
+            (false, None)
+        }
+        CureAction::ReleaseGameHold(host) => {
+            if commit_store_cure(engine, |s| s.node_holds.get(host).is_some_and(is_game_mode_hold) && s.node_holds.remove(host).is_some()) {
+                engine.ring_dispatch();
+                (true, Some("released_game_hold".to_owned()))
+            } else { (false, None) }
+        }
+        CureAction::MarkStuckUnknown { job_id, attempt_id } => {
+            let transitioned = commit_store_cure(engine, |s| {
+                let Some(job) = s.jobs.get_mut(job_id) else { return false; };
+                if job.state != JobState::Running || !job.state.can_transition_to(JobState::Unknown) { return false; }
+                job.state = JobState::Unknown; job.assigned_host = None; job.allocated_cores = 0;
+                job.updated_ms = now_ms; job.revision = job.revision.saturating_add(1);
+                job.extra.insert("last_reason".to_owned(), json!(STUCK_UNKNOWN_REASON));
+                if let Some(att) = attempt_id.as_deref().and_then(|aid| s.attempts.get_mut(aid)).filter(|a| a.state.can_transition_to(JobState::Unknown)) {
+                    att.state = JobState::Unknown; att.finished_ms = Some(now_ms); att.reason = Some(STUCK_UNKNOWN_REASON.to_owned());
+                }
+                true
+            });
+            if transitioned { engine.clear_job_claims(job_id); engine.ring_dispatch(); (true, Some("marked_unknown".to_owned())) }
+            else { (false, None) }
+        }
+    }
+}
+
+fn new_event_id() -> String { format!("ph_{}", hex_encode(&random_bytes::<8>().unwrap_or([0u8; 8]))) }
+
+fn emit_finding_rows(data_dir: &Path, f: &PlacementHealthFinding, now_ms: u64) -> (bool, bool) {
+    let base = json!({ "schema": 1, "event_id": f.event_id, "sensor": f.sensor, "cause": f.cause, "target": f.target, "ts_ms": now_ms, "summary": f.summary, "cured": f.cured, "cure": f.cure, "details": f.details });
+    let (mut ev, mut owner) = (base.clone(), base);
+    if let Some(m) = ev.as_object_mut() { m.insert("event".into(), json!(format!("placement_health.{}", f.sensor))); }
+    if let Some(m) = owner.as_object_mut() {
+        m.extend([("id".into(), json!(f.owner_row_id)), ("kind".into(), json!("owner")), ("report_kind".into(), json!("owner")), ("producer".into(), json!("placement-health")), ("title".into(), json!(format!("placement-health {}: {}", f.sensor, f.target)))]);
+    }
+    let append = |name, row| append_checked(&data_dir.join(name), row, AppendOptions::default(), Some(data_dir)).0;
+    (append(DEFAULT_EVENTS_FILE_NAME, &ev), append(DEFAULT_OWNER_ROWS_FILE_NAME, &owner))
+}
+
+/// Run one placement-health sweep against `engine` at `now_ms`.
+pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHealthReport, FabError> {
+    let (snap, cfg, in_flight) = {
+        let guard = lock_or(engine.store_ref(), "store")?;
+        let snap = guard.snapshot().clone();
+        let cfg = effective_config(&engine.config_ref().placement_health, &snap.settings);
+        let in_flight = engine.attempts_in_flight().lock().map(|s| s.clone()).unwrap_or_default();
+        (snap, cfg, in_flight)
+    };
+    if !cfg.enabled {
+        return Ok(PlacementHealthReport { enabled: false, checked_at_ms: now_ms, findings: Vec::new(), active_latches: Vec::new(), events_emitted: 0, owner_rows_emitted: 0, cures_applied: 0 });
+    }
+    let mut candidates = Vec::new();
+    let (newly_latched, active_latches) = {
+        let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
+        check_idle_fast(&snap, &cfg, engine, &mut st, now_ms, &mut candidates);
+        check_threads_over(&snap, &cfg, &mut candidates);
+        check_runaway(&snap, &cfg, now_ms, &mut candidates);
+        check_duplicate(&snap, &cfg, &mut candidates);
+        check_stuck(&snap, &cfg, engine, &in_flight, &mut candidates);
+        check_hold_without_work(&snap, &cfg, now_ms, &mut candidates);
+        let current_causes: BTreeSet<String> = candidates.iter().map(|c| c.cause.clone()).collect();
+        st.active_latches.retain(|c| current_causes.contains(c));
+        let fresh: Vec<Candidate> = candidates.into_iter().filter(|c| st.active_latches.insert(c.cause.clone())).collect();
+        (fresh, st.active_latches.iter().cloned().collect::<Vec<_>>())
+    };
+    let data_dir = &engine.config_ref().data_dir;
+    let mut findings = Vec::with_capacity(newly_latched.len());
+    let (mut events_emitted, mut owner_rows_emitted, mut cures_applied) = (0usize, 0usize, 0usize);
+    for mut cand in newly_latched {
+        let (cured, cure) = if cfg.cure_enabled { execute_cure(engine, &cand.cure, now_ms, &mut cand.details) } else { (false, None) };
+        if cured { cures_applied += 1; }
+        let event_id = new_event_id();
+        let finding = PlacementHealthFinding {
+            sensor: cand.sensor.to_owned(), cause: cand.cause, target: cand.target,
+            owner_row_id: format!("owner_{event_id}"), event_id, summary: cand.summary, cured, cure, details: cand.details,
+        };
+        let (ev_ok, row_ok) = emit_finding_rows(data_dir, &finding, now_ms);
+        events_emitted += usize::from(ev_ok);
+        owner_rows_emitted += usize::from(row_ok);
+        findings.push(finding);
+    }
+    Ok(PlacementHealthReport { enabled: true, checked_at_ms: now_ms, findings, active_latches, events_emitted, owner_rows_emitted, cures_applied })
+}
+
+/// Run a scheduled sweep when `placement_health.interval_s` has elapsed since the previous one.
+pub(crate) fn maybe_run_scheduled(engine: &JobEngine, now_ms: u64) -> Result<Option<PlacementHealthReport>, FabError> {
+    let cfg = effective_config(&engine.config_ref().placement_health, &lock_or(engine.store_ref(), "store")?.snapshot().settings);
+    let should_run = {
+        let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
+        let due = st.is_due(now_ms, &cfg);
+        if due { st.mark_scheduled(now_ms); }
+        due
+    };
+    if !should_run { return Ok(None); }
+    run_sweep(engine, now_ms).map(Some)
+}

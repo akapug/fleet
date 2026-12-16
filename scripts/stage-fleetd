@@ -1,0 +1,274 @@
+#!/bin/sh
+# Assemble the fleetd assets in a release source tree, before the release door seals it: bin/fleetd, its rules,
+# cultures, docs/fleet/NEW_AGENT_GUIDE.md (read by SessionStart via chat.join_guide_path), plugins/fleet-carry (the Claude
+# Code plugin a power-compaction seat loads through carry.plugin_dir, e.g. ~/.fleet/_global/artifacts/fleet/gen5/live/
+# plugins/fleet-carry), and bin/fabd (gen5's fab
+# daemon, fleetd-fab's binary), from FABD or else the fabd built beside FLEETD.
+# A release with no fabd stages without one and says so: fab then stays on the daemon it runs.
+# --client [DIR] also builds gen5's kept client (scripts/build-kept-fleet: gen3's client at the ledger's pin, go/client in
+# this tree unless DIR names an export of it, with the go/kept-client overlay) as bin/fleetc; `bin/fleetc source-tree` names the pin and the overlay. With it the release is
+# the client every seat runs, in gen3's release shape: bin/fabc-client (the same tree's fabd client, for non-compute fab
+# verbs), bin/fabclient (gen5's go/cmd/fabclient, which the kept client hands every native compute call), the route table
+# the client reads beside its bin/ (go/kept-client/routes.json and its projection routes-client.json, gen3's at the pin),
+# the settings catalogs it and fabc-client read (fleetd/defaults.json, fleetd/fab-defaults.json: gen5's shipped catalogs,
+# rust/crates/fleetd-store/src/settings/shipped_{fleet,fab}.json, in gen3's release places), and
+# entry-points/{fleet,fab,lab} -> ../bin/fleetc, the paths ~/.local/bin/<product>, seat-path/<seat>/fleet and
+# front-seats/<seat>/bin/fleetc resolve to. Without it the release ships no bin/fleetc and says so.
+# With --activate (or --activate-only), also atomically point <releases_parent>/current
+# (or current-staging for releases-staging/) at <channel>/<release_name> via symlink+rename.
+# Rollback: point the release symlink back at the previous release (--activate-only), or re-stage without --client (no bin/fleetc ships).
+# Every stage writes artifact-manifest.json (gen3 scripts/deploy.py:1131 _manifest's fields) unless the destination has one.
+set -eu
+
+usage() {
+    printf '%s\n' 'usage: sh scripts/stage-fleetd [--client [CLIENT_DIR]] [--activate] FLEETD RELEASE_SOURCE [FABD] | --activate-only RELEASE_SOURCE' >&2
+    exit 2
+}
+
+mode=stage
+client=
+fabd_arg=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --client)
+            shift
+            # A directory next is CLIENT_DIR: an export of gen3's client at the pin, or its parent (test-workspace's
+            # reading). Nothing, a flag or a file next (FLEETD, a binary) is a bare --client: the vendored go/client.
+            # Anything else (a mistyped DIR) is refused, never read as the bare form with the positionals shifted.
+            if [ "$#" -ge 1 ] && [ -d "$1" ]; then
+                client=$1
+                given=$1
+                shift
+            elif [ "$#" = 0 ] || [ -f "$1" ] || [ "${1#-}" != "$1" ]; then
+                client=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)/go/client
+                given=$client
+            else
+                printf 'stage-fleetd: --client %s is no directory (CLIENT_DIR) and no FLEETD file\n' "$1" >&2
+                exit 2
+            fi
+            [ -f "$client/go.mod" ] || client=$client/client
+            [ -f "$client/go.mod" ] || { printf 'stage-fleetd: --client %s holds no go.mod\n' "$given" >&2; exit 2; }
+            ;;
+        --activate)
+            [ "$mode" = "stage" ] || usage
+            mode=stage_activate
+            shift
+            ;;
+        --activate-only)
+            [ "$mode" = "stage" ] && [ -z "$client" ] && [ "$#" -eq 2 ] || usage
+            mode=activate_only
+            binary=''
+            dest=$2
+            shift 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ "$mode" != "activate_only" ]; then
+    if [ "$#" -eq 3 ] && [ "$3" = "--activate" ] && [ "$mode" = "stage" ]; then
+        mode=stage_activate
+        binary=$1
+        dest=$2
+    elif [ "$#" -eq 2 ] || [ "$#" -eq 3 ]; then
+        binary=$1
+        dest=$2
+        fabd_arg=${3:-}
+    else
+        usage
+    fi
+fi
+# bin/fabd from FABD or else the fabd built beside FLEETD (main's third argument).
+fabd=${fabd_arg:-$(dirname -- "${binary:-.}")/fabd}
+
+activate_current() {
+    d=$1
+    while [ "${d%/}" != "$d" ] && [ "$d" != "/" ]; do d=${d%/}; done
+    [ -n "$d" ] || { printf 'invalid release path: %s\n' "$1" >&2; exit 1; }
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/bin/fleetd" ] && [ -x "$d/bin/fleetd" ] && [ -d "$d/rules" ] || {
+        printf 'refusing to activate incomplete release: %s\n' "$d" >&2
+        exit 1
+    }
+    rel_name=$(basename -- "$d")
+    parent_dir=$(dirname -- "$d")
+    channel_dir=$(basename -- "$parent_dir")
+    estate_dir=$(dirname -- "$parent_dir")
+    case "$channel_dir" in
+        releases)
+            link_name=current
+            target="releases/$rel_name"
+            ;;
+        releases-staging)
+            link_name=current-staging
+            target="releases-staging/$rel_name"
+            ;;
+        *)
+            printf 'release dir must sit under releases/ or releases-staging/: %s\n' "$d" >&2
+            exit 1
+            ;;
+    esac
+    tmp_link="$estate_dir/.${link_name}.tmp.$$"
+    rm -f -- "$tmp_link"
+    ln -s -- "$target" "$tmp_link" || exit 1
+    if ! mv -Tf -- "$tmp_link" "$estate_dir/$link_name"; then
+        rm -f -- "$tmp_link"
+        exit 1
+    fi
+}
+
+if [ "$mode" = "activate_only" ]; then
+    activate_current "$dest"
+    exit 0
+fi
+
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+rules="$repo/rules"
+
+[ -f "$binary" ] && [ -x "$binary" ] || { printf 'not an executable: %s\n' "$binary" >&2; exit 1; }
+[ -z "$fabd_arg" ] || { [ -f "$fabd" ] && [ -x "$fabd" ]; } || { printf 'not an executable: %s\n' "$fabd" >&2; exit 1; }
+# Keep the source inventory and the runtime completeness check keyed to one list.
+if ! (cd "$rules" && printf '%s\n' *.ts | LC_ALL=C sort | cmp -s - files.txt); then
+    printf '%s\n' 'shipped rules inventory differs from rules/files.txt' >&2
+    exit 1
+fi
+[ ! -e "$dest/bin/fleetd" ] && [ ! -L "$dest/bin/fleetd" ] &&
+    [ ! -e "$dest/bin/fabd" ] && [ ! -L "$dest/bin/fabd" ] &&
+    [ ! -e "$dest/bin/fabd-scoreboard-follow" ] && [ ! -L "$dest/bin/fabd-scoreboard-follow" ] &&
+    [ ! -e "$dest/bin/fab-gate-mint" ] && [ ! -L "$dest/bin/fab-gate-mint" ] &&
+    [ ! -e "$dest/bin/fleetc" ] && [ ! -L "$dest/bin/fleetc" ] &&
+    [ ! -e "$dest/bin/fabc-client" ] && [ ! -L "$dest/bin/fabc-client" ] &&
+    [ ! -e "$dest/bin/fabclient" ] && [ ! -L "$dest/bin/fabclient" ] &&
+    [ ! -e "$dest/routes.json" ] && [ ! -L "$dest/routes.json" ] &&
+    [ ! -e "$dest/routes-client.json" ] && [ ! -L "$dest/routes-client.json" ] &&
+    [ ! -e "$dest/entry-points" ] && [ ! -L "$dest/entry-points" ] &&
+    { [ -z "$client" ] || { [ ! -e "$dest/fleetd" ] && [ ! -L "$dest/fleetd" ]; }; } &&
+    [ ! -e "$dest/rules" ] && [ ! -L "$dest/rules" ] &&
+    [ ! -e "$dest/culture" ] && [ ! -L "$dest/culture" ] &&
+    [ ! -e "$dest/plugins/fleet-carry" ] && [ ! -L "$dest/plugins/fleet-carry" ] &&
+    [ ! -e "$dest/lander" ] && [ ! -L "$dest/lander" ] &&
+    [ ! -e "$dest/contrib/cultures" ] && [ ! -L "$dest/contrib/cultures" ] &&
+    [ ! -e "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] && [ ! -L "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] &&
+    [ ! -e "$dest/docs/fleet/CONSTITUTION.md" ] && [ ! -L "$dest/docs/fleet/CONSTITUTION.md" ] || {
+    printf 'fleetd assets already exist in %s\n' "$dest" >&2
+    exit 1
+}
+
+# artifact-manifest.json: the release record gen3's door wrote into every release (gen3 scripts/deploy.py:1131 _manifest,
+# written by _write_manifest :1181): schema 1, commit, tree, package_version, home_repo, content_digest, digest_excluded.
+# gen5 readers: fleet-fabd-node --release refuses a release without one (rust/crates/fleetd-fab/src/fabd_node.rs:1452) and
+# reads its home_repo (:1278); go/staging fleet.go openRelease wants commit == the directory's name; the console and gates
+# read home_repo. content_digest is gen3's door seal over the tree; this stage seals nothing, so it records "" as
+# go/staging/cutover.sh does, and openRelease records the digest, never recomputes it. Read before anything is written, so a
+# tree that is no git checkout stages nothing. A destination that already carries a manifest (a composed gen3 release) keeps
+# its own. FLEET_RELEASE_HOME_REPO names the home checkout (gen3's --home-repo) where this tree's git one is not it (a node);
+# set and empty, the manifest names none (a build job's checkout is no one's home: gen5.sh --publish), and readers fall
+# back to their own (gen5follow.rs reconcile_manifest: the follower's checkout; ci_trunk --home-repo: keeper_lag.repo).
+commit=$(GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" rev-parse HEAD 2>/dev/null) &&
+    tree=$(GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" rev-parse 'HEAD^{tree}' 2>/dev/null) &&
+    common=$(GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
+    printf 'stage-fleetd: %s is no git checkout, so no artifact-manifest.json could name its commit\n' "$repo" >&2
+    exit 1
+}
+home=${FLEET_RELEASE_HOME_REPO:-}
+[ -n "$home" ] || [ "${FLEET_RELEASE_HOME_REPO+set}" = set ] || case $common in */.git) home=${common%/.git} ;; esac
+case $home in *'"'*|*'\'*) printf 'stage-fleetd: home repository %s cannot be written as JSON\n' "$home" >&2; exit 1 ;; esac
+version=$("$binary" --version 2>/dev/null | awk 'NR == 1 { print $2 }') || version=
+case $version in *[!0-9A-Za-z.+-]*) version= ;; esac
+
+# The kept client builds before anything is written, so a client that does not build leaves no half-staged release.
+if [ -n "$client" ]; then
+    built=$(mktemp -d)
+    trap 'rm -rf "$built"' EXIT HUP INT TERM
+    sh "$repo/scripts/build-kept-fleet" "$client" "$built/fleetc" "$built/fabc-client" || {
+        printf 'stage-fleetd: the kept client did not build from %s\n' "$client" >&2
+        exit 1
+    }
+    (cd "$repo/go" && GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -o "$built/fabclient" ./cmd/fabclient) || {
+        printf '%s\n' 'stage-fleetd: gen5 compute client (go/cmd/fabclient) did not build' >&2
+        exit 1
+    }
+fi
+# What this makes, a fresh estate's releases/ above $dest too, is writable by its owner alone whatever umask it was run
+# under: the release follower's unit has UMask=0002, so every directory here was 0775 (12-15).
+umask 022
+mkdir -p -- "$dest/bin" "$dest/rules" "$dest/contrib" "$dest/docs/fleet"
+while IFS= read -r file; do
+    install -m 0644 -- "$rules/$file" "$dest/rules/$file"
+done < "$rules/files.txt"
+cp -R -- "$repo/culture" "$dest/culture"
+mkdir -p -- "$dest/plugins"
+cp -R -- "$repo/plugins/fleet-carry" "$dest/plugins/fleet-carry"
+cp -R -- "$repo/contrib/cultures" "$dest/contrib/cultures"
+install -m 0644 -- "$repo/docs/fleet/NEW_AGENT_GUIDE.md" "$dest/docs/fleet/NEW_AGENT_GUIDE.md"
+install -m 0644 -- "$repo/docs/fleet/CONSTITUTION.md" "$dest/docs/fleet/CONSTITUTION.md"
+# The lander this release hands the resident land driver over to (fleetd-release gen5land.rs): scripts/land and the two
+# files its --handover runs beside it, as lander/ (a release needs no scripts/ to run). A tree without one (the public
+# export) ships none and says so.
+if [ -f "$repo/scripts/land" ]; then
+    mkdir -p -- "$dest/lander"
+    for file in land land-lock-adopt land-census; do
+        install -m 0755 -- "$repo/scripts/$file" "$dest/lander/$file"
+    done
+else
+    printf '%s\n' 'stage-fleetd: no scripts/land in this tree: this release ships no lander' >&2
+fi
+install -m 0755 -- "$binary" "$dest/bin/fleetd"
+# bin/fabd from FABD or beside FLEETD (none: this release ships none and says so); its scoreboard follower beside it.
+if [ -f "$fabd" ] && [ -x "$fabd" ]; then
+    install -m 0755 -- "$fabd" "$dest/bin/fabd"
+else
+    printf 'stage-fleetd: no fabd beside %s: this release ships no bin/fabd\n' "$binary" >&2
+fi
+follow=$(dirname -- "$fabd")/fabd-scoreboard-follow
+if [ -f "$follow" ] && [ -x "$follow" ]; then
+    install -m 0755 -- "$follow" "$dest/bin/fabd-scoreboard-follow"
+fi
+# bin/fab-gate-mint (fleetd-gates), built beside FLEETD: the process every `fab gate` job runs on its node (gen3 shipped
+# fabd/gatereceipt.py's source as `python3 -I -c`). None beside FLEETD: this release ships none and says so.
+mint=$(dirname -- "$binary")/fab-gate-mint
+if [ -f "$mint" ] && [ -x "$mint" ]; then
+    install -m 0755 -- "$mint" "$dest/bin/fab-gate-mint"
+else
+    printf 'stage-fleetd: no fab-gate-mint beside %s: this release ships no bin/fab-gate-mint\n' "$binary" >&2
+fi
+if [ -n "$client" ]; then
+    install -m 0755 -- "$built/fleetc" "$dest/bin/fleetc"
+    install -m 0755 -- "$built/fabc-client" "$dest/bin/fabc-client"
+    install -m 0755 -- "$built/fabclient" "$dest/bin/fabclient"
+    install -m 0644 -- "$repo/go/kept-client/routes.json" "$dest/routes.json"
+    install -m 0644 -- "$repo/go/kept-client/routes-client.json" "$dest/routes-client.json"
+    mkdir -p -- "$dest/fleetd"
+    install -m 0644 -- "$repo/rust/crates/fleetd-store/src/settings/shipped_fleet.json" "$dest/fleetd/defaults.json"
+    install -m 0644 -- "$repo/rust/crates/fleetd-store/src/settings/shipped_fab.json" "$dest/fleetd/fab-defaults.json"
+    # One client under three names: it reads its product from the name it was run by, as in gen3's release.
+    mkdir -p -- "$dest/entry-points"
+    for product in fleet fab lab; do
+        ln -s ../bin/fleetc "$dest/entry-points/$product"
+    done
+    printf 'stage-fleetd: bin/fleetc is the kept client %s\n' "$("$dest/bin/fleetc" source-tree)" >&2
+else
+    printf '%s\n' 'stage-fleetd: no --client: this release ships no bin/fleetc' >&2
+fi
+
+manifest="$dest/artifact-manifest.json"
+if [ -e "$manifest" ] || [ -L "$manifest" ]; then
+    printf 'stage-fleetd: %s already carries artifact-manifest.json; kept\n' "$dest" >&2
+else
+    # gen3's _manifest_bytes: sorted keys, compact, one trailing newline.
+    {
+        printf '{"commit":"%s","content_digest":"","digest_excluded":["artifact-manifest.json"]' "$commit"
+        [ -z "$home" ] || printf ',"home_repo":"%s"' "$home"
+        [ -z "$version" ] || printf ',"package_version":"%s"' "$version"
+        printf ',"schema":1,"staged_by":"scripts/stage-fleetd","tree":"%s"}\n' "$tree"
+    } >"$manifest.tmp" && chmod 0644 "$manifest.tmp" && mv -f -- "$manifest.tmp" "$manifest"
+    printf 'stage-fleetd: artifact-manifest.json names commit %s\n' "$commit" >&2
+fi
+# The release's last step before anything points at it: no group or world write on any directory or file, what $dest held
+# before this stage included (gen3's door sealed every release; a custody check refuses a client others can replace). Only
+# the offending paths change, so a sealed file a composed tree hard-links to another release keeps its inode's mode.
+find "$dest" ! -type l -perm /022 -exec chmod go-w -- {} +
+if [ "$mode" = "stage_activate" ]; then
+    activate_current "$dest"
+fi

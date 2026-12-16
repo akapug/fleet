@@ -1,0 +1,445 @@
+// Copied from gen3 client/internal/fabd/follow.go (Follow, PrintLog, PrintWholeLog, ExitFor, B64Decode).
+package fabclient
+
+import (
+	"encoding/base64"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+)
+
+const (
+	logPageLimit   = 1 << 20
+	waitTimeoutMS  = 30000
+	UnknownExitEnv = "FABD_EXIT_UNKNOWN"
+)
+
+// QueueSummary renders only queue evidence: a retry lower bound is not a placement ETA.
+func QueueSummary(doc map[string]any) string {
+	queue, _ := doc["queue"].(map[string]any)
+	waited := "queued age unknown"
+	age, hasAge := queue["waited_s"]
+	if !hasAge {
+		age = doc["waited_s"]
+	}
+	if age != nil {
+		waited = "queued age " + PyStr(age) + "s since submission"
+	}
+	retry := "next attempt unknown"
+	if deadline := queue["next_attempt_at"]; deadline != nil {
+		retry = "next attempt not before epoch " + PyStr(deadline)
+	}
+	reason := "placement reason unknown (not yet reported)"
+	if Truthy(doc["reason"]) {
+		reason = PyStr(doc["reason"])
+	}
+	if Truthy(queue["waiting_on"]) {
+		reason = "waiting on the caller: " + PyStr(queue["waiting_on"]) + "; " + reason
+	}
+	return reason + "; " + waited + "; " + retry + "; placement ETA unknown"
+}
+
+// Follow is client.py's follow(): the job.wait long-poll loop.
+func Follow(b *Binding, project, jobID string, quiet bool) (map[string]any, error) {
+	return FollowSeeing(b, project, jobID, quiet, nil)
+}
+
+// FollowSeeing is Follow that hands each job doc it reads to see before the terminal check.
+func FollowSeeing(b *Binding, project, jobID string, quiet bool, see func(map[string]any)) (map[string]any, error) {
+	return FollowSeeingVia(b, project, jobID, quiet, see, CallFollowing)
+}
+
+func waitJobDoc(jobID string, reply map[string]any) (map[string]any, any, error) {
+	job, ok := reply["job"].(map[string]any)
+	if !ok {
+		return nil, nil, fmt.Errorf("fabd job.wait reply carried no job object")
+	}
+	if Str(job["job_id"]) != jobID {
+		return nil, nil, foreignRecord(jobID, job["job_id"])
+	}
+	revision, ok := job["revision"]
+	if !ok {
+		return nil, nil, fmt.Errorf("fabd job.wait job carried no revision")
+	}
+	return job, revision, nil
+}
+
+// foreignRecord is a follow of asked whose job.wait answered a record that is not asked's (another job's, or one naming
+// no job): never this follow's answer, whatever its state or exit says. Every transport a follow rides (its own channel, a
+// job.wait.mux stream, a push rung's broker) ends here, so this one check holds for all of them. It is the UNKNOWN a lost
+// answer is (Unreachable: exit 94, or the front's FABD_EXIT_UNKNOWN), so every reader reads it as neither red nor green,
+// and it names both ids.
+func foreignRecord(asked string, named any) *Unreachable {
+	got := "a record with no job id"
+	if id := Str(named); id != "" {
+		got = id + "'s record"
+	}
+	return &Unreachable{Msg: fmt.Sprintf("job.wait %s: fabd answered with %s, not this job's; %s's outcome is UNKNOWN"+
+		" to this client, and `fab job wait %s` follows it again", asked, got, asked, asked)}
+}
+
+// FollowSeeingVia follows with a caller-supplied wait transport.
+//
+// Every job.wait of one follow rides one job.wait.mux stream (FollowScope) where fabd says job-wait-mux-follow/1: one
+// gateway channel, so one ssh client and one forced door bridge, for the whole job rather than one per revision. 12-12
+// 23:20Z: about 12 of 40 waiting clients on the hub were this binary, each dialing per revision (gen3 cured its client
+// on 12-03; this one was ported before that).
+func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, Request) (map[string]any, error)) (map[string]any, error) {
+	b, end := FollowScope(b, project)
+	defer end()
+	if b != nil {
+		own := *b // a copy: the lead mark is this follow's, never its caller's binding
+		b = &own
+	}
+	var seen any
+	var lastLine, saidNote, saidOverrun string
+	for {
+		reply, err := wait(b, Request{Op: "job.wait", Fields: map[string]any{
+			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
+		}})
+		if err != nil {
+			return nil, err
+		}
+		job, revision, err := waitJobDoc(jobID, reply)
+		if err != nil {
+			return nil, err
+		}
+		seen = revision
+		if b != nil && LeadJob(job) {
+			b.lead = true
+		}
+		state, ok := job["state"]
+		if !ok {
+			return nil, fmt.Errorf("fabd job.wait job carried no state")
+		}
+		node, ok := job["node"]
+		if !ok {
+			return nil, fmt.Errorf("fabd job.wait job carried no node")
+		}
+		terminal, ok := job["terminal"]
+		if !ok {
+			return nil, fmt.Errorf("fabd job.wait job carried no terminal")
+		}
+		nodeText := "-"
+		if Truthy(node) {
+			nodeText = PyStr(node)
+		}
+		line := PyStr(state) + " " + nodeText
+		if phase, ok := job["phase"]; ok && Truthy(phase) {
+			line += " " + PyStr(phase)
+		}
+		if reason, ok := job["reason"]; ok && Truthy(reason) {
+			line += " (" + PyStr(reason) + ")"
+		}
+		if Str(state) == "ACCEPTED" {
+			line = PyStr(state) + " " + nodeText + " (" + QueueSummary(job) + ")"
+		}
+		if note := Str(job["overrun_note"]); note != "" && note != saidOverrun {
+			errLine("job %s: %s", jobID, note)
+			saidOverrun = note
+		}
+		if note := Str(job["placement_note"]); note != "" && note != saidNote {
+			errLine("job %s: %s", jobID, note)
+			saidNote = note
+		}
+		if !quiet && line != lastLine {
+			errLine("job %s: %s", jobID, line)
+			lastLine = line
+		}
+		if see != nil {
+			see(job)
+		}
+		if Truthy(terminal) {
+			return job, nil
+		}
+		if s, ok := state.(string); ok && s == "UNKNOWN" {
+			errLine("job %s is UNKNOWN: %s. It is not repeated automatically. Next: read the node, then"+
+				" `fab job reconcile %s not-started|failed`", jobID, PyStr(job["reason"]), jobID)
+			return job, nil
+		}
+	}
+}
+
+func nextLogOffset(reply map[string]any, offset int64, done bool, kind string) (int64, error) {
+	raw, ok := reply["next"]
+	if !ok {
+		return offset, fmt.Errorf("fabd %s carried no next", kind)
+	}
+	next, ok := NumIntOK(raw)
+	if !ok || next < offset {
+		return offset, fmt.Errorf("fabd %s carried invalid next %v (offset %d)", kind, raw, offset)
+	}
+	if !done && next <= offset {
+		return offset, fmt.Errorf("fabd %s made no progress (offset %d, next %d)", kind, offset, next)
+	}
+	return next, nil
+}
+
+func callRetryingLog(b *Binding, req Request) (map[string]any, error) {
+	return CallRetrying(b, req, "")
+}
+
+func pageJobLog(b *Binding, project, jobID string, offset int64, first map[string]any, node bool,
+	call func(*Binding, Request) (map[string]any, error), out io.Writer) (int64, int64, map[string]any, error) {
+	kind := "job.log page"
+	if node {
+		kind = "job.log node page"
+	}
+	var wrote int64
+	lastReply := first
+	for {
+		reply := first
+		first = nil
+		if reply == nil {
+			fields := map[string]any{"project": project, "job": jobID, "offset": offset, "limit": logPageLimit}
+			if node {
+				fields["node"] = true
+			}
+			var err error
+			reply, err = call(b, Request{Op: "job.log", Fields: fields})
+			if err != nil {
+				return offset, wrote, lastReply, err
+			}
+			lastReply = reply
+		}
+		if node {
+			if _, ok := NumIntOK(reply["size"]); !ok {
+				return offset, wrote, lastReply, fmt.Errorf("the node gave no size for %s's log", jobID)
+			}
+		}
+		data, err := B64Decode(Str(reply["text"]))
+		if err != nil {
+			return offset, wrote, lastReply, fmt.Errorf("fabd %s is not base64: %v", kind, err)
+		}
+		if len(data) > 0 {
+			n, err := out.Write(data)
+			wrote += int64(n)
+			if err != nil {
+				return offset, wrote, lastReply, err
+			}
+		}
+		done := Truthy(reply["eof"]) || len(data) == 0
+		nextOffset, err := nextLogOffset(reply, offset, done, kind)
+		if err != nil {
+			return offset, wrote, lastReply, err
+		}
+		offset = nextOffset
+		if done {
+			return offset, wrote, lastReply, nil
+		}
+	}
+}
+
+// PrintLog pages job.log until eof or an empty page, writing base64-decoded text raw to out.
+func PrintLog(b *Binding, project, jobID string, out io.Writer) error {
+	_, _, _, err := pageJobLog(b, project, jobID, 0, nil, false, callRetryingLog, out)
+	return err
+}
+
+// PrintWholeLog prints the node's whole log when the stored copy is truncated, else the stored log.
+func PrintWholeLog(b *Binding, project, jobID string, out, warn io.Writer) error {
+	first, err := CallRetrying(b, Request{Op: "job.log", Fields: map[string]any{
+		"project": project, "job": jobID, "offset": 0, "limit": logPageLimit,
+	}}, "")
+	if err != nil {
+		return err
+	}
+	total, hasTotal := NumIntOK(first["total"])
+	stored, hasStored := NumIntOK(first["stored"])
+	if hasTotal && hasStored && total > stored {
+		_, whole, _, werr := pageJobLog(b, project, jobID, 0, nil, true, callRetryingLog, out)
+		if werr == nil && whole > 0 {
+			return nil
+		}
+		if whole > 0 {
+			return werr
+		}
+		why := "it returned no bytes"
+		if werr != nil {
+			why = werr.Error()
+		}
+		fmt.Fprintf(warn, "fab: %s's stored log is its last %d of %d bytes and its node did not give the whole file (%s); "+
+			"the first %d bytes are not printed\n", jobID, stored, total, why, total-stored)
+	}
+	_, _, _, err = pageJobLog(b, project, jobID, 0, first, false, callRetryingLog, out)
+	return err
+}
+
+// ExitFor is client.py's exit_for: the job's own exit code is the client's.
+func ExitFor(job map[string]any) int {
+	switch Str(job["state"]) {
+	case "SUCCEEDED":
+		return 0
+	case "FAILED":
+		if code, ok := NumIntOK(job["exit_code"]); ok && code >= 1 && code <= 255 {
+			return int(code)
+		}
+		return 1
+	case "CANCELLED":
+		return 130
+	}
+	return UnknownExit()
+}
+
+// ExitFooter is gen3 client.py's exit_footer (go/client/internal/fabd/follow.go ExitFooter): the attached `fab test`
+// exit line "fab: exit=N  LOG: NODE:fabd/JOB  id=JOB", or "" when the job names no command exit. Readers bind the
+// command's own exit to this line, never to the client's exit code, which also carries the client's refusals and
+// ExitArtifact: GT's gate (scripts/lib/ci-gate.sh completion) and gen3 landfast read it, and call a run without it
+// UNKNOWN. Printed only when the record's exit_code is the exit this client returns, so a job lost without one stays
+// UNKNOWN.
+func ExitFooter(job map[string]any) string {
+	code, ok := NumIntOK(job["exit_code"])
+	if !ok || int64(ExitFor(job)) != code {
+		return ""
+	}
+	node := Str(job["node"])
+	if node == "" {
+		node = "fabd"
+	}
+	id := Str(job["job_id"])
+	return fmt.Sprintf("fab: exit=%d  LOG: %s:fabd/%s  id=%s", code, node, id, id)
+}
+
+// LineEnd is a writer that remembers whether what passed through it ends a line, so a footer after a log that lacks
+// its last newline starts its own.
+type LineEnd struct {
+	W    io.Writer
+	Open bool
+}
+
+func (l *LineEnd) Write(p []byte) (int, error) {
+	n, err := l.W.Write(p)
+	if n > 0 {
+		l.Open = p[n-1] != '\n'
+	}
+	return n, err
+}
+
+// UnknownExit returns FABD_EXIT_UNKNOWN when set to 1..255, else ExitUnknown (94).
+func UnknownExit() int {
+	raw, set := os.LookupEnv(UnknownExitEnv)
+	if !set {
+		return ExitUnknown
+	}
+	digits := len(raw) >= 1 && len(raw) <= 3
+	for i := 0; i < len(raw); i++ {
+		digits = digits && raw[i] >= '0' && raw[i] <= '9'
+	}
+	if n, err := strconv.Atoi(raw); digits && err == nil && n >= 1 && n <= 255 {
+		return n
+	}
+	errLine("%s='%s' is not an exit from 1 to 255; this client's own %d stands", UnknownExitEnv, raw, ExitUnknown)
+	return ExitUnknown
+}
+
+// B64Decode decodes standard base64 ignoring non-alphabet whitespace.
+func B64Decode(s string) ([]byte, error) {
+	var clean []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			c == '+' || c == '/' || c == '=' {
+			clean = append(clean, c)
+		}
+	}
+	return base64.StdEncoding.DecodeString(string(clean))
+}
+
+// VerifiedLogPath returns a log path ONLY if the server reported one that actually exists
+// (never fabricating `<node>:~/fab/logs/<job>.log` when a node stores logs under another root).
+func VerifiedLogPath(doc, logReply map[string]any) string {
+	for _, src := range []map[string]any{logReply, doc} {
+		if src == nil {
+			continue
+		}
+		p := Str(src["log_path"])
+		if p == "" {
+			continue
+		}
+		// Local filesystem path: verify it actually exists on disk before printing.
+		if p[0] == '/' {
+			if _, err := os.Stat(p); err != nil {
+				continue
+			}
+		}
+		return p
+	}
+	return ""
+}
+
+// Tail reads from the same job.log source as PrintLog/PrintWholeLog, reconnects across fabd
+// restarts via CallFollowing (matching Follow/wait), exits cleanly when the job reaches a
+// terminal state, and never fabricates a nonexistent `node:~/fab/logs/<job>` path.
+func Tail(b *Binding, project, jobID string, lines int, hasLines bool, out, errOut io.Writer) (int, error) {
+	if hasLines && lines < 0 {
+		return 0, fmt.Errorf("fab: --lines must be non-negative (got %d)", lines)
+	}
+	if project == "" {
+		project = b.Project
+	}
+	getReply, err := CallFollowing(b, Request{Op: "job.get", Fields: map[string]any{
+		"project": project, "job": jobID,
+	}})
+	if err != nil {
+		return 0, err
+	}
+	doc, ok := getReply["job"].(map[string]any)
+	if !ok {
+		return 0, fmt.Errorf("fab: job.get reply carried no job")
+	}
+	if hasLines {
+		page, err := CallFollowing(b, Request{Op: "job.log", Fields: map[string]any{
+			"project": project, "job": jobID, "lines": lines,
+		}})
+		if err != nil {
+			return 0, err
+		}
+		data, err := B64Decode(Str(page["text"]))
+		if err != nil {
+			return 0, fmt.Errorf("fab: job.log lines page is not base64: %v", err)
+		}
+		if len(data) > 0 {
+			if _, err := out.Write(data); err != nil {
+				return 0, err
+			}
+		}
+		if p := VerifiedLogPath(doc, page); p != "" && errOut != nil {
+			fmt.Fprintf(errOut, "fab: log %s\n", p)
+		}
+		return 0, nil
+	}
+	// Drain available log bytes via job.log; for a live job, follow revision changes via
+	// CallFollowing on job.wait (reconnecting across fabd restarts) until terminal or UNKNOWN.
+	offset, _, lastReply, err := pageJobLog(b, project, jobID, 0, nil, false, CallFollowing, out)
+	if err != nil {
+		return 0, err
+	}
+	// The waits share one job.wait.mux stream (FollowScope); the log pages between them stay calls of their own.
+	waits, end := FollowScope(b, project)
+	defer end()
+	var seen any
+	for !Truthy(doc["terminal"]) {
+		reply, err := CallFollowing(waits, Request{Op: "job.wait", Fields: map[string]any{
+			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
+		}})
+		if err != nil {
+			return 0, err
+		}
+		jdoc, revision, err := waitJobDoc(jobID, reply)
+		if err != nil {
+			return 0, err
+		}
+		seen, doc = revision, jdoc
+		if offset, _, lastReply, err = pageJobLog(b, project, jobID, offset, nil, false, CallFollowing, out); err != nil {
+			return 0, err
+		}
+		if Str(doc["state"]) == "UNKNOWN" {
+			break
+		}
+	}
+	if p := VerifiedLogPath(doc, lastReply); p != "" && errOut != nil {
+		fmt.Fprintf(errOut, "fab: log %s\n", p)
+	}
+	return ExitFor(doc), nil
+}

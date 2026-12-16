@@ -1,0 +1,322 @@
+Gen3 21efcc01f3 + 8504176b8a + 9dd7c5c5f5:
+- Support `--isolated-network none` on `fab test`/`build`/`run` submits, locally refusing any other
+  value (including explicit empty string) and omitting `isolated_network` when the flag is absent.
+- Attribute every `job.cancel` with `by={seat, session}` (from FLEET_CHAT_NAME, CLAUDE_CODE_SESSION_ID)
+  and optional `reason` (`fab job cancel --reason TEXT`, plus signal reason on `--cancel-on-exit`).
+
+diff --git a/cmd/fabc/cancel.go b/cmd/fabc/cancel.go
+index add75e8..a1e6df6 100644
+--- a/cmd/fabc/cancel.go
++++ b/cmd/fabc/cancel.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"os"
+ 	"os/signal"
+@@ -62,9 +63,9 @@ func (h *heldJob) watch(binding *fabd.Binding, project, jobID, key string, out i
+ 		// The cancel and the log ride connections of their own: a master started now would outlive this client.
+ 		endShared()
+ 		cancelKey := "signal-" + key
+-		if _, err := fabd.CallRetrying(binding, proto.Request{Op: "job.cancel", Fields: map[string]any{
+-			"project": project, "job": jobID, "key": cancelKey,
+-		}}, cancelKey); err != nil {
++		fields := cancelFields(project, jobID, cancelKey,
++			fmt.Sprintf("its submitting client got %s and was asked to cancel on exit", sig))
++		if _, err := fabd.CallRetrying(binding, proto.Request{Op: "job.cancel", Fields: fields}, cancelKey); err != nil {
+ 			errf("job %s cancel: %v; the job may still run (fab job cancel %s)", jobID, err, jobID)
+ 		}
+ 	}
+diff --git a/cmd/fabc/gen5_isolated_net_cancel_test.go b/cmd/fabc/gen5_isolated_net_cancel_test.go
+new file mode 100644
+index 0000000..5bed306
+--- /dev/null
++++ b/cmd/fabc/gen5_isolated_net_cancel_test.go
+@@ -0,0 +1,171 @@
++package main
++
++import (
++	"reflect"
++	"strings"
++	"sync"
++	"syscall"
++	"testing"
++
++	"github.com/akapug/fleet/client/internal/fabdtest"
++)
++
++// --isolated-network none rides the native submit as isolated_network; with no flag the request carries no field (the old
++// client's request, byte for byte), and any other word refuses before anything is sent.
++func submittedFields(t *testing.T, flags ...string) (map[string]any, int) {
++	t.Helper()
++	repo := makeGitRepo(t)
++	c := &canned{t: t, jobID: "job_net", project: "proj_env"}
++	s := setupEnv(t, c.handle)
++	argv := append([]string{"test", "--repo", repo, "--quiet", "--detach"}, flags...)
++	code := run(append(argv, "--", "true"))
++	for _, request := range s.Seen() {
++		if request.Op == "job.submit" {
++			return request.Fields, code
++		}
++	}
++	return nil, code
++}
++
++func TestIsolatedNetworkNoneReachesNativeSubmit(t *testing.T) {
++	fields, code := submittedFields(t, "--isolated-network", "none")
++	if code != 0 || fields == nil {
++		t.Fatalf("exit=%d fields=%v", code, fields)
++	}
++	if fields["isolated_network"] != "none" {
++		t.Fatalf("isolated_network=%v", fields["isolated_network"])
++	}
++}
++
++func TestNoIsolatedNetworkSendsNoField(t *testing.T) {
++	fields, code := submittedFields(t)
++	if code != 0 || fields == nil {
++		t.Fatalf("exit=%d fields=%v", code, fields)
++	}
++	if value, present := fields["isolated_network"]; present {
++		t.Fatalf("a submit without the flag carried isolated_network=%v", value)
++	}
++}
++
++func TestIsolatedNetworkRefusesAnyWordButNone(t *testing.T) {
++	for _, word := range []string{"shared", "", "host"} {
++		fields, code := submittedFields(t, "--isolated-network", word)
++		if code != 1 || fields != nil {
++			t.Fatalf("--isolated-network %q: exit=%d submitted=%v", word, code, fields)
++		}
++	}
++}
++
++func TestJobCancelCarriesCallerAttributionAndReason(t *testing.T) {
++	t.Setenv("FLEET_CHAT_NAME", "seat-alpha")
++	t.Setenv("CLAUDE_CODE_SESSION_ID", "sess-123")
++	var seen []map[string]any
++	s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
++		if op == "job.cancel" {
++			seen = append(seen, fields)
++			return map[string]any{"ok": true, "state": "CANCEL_REQUESTED"}
++		}
++		return map[string]any{"ok": false, "error": "UNEXPECTED", "detail": op}
++	})
++	_ = s
++
++	if code := run([]string{"job", "cancel", "job_attr", "--reason", "stale duplicate"}); code != 0 {
++		t.Fatalf("fab job cancel --reason exited %d, want 0", code)
++	}
++	if len(seen) != 1 {
++		t.Fatalf("seen=%d cancels, want 1", len(seen))
++	}
++	wantBy := map[string]any{"seat": "seat-alpha", "session": "sess-123"}
++	if !reflect.DeepEqual(seen[0]["by"], wantBy) {
++		t.Fatalf("by=%v, want %v", seen[0]["by"], wantBy)
++	}
++	if seen[0]["reason"] != "stale duplicate" {
++		t.Fatalf("reason=%v, want %q", seen[0]["reason"], "stale duplicate")
++	}
++
++	// Without --reason, by is still carried and reason is omitted (never invented).
++	if code := run([]string{"job", "cancel", "job_attr"}); code != 0 {
++		t.Fatalf("fab job cancel without --reason exited %d, want 0", code)
++	}
++	if len(seen) != 2 {
++		t.Fatalf("seen=%d cancels, want 2", len(seen))
++	}
++	if !reflect.DeepEqual(seen[1]["by"], wantBy) {
++		t.Fatalf("second cancel by=%v, want %v", seen[1]["by"], wantBy)
++	}
++	if _, hasReason := seen[1]["reason"]; hasReason {
++		t.Fatalf("cancel without --reason still sent reason=%v", seen[1]["reason"])
++	}
++
++	// Without seat/session env, by is omitted.
++	t.Setenv("FLEET_CHAT_NAME", "")
++	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
++	if code := run([]string{"job", "cancel", "job_attr"}); code != 0 {
++		t.Fatalf("fab job cancel without env exited %d, want 0", code)
++	}
++	if len(seen) != 3 {
++		t.Fatalf("seen=%d cancels, want 3", len(seen))
++	}
++	if _, hasBy := seen[2]["by"]; hasBy {
++		t.Fatalf("cancel without seat/session env still sent by=%v", seen[2]["by"])
++	}
++}
++
++func TestSignalCancelCarriesCallerAttributionAndSignalReason(t *testing.T) {
++	t.Setenv("FLEET_CHAT_NAME", "seat-alpha")
++	t.Setenv("CLAUDE_CODE_SESSION_ID", "sess-sig")
++	repo := makeGitRepo(t)
++	c := &canned{t: t, jobID: "job_sig_attr", project: "proj_env"}
++	var mu sync.Mutex
++	signalled, cancelled := false, false
++	s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
++		mu.Lock()
++		defer mu.Unlock()
++		switch op {
++		case "job.wait":
++			if !signalled {
++				signalled = true
++				if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
++					t.Errorf("kill: %v", err)
++				}
++				return map[string]any{"ok": true, "job": fabdtest.Job("RUNNING",
++					map[string]any{"job_id": fields["job"], "revision": 1, "terminal": false})}
++			}
++			if cancelled {
++				return map[string]any{"ok": true, "job": fabdtest.Job("CANCELLED",
++					map[string]any{"job_id": fields["job"], "revision": 3, "exit_code": nil})}
++			}
++			return map[string]any{"ok": true, "job": fabdtest.Job("CANCEL_REQUESTED",
++				map[string]any{"job_id": fields["job"], "revision": 2, "terminal": false})}
++		case "job.cancel":
++			cancelled = true
++			return map[string]any{"ok": true, "state": "CANCEL_REQUESTED"}
++		}
++		return c.handle(op, fields)
++	})
++	saved := endShared
++	endShared = func() {}
++	t.Cleanup(func() { endShared = saved })
++
++	code := run([]string{"test", "--repo", repo, "--quiet", "--key", "fabc-sig-attr", "--cancel-on-exit", "--", "true"})
++	if code != exitCancelled {
++		t.Fatalf("exit=%d, want %d", code, exitCancelled)
++	}
++	var cancel map[string]any
++	for _, r := range s.Seen() {
++		if r.Op == "job.cancel" {
++			cancel = r.Fields
++		}
++	}
++	if cancel == nil {
++		t.Fatal("expected job.cancel RPC on SIGTERM with --cancel-on-exit")
++	}
++	wantBy := map[string]any{"seat": "seat-alpha", "session": "sess-sig"}
++	if !reflect.DeepEqual(cancel["by"], wantBy) {
++		t.Fatalf("signal cancel by=%v, want %v", cancel["by"], wantBy)
++	}
++	reason, _ := cancel["reason"].(string)
++	if !strings.Contains(reason, "cancel on exit") {
++		t.Fatalf("signal cancel reason=%q, want signal cancel-on-exit text", reason)
++	}
++}
+diff --git a/cmd/fabc/main.go b/cmd/fabc/main.go
+index 0d6d660..5441a1d 100644
+--- a/cmd/fabc/main.go
++++ b/cmd/fabc/main.go
+@@ -654,6 +654,15 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 	if toolchain != "" && toolchain != "private-job-v1" && toolchain != "warm-rust-v1" {
+ 		return die("--isolated-toolchain needs private-job-v1 or warm-rust-v1")
+ 	}
++	// --isolated-network none: the job's sandbox gets no network of its own (a private namespace, loopback only), whatever
++	// its node's job.sandbox_network; fabd records it in the job's spec and refuses before launch where it cannot hold.
++	network, networkFound, argv, err := take(argv, "--isolated-network")
++	if err != nil {
++		return die(err.Error())
++	}
++	if networkFound && network != "none" {
++		return die("fab: --isolated-network needs none: a job may narrow its node's network, never widen it")
++	}
+ 	jobIDFlag, _, argv, err := take(argv, "--job-id") // the runner's name for a run: here, the key that makes a rerun the same run
+ 	if err != nil {
+ 		return die(err.Error())
+@@ -849,6 +858,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
+ 		fields["isolated_toolchain"] = toolchain
+ 		fields["isolated_home"] = true
+ 	}
++	if network != "" {
++		fields["isolated_network"] = network
++	}
+ 	if priorityFound {
+ 		fields["priority"] = priority
+ 	}
+@@ -1328,7 +1340,7 @@ const jobHelp = `usage: fab job VERB JOB [--project P]
+                                    (the stored log keeps only its last log.tail_bytes); --size prints its bytes
+   fab job list [--limit N] [--running]   this project's jobs; --running only the live ones (queued through
+                                    CANCEL_REQUESTED); any other word is refused
+-  fab job cancel JOB [--generation G]   stop it; gate jobs require their accepted generation
++  fab job cancel JOB [--generation G] [--reason TEXT]   stop it; another seat's job needs --reason; gate jobs need their generation
+   fab job resize JOB --cores N     move a RUNNING job's cores, between 1 and the cores it asked; a shrink lowers
+                                    its CPU share (CPUWeight), a hard cap only where the node sets a CPUQuota; asked
+                                    before the job has a node, it is recorded and applies at start
+@@ -1479,10 +1491,14 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
+ 		if err != nil {
+ 			return die(err.Error())
+ 		}
++		reason, _, rest, err := take(rest, "--reason")
++		if err != nil {
++			return die(err.Error())
++		}
+ 		if len(rest) != 0 {
+ 			return die("fab job cancel: unknown argument(s): " + strings.Join(rest, " "))
+ 		}
+-		fields := map[string]any{"project": project, "job": job, "key": key}
++		fields := cancelFields(project, job, key, reason)
+ 		if hasGeneration {
+ 			fields["generation"] = generation
+ 		}
+diff --git a/cmd/fabc/nodes.go b/cmd/fabc/nodes.go
+index c92dd45..1e01c2e 100644
+--- a/cmd/fabc/nodes.go
++++ b/cmd/fabc/nodes.go
+@@ -77,6 +77,8 @@ const jobFlags = `job flags:
+                                       timing, hardware A/B) says --strict WHY or fab NODE VERB, the hard pin, WHY
+                                       recorded; fab NODE VERB --fallback is this preference
+   --compiler-use none|rust --isolated-home --open-home --isolated-toolchain POLICY
++  --isolated-network none             no network of its own (private network and pid namespaces), whatever the
++                                      node's job.sandbox_network; the job reads FAB_JOB_NETWORK and FAB_JOB_PID
+   --isolated-limits BYTES TASKS CPU_PERCENT   finite native job-unit limits
+   --isolated-sockets helm-unittest-v1         historical source-owned FOURarg socket handoff
+   --hub-port PORT                            attached caller-loopback forwarding; repeatable, no --detach
+diff --git a/cmd/fabc/serves.go b/cmd/fabc/serves.go
+index c88a7ed..a4c7dfd 100644
+--- a/cmd/fabc/serves.go
++++ b/cmd/fabc/serves.go
+@@ -33,9 +33,9 @@ func servesWords(words []string, repoDir string) (map[string]any, error) {
+ 	if len(land) == 2 {
+ 		out["land"] = land
+ 	}
+-	for name, env := range map[string]string{"seat": "FLEET_CHAT_NAME", "session": "CLAUDE_CODE_SESSION_ID"} {
+-		if _, named := out[name]; !named && os.Getenv(env) != "" {
+-			out[name] = os.Getenv(env)
++	for name, value := range caller() {
++		if _, named := out[name]; !named {
++			out[name] = value
+ 		}
+ 	}
+ 	if _, named := out["lane"]; !named {
+@@ -48,3 +48,28 @@ func servesWords(words []string, repoDir string) (map[string]any, error) {
+ 	}
+ 	return out, nil
+ }
++
++// caller is fabd/client.py caller (fab-cancel-names-actor-1205): the seat (FLEET_CHAT_NAME) and harness session
++// (CLAUDE_CODE_SESSION_ID) this process runs as, a submit's serves and a cancel's by. The credential names only the box.
++func caller() map[string]any {
++	out := map[string]any{}
++	for name, env := range map[string]string{"seat": "FLEET_CHAT_NAME", "session": "CLAUDE_CODE_SESSION_ID"} {
++		if value := os.Getenv(env); value != "" {
++			out[name] = value
++		}
++	}
++	return out
++}
++
++// cancelFields is fabd/client.py cancel_request: a job.cancel that names its caller and, when it has one, its reason.
++// fabd refuses a cancel of another seat's job without a reason, so no client invents one.
++func cancelFields(project, job, key, reason string) map[string]any {
++	fields := map[string]any{"project": project, "job": job, "key": key}
++	if by := caller(); len(by) > 0 {
++		fields["by"] = by
++	}
++	if reason != "" {
++		fields["reason"] = reason
++	}
++	return fields
++}

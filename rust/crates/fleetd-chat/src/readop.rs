@@ -1,0 +1,1515 @@
+//! `chat.read` and `chat.rooms`, answered as gen3 answers them: the lines `fleet chat read` prints, its notes for
+//! stderr and its exit code (fleetd/chatread/ops.py _read_answer, read_row, rooms_answer, _fit; read.py Whole.window;
+//! delivery.py receipt, remember). An empty, absent or unreadable room is a sentence, not an error.
+
+use crate::names::recipient_matches;
+use crate::render::{
+    ack_runs, cut_line, empty_room_line, field, fmt, is_row_id, run_line, whole, Budget, Index, Line, Prefix, Row,
+    Verifier,
+};
+use crate::rows::{read_checked, Checked};
+use crate::settings::Settings;
+use crate::store::{dm_room, seat_key, slug, ChatStore, DM_PREFIX};
+use fleetd_infra::duty::Refusal;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+
+/// Default per-call deadline for `chat.rooms` (gen3 `chat_rooms.rs::DEFAULT_DEADLINE_MS`).
+const DEFAULT_ROOMS_DEADLINE_MS: u64 = 1500;
+
+/// ops.py DM_DEFAULT_LAST and ROOM_DEFAULT_LAST.
+const DM_DEFAULT_LAST: usize = 20;
+const ROOM_DEFAULT_LAST: usize = 20;
+/// ops.py FRAME_MARGIN: room of the reply frame left for its other members.
+const FRAME_MARGIN: usize = 1 << 12;
+
+/// Who reads, and over what.
+pub struct Reader<'a> {
+    pub store: &'a ChatStore,
+    pub settings: &'a Settings,
+    /// The caller's enrolled seat name (gen3 `context["name"]`).
+    pub seat: &'a str,
+    /// The state root the chat store's keys and registry live under (gen3 `_home.global_dir()`).
+    pub root: &'a Path,
+}
+
+/// ops.py _answer's data.
+pub fn answer(lines: Vec<String>, notes: Vec<String>, rc: i64) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("lines".into(), json!(lines));
+    m.insert("notes".into(), json!(notes));
+    m.insert("rc".into(), json!(rc));
+    m
+}
+
+/// ops.py _refused: a sentence on stderr, exit 2.
+pub fn refused(sentence: impl Into<String>) -> Map<String, Value> {
+    answer(Vec::new(), vec![sentence.into()], 2)
+}
+
+fn invalid(detail: impl Into<String>) -> Refusal {
+    Refusal::with("invalid_request", detail.into())
+}
+
+fn present<'r>(req: &'r Map<String, Value>, key: &str) -> Option<&'r Value> {
+    req.get(key).filter(|v| !v.is_null())
+}
+
+fn text<'r>(req: &'r Map<String, Value>, key: &str) -> Option<&'r str> {
+    present(req, key).and_then(Value::as_str)
+}
+
+fn flag(req: &Map<String, Value>, key: &str) -> bool {
+    crate::render::truthy(req.get(key))
+}
+
+/// Python's `int(str)`: surrounding whitespace, one sign, digits with single underscores between them.
+pub fn py_int(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+        return None;
+    }
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    if !clean.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = clean.parse().ok()?;
+    Some(if neg { -n } else { n })
+}
+
+/// ops.py _integer: (value, refusal) for an integer flag; fleetc forwards what was typed.
+fn integer(req: &Map<String, Value>, name: &str, sentence: &str, floor: i64) -> Result<Option<i64>, Map<String, Value>> {
+    let Some(value) = present(req, name) else { return Ok(None) };
+    let n = match value {
+        Value::String(s) => py_int(s),
+        Value::Number(n) if n.is_i64() || n.is_u64() => n.as_i64(),
+        _ => None,
+    };
+    match n {
+        Some(n) if n >= floor => Ok(Some(n)),
+        _ => Err(refused(sentence)),
+    }
+}
+
+/// pk.py parse_ts_epoch: a Fleet stamp (full seconds, omitted seconds, or a date alone; a trailing Z) as UTC epoch seconds
+/// (`fleetd_infra::time::parse_ts_epoch`, whole seconds).
+pub fn parse_ts_epoch(value: &str) -> Option<i64> {
+    fleetd_infra::time::parse_ts_epoch(value).map(|e| e as i64)
+}
+
+/// pk.py epoch_ts, kept in fleetd-infra time.rs.
+pub use fleetd_infra::time::epoch_ts;
+
+pub fn now_epoch() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// `time.time()`: seconds since the epoch, with the fraction.
+pub fn now_epoch_f64() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// ops.py since_secs: seconds back a `--recent` names, a duration with units or an ISO UTC instant.
+fn since_secs(spec: &str, now: i64) -> Option<f64> {
+    if let Some(unit) = spec.chars().last().filter(|c| "smhd".contains(*c)) {
+        let num = &spec[..spec.len() - 1];
+        let digits_ok = !num.is_empty()
+            && num.split('.').count() <= 2
+            && num.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if digits_ok {
+            let n: f64 = num.parse().ok()?;
+            return Some(n * match unit { 's' => 1.0, 'm' => 60.0, 'h' => 3600.0, _ => 86_400.0 });
+        }
+    }
+    parse_ts_epoch(spec).map(|t| (now - t) as f64)
+}
+
+/// The rooms one namespace holds, sorted (paths.py rooms): a file whose name is not its own slug is no room.
+pub fn rooms(store: &ChatStore, dm: bool) -> std::io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    list_rooms_into(store, dm, &mut out)?;
+    Ok(out)
+}
+
+/// For displays that can mark a partial answer: regular room names and the number of skipped
+/// entries (one fault if the namespace itself could not be opened). Never return a linked lane.
+pub fn partial_rooms(store: &ChatStore, dm: bool) -> (Vec<String>, usize) {
+    let mut names = Vec::new();
+    let mut skipped = 0;
+    if scan_rooms_into(store, dm, &mut names, &mut skipped).is_err() && skipped == 0 {
+        skipped = 1;
+    }
+    (names, skipped)
+}
+
+/// Keep readable siblings for the owed index, but still report an incomplete namespace as an error.
+pub(crate) fn list_rooms_into(store: &ChatStore, dm: bool, out: &mut Vec<String>) -> std::io::Result<()> {
+    scan_rooms_into(store, dm, out, &mut 0)
+}
+
+/// Only an absent name is empty: the chat root can itself be a bus link, but a link inside it is never a lane.
+fn scan_rooms_into(store: &ChatStore, dm: bool, out: &mut Vec<String>, skipped: &mut usize) -> std::io::Result<()> {
+    let dir = if dm { store.chat_dir.join("dm") } else { store.chat_dir.clone() };
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(m) if dm && !m.is_dir() => return Err(std::io::ErrorKind::NotADirectory.into()),
+        Ok(_) => {}
+    }
+    collect_rooms(std::fs::read_dir(dir)?, dm, out, skipped, std::fs::DirEntry::file_type)
+}
+
+fn collect_rooms(entries: std::fs::ReadDir, dm: bool, out: &mut Vec<String>, skipped: &mut usize,
+                 file_type: impl Fn(&std::fs::DirEntry) -> std::io::Result<std::fs::FileType>) -> std::io::Result<()> {
+    let start = out.len();
+    let mut result = Ok(());
+    let mut fault = |e| { *skipped += 1; result = Err(e); };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => { fault(e); continue; }
+        };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some(stem) = name.strip_suffix(".jsonl") else { continue };
+        let full = if dm { format!("{DM_PREFIX}{stem}") } else { stem.to_owned() };
+        // A plain dm-*.jsonl would resolve to a different path under dm/.
+        if slug(&full) != full || full.starts_with(DM_PREFIX) != dm { continue; }
+        match file_type(&entry) {
+            Ok(t) if t.is_file() => out.push(full),
+            Ok(_) => fault(std::io::ErrorKind::InvalidData.into()),
+            Err(e) => fault(e),
+        }
+    }
+    out[start..].sort();
+    result
+}
+
+#[test]
+fn a_room_type_error_is_not_an_empty_entry_and_keeps_readable_siblings() {
+    use std::fs;
+    use std::io::ErrorKind;
+    let dir = std::env::temp_dir().join(format!("fleetd-chat-room-type-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for file in ["bad.jsonl", "main.jsonl", ".roster.json"] { fs::write(dir.join(file), b"").unwrap(); }
+    // Most filesystems cache d_type in readdir; deleting a file does not reliably make file_type fail.
+    let mut names = Vec::new();
+    let mut skipped = 0;
+    let error = collect_rooms(fs::read_dir(&dir).unwrap(), false, &mut names, &mut skipped, |entry| {
+        if entry.file_name() == "main.jsonl" { entry.file_type() } else { Err(ErrorKind::PermissionDenied.into()) }
+    }).unwrap_err();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(names, ["main"]);
+}
+
+/// Gen3 `chat_rooms.rs::rooms_deadline`: `FLEETD_CHAT_ROOMS_DEADLINE_MS` (default 1500 ms),
+/// capped by the RPC's own deadline.
+pub(crate) fn rooms_deadline(rpc_deadline: Instant) -> Instant {
+    let ms = std::env::var("FLEETD_CHAT_ROOMS_DEADLINE_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(DEFAULT_ROOMS_DEADLINE_MS);
+    (Instant::now() + fleetd_infra::time::safe_duration_secs(ms as f64 / 1000.0)).min(rpc_deadline)
+}
+
+/// ops.py rooms_answer / gen3 `rooms.rs::rooms_answer_with_deadline`: `fleet chat rooms`, rooms
+/// only on stdout; bounds room scanning by `deadline` and returns a warming note (`rc = 1`) on expiry.
+pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> Map<String, Value> {
+    let names = match rooms(r.store, false) {
+        Ok(n) => n,
+        Err(e) => {
+            return answer(Vec::new(), vec![format!("fleet chat: the rooms could not be listed ({})", py_exc_name(&e))], 1)
+        }
+    };
+    let v = Verifier::new(r.store);
+    let mut lines = Vec::new();
+    if names.is_empty() {
+        lines.push("fleet chat: no rooms yet \u{2014} fleet chat post <text> starts main".into());
+    }
+    for (idx, name) in names.iter().enumerate() {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return answer(Vec::new(), vec![format!("fleet chat: UNKNOWN \u{2014} room index warming ({idx}/{} rooms indexed; retry shortly)", names.len())], 1);
+        }
+        // The room's held summary, never its rows (crate::rows::summary): O(what was appended).
+        let src = crate::rows::summary(r.store, name);
+        let marker = r.store.chat_dir.join(format!("{}.owner-unread", slug(name)));
+        let unread = if marker.exists() { " [owner-unread]" } else { "" };
+        let tail = match &src.last {
+            Some(last) if show_last => format!("  last: {}", fmt(last, &v, None, None)),
+            _ => String::new(),
+        };
+        let n = src.total;
+        lines.push(format!("  {name}  {n} msg{}{unread}{tail}", if n == 1 { "" } else { "s" }));
+    }
+    let mut notes = Vec::new();
+    if rooms(r.store, true).is_ok_and(|d| !d.is_empty()) {
+        notes.push("fleet chat: DM lanes are keyed by seat identity and never listed: read yours with `fleet chat read --dm`, or a seat's with `fleet chat dm <seat> --read`".into());
+    }
+    answer(lines, notes, 0)
+}
+
+/// Python's exception class name for an OSError, as gen3's sentences print `type(exc).__name__`.
+pub fn py_exc_name(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => "FileNotFoundError",
+        PermissionDenied => "PermissionError",
+        AlreadyExists => "FileExistsError",
+        IsADirectory => "IsADirectoryError",
+        NotADirectory => "NotADirectoryError",
+        TimedOut => "TimeoutError",
+        _ => "OSError",
+    }
+}
+
+/// parts/home.py room_of: the project room of a working directory, or None when it is no checkout.
+/// A checkout marker that does not read is Err, never a guessed room; callers outside this crate keep
+/// the proven-answer-or-None contract and go through [`room_of`].
+fn room_of_inner(root: &Path, cwd: &str) -> Result<Option<String>, String> {
+    let Some(real) = git_root(cwd)? else {
+        return Ok(None);
+    };
+    let real = real.to_string_lossy().trim_end_matches('/').to_string();
+    let minted = minted_projects(root);
+    let project = minted.get(&real).cloned().unwrap_or_else(|| {
+        let base = Path::new(&real).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        fingerprinted(&base, &real)
+    });
+    Ok(room_from_project(&project))
+}
+
+/// parts/home.py room_of for callers that cannot carry a fault: Err folds to None, the old answer.
+pub fn room_of(root: &Path, cwd: &str) -> Option<String> {
+    room_of_inner(root, cwd).ok().flatten()
+}
+
+fn room_label(project: &str) -> String {
+    let room = slug(project);
+    if room.starts_with(DM_PREFIX) { slug(&format!("room-{room}")) } else { room }
+}
+
+fn room_from_project(project: &str) -> Option<String> {
+    (!project.is_empty() && slug(project) != "main").then(|| room_label(project))
+}
+
+fn fingerprinted(label: &str, real: &str) -> String {
+    let stamp = fleetd_infra::crypto::blake2b_hex(real.as_bytes(), 8);
+    let keep: String = slug(label).chars().take(60 - stamp.len() - 1).collect();
+    format!("{keep}-{stamp}")
+}
+
+/// parts/home.py _minted: {real path: project} from the registry beside the store.
+/// Cached per state root (max 32 roots, 30s TTL) while both the link (`lstat`) and target (`stat`)
+/// of `<root>/registry.json` stand at settled stamps, avoiding 84 KB JSON parses and ~290 `canonicalize`
+/// syscalls on every deferred `chat-delivery` boundary pass.
+fn minted_projects(root: &Path) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const MINTED_CACHE_MAX: usize = 32;
+    const MINTED_TTL: Duration = Duration::from_secs(30);
+    const RACY_NS: i64 = 2_000_000_000;
+    const ABSENT: crate::statkey::Stamp = (0, 0, 0, 0, 0);
+
+    type DualStamp = (crate::statkey::Stamp, crate::statkey::Stamp);
+    type MintedMap = Arc<HashMap<String, String>>;
+    struct MintedEntry {
+        tick: u64,
+        stamp: DualStamp,
+        at: Instant,
+        map: MintedMap,
+    }
+    struct Cache {
+        tick: u64,
+        entries: HashMap<std::path::PathBuf, MintedEntry>,
+    }
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Cache { tick: 0, entries: HashMap::new() }));
+
+    let settled_of = |meta: &std::fs::Metadata| -> Option<crate::statkey::Stamp> {
+        let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
+        let ctime_ns = meta.ctime() * 1_000_000_000 + meta.ctime_nsec();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        (now - mtime_ns.max(ctime_ns) > RACY_NS)
+            .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
+    };
+    let dual_stamp = |p: &Path| -> Option<DualStamp> {
+        let l = match std::fs::symlink_metadata(p) {
+            Ok(m) => settled_of(&m)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((ABSENT, ABSENT)),
+            Err(_) => return None,
+        };
+        let t = match std::fs::metadata(p) {
+            Ok(m) if m.file_type().is_file() => settled_of(&m)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ABSENT,
+            _ => return None,
+        };
+        Some((l, t))
+    };
+
+    let reg_path = root.join("registry.json");
+    let pre_stamp = dual_stamp(&reg_path);
+    if let Some(stamp) = pre_stamp {
+        if let Ok(mut guard) = cache.lock() {
+            let hit = guard
+                .entries
+                .get(&reg_path)
+                .filter(|e| e.stamp == stamp && e.at.elapsed() < MINTED_TTL)
+                .map(|e| Arc::clone(&e.map));
+            if let Some(map) = hit {
+                guard.tick = guard.tick.wrapping_add(1);
+                let tick = guard.tick;
+                if let Some(entry) = guard.entries.get_mut(&reg_path) {
+                    entry.tick = tick;
+                }
+                return map;
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+    // fail-open-allow: registry.json is an optional symlinked project map (gen3 parts/home.py _minted returns {} when absent or unreadable)
+    let parsed = std::fs::read(&reg_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    if let Some(projects) = parsed.as_ref().and_then(|d| d.get("projects")).and_then(Value::as_object) {
+        let mut named = Vec::new();
+        for (name, row) in projects {
+            if let Some(path) = row.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                let real = std::fs::canonicalize(path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_string());
+                named.push((name.clone(), real));
+            }
+        }
+        let mut by_room: HashMap<String, std::collections::HashSet<String>> = Default::default();
+        for (name, path) in &named {
+            by_room.entry(room_label(name)).or_default().insert(path.clone());
+        }
+        for (name, path) in named {
+            let identity = if by_room[&room_label(&name)].len() > 1 { fingerprinted(&name, &path) } else { name };
+            out.insert(path, identity);
+        }
+    }
+    let out = Arc::new(out);
+    if let Some(stamp) = dual_stamp(&reg_path).filter(|s| Some(*s) == pre_stamp) {
+        if let Ok(mut guard) = cache.lock() {
+            if !guard.entries.contains_key(&reg_path) && guard.entries.len() >= MINTED_CACHE_MAX {
+                if let Some(oldest) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.tick)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&oldest);
+                }
+            }
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            guard.entries.insert(reg_path, MintedEntry { tick, stamp, at: Instant::now(), map: Arc::clone(&out) });
+        }
+    }
+    out
+}
+
+/// parts/home.py git_root: the checkout root above `cwd`, or None when it is no checkout. Err names a
+/// `.git` pointer or its admin `gitdir` that did not read: UNKNOWN, never a guessed root.
+fn git_root(cwd: &str) -> Result<Option<std::path::PathBuf>, String> {
+    if cwd.is_empty() || !Path::new(cwd).is_dir() {
+        return Ok(None);
+    }
+    let mut path = match std::fs::canonicalize(cwd) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    if format!("{}/", path.display()).contains("/.git/") {
+        return Ok(None);
+    }
+    for _ in 0..128 {
+        let dot = path.join(".git");
+        if dot.is_dir() {
+            return Ok(Some(path));
+        }
+        if dot.is_file() {
+            return Ok(Some(worktree_checkout(&dot)?.unwrap_or(path)));
+        }
+        let Some(parent) = path.parent() else {
+            return Ok(None);
+        };
+        path = parent.to_path_buf();
+    }
+    Ok(None)
+}
+
+/// `read_regular` through a final link a shared checkout may carry (a `.git` pointer or its admin `gitdir` laid as a
+/// file link, as gen3's front-state links are): the link's regular target is read, and a link to no regular file is
+/// the same error `read_regular` gives.
+fn read_shared_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    fleetd_infra::fs::read_regular(&fleetd_infra::fs::shared_target(path)?)
+}
+
+/// The checkout a `.git` file's `gitdir:` pointer proves (a linked worktree's common dir), or None when it
+/// proves none. Err when the pointer or the admin `gitdir` does not read.
+fn worktree_checkout(dot: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    let bytes = match read_shared_file(dot) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} does not read ({e})", dot.display())),
+    };
+    let said = String::from_utf8_lossy(&bytes);
+    let Some(rest) = said.trim().strip_prefix("gitdir: ") else {
+        return Ok(None);
+    };
+    let Some(dir) = dot.parent() else {
+        return Ok(None);
+    };
+    let Ok(admin) = std::fs::canonicalize(dir.join(rest)) else {
+        return Ok(None);
+    };
+    let gitdir = admin.join("gitdir");
+    let back_bytes = match read_shared_file(&gitdir) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} does not read ({e})", gitdir.display())),
+    };
+    let back = String::from_utf8_lossy(&back_bytes);
+    let (Some(worktrees), Some(common)) = (admin.parent(), admin.parent().and_then(Path::parent)) else {
+        return Ok(None);
+    };
+    let (Ok(back_real), Ok(dot_real)) =
+        (std::fs::canonicalize(back.trim()), std::fs::canonicalize(dot))
+    else {
+        return Ok(None);
+    };
+    let same = back_real == dot_real;
+    let proven = matches!(worktrees.file_name().and_then(|n| n.to_str()), Some("worktrees"))
+        && matches!(common.file_name().and_then(|n| n.to_str()), Some(".git"))
+        && same;
+    Ok(proven.then(|| common.parent().map(Path::to_path_buf)).flatten())
+}
+
+/// ops.py _home_room: the room a caller gets when it names none. Err names a checkout marker that
+/// did not read: UNKNOWN, never a guessed home room.
+pub fn home_room(r: &Reader, client: Option<&Value>) -> Result<String, String> {
+    if let Some(cwd) = client.and_then(|c| c.get("cwd")).and_then(Value::as_str).filter(|c| !c.is_empty()) {
+        return Ok(room_of_inner(r.root, cwd)?.unwrap_or_else(|| "main".into()));
+    }
+    let roster = crate::roster::load_roster_doc(r.store);
+    Ok(roster
+        .iter()
+        .find(|(k, _)| recipient_matches(k, r.seat))
+        .and_then(|(_, row)| row.get("home_room").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "main".into()))
+}
+
+/// ops.py _lane_of: (room, own lane?) when this read names a DM lane.
+fn lane_of(seat: &str, req: &Map<String, Value>) -> Option<(String, bool)> {
+    if flag(req, "dm") || present(req, "seat").is_some() {
+        let owner = text(req, "seat").filter(|s| !s.is_empty()).unwrap_or(seat);
+        return Some((dm_room(owner), recipient_matches(owner, seat)));
+    }
+    if let (Some(named), None) = (text(req, "positional"), present(req, "room")) {
+        return Some((dm_room(named), recipient_matches(named, seat)));
+    }
+    if let Some(room) = text(req, "room") {
+        let target = slug(room);
+        if target.starts_with(DM_PREFIX) {
+            let own = target == dm_room(seat);
+            return Some((target, own));
+        }
+    }
+    None
+}
+
+/// delivery.py receipt: what a read's printed rows can later claim.
+pub(crate) fn receipt(printed: &[(usize, &Row, Option<Line>)]) -> Value {
+    let had = !printed.is_empty();
+    let first = printed.first().and_then(|p| p.2.clone());
+    let texts: Vec<Option<&str>> = printed.iter().map(|p| p.2.as_ref().map(|l| l.text.as_str())).collect();
+    let n = whole(&texts);
+    let mut part = false;
+    let mut keep = Vec::new();
+    for (i, row, line) in &printed[..n] {
+        if let Some(line) = line {
+            part = line.partial;
+        }
+        if !part {
+            keep.push(json!({"i": i, "id": row.get("id").cloned().unwrap_or(Value::Null)}));
+        }
+    }
+    let fits = n == printed.len() && keep.len() == n;
+    let never = keep.is_empty()
+        && !first.as_ref().is_some_and(|l| l.partial)
+        && whole(&[first.as_ref().map(|l| l.text.as_str())]) == 0;
+    json!({"rows": keep, "had": had, "fits": fits, "never": never})
+}
+
+/// delivery.py remember: the [n] -> row id pairs one read printed, for the seat it ran as. Never fails the read.
+fn remember(r: &Reader, room: &str, prefix: &Prefix, printed: &[(usize, &Row, Option<Line>)], session: Option<&str>) {
+    let (mut numbers, mut cut) = (Map::new(), Map::new());
+    for (i, m, line) in printed {
+        let (Some(line), Some(n)) = (line, prefix.ordinal(*i)) else { continue };
+        let id = field(m, "id", "");
+        if is_row_id(&id) {
+            (if line.partial { &mut cut } else { &mut numbers }).insert(n.to_string(), Value::String(id));
+        }
+    }
+    let sid8 = session.filter(|s| !s.is_empty()).map(|s| slug(s).chars().take(8).collect::<String>());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let doc = json!({"room": room, "ts": now, "session": sid8, "delegate": false, "rows": numbers, "cut": cut});
+    let path = r.store.state_path("lastread", &format!("{}.json", seat_key(r.seat)));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&doc) {
+        let _ = crate::store::atomic_write(&path, &bytes);
+    }
+}
+
+/// A room authorized for reading, with its canonical storage target and exact path pinned at
+/// authorization time so downstream readers never re-resolve `.dm-redirect`.
+#[derive(Debug, Clone)]
+pub(crate) struct AuthorizedRoom {
+    pub requested: String,
+    pub target: String,
+    pub path: std::path::PathBuf,
+    pub own_lane: bool,
+}
+
+/// Authorized identity scope for `chat.pending` projection and diagnostics.
+#[derive(Debug, Clone)]
+pub(crate) struct AuthorizedSeat {
+    pub seat: String,
+    pub aliases: std::collections::BTreeSet<String>,
+    pub dm_lanes: std::collections::BTreeSet<String>,
+    pub read_any_lane: bool,
+}
+
+impl AuthorizedSeat {
+    pub(crate) fn for_seat(store: &ChatStore, seat: &str, read_any_lane: bool) -> Self {
+        let aliases = crate::roster::aliases_for(store, seat);
+        let dm_lanes = aliases.iter().map(|n| dm_room(n)).collect();
+        Self { seat: seat.to_string(), aliases, dm_lanes, read_any_lane }
+    }
+}
+
+/// All DM lane slugs (`dm-*`) belonging to `seat` via its own name and historical rename/alias lineage.
+pub(crate) fn own_dm_lanes(store: &ChatStore, seat: &str) -> std::collections::BTreeSet<String> {
+    crate::roster::aliases_for(store, seat)
+        .into_iter()
+        .map(|name| dm_room(&name))
+        .collect()
+}
+
+/// Resolve a room's `.dm-redirect` target ONCE and compute whether it belongs to `my_lanes`,
+/// pinning `target` and `path` so downstream readers never re-resolve.
+pub(crate) fn resolve_room_auth(
+    store: &ChatStore,
+    my_lanes: &std::collections::BTreeSet<String>,
+    room: &str,
+) -> Result<AuthorizedRoom, crate::error::ChatError> {
+    let requested = slug(room);
+    if !requested.starts_with(DM_PREFIX) {
+        let path = store.room_key_path(&requested);
+        return Ok(AuthorizedRoom { requested: requested.clone(), target: requested, path, own_lane: true });
+    }
+    let target = store.resolve_dm_target(&requested)?;
+    let own_lane = my_lanes.contains(&requested) && my_lanes.contains(&target);
+    let path = store.room_key_path(&target);
+    Ok(AuthorizedRoom { requested, target, path, own_lane })
+}
+
+/// Whether `room` (and its `.dm-redirect` canonical target) is permitted for `my_lanes`.
+/// Non-DM rooms always return `true`. A DM room returns `true` only when BOTH `slug(room)` AND its
+/// `resolve_dm_target` canonical target belong to `my_lanes` (failing closed on redirect errors).
+pub(crate) fn dm_lane_allowed_for(
+    store: &ChatStore,
+    my_lanes: &std::collections::BTreeSet<String>,
+    room: &str,
+) -> bool {
+    resolve_room_auth(store, my_lanes, room).is_ok_and(|a| a.own_lane)
+}
+
+/// Whether `row` is authored by a seat whose historical alias set is `aliases`.
+pub(crate) fn is_dm_sender(aliases: &std::collections::BTreeSet<String>, row: &Row) -> bool {
+    let Some(from) = row.get("from").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    aliases.iter().any(|a| recipient_matches(from, a))
+}
+
+/// Whether `row`'s `to` names a seat whose historical alias set is `aliases` (task/13910).
+///
+/// A DM row's `to` is the recipient list the writer stamped (post.rs `dm` puts the recipient there even
+/// when the text only `@`-mentions them). A bones seat-health page is delivered to the project LEAD's lane
+/// (fleetd-seats `healthtick.rs` `deliver_key` pages the rescuer/lead, not the broken seat), so the row
+/// carries `to:["<broken seat>"]` while sitting in a third lane with no `dm` routing field. The owed-asks
+/// scanner files such a row as owed to the named seat (its lead names the seat), but `ack_many` admitted a
+/// DM row only when it was in the acker's own lane or the acker authored it — so the named addressee could
+/// never ack the very row its notice named. This is the addressee half of the DM gate: the row's `to`
+/// naming the acker makes the acker a party to the row, exactly as authoring it does.
+pub(crate) fn is_dm_recipient(aliases: &std::collections::BTreeSet<String>, row: &Row) -> bool {
+    let Some(Value::Array(to)) = row.get("to") else {
+        return false;
+    };
+    to.iter().filter_map(Value::as_str).any(|t| aliases.iter().any(|a| recipient_matches(t, a)))
+}
+
+/// Whether a caller with authorized DM lanes `my_lanes` (and optional sender `aliases`)
+/// is a verified party to a row stored in `room`. Public rooms always return `true`.
+pub(crate) fn dm_row_party_allowed(
+    store: &ChatStore,
+    my_lanes: &std::collections::BTreeSet<String>,
+    sender_aliases: Option<&std::collections::BTreeSet<String>>,
+    room: &str,
+    row: &Row,
+    read_any_lane: bool,
+) -> bool {
+    let s = slug(room);
+    if !s.starts_with(DM_PREFIX) || read_any_lane {
+        return true;
+    }
+    if dm_lane_allowed_for(store, my_lanes, &s) {
+        return true;
+    }
+    sender_aliases.is_some_and(|aliases| is_dm_sender(aliases, row))
+}
+
+/// Record and enforce the `fleetd.identity_enforcement` lane gate once per call.
+pub(crate) fn enforce_lane_gate(
+    settings: &Settings,
+    root: &Path,
+    allowed: bool,
+    read_any_lane: bool,
+) -> Result<(), Refusal> {
+    let mode = fleetd_seats::identity::enforcement_mode(&fleetd_seats::identity::SettingRead::Value(
+        Value::String(settings.text("fleetd.identity_enforcement")),
+    ));
+    if mode == "off" {
+        return Ok(());
+    }
+    let why = (!allowed && !read_any_lane).then_some("not_your_lane");
+    match fleetd_seats::identity::store::shared::record_gate_at(root, mode, why) {
+        Some(reason) => Err(Refusal::new(reason)),
+        None => Ok(()),
+    }
+}
+
+/// Shared canonical-room authorization helper returning a pinned [`AuthorizedRoom`].
+pub(crate) fn authorize_room_read(
+    r: &Reader,
+    room: &str,
+    read_any_lane: bool,
+) -> Result<AuthorizedRoom, Refusal> {
+    let my_lanes = own_dm_lanes(r.store, r.seat);
+    authorize_room_read_with(r, &my_lanes, room, read_any_lane)
+}
+
+fn authorize_room_read_with(
+    r: &Reader,
+    my_lanes: &std::collections::BTreeSet<String>,
+    room: &str,
+    read_any_lane: bool,
+) -> Result<AuthorizedRoom, Refusal> {
+    match resolve_room_auth(r.store, my_lanes, room) {
+        Ok(auth) => {
+            enforce_lane_gate(r.settings, r.root, auth.own_lane, read_any_lane)?;
+            Ok(auth)
+        }
+        Err(err) => {
+            enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+            Err(crate::duty::map_err(err))
+        }
+    }
+}
+
+/// Authorize and pin every actual room a `chat.search` call will open before any file is opened.
+pub(crate) fn authorize_search_rooms(
+    r: &Reader,
+    room: Option<&str>,
+    read_any_lane: bool,
+) -> Result<Vec<AuthorizedRoom>, Refusal> {
+    let my_lanes = own_dm_lanes(r.store, r.seat);
+    let dedup = |rooms: Vec<AuthorizedRoom>| -> Vec<AuthorizedRoom> {
+        let mut seen = std::collections::BTreeSet::new();
+        rooms.into_iter().filter(|a| seen.insert(a.path.clone())).collect()
+    };
+    let Some(raw) = room.filter(|s| !s.is_empty()) else {
+        enforce_lane_gate(r.settings, r.root, true, read_any_lane)?;
+        let mut allowed = Vec::new();
+        for cand in crate::search::search_rooms(r.store, None) {
+            if let Ok(auth) = resolve_room_auth(r.store, &my_lanes, &cand) {
+                if !auth.requested.starts_with(DM_PREFIX) || auth.own_lane {
+                    allowed.push(auth);
+                }
+            }
+        }
+        return Ok(dedup(allowed));
+    };
+    let s = slug(raw);
+    if !s.starts_with(DM_PREFIX) {
+        return Ok(vec![authorize_room_read_with(r, &my_lanes, &s, read_any_lane)?]);
+    }
+    let keyed = dm_room(&s[DM_PREFIX.len()..]);
+    let candidates = if keyed == s { vec![s] } else { vec![s, keyed] };
+    let (mut own_rooms, mut other_rooms, mut first_err) = (Vec::new(), Vec::new(), None);
+    for cand in candidates {
+        match resolve_room_auth(r.store, &my_lanes, &cand) {
+            Ok(auth) if auth.own_lane => own_rooms.push(auth),
+            Ok(auth) => other_rooms.push(auth),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if !own_rooms.is_empty() {
+        enforce_lane_gate(r.settings, r.root, true, read_any_lane)?;
+        return Ok(dedup(own_rooms));
+    }
+    enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+    if other_rooms.is_empty() {
+        if let Some(err) = first_err {
+            return Err(crate::duty::map_err(err));
+        }
+    }
+    Ok(dedup(other_rooms))
+}
+
+/// Authorize a `chat.pending` query and return the full authorized alias set for projection & diagnostics.
+pub(crate) fn authorize_pending_seat(
+    r: &Reader,
+    target_seat: &str,
+    read_any_lane: bool,
+) -> Result<AuthorizedSeat, Refusal> {
+    let caller_aliases = crate::roster::aliases_for(r.store, r.seat);
+    if caller_aliases.iter().any(|a| recipient_matches(target_seat, a)) {
+        let dm_lanes = caller_aliases.iter().map(|n| dm_room(n)).collect();
+        return Ok(AuthorizedSeat {
+            seat: target_seat.to_string(),
+            aliases: caller_aliases,
+            dm_lanes,
+            read_any_lane,
+        });
+    }
+    enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+    Ok(AuthorizedSeat::for_seat(r.store, target_seat, read_any_lane))
+}
+
+/// Filter DM-lane faults from projection diagnostics so unauthorized foreign DM lanes never leak
+/// while own/aliased DM lanes, touched outbound DM rooms, and public rooms stay visible.
+pub(crate) fn filter_dm_faults(
+    store: &ChatStore,
+    faults: &mut Vec<crate::pending::Fault>,
+    authorized_dm_lanes: &std::collections::BTreeSet<String>,
+    touched_rooms: &std::collections::BTreeSet<String>,
+    read_any_lane: bool,
+) {
+    if read_any_lane {
+        return;
+    }
+    faults.retain(|f| {
+        let s = slug(&f.r#where);
+        if !s.starts_with(DM_PREFIX) {
+            return true;
+        }
+        touched_rooms.contains(&s) || dm_lane_allowed_for(store, authorized_dm_lanes, &s)
+    });
+}
+
+/// ops.py read_op's field check, then _read_answer, then _fit, enforcing DM lane authorization at the read boundary.
+pub fn read_op(
+    r: &Reader,
+    req: &Map<String, Value>,
+    read_any_lane: bool,
+) -> Result<Map<String, Value>, Refusal> {
+    for name in ["room", "after", "recent", "id", "seat", "session", "positional"] {
+        if let Some(v) = present(req, name) {
+            if !v.as_str().is_some_and(|s| !s.is_empty()) {
+                return Err(invalid(format!("chat.read {name} must be a non-empty string")));
+            }
+        }
+    }
+    let mut data = read_answer(r, req, read_any_lane)?;
+    if !data.contains_key("room") {
+        data.insert("room".into(), req.get("room").cloned().unwrap_or(Value::Null));
+    }
+    let lines: Vec<String> =
+        data["lines"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let budget = r.settings.usize("fleetd.max_response_bytes").saturating_sub(FRAME_MARGIN);
+    let (kept, omitted) = fit(lines, budget);
+    data.insert("lines".into(), json!(kept));
+    data.insert("omitted".into(), json!(omitted));
+    Ok(data)
+}
+
+/// The length of Python's `json.dumps(s)` for a string: serde's encoding, whose escapes below 0x80 are Python's, with
+/// each non-ASCII character as Python's ensure_ascii writes it (\uXXXX, or a surrogate pair past the BMP).
+pub fn py_json_len(s: &str) -> usize {
+    let wide: usize = s.chars().filter(|c| !c.is_ascii()).map(|c| if (c as u32) < 0x10000 { 6 } else { 12 } - c.len_utf8()).sum();
+    serde_json::to_string(s).map_or(0, |e| e.len()) + wide
+}
+
+/// ops.py _fit: the newest lines whose encoding fits `budget` bytes, and how many older ones were left off.
+pub fn fit(lines: Vec<String>, budget: usize) -> (Vec<String>, usize) {
+    let (mut used, mut keep) = (0, lines.len());
+    while keep > 0 {
+        used += py_json_len(&lines[keep - 1]) + 1;
+        if used > budget {
+            break;
+        }
+        keep -= 1;
+    }
+    (lines[keep..].to_vec(), keep)
+}
+
+/// ops.py _read_answer: the read leg, past its argv. Every sentence is the one gen3 prints,
+/// enforcing canonical-room DM authorization at the actual read boundary.
+pub fn read_answer(
+    r: &Reader,
+    req: &Map<String, Value>,
+    read_any_lane: bool,
+) -> Result<Map<String, Value>, Refusal> {
+    let now = now_epoch();
+    let room_given = present(req, "room").is_some();
+    let mut room = match text(req, "room") {
+        Some(room) if room_given => room.to_string(),
+        _ => home_room(r, req.get("client"))
+            .map_err(|why| Refusal::with("internal_error", format!("fleet chat: the caller's checkout does not read ({why})")))?,
+    };
+    if flag(req, "short") && flag(req, "full") {
+        return Ok(refused("fleet chat read: --short and --full contradict each other; pass one"));
+    }
+    let ref_id = text(req, "id");
+    if ref_id.is_some() && (flag(req, "short") || present(req, "since").is_some() || present(req, "limit").is_some()) {
+        return Ok(refused("fleet chat read: --id prints whole rows, so it takes no --since, --limit, --follow or --short"));
+    }
+    let mut label = room.clone();
+    let mut own = true;
+    let session = text(req, "session");
+    let named = text(req, "positional");
+    let wants_lane = flag(req, "dm") || present(req, "seat").is_some();
+    if room_given && wants_lane {
+        return Ok(refused("fleet chat read: --room and --dm/--seat do not compose \u{2014} read the room without them (`--room R`), or the lane with `--dm [--seat S]`"));
+    }
+    if room_given && named.is_some() {
+        return Ok(refused("fleet chat read: --room and a seat name do not compose \u{2014} read the room without it (`--room R`), or the lane with `--dm [--seat S]`"));
+    }
+    let lane = lane_of(r.seat, req);
+    let my_lanes = own_dm_lanes(r.store, r.seat);
+    let mut pinned_auth: Option<AuthorizedRoom> = None;
+    let mut already_gated = false;
+    if ref_id.is_none() {
+        let effective = lane.as_ref().map(|l| l.0.as_str()).unwrap_or(&room);
+        let auth = authorize_room_read_with(r, &my_lanes, effective, read_any_lane)?;
+        if lane.is_some() {
+            room = auth.target.clone();
+            own = auth.own_lane;
+            label = "dm".into();
+        } else if auth.requested.starts_with(DM_PREFIX) {
+            room = auth.target.clone();
+            own = auth.own_lane;
+        }
+        pinned_auth = Some(auth);
+    } else if let Some((lane_room, lane_own)) = &lane {
+        let auth = resolve_room_auth(r.store, &my_lanes, lane_room);
+        let allowed = auth.as_ref().is_ok_and(|a| a.own_lane);
+        if !allowed {
+            enforce_lane_gate(r.settings, r.root, false, read_any_lane)?;
+            already_gated = true;
+        }
+        room = auth.map(|a| a.target).unwrap_or_else(|_| lane_room.clone());
+        own = *lane_own || allowed;
+        label = "dm".into();
+    }
+    if let (Some(named), false) = (named, wants_lane) {
+        let lane_room = lane.as_ref().map(|l| l.0.clone()).unwrap_or_default();
+        let lane_path = pinned_auth
+            .as_ref()
+            .map(|a| a.path.clone())
+            .unwrap_or_else(|| r.store.room_path(&lane_room));
+        if !lane_path.exists() {
+            let is_room = r.store.room_path(named).exists() && slug(named) == named;
+            let tail = if is_room {
+                format!(", and {named} is a room: fleet chat read --room {named}")
+            } else {
+                "; for a room: fleet chat read --room ROOM (fleet chat rooms lists them)".into()
+            };
+            return Ok(refused(format!("fleet chat read: unknown arg {named}; a positional names a seat holding a DM lane{tail}")));
+        }
+    }
+    let (after, recent_arg) = (text(req, "after"), text(req, "recent"));
+    if after.is_some() && (present(req, "since").is_some() || ref_id.is_some()) {
+        return Ok(refused("fleet chat: --after cannot combine with --since, --id or --follow"));
+    }
+    let mut recent: Option<f64> = None;
+    let mut recent_spec: Option<String> = None;
+    if let Some(spec) = recent_arg {
+        if ref_id.is_some() {
+            return Ok(refused("fleet chat: --recent cannot combine with --id or --follow"));
+        }
+        match since_secs(spec, now).map(|s| now as f64 - s).filter(|v| v.is_finite()) {
+            Some(at) => {
+                recent = Some(at);
+                recent_spec = Some(epoch_ts(at.floor() as i64));
+            }
+            None => {
+                return Ok(refused("fleet chat: --recent wants a duration with units (30m, 2h, 7d) or an ISO UTC instant; --since N is a zero-based room-row offset"));
+            }
+        }
+    }
+    let offset = match integer(req, "offset", "fleet chat: --offset wants a nonnegative integer byte offset", 0) {
+        Ok(v) => v,
+        Err(a) => return Ok(a),
+    };
+    let recovering = offset.is_some() || present(req, "artifact").is_some() || present(req, "reviewed-tip").is_some();
+    let artifact_refused = |s: &str| {
+        let mut a = refused(s);
+        a.insert("receipts".into(), json!([]));
+        Ok(a)
+    };
+    if recovering && (ref_id.is_none() || !flag(req, "full")) {
+        return artifact_refused("fleet chat: --offset/--artifact/--reviewed-tip require --id and --full");
+    }
+    if present(req, "reviewed-tip").is_some() && present(req, "artifact").is_none() {
+        return artifact_refused("fleet chat: --reviewed-tip verifies --artifact; it is not a search");
+    }
+    if present(req, "output").is_some_and(|v| !v.is_string()) {
+        return Err(invalid("output must be a path string"));
+    }
+    if present(req, "artifact").is_some() && present(req, "output").is_none() {
+        return artifact_refused("fleet chat: --artifact exact reads name --output PATH; verification exports the row once it matches");
+    }
+    if present(req, "output").is_some() && present(req, "artifact").is_none() {
+        return artifact_refused("fleet chat: --output requires --artifact and a verified exact row");
+    }
+    if let Some(id) = ref_id {
+        return read_row(
+            r,
+            id,
+            flag(req, "full"),
+            own,
+            offset,
+            present(req, "artifact").is_some(),
+            read_any_lane,
+            already_gated,
+        );
+    }
+    let since = match integer(req, "since", "fleet chat: --since wants a nonnegative integer room-row offset, not minutes; use --recent 30m for time or catchup for unread delivery", 0) {
+        Ok(v) => v,
+        Err(a) => return Ok(a),
+    };
+    let mut limit: Option<i64> = None;
+    for name in ["limit", "last"] {
+        let sentence = format!("fleet chat: --{name} wants a positive integer (the NEWEST N rows; for everything since an offset, --since N is the route)");
+        let got = match integer(req, name, &sentence, 1) {
+            Ok(v) => v,
+            Err(a) => return Ok(a),
+        };
+        let Some(got) = got else { continue };
+        if let Some(had) = limit.filter(|had| *had != got) {
+            return Ok(refused(format!("fleet chat: --limit and --last disagree ({had} vs {got})")));
+        }
+        limit = Some(got);
+    }
+    let asked = limit;
+    let mut limit = limit.map(|l| l as usize);
+    if lane.is_some() && limit.is_none() && since.is_none() && after.is_none() && recent.is_none() {
+        limit = Some(DM_DEFAULT_LAST);
+    }
+    let had_since = since.is_some();
+    let mut since = since.unwrap_or(0) as usize;
+    let room_path = match &pinned_auth {
+        Some(auth) => auth.path.clone(),
+        None => r.store.room_path(&room),
+    };
+    let need_cursor =
+        lane.is_none() && limit.is_none() && !had_since && after.is_none() && recent.is_none();
+    // cursor.py _cursor_checked: the row, proven absence, or the fault — an unreadable cursor is
+    // UNKNOWN (check_no_cursor stays false and the fault rides the answer), never "no cursor".
+    let (cursor_row, cursor_fault) = if need_cursor { cursor_checked(r, &room, session) } else { (None, None) };
+    let anchor_opt = if need_cursor && own { cursor_row.as_ref().and_then(cursor_anchor) } else { None };
+    let check_no_cursor =
+        need_cursor && !r.settings.flag("chat.lean") && cursor_row.is_none() && cursor_fault.is_none();
+    let span_view = crate::span_index::read_window_for_display_path(
+        &room_path,
+        &crate::span_index::WindowQuery {
+            after,
+            since,
+            had_since,
+            limit,
+            recent,
+            is_dm_lane: lane.is_some(),
+            cursor_anchor: anchor_opt.as_deref(),
+            check_no_cursor,
+            room_default_last: ROOM_DEFAULT_LAST,
+            max_forward_rows: crate::render::FULL_LINES + 1,
+        },
+    )
+    .ok()
+    .flatten();
+    let mut notes: Vec<String> = Vec::new();
+    let with = |mut a: Map<String, Value>, extra: &[(&str, Value)]| {
+        for (k, v) in extra {
+            a.insert((*k).into(), v.clone());
+        }
+        a
+    };
+    let (fallback_src, _selected_owner, _parents_owner);
+    let (total, mut fault, tail_fit, omitted, selected_total, selected, prefix, idx);
+    if let Some(view) = span_view {
+        if let Some(reason) = view.after_error {
+            return Ok(refused(format!("fleet chat: --after continuation unavailable ({reason}); reset required, nothing printed or consumed. Read the room deliberately with --since 0 (budgeted pages), or inspect only its newest rows with --limit N; that is not a complete unread recovery.")));
+        }
+        if view.since_past_total {
+            return Ok(with(
+                answer(Vec::new(), vec![format!("fleet chat: --since {} is past room {room}'s last row ({}); reset required, nothing printed or consumed. Replay deliberately with --since 0 (budgeted pages), or inspect only the newest rows with --last N (omit --since; --limit N is equivalent). A retained exact row id continues with --after ID.", view.since, view.total)], 0),
+                &[("total", json!(view.total)), ("fault", json!(view.fault))],
+            ));
+        }
+        if view.no_cursor_refusal {
+            return Ok(with(
+                answer(Vec::new(), vec![format!("fleet chat: room {room} holds no delivery cursor for this reader, and this read cannot tell a lost cursor from a first read; nothing printed. Replay it deliberately: `--since 0` prints the room from the top, or `--last N` the newest N rows.")], 0),
+                &[("total", json!(view.total)), ("fault", json!(view.fault))],
+            ));
+        }
+        total = view.total;
+        fault = view.fault;
+        tail_fit = view.tail_fit;
+        omitted = view.omitted;
+        selected_total = view.selected_total;
+        _selected_owner = view.selected;
+        _parents_owner = view.parents;
+        selected = _selected_owner.iter().map(|(i, row)| (*i, row)).collect();
+        prefix = view.prefix;
+        let parent_refs: HashMap<String, &Row> =
+            _parents_owner.iter().map(|(k, v)| (k.clone(), v)).collect();
+        idx = Index::sparse(parent_refs, view.reply_counts);
+    } else {
+        fallback_src = match &pinned_auth {
+            Some(auth) => crate::rows::read_checked_path(r.store, &auth.path),
+            None => read_checked(r.store, &room),
+        };
+        total = fallback_src.total();
+        fault = fallback_src.fault.clone();
+        if let Some(anchor) = after {
+            let matches = fallback_src.matching(anchor);
+            if fault.is_some() || matches.len() != 1 {
+                let reason = fault.clone().unwrap_or_else(|| if matches.is_empty() { "anchor absent".into() } else { "anchor ambiguous".into() });
+                return Ok(refused(format!("fleet chat: --after continuation unavailable ({reason}); reset required, nothing printed or consumed. Read the room deliberately with --since 0 (budgeted pages), or inspect only its newest rows with --limit N; that is not a complete unread recovery.")));
+            }
+            since = matches[0] + 1;
+        }
+        if since > total {
+            return Ok(with(
+                answer(Vec::new(), vec![format!("fleet chat: --since {since} is past room {room}'s last row ({total}); reset required, nothing printed or consumed. Replay deliberately with --since 0 (budgeted pages), or inspect only the newest rows with --last N (omit --since; --limit N is equivalent). A retained exact row id continues with --after ID.")], 0),
+                &[("total", json!(total)), ("fault", json!(fault))],
+            ));
+        }
+        let mut fallback_tail_fit = false;
+        if need_cursor && total > 0 {
+            let cursor_since = anchor_opt.and_then(|a| {
+                let m = fallback_src.matching(&a);
+                (m.len() == 1).then(|| m[0] + 1)
+            });
+            match cursor_since {
+                Some(at) if at < total => since = at,
+                _ if check_no_cursor
+                    && ack_runs(&fallback_src.rows.iter().enumerate().collect::<Vec<_>>()).len()
+                        > crate::render::FULL_LINES =>
+                {
+                    return Ok(with(
+                        answer(Vec::new(), vec![format!("fleet chat: room {room} holds no delivery cursor for this reader, and this read cannot tell a lost cursor from a first read; nothing printed. Replay it deliberately: `--since 0` prints the room from the top, or `--last N` the newest N rows.")], 0),
+                        &[("total", json!(total)), ("fault", json!(fault))],
+                    ));
+                }
+                _ => {
+                    limit = Some(ROOM_DEFAULT_LAST);
+                    fallback_tail_fit = true;
+                }
+            }
+        }
+        tail_fit = fallback_tail_fit;
+        // read.py Whole.window
+        let all: Vec<(usize, &Row)> = fallback_src.rows.iter().enumerate().collect();
+        let mut sel: Vec<(usize, &Row)> = all[since.min(all.len())..].to_vec();
+        if let Some(at) = recent {
+            sel.retain(|(_, row)| {
+                row.get("ts").and_then(Value::as_str).and_then(parse_ts_epoch).is_some_and(|t| t as f64 >= at)
+            });
+        }
+        omitted = limit.map_or(0, |l| sel.len().saturating_sub(l));
+        if let Some(l) = limit {
+            let cut = sel.len().saturating_sub(l);
+            sel.drain(..cut);
+        }
+        selected_total = sel.len();
+        selected = sel;
+        _selected_owner = Vec::new();
+        _parents_owner = HashMap::new();
+        let refs = fallback_src.refs();
+        idx = Index::of(&refs);
+        prefix = Prefix::of(&refs);
+    }
+    if let Some(f) = &cursor_fault {
+        let said = format!("cursor-{}", f.reason);
+        fault = Some(fault.map_or_else(|| said.clone(), |had| format!("{had}; {said}")));
+        notes.push(format!(
+            "fleet chat: this reader's delivery cursor does not read ({}); the page below cannot prove what was already seen",
+            f.reason
+        ));
+    }
+    if after.is_some() && omitted > 0 {
+        let flags: Vec<String> = ["limit", "last"].iter().filter(|f| present(req, f).is_some()).map(|f| format!("--{f}")).collect();
+        let flags = flags.join(" and ");
+        notes.push(format!("fleet chat: rows after the anchor omitted by {flags}: {omitted}; this is newest-only inspection, not complete continuation. To continue without that gap, omit {flags}."));
+    }
+    let v = Verifier::new(r.store);
+    let mut page = Budget::new(r.settings);
+    let mut lines: Vec<String> = Vec::new();
+    let mut printed: Vec<(usize, &Row, Option<Line>)> = Vec::new();
+    let full = flag(req, "full");
+    let mut stop = total;
+    let runs = ack_runs(&selected);
+    let render = |run: &[(usize, &Row)]| {
+        let rendered = run_line(run, &prefix, Some(&idx), &v);
+        cut_line(run, &prefix, Some(&idx), rendered, full, r.settings, &v)
+    };
+    if tail_fit {
+        let mut kept = Vec::new();
+        for run in runs.iter().rev() {
+            let line = render(run);
+            if !page.admit(&line.text) {
+                break;
+            }
+            kept.push((run, line));
+        }
+        for (run, line) in kept.into_iter().rev() {
+            lines.push(line.text.clone());
+            for (k, (i, m)) in run.iter().enumerate() {
+                printed.push((*i, *m, (k == 0).then(|| line.clone())));
+            }
+        }
+        if printed.len() < total {
+            notes.push(format!("fleet chat: showing newest {} of {total} rows in {room} (--since 0 replays, --last N shows N)", printed.len()));
+        }
+    } else {
+        for run in &runs {
+            let line = render(run);
+            if !page.admit(&line.text) {
+                stop = run[0].0;
+                break;
+            }
+            lines.push(line.text.clone());
+            for (k, (i, m)) in run.iter().enumerate() {
+                printed.push((*i, *m, (k == 0).then(|| line.clone())));
+            }
+        }
+    }
+    if own {
+        remember(r, &room, &prefix, &printed, session);
+    }
+    // ops.py _read_answer: your own lane, read with no page, is your inbox (inbox.rs).
+    if lane.is_some() && own && !had_since && after.is_none() && recent.is_none() {
+        let mut spell = "fleet chat read --dm".to_string();
+        if let Some(s) = text(req, "seat") {
+            spell = format!("{spell} --seat {}", crate::locate::py_quote(s));
+        }
+        let shown: std::collections::BTreeMap<String, Line> =
+            printed.iter().filter_map(|(_, m, line)| line.clone().map(|l| (field(m, "id", ""), l))).collect();
+        let view = crate::pending::Pending { store: r.store, settings: r.settings };
+        let lines = view.inbox(r.seat, session, &shown, full, asked, &spell);
+        let receipts = json!([{"room": room, "receipt": receipt(&printed)}]);
+        return Ok(with(
+            answer(lines, notes, 0),
+            &[("total", json!(total)), ("fault", json!(fault)), ("room", json!(room)), ("receipts", receipts)],
+        ));
+    }
+    if selected.is_empty() {
+        lines.push(empty_room_line(r.store, &room, &label, total > 0));
+    }
+    if stop < total {
+        let previous = printed.last().map(|p| field(p.1, "id", "")).filter(|p| is_row_id(p));
+        let continuation = match previous {
+            Some(id) => vec!["--after".to_string(), id],
+            None => vec!["--since".to_string(), stop.to_string()],
+        };
+        let dm_seat = text(req, "seat").or(text(req, "positional"));
+        let mut spell: Vec<String> = vec!["fleet".into(), "chat".into(), "read".into()];
+        if label == "dm" {
+            spell.push("--dm".into());
+            if let Some(s) = dm_seat {
+                spell.extend(["--seat".into(), s.to_string()]);
+            }
+        } else {
+            spell.extend(["--room".into(), room.clone()]);
+        }
+        if full {
+            spell.push("--full".into());
+        }
+        spell.extend(continuation);
+        if let Some(spec) = &recent_spec {
+            spell.extend(["--recent".into(), spec.clone()]);
+        }
+        let left = selected_total.saturating_sub(printed.len());
+        lines.push(page.more(left, "row", &spell.join(" ")));
+    }
+    let _ = asked;
+    let receipts = if own { json!([{"room": room, "receipt": receipt(&printed)}]) } else { json!([]) };
+    Ok(with(
+        answer(lines, notes, 0),
+        &[("total", json!(total)), ("fault", json!(fault)), ("room", json!(room)), ("receipts", receipts)],
+    ))
+}
+
+/// The delivery cursor's read through the one cursor module (gen3 `_cursor_checked`): the row, proven
+/// absence, or the fault. An unreadable cursor is UNKNOWN with its reason, never read as "no cursor".
+fn cursor_checked(r: &Reader, room: &str, session: Option<&str>) -> (Option<Map<String, Value>>, Option<crate::cursor::Fault>) {
+    let (row, fault) = crate::cursor::checked(r.store, room, r.seat, session, false);
+    (row.and_then(|v| v.as_object().cloned()), fault)
+}
+
+/// The row id this reader's delivery cursor stands after (ops.py: `cursor.cursor_row(cur)[1] or cur.get("rid")`).
+fn cursor_anchor(cur: &Map<String, Value>) -> Option<String> {
+    let row = cur.get("row").and_then(Value::as_str).filter(|s| !s.is_empty());
+    row.or_else(|| cur.get("rid").and_then(Value::as_str).filter(|s| !s.is_empty())).map(str::to_string)
+}
+
+/// ops.py read_row: one or more canonical rows by id (`fleet chat read --id`).
+/// Authorizes every located DM row once here (eliminating double `locate_rows`), permitting own/aliased
+/// lanes and the caller's own sent DM rows, and enforcing `chat.read_any_lane` under `identity_enforcement`.
+#[allow(clippy::too_many_arguments)]
+fn read_row(
+    r: &Reader,
+    refs: &str,
+    full: bool,
+    own: bool,
+    offset: Option<i64>,
+    artifact: bool,
+    read_any_lane: bool,
+    already_gated: bool,
+) -> Result<Map<String, Value>, Refusal> {
+    let ids: Vec<String> = refs.split(',').map(str::to_string).collect();
+    if (offset.is_some() || artifact) && ids.len() != 1 {
+        return Ok(refused("fleet chat: exact recovery reads one row; pass a single --id"));
+    }
+    let (mut lines, mut notes, mut rc) = (Vec::new(), Vec::new(), 0);
+    let mut full = full;
+    if full && ids.len() > 1 {
+        notes.push(format!("fleet chat read: --full prints ONE row whole; a list of {} ids prints each row cut at chat.read_row_chars", ids.len()));
+        full = false;
+    }
+    let located = crate::locate::locate_rows(r.store, &ids, "read --id");
+    let mut span_views: std::collections::BTreeMap<(std::path::PathBuf, String), crate::span_index::SingleRowView> = Default::default();
+    let mut span_missing: std::collections::BTreeSet<(std::path::PathBuf, String)> = Default::default();
+    let mut reads: std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<Checked>> = Default::default();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for got in located {
+        match got {
+            Err(why) => {
+                notes.push(format!("fleet chat: {why}"));
+                rc = 1;
+            }
+            Ok((id, room)) => found.push((id, room)),
+        }
+    }
+    let aliases = crate::roster::aliases_for(r.store, r.seat);
+    let my_lanes: std::collections::BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
+    let mut any_foreign = false;
+    let mut resolved_items: Vec<(String, String, std::path::PathBuf, bool)> = Vec::with_capacity(found.len());
+    for (id, room) in &found {
+        let located_slug = slug(room);
+        let located_path = r.store.room_key_path(&located_slug);
+        let key = (located_path.clone(), id.clone());
+        let span_res = if !reads.contains_key(&located_path)
+            && !span_views.contains_key(&key)
+            && !span_missing.contains(&key)
+        {
+            crate::span_index::read_single_row_for_display_path(&located_path, id).ok().flatten()
+        } else {
+            None
+        };
+        if let Some(opt_view) = span_res {
+            match opt_view {
+                Some(view) => {
+                    span_views.insert(key.clone(), view);
+                }
+                None => {
+                    span_missing.insert(key.clone());
+                }
+            }
+        }
+        if located_slug.starts_with(DM_PREFIX) {
+            let lane_ok = resolve_room_auth(r.store, &my_lanes, &located_slug).is_ok_and(|a| a.own_lane);
+            if let Some(view) = span_views.get(&key) {
+                if !lane_ok && !is_dm_sender(&aliases, &view.row) {
+                    any_foreign = true;
+                }
+            } else if span_missing.contains(&key) {
+                if !lane_ok {
+                    any_foreign = true;
+                }
+            } else {
+                let src = reads
+                    .entry(located_path.clone())
+                    .or_insert_with(|| crate::rows::read_checked_path(r.store, &located_path));
+                if !lane_ok {
+                    let sender_ok = src.rows.iter()
+                        .find(|m| m.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                        .is_some_and(|m| is_dm_sender(&aliases, m));
+                    if !sender_ok {
+                        any_foreign = true;
+                    }
+                }
+            }
+            resolved_items.push((id.clone(), located_slug, located_path, lane_ok));
+        } else {
+            if !span_views.contains_key(&key) && !span_missing.contains(&key) {
+                reads
+                    .entry(located_path.clone())
+                    .or_insert_with(|| crate::rows::read_checked_path(r.store, &located_path));
+            }
+            resolved_items.push((id.clone(), located_slug, located_path, true));
+        }
+    }
+    if !already_gated {
+        enforce_lane_gate(r.settings, r.root, !any_foreign, read_any_lane)?;
+    }
+    let v = Verifier::new(r.store);
+    let mut page = Budget::new(r.settings);
+    let mut printed: Vec<(String, usize, Row, Line, bool)> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    for (k, (id, room, path, own_room)) in resolved_items.iter().enumerate() {
+        let key = (path.clone(), id.clone());
+        let (i, here, line) = if let Some(view) = span_views.get(&key) {
+            let mut parent_refs = HashMap::new();
+            if let Some((pid, prow)) = &view.parent {
+                parent_refs.insert(pid.clone(), prow);
+            }
+            let mut reply_counts = HashMap::new();
+            if view.reply_count > 0 {
+                reply_counts.insert(id.clone(), view.reply_count);
+            }
+            let idx = Index::sparse(parent_refs, reply_counts);
+            let use_idx = own_room.then_some(&idx);
+            let here = &view.row;
+            let i = view.index;
+            let run = [(i, here)];
+            let line = if let Some(offset) = offset {
+                let canonical = field(here, "text", "");
+                let raw = canonical.as_bytes();
+                let off = offset as usize;
+                if off > raw.len() || (off < raw.len() && raw[off] & 0xc0 == 0x80) {
+                    return Ok(refused(format!("fleet chat: --offset {offset} is past {id} or not a UTF-8 byte boundary; use the printed boundary")));
+                }
+                let (body, dropped, _) = crate::render::clip(&canonical[off..], None, Some(r.settings.usize("chat.read_full_row_preview_bytes")));
+                let tail = if dropped > 0 {
+                    crate::render::cut_tail(id, dropped, "bytes", true, Some("chat.read_full_row_preview_bytes"))
+                } else {
+                    format!("\n\u{2026} [sha256={}, {} bytes total]", fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::sha256(&[raw])), raw.len())
+                };
+                Line { text: view.prefix.tag(i) + &fmt(here, &v, use_idx, Some(&(body + &tail))), partial: dropped > 0 || off > 0 }
+            } else {
+                let rendered = run_line(&run, &view.prefix, use_idx, &v);
+                cut_line(&run, &view.prefix, use_idx, rendered, full, r.settings, &v)
+            };
+            (i, here.clone(), line)
+        } else {
+            let Some(src) = reads.get(path) else {
+                notes.push(format!("fleet chat: row {id} left {room} between two reads; run it again"));
+                rc = 1;
+                continue;
+            };
+            let Some(i) = src.rows.iter().position(|m| m.get("id").and_then(Value::as_str) == Some(id.as_str())) else {
+                notes.push(format!("fleet chat: row {id} left {room} between two reads; run it again"));
+                rc = 1;
+                continue;
+            };
+            if artifact {
+                return Ok({
+                    let mut a = refused("fleet chat: exact artifact recovery is not served by this resident yet; read the row with --full");
+                    a.insert("receipts".into(), json!([]));
+                    a
+                });
+            }
+            let refs = src.refs();
+            let idx = Index::of(&refs);
+            let use_idx = own_room.then_some(&idx);
+            let prefix = Prefix::of(&refs);
+            let here = &src.rows[i];
+            let run = [(i, here)];
+            let line = if let Some(offset) = offset {
+                let canonical = field(here, "text", "");
+                let raw = canonical.as_bytes();
+                let off = offset as usize;
+                if off > raw.len() || (off < raw.len() && raw[off] & 0xc0 == 0x80) {
+                    return Ok(refused(format!("fleet chat: --offset {offset} is past {id} or not a UTF-8 byte boundary; use the printed boundary")));
+                }
+                let (body, dropped, _) = crate::render::clip(&canonical[off..], None, Some(r.settings.usize("chat.read_full_row_preview_bytes")));
+                let tail = if dropped > 0 {
+                    crate::render::cut_tail(id, dropped, "bytes", true, Some("chat.read_full_row_preview_bytes"))
+                } else {
+                    format!("\n\u{2026} [sha256={}, {} bytes total]", fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::sha256(&[raw])), raw.len())
+                };
+                Line { text: prefix.tag(i) + &fmt(here, &v, use_idx, Some(&(body + &tail))), partial: dropped > 0 || off > 0 }
+            } else {
+                let rendered = run_line(&run, &prefix, use_idx, &v);
+                cut_line(&run, &prefix, use_idx, rendered, full, r.settings, &v)
+            };
+            (i, here.clone(), line)
+        };
+        if artifact {
+            return Ok({
+                let mut a = refused("fleet chat: exact artifact recovery is not served by this resident yet; read the row with --full");
+                a.insert("receipts".into(), json!([]));
+                a
+            });
+        }
+        let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { room.clone() };
+        let mut out = format!("fleet chat [{shown}] {}", line.text);
+        if full && !line.partial {
+            out = crate::render::wrap(&out, r.settings.usize("chat.full_wrap_cols"));
+        }
+        if !page.admit(&out) {
+            left = resolved_items[k..].iter().map(|(id, _, _, _)| id.clone()).collect();
+            break;
+        }
+        lines.push(out.clone());
+        printed.push((room.clone(), i, here.clone(), Line { text: out, partial: line.partial }, *own_room));
+    }
+    if !left.is_empty() {
+        lines.push(page.more(left.len(), "row", &format!("fleet chat read --id {}", left.join(","))));
+    }
+    let texts: Vec<Option<&str>> = printed.iter().map(|p| Some(p.3.text.as_str())).collect();
+    let shown = &printed[..whole(&texts)];
+    let mut receipts = Vec::new();
+    if own {
+        let mut rooms: Vec<&String> = printed.iter().filter(|p| p.4).map(|p| &p.0).collect();
+        rooms.sort();
+        rooms.dedup();
+        for room in rooms {
+            let here: Vec<(usize, &Row, Option<Line>)> =
+                shown.iter().filter(|p| p.4 && &p.0 == room).map(|p| (p.1, &p.2, Some(p.3.clone()))).collect();
+            let whole_ids: Vec<Value> = shown
+                .iter()
+                .filter(|p| p.4 && &p.0 == room && !p.3.partial)
+                .map(|p| p.2.get("id").cloned().unwrap_or(Value::Null))
+                .collect();
+            receipts.push(json!({"room": room, "receipt": receipt(&here), "whole_ids": whole_ids}));
+        }
+    }
+    let mut a = answer(lines, notes, rc);
+    a.insert("receipts".into(), Value::Array(receipts));
+    Ok(a)
+}

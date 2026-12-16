@@ -1,0 +1,74 @@
+#!/bin/sh
+# Build the Gen5 variant of the kept client: gen3's pinned client/ with this tree's go/kept-client overlay, applied in
+# disposable staging. The client is go/client, gen3's client/ vendored at the pin (go/kept-client/PROVENANCE.json; checks
+# kept-client-source holds its bytes to the record and the record to the pin), or a copy of those bytes. The output is
+# fleetc; a release staged with `scripts/stage-fleetd
+# --client` carries it as bin/fleetc.
+# `fleetc source-tree` names what it was built from (gen3's build-fleetc.sh stamps the same variable with gen3's client
+# tree): gen3-client=<the pin ledger/manifest.json names>,client-sha256=<the input's files>,gen5-overlay-sha256=<the
+# patches, each from its first diff header, in the order applied>, so a staged binary says which pin and which overlay it is.
+# FABC_OUTPUT, when given, also gets the same overlaid tree's compiled fabd client (cmd/fabc), the bin/fabc-client the
+# kept client hands every non-compute fab verb (fab whoami, book, mirror, gate list, ...).
+set -eu
+[ "$#" = 2 ] || [ "$#" = 3 ] || { printf '%s\n' 'usage: build-kept-fleet CLIENT_DIR ABSOLUTE_OUTPUT [ABSOLUTE_FABC_OUTPUT] (CLIENT_DIR: go/client, or a copy of it)' >&2; exit 2; }
+case "$2" in /*) ;; *) printf '%s\n' 'build-kept-fleet: output must be absolute' >&2; exit 2;; esac
+case "${3:-/}" in /*) ;; *) printf '%s\n' 'build-kept-fleet: output must be absolute' >&2; exit 2;; esac
+# CGO_ENABLED=0: both clients are static, as gen3's scripts/build-fleetc.sh built them (c493b68956, 11-05). Left out of
+# this script, Go linked the host's libc.so.6 and a reader that checks the client's custody refused the release (12-15).
+# Nothing here imports "C"; os/user and net take their pure-Go halves: accounts come from /etc/passwd and names from
+# /etc/hosts and DNS, so an account only sss or systemd knows, or a .local name only mDNS knows, is not found.
+export GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0
+here=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+pin=$(sed -n 's/^[[:space:]]*"gen3_commit":[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "$here/ledger/manifest.json" | head -1)
+[ -n "$pin" ] || { printf '%s\n' 'build-kept-fleet: ledger/manifest.json names no gen3_commit' >&2; exit 2; }
+client_sum=$(cd -- "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+cp -R -- "$1" "$tmp/client"
+# A fab job's --input is read-only, and cp -R keeps the modes: git apply could not rewrite a patched file.
+chmod -R u+w "$tmp/client"
+cd "$tmp/client"
+: >"$tmp/overlay"
+# The overlay is every go/kept-client/NNN-name.patch, applied in C-locale name order: the three-digit prefix is the order, so
+# a new patch is a new file and edits no shared line (12-11: this script's hand-kept apply list caused 4 of 15 land
+# conflicts). Prefixes step by ten so a patch can go between two others; two lanes taking the same next number both apply,
+# in name order. A patch's head, before its first diff header, says why it exists and why it sits where it does: git apply
+# skips it, and the overlay sum covers each patch from that header on, so a note never moves the stamp. Every patch applies
+# with --ignore-space-change: early patches' context uses spaces where Go source indents with tabs, and only context
+# whitespace is ignored, never a line a patch replaces. A .patch without the prefix stops the build: it has no place in the
+# order, and skipping it would ship a client without its change.
+LC_ALL=C
+export LC_ALL
+for p in "$here"/go/kept-client/*.patch; do
+    [ -e "$p" ] || { printf '%s\n' "build-kept-fleet: no patch in $here/go/kept-client" >&2; exit 2; }
+    case ${p##*/} in
+    [0-9][0-9][0-9]-*.patch) ;;
+    *) printf '%s\n' "build-kept-fleet: go/kept-client/${p##*/} has no order prefix: rename it NNN-${p##*/}, NNN its place in the overlay" >&2; exit 2;;
+    esac
+    git apply --ignore-space-change "$p"
+    awk 'b || /^(diff --git |--- )/ { b = 1; print }' "$p" >>"$tmp/overlay"
+done
+overlay_sum=$(sha256sum <"$tmp/overlay")
+stamp="gen3-client=$pin,client-sha256=${client_sum%% *},gen5-overlay-sha256=${overlay_sum%% *}"
+go build -ldflags "-X main.sourceTree=$stamp" -o "$2" ./cmd/fleet
+[ -z "${3:-}" ] || go build -o "$3" ./cmd/fabc
+# KEPT_CLIENT_TEST=1 also runs the patched client's own tests: every test a patch adds (cmd/fleet/gen5_*_test.go,
+# cmd/fabc/gen5_*_test.go, internal/sock/gen5_*_test.go) and the
+# gen3 tests of the fold miss 070-fold_score.patch changes (carry_test.go's TestSlowFront*). 140-front_words.patch also flips
+# gen3's TestUnknownSubcommandPreservesRetiredAndPositionalOwners seat cases; that test reads the release's routes.json,
+# which this client-only staging does not carry, so it is not run here.
+if [ "${KEPT_CLIENT_TEST:-}" = 1 ]; then
+	names=$(sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing\.T).*/\1/p' cmd/fleet/gen5_*_test.go | paste -sd'|' -)
+	go test -count=1 -run "^(${names}|TestSlowFront[A-Za-z0-9_]*)\$" ./cmd/fleet
+	go test -count=1 -run '^TestRememberJobRoot' ./cmd/fabc
+	# 470-follow_wait_mux.patch: a follow of N revisions rides one ssh client and one door bridge (gen3 6fc186f1a2), the
+	# waits share one gateway, and a push rung's waits share one stream. These are the Go clients the hub runs; fabd's half
+	# alone (0cefa22e92) was pinned only by a rust client, and the hub started a door bridge per revision for 5 days.
+	go test -count=1 -run '^(TestFollowRidesOneGatewayChannel|TestOverlappingWaitFollowersShareOneGateway|TestWaitMux[A-Za-z0-9_]*)$' ./internal/fabd
+	go test -count=1 -run '^TestRungWait[A-Za-z0-9_]*$' ./cmd/fabc
+	for pkg in cmd/fabc internal/sock internal/fabd; do
+		ls "$pkg"/gen5_*_test.go >/dev/null 2>&1 || continue
+		pkg_names=$(sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing\.T).*/\1/p' "$pkg"/gen5_*_test.go | paste -sd'|' -)
+		go test -count=1 -run "^(${pkg_names})\$" "./$pkg"
+	done
+fi

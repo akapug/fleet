@@ -1,0 +1,1847 @@
+{
+ "schema": 1,
+ "doc": "Every piece of fleet, each once: what it owns on an estate and what it needs. The one table `fleet pieces` uninstalls and restores from and tests/test_repo_integrity.py checks: every shipped settings key, judge rung, routed verb, service and PATH link belongs to exactly one piece. settings: key prefixes (a bare word is that word and a dot; the longest prefix wins). members: the piece's entries in a shared list setting. routes: verb prefixes the compiled front stops serving while the piece is off. A foundation piece is removed only with its release, by the release door.",
+ "lists": [
+  "judge.rungs"
+ ],
+ "pieces": {
+  "fleetd": {
+   "kind": "foundation",
+   "doc": "the one resident: socket, store, seat identity, settings, actuator overseer policy (actuators.overseer_reviewers), and this verb",
+   "needs": [],
+   "settings": [
+    "fleetd",
+    "cli.python_bridge",
+    "settings",
+    "argv",
+    "freetext",
+    "fleet",
+    "replica",
+    "alive",
+    "actuators",
+    "override",
+    "timers"
+   ],
+   "routes": [
+    "fleet pieces",
+    "fleet modules",
+    "fleet identity grant",
+    "fleet identity reconcile",
+    "fleet unit enrol",
+    "fleet settings",
+    "fab settings",
+    "fleet undo",
+    "fleet digest",
+    "fleet toggle",
+    "fleet actuators",
+    "fleet memory"
+   ],
+   "services": [
+    "fleetd"
+   ]
+  },
+  "door": {
+   "kind": "foundation",
+   "doc": "the release door, the compiled client it links onto PATH, and the seat home recipes and skills links it renders",
+   "needs": [],
+   "settings": [
+    "deploy",
+    "release",
+    "callbound",
+    "home",
+    "fab",
+    "dispatch",
+    "units",
+    "old_residents",
+    "seatconfig",
+    "culture",
+    "door.old_timer_drain_s",
+    "door.gc_",
+    "nodepull",
+    "help"
+   ],
+   "routes": [
+    "fleet skills",
+    "fleet culture",
+    "fleet jobs",
+    "fleet help",
+    "fleet door"
+   ],
+   "links": [
+    "fleet",
+    "fab",
+    "lab"
+   ]
+  },
+  "hooks": {
+   "kind": "foundation",
+   "doc": "the hook bodies and the judge every rung plugs into",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "hooks",
+    "judge",
+    "hooktext",
+    "friction",
+    "punt",
+    "resumeturn",
+    "seat_reading",
+    "saecho",
+    "subagents",
+    "session",
+    "fleetd.hook_events",
+    "lane_ledger",
+    "hook_tail",
+    "selfsense",
+    "prompt"
+   ],
+   "routes": [
+    "fleet hooks"
+   ]
+  },
+  "fabd": {
+   "kind": "foundation",
+   "doc": "the fab service: jobs on nodes",
+   "needs": [],
+   "settings": [
+    "fabd_node",
+    "fabd_route",
+    "fabd.route",
+    "fabd.client_root",
+    "fabd.box_client_root",
+    "fabd.unregistered_project",
+    "fabd.reserved_project_prefix",
+    "fabd.module_runner",
+    "routewrap",
+    "ssh"
+   ],
+   "routes": [
+    "fab run",
+    "fab test",
+    "fab test split",
+    "fab capacity",
+    "fab nodes",
+    "fab job",
+    "fab sleep",
+    "fab down",
+    "fab up",
+    "fab cell",
+    "fab build",
+    "fab kill",
+    "fab status",
+    "fab tail",
+    "fab artifacts",
+    "fab jest",
+    "fab js",
+    "fab vitest"
+   ]
+  },
+  "fab-release": {
+   "kind": "plug-in",
+   "doc": "nightly release target selection, fleet 0.1's nightly run, recorded status and user-timer installation, the release follow's timer pass (fabd/releasefollow.py), the export follow's timer pass that re-exports the live release (fabd/exportfollow.py), and the console follow's post-flip walk (fabd/consolefollow.py)",
+   "needs": [
+    "work",
+    "fabd"
+   ],
+   "settings": [
+    "releasenightly",
+    "releasefollow",
+    "exportfollow",
+    "consolefollow"
+   ],
+   "routes": [
+    "fab release"
+   ]
+  },
+  "fab-storage": {
+   "kind": "plug-in",
+   "doc": "scratch placement and archive restoration, declared work filesystems and the storage matrix; reclamation remains old-owned",
+   "needs": [
+    "fabd"
+   ],
+   "settings": [
+    "scratch",
+    "scratch_evict",
+    "storage"
+   ],
+   "routes": [
+    "fab scratch",
+    "fab storage-matrix"
+   ]
+  },
+  "fab-sources": {
+   "kind": "plug-in",
+   "doc": "the source mirror and source-resolution front, using the existing fab store settings",
+   "needs": [
+    "fabd"
+   ],
+   "settings": [
+    "fab.store",
+    "mirror_refresh"
+   ],
+   "routes": [
+    "fab mirror",
+    "fab src"
+   ]
+  },
+  "chat": {
+   "kind": "plug-in",
+   "doc": "rooms, DMs, waits and delivery",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "chat",
+    "chat_signing",
+    "chatnode",
+    "beacon_doorbell",
+    "beacons",
+    "wake",
+    "subaddress",
+    "pull_delivery",
+    "needs_act",
+    "meld"
+   ],
+   "routes": [
+    "fleet chat",
+    "fleet dm",
+    "fleet beacons"
+   ],
+   "members": {
+    "judge.rungs": [
+     "beacon-stopped"
+    ]
+   }
+  },
+  "quota": {
+   "kind": "plug-in",
+   "doc": "the provider and quota model's reads: the declared accounts joined with the logins this machine holds, the codex homes, the codex proxy's pool and its seat capacity, the declared inventory's writer (`fleet accounts set`, `rm`, `seed`), costprobe's refusal naming the hub-cost book, and `fleet burn`: the posting pass's flags and pool records with the resident's fold of the native usage history, the capacity roster and the longtail certification door over fleetd's own seat readers and its own certification store, the resident pace producer that re-produces the common capacity record and holds it for those reads with the one pool fold every family's pool figures read, the resident native usage reader that appends each Claude account's windows to the history that producer reads, `fleet creds` and its per-account table, `fleet proxywatch proof` (a proxy seat's runtime proof and canary result from the posting pass's record), and the posting pass itself resident on fleetd's clock, with its outbox and cooldown rows, its sidecar meter pop, its codex budget and runway over the proxy-usage fold, its burn-flag fold into `fleet burn`'s snapshot, and the vendor-meter headroom reader that probes each proxy seat's own vendor credential for pools the pane host's logins cannot answer",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "quota",
+    "accounts",
+    "codex",
+    "codexhomes",
+    "burn",
+    "burnflags",
+    "providers",
+    "capacity_pool",
+    "codexpace",
+    "codexbudget",
+    "proxyusage",
+    "proxydrift",
+    "contextcost",
+    "agentcost",
+    "tokencost",
+    "claudepace",
+    "clock",
+    "lane_plan",
+    "proxywatch",
+    "seat_availability",
+    "switchrule",
+    "pacefold",
+    "paceloop",
+    "poolfold",
+    "moneyread",
+    "usageread",
+    "orcaread",
+    "vendorread",
+    "golimits",
+    "goallowance",
+    "usagestated"
+   ],
+   "routes": [
+    "fleet accounts",
+    "fleet codex",
+    "fleet creds",
+    "fleet costprobe",
+    "fleet burn",
+    "fleet proxywatch",
+    "fleet proxywatch proof"
+   ]
+  },
+  "advisor": {
+   "kind": "plug-in",
+   "doc": "fab advisor: a lane's help asks and their cap",
+   "needs": [
+    "chat"
+   ],
+   "settings": [
+    "advisor"
+   ],
+   "routes": [
+    "fab advisor"
+   ]
+  },
+  "meetings": {
+   "kind": "plug-in",
+   "doc": "meetings: the record of a meld from invite to outcome",
+   "needs": [
+    "chat"
+   ],
+   "settings": [
+    "meeting"
+   ],
+   "routes": []
+  },
+  "models": {
+   "kind": "plug-in",
+   "doc": "the owner's model lifecycle table the Models page reads: its role vocabulary, the live assignment, rank, the agent door's proposals, the scorecard file and the ranked reviewer tree (`fleet models`)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "models",
+    "routing.filter_stopped_families"
+   ],
+   "routes": [
+    "fleet models"
+   ]
+  },
+  "reviews": {
+   "kind": "plug-in",
+   "doc": "review rows and their windows: a handoff to another seat and its verdict, native owed snapshot reads, plus non-authoritative preread reports and optional recipient notifications. Its review.* keys sit with the seats piece, which owns that prefix here",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "dispatches"
+   ],
+   "routes": [
+    "fab dispatch",
+    "fab owed",
+    "fab preread",
+    "fab review"
+   ]
+  },
+  "seats": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. seat records, census and lifecycle verbs",
+   "needs": [
+    "fleetd",
+    "hooks"
+   ],
+   "settings": [
+    "seats",
+    "seat",
+    "harness",
+    "proxy",
+    "fleet_reboot",
+    "fleet_drain",
+    "fleet_wake",
+    "mcp",
+    "agentmint",
+    "launch.workspace_",
+    "seathooks",
+    "seatevents",
+    "seatdoctor",
+    "review"
+   ],
+   "members": {
+    "judge.rungs": [
+     "seat-identity",
+     "interrupt-note"
+    ]
+   },
+   "routes": [
+    "fleet seat",
+    "fleet launch",
+    "fleet who",
+    "fleet fleet",
+    "fleet proc",
+    "fleet harness",
+    "fleet fixedtext",
+    "fleet claude-changes",
+    "fleet doctor"
+   ]
+  },
+  "said-done": {
+   "kind": "plug-in",
+   "doc": "said versus done: each promise in a seat's own reply, read at Stop, whether an act in that turn or a later one started it, its rating per seat in `fleet q heal`, and one keyed line to the seat when a promise ages unstarted",
+   "needs": [
+    "bones",
+    "hooks",
+    "compaction"
+   ],
+   "settings": [
+    "saiddone"
+   ],
+   "routes": []
+  },
+  "mood": {
+   "kind": "plug-in",
+   "doc": "a seat's mood, the capacity line, one seat's free slots (`fleet identity free-slots`) and the capacity board: its per-project board, the cap words' door, rule table and resident probe",
+   "needs": [
+    "seats"
+   ],
+   "settings": [
+    "mood",
+    "feedback",
+    "capacity",
+    "evenpace",
+    "face",
+    "hookless"
+   ],
+   "routes": [
+    "fleet seat mood",
+    "fleet seat face",
+    "fleet identity free-slots",
+    "fleet capacity"
+   ]
+  },
+  "sessions": {
+   "kind": "plug-in",
+   "doc": "session recall, now and handoff notes, the retired `fleet prune` spelling answered by name (`cv prune`), and the training-corpus backup of every transcript (`fleet corpus backup` and the door's fleet-corpus-backup timer)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "sessions",
+    "handoff",
+    "experts",
+    "now",
+    "corpus",
+    "ram.work_tmp"
+   ],
+   "routes": [
+    "fleet session",
+    "fleet sessions",
+    "fleet search",
+    "fleet capsule",
+    "fleet cmd",
+    "fleet now",
+    "fleet handoff",
+    "fleet prune",
+    "fleet transcript",
+    "fleet corpus backup"
+   ]
+  },
+  "compaction": {
+   "kind": "plug-in",
+   "doc": "the block a seat gets after a compaction",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "carry",
+    "compaction",
+    "fold",
+    "unsourced",
+    "workingset"
+   ],
+   "routes": []
+  },
+  "autoswitch": {
+   "kind": "plug-in",
+   "doc": "the Claude account autoswitch: the door's fleet-autoswitch timer and path unit run `fleet autoswitch`, served by fleetd: the alias's account is gauged, the pick is the pace rule's, the switch is Orca's own account select, and the alias is retargeted and verified",
+   "needs": [],
+   "settings": [
+    "autoswitch",
+    "accounts.fleet_home_"
+   ],
+   "routes": [
+    "fleet autoswitch"
+   ]
+  },
+  "calibration": {
+   "kind": "plug-in",
+   "doc": "rule calibration: label each firing by what the seat did next and tune the rule, on the resident's clock behind calibrate.enabled",
+   "needs": [
+    "guidance"
+   ],
+   "settings": [
+    "calibrate"
+   ],
+   "routes": []
+  },
+  "w0": {
+   "kind": "plug-in",
+   "doc": "W0 offline validator, read-only inventory and native no-charge estate/control rounds with frozen catalogs; no paid runtime or release authority",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "w0",
+    "w0control",
+    "w0estate",
+    "w0plan",
+    "w0round"
+   ],
+   "routes": [
+    "fleet w0 validate",
+    "fleet w0 dry-round"
+   ]
+  },
+  "burndown": {
+   "kind": "plug-in",
+   "doc": "the ledger's daily burn-down tick: one day row of open, opened, closed and net per project",
+   "needs": [],
+   "settings": [
+    "burndown"
+   ],
+   "routes": []
+  },
+  "scoreboard": {
+   "kind": "plug-in",
+   "doc": "the number board: one `fab score refresh` pass reading each declared metric's source once and publishing fleetd's snapshot, and the bare `fab score` that reads it",
+   "needs": [
+    "fleetd",
+    "landmeter"
+   ],
+   "settings": [
+    "scoreboard."
+   ],
+   "routes": [
+    "fab score"
+   ]
+  },
+  "stale": {
+   "kind": "plug-in",
+   "doc": "the aged-work sweep: one housekeeping pass over the open task ledgers, one digest per owner to the alerts room, and the door's fleet-stale-bot timer",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "stale"
+   ],
+   "routes": [
+    "fleet stale"
+   ]
+  },
+  "tuning": {
+   "kind": "plug-in",
+   "doc": "the bracketed-tuning read: each oscillating knob's live value, its strict and loose edges and the sensors that fire, and the door's fleet-tuning-watch timer",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "tuning"
+   ],
+   "routes": [
+    "fleet tuning"
+   ]
+  },
+  "upstream-watch": {
+   "kind": "plug-in",
+   "doc": "the daily Claude Code upstream content watch, run by the door's fleet-upstream-watch timer; bounded sources and post-before-cursor state",
+   "needs": [
+    "fleetd",
+    "chat"
+   ],
+   "settings": [
+    "upstream_watch"
+   ],
+   "routes": [
+    "fleet upstream-watch"
+   ]
+  },
+  "guidance": {
+   "kind": "plug-in",
+   "doc": "the whisper: the right rule at the prompt",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "inject",
+    "whisper",
+    "learning",
+    "reflex"
+   ],
+   "routes": [
+    "fleet inject",
+    "fleet injectbudget",
+    "fleet reflex"
+   ]
+  },
+  "relevance": {
+   "kind": "plug-in",
+   "doc": "the relevance scorer the whisper may ask",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "relevance"
+   ],
+   "routes": []
+  },
+  "history": {
+   "kind": "plug-in",
+   "doc": "elder notes and the authored chain (fleet elder, fab ship)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "history",
+    "ship",
+    "work",
+    "secret_guard"
+   ],
+   "routes": [
+    "fleet elder",
+    "fab ship"
+   ]
+  },
+  "store": {
+   "kind": "plug-in",
+   "doc": "the rules store (fleet store get, resolve, add, confirm and the rest) and the MEMORY.md index cap over it (fleet index cap), read and written by the hook host's store owner",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "store",
+    "constitution"
+   ],
+   "routes": [
+    "fleet index",
+    "fleet index cap",
+    "fleet store add",
+    "fleet store confirm",
+    "fleet store counts",
+    "fleet store coverage",
+    "fleet store demote",
+    "fleet store doctor",
+    "fleet store events",
+    "fleet store evidence",
+    "fleet store gates",
+    "fleet store get",
+    "fleet store gloss",
+    "fleet store keywords",
+    "fleet store lint",
+    "fleet store list",
+    "fleet store miss",
+    "fleet store noise",
+    "fleet store pin",
+    "fleet store pinned",
+    "fleet store practice",
+    "fleet store reject",
+    "fleet store rescope",
+    "fleet store resolve",
+    "fleet store retract",
+    "fleet store retire",
+    "fleet store revise",
+    "fleet store supersede",
+    "fleet store warrant",
+    "fleet store whispers",
+    "fleet store xrev-clear"
+   ]
+  },
+  "store-backup": {
+   "kind": "plug-in",
+   "doc": "the rules store's local backup age",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "store_backup"
+   ],
+   "routes": [
+    "fleet store backup"
+   ]
+  },
+  "slice-limits": {
+   "kind": "plug-in",
+   "doc": "agents.slice's derived limits and the seat slices' quota period (`fab slice-limits`; the release door applies them), the resident's tier guard that moves an unnamed systemd-run unit out of the desktop's slice, fleet's own services' slice and its census (written by the release door), and the box-weight drop-ins every agent-side unit reads (written by the release door)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "slicelimits",
+    "seatlimits",
+    "tierguard",
+    "servicetier",
+    "fabunits",
+    "box_weight"
+   ],
+   "routes": [
+    "fab slice-limits"
+   ]
+  },
+  "proxy-address": {
+   "kind": "plug-in",
+   "doc": "the address watcher: a seat proxy's upstream socket on a local address that left this node is noticed as a netlink event and the proxy is restarted, the proxy-answers follower on the same thread (a seat proxy whose own answers turned to upstream transit failures is restarted, re-probed and its lead told once), and the off-peak gate (the marked `disabled:` line in a seat proxy's config.yaml while its vendor bills at peak)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "proxyaddr",
+    "proxyanswers",
+    "proxy429",
+    "offpeak"
+   ],
+   "routes": [
+    "fleet proxywatch addr",
+    "fleet offpeak"
+   ]
+  },
+  "projects": {
+   "kind": "plug-in",
+   "doc": "the project registry's writer (fleet projects: the board, add, state, residency, credhome, forget, restore, repoint, move, publish; fleet team set: a project's authored team), the project-roots catalog and each project's ship mode (fleet ship mode)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "project_move",
+    "project_state",
+    "projects",
+    "ship.mode_by_project",
+    "ship.carveouts_by_project",
+    "ship.fast_"
+   ],
+   "routes": [
+    "fleet projects",
+    "fab catalog",
+    "fleet ship",
+    "fleet team set"
+   ]
+  },
+  "work": {
+   "kind": "plug-in",
+   "doc": "the lane board (fab work list): leases, rooms, custody and landedness over the old CLI's own files; native leak guard birth and managed conversion (fab work install-guard)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "work.trunk_index_timeout_s",
+    "work.legacy_lock_skew_s",
+    "work.git_kept_bytes",
+    "work.git_kept_s",
+    "work.board_kept_s",
+    "work.board_stale_max_s",
+    "work.stale_behind",
+    "work.stale_idle_days",
+    "work.git_watch_max",
+    "vcs",
+    "identity_guard",
+    "devtool_guard",
+    "private_names",
+    "retired_word",
+    "hardcode"
+   ],
+   "routes": [
+    "fab work"
+   ],
+   "members": {
+    "judge.rungs": [
+     "lease-expiry",
+     "lease-lost"
+    ]
+   }
+  },
+  "task": {
+   "kind": "plug-in",
+   "doc": "the task ledger reads (`fab task show`, `list`) and its native writes (including `fab task update` for priority and `fab task report` for durable producer events), the harness task lists' settle pass over that record (`fab task mirror` and its timer), plus the fleet-wide lane board joined to them (`fleet lanes`): the one task fold and the lane board's work facts, served by fleetd over the fab home",
+   "needs": [
+    "fleetd",
+    "work"
+   ],
+   "settings": [
+    "task.due_move_max_h",
+    "task.stale_claim_h",
+    "tasks",
+    "taskkey",
+    "read.budget_bytes",
+    "lanes",
+    "task_mirror"
+   ],
+   "routes": [
+    "fab task",
+    "fleet lanes"
+   ]
+  },
+  "agentmap": {
+   "kind": "plug-in",
+   "doc": "the agent map (`fleet map`, the console's Map and Home map, the owner-ask map block): one resident index over the store, tasks, journals, docs, chat, cv and the verbs, and the physical box map as a region",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "map",
+    "repeat"
+   ],
+   "routes": [
+    "fleet map"
+   ]
+  },
+  "contextloop": {
+   "kind": "plug-in",
+   "doc": "one seat's context loop (`fleet loop`, the console's Loop page): its requests, compactions, floor and a replay, read from its own transcript",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "loop"
+   ],
+   "routes": [
+    "fleet loop"
+   ]
+  },
+  "toolsecrets": {
+   "kind": "plug-in",
+   "doc": "team-tool secrets (`fleet secrets`: put, run, list): the scoped boundary, its vault and the exec that hands a bound tool its value",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "tool_secrets"
+   ],
+   "routes": [
+    "fleet secrets"
+   ]
+  },
+  "bones": {
+   "kind": "plug-in",
+   "doc": "fleetd's kernel (docs/bones.md): an event log over existing records' cursors, named projections and views read by `fleet q` (waits, trace), edge-triggered subscriptions that wake a seat through one keyed DM row, obligations with remedies and a recorded outcome, replay; lands, main, main-red -> fix-red, lanes from cv, the pulse line; self-healing (each check and rule measured against what it catches, unearned ones to the lead); precompute's flags kept fresh and forced, and `fleet precompute` status and refresh over the same refresher; the helper pool (an idle helper seat takes the next pooled row on its own)",
+   "needs": [
+    "fleetd",
+    "land"
+   ],
+   "settings": [
+    "bones.",
+    "defaultoff.",
+    "goal.main.",
+    "precompute.",
+    "heal.",
+    "pressurewatch.",
+    "stack.",
+    "sensors.",
+    "helperpool."
+   ],
+   "routes": [
+    "fleet q",
+    "fleet heal",
+    "fleet precompute",
+    "fab projections"
+   ]
+  },
+  "landmeter": {
+   "kind": "plug-in",
+   "doc": "the land meter (`fleet land meter`, `fleet q lands`, the capacity board's land line, the console Pulse page's Land meter tile): commit-to-main latency, proof minutes, main red minutes, pre-push CPU against land.target.*, rung CPU-seconds per land with its day median and the commit that added each top module, the red cap land.red_minutes_cap_per_day, one [ACT] row per breach episode, one row per late land to the owner of its cause (`land.late.*`), and `fleet landproj` (whether that view is current)",
+   "needs": [
+    "fleetd",
+    "land"
+   ],
+   "settings": [
+    "land.meter.",
+    "land.late.",
+    "land.target.",
+    "land.red_minutes_cap_per_day",
+    "landproj."
+   ],
+   "routes": [
+    "fleet land meter",
+    "fleet landproj"
+   ]
+  },
+  "toolkit": {
+   "kind": "plug-in",
+   "doc": "the team's toolkit list (`fleet tools`), read from the shipped piece catalog and routes.json, and the wired-capability self-index (`fleet capabilities`)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [],
+   "routes": [
+    "fleet tools",
+    "fleet capabilities"
+   ]
+  },
+  "owner": {
+   "kind": "plug-in",
+   "doc": "the owner's surfaces: away and back, decision cards, asks, whoami notes, the lane notes the board reads (`fleet note`), the web page and its config writer (`fleet configs edit` and `restore`), phone pushes (`fleet notify push`), goals follow-through, and the clarity die (`fleet clarity check|rules|skill` over the same rule table asks are judged by)",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "away",
+    "decide",
+    "asks",
+    "clarity",
+    "owner_web",
+    "owner.global_dir",
+    "notify",
+    "follow",
+    "goalloop",
+    "goals"
+   ],
+   "routes": [
+    "fleet configs edit",
+    "fleet configs restore",
+    "fleet decide",
+    "fleet asks",
+    "fleet away",
+    "fleet back",
+    "fleet whoami",
+    "fleet interview",
+    "fleet note",
+    "fleet notify",
+    "fleet clarity",
+    "fleet step",
+    "fab goal"
+   ]
+  },
+  "friction": {
+   "kind": "plug-in",
+   "doc": "the resident friction owner: the refusal census from ledger cursors and the autopilot pass filing through the task door",
+   "needs": [
+    "fleetd",
+    "hooks"
+   ],
+   "settings": [
+    "frictionpilot",
+    "telemetry"
+   ],
+   "routes": [
+    "fleet friction",
+    "fleet friction breaks",
+    "fleet friction cost",
+    "fleet friction dial",
+    "fleet friction outcome",
+    "fleet friction record"
+   ]
+  },
+  "gc": {
+   "kind": "plug-in",
+   "doc": "the resident gc loop: the retention table and retire-rooms, its work gc, work reap and worktree gc doors, the disk step (declared class retention, the RAM-scratch archive, the empty-slice reap), the pack-index step (every pack named in its multi-pack-index) and the trash-reap step (the one step that DELETES: entries under trash.root past trash.retention_days, or oldest-first past trash.min_age_h when free space trips trash.alarm_free_pct), one pass on the resident's clock; off, no pass runs",
+   "needs": [
+    "fleetd",
+    "chat"
+   ],
+   "settings": [
+    "gcloop",
+    "disk",
+    "gc.protected_paths",
+    "gc.moves_ledger",
+    "trash",
+    "memory"
+   ],
+   "routes": [
+    "fleet gc",
+    "fleet chat retire-rooms"
+   ]
+  },
+  "incidents": {
+   "kind": "plug-in",
+   "doc": "staged resident probe-remedy-page owner, memory cursors and small durable episodes; unsupported owners are explicit UNKNOWN fallbacks (docs/incidents.md)",
+   "needs": [
+    "fleetd",
+    "pause",
+    "owner"
+   ],
+   "settings": [
+    "incidents",
+    "tmp_quota"
+   ],
+   "routes": [
+    "fleet incidents",
+    "fleet tmp-quota"
+   ]
+  },
+  "pause": {
+   "kind": "plug-in",
+   "doc": "pauses, declared-dark records and the timer health they read",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "pause",
+    "health",
+    "timerhealth"
+   ],
+   "routes": [
+    "fleet pause"
+   ]
+  },
+  "console": {
+   "kind": "plug-in",
+   "doc": "the owner's web console",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "console",
+    "user",
+    "web"
+   ],
+   "routes": []
+  },
+  "eval": {
+   "kind": "plug-in",
+   "doc": "lab eval: eval campaign status",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "eval"
+   ],
+   "routes": [
+    "lab eval"
+   ]
+  },
+  "fab-nodes": {
+   "kind": "plug-in",
+   "doc": "node care: gc, maintenance, booking, waking, wants and the disk duty",
+   "needs": [
+    "fabd"
+   ],
+   "settings": [],
+   "routes": [
+    "fab gc",
+    "fab maint",
+    "fab node",
+    "fab book",
+    "fab wake",
+    "fab want",
+    "fab disk"
+   ]
+  },
+  "land": {
+   "kind": "plug-in",
+   "doc": "Prospective composed-tree verification and detached receipts before push; keeper health observations never schedule work.",
+   "needs": [
+    "fabd"
+   ],
+   "settings": [
+    "push.zero_run_answer",
+    "push.not_the_tree_answer",
+    "push.rerun_after_merge",
+    "land.red_fix_window_min",
+    "land.red_curing_extension_min",
+    "land.export_check_concurrency",
+    "push.tests_",
+    "push.fix_",
+    "push.plain_tests",
+    "push.plain_unchecked_answer",
+    "push.red_answer_s",
+    "push.red_confirm_quiet",
+    "push.answer_",
+    "push.refusal_widen",
+    "push.preflight_smoke",
+    "push.owner_ask_lint",
+    "push.preflight_modules",
+    "push.preflight_wall_s",
+    "push.lease_fence",
+    "push.lane_base",
+    "push.gate_priority",
+    "land.fast.python",
+    "land.fast.fab_cancel_wait_s",
+    "land.push_verdict_note_chars",
+    "shared_history.catch_up_timeout_s",
+    "pushhook.freeze_hooks_dir",
+    "pushhook.census_repoint",
+    "keeper_lag",
+    "land.fast.trunk_move_retries",
+    "land.fast.note_max_chars",
+    "land.fast.conflict_delivery",
+    "land.fast.read_notify",
+    "land.fast.lander_seat",
+    "land.run.",
+    "land.git.",
+    "land.station.",
+    "land.ticket.",
+    "land.row.",
+    "land.read.",
+    "land.retry_caused_when_main_touches",
+    "land.held_refs",
+    "land.bnw_lease",
+    "land.push_land_paths_max",
+    "tasks.trunk_keeper.",
+    "gate.",
+    "land.phases.",
+    "land.project_lands.",
+    "push.removal_manifests"
+   ],
+   "routes": [
+    "fab trunk",
+    "fleet pr",
+    "fleet land",
+    "fleet land lease",
+    "fleet plainland",
+    "fab landmerge",
+    "fab land",
+    "fab train",
+    "fab gate",
+    "fab ci",
+    "fab ci trunk",
+    "fab compose",
+    "fab derive",
+    "fab modules",
+    "fab testset"
+   ]
+  },
+  "sharedff": {
+   "kind": "plug-in",
+   "doc": "the shared checkout following main (`fleet shared-ff` and the resident's timer), the same step `fleet land` takes after a land",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "shared_ff",
+    "shared_checkout.restore_seat"
+   ],
+   "routes": [
+    "fleet shared-ff"
+   ]
+  },
+  "credential-read": {
+   "kind": "plug-in",
+   "doc": "the credential-read rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.credential_"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "credential-read"
+    ]
+   }
+  },
+  "force-push": {
+   "kind": "plug-in",
+   "doc": "the force-push rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.trunk_branches"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "force-push"
+    ]
+   }
+  },
+  "pkill-pattern": {
+   "kind": "plug-in",
+   "doc": "the pkill-pattern rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "pkill-pattern"
+    ]
+   }
+  },
+  "public-push": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The public-push rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.outward_allowed",
+    "judge.public_repos",
+    "judge.visibility_cache"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "public-push"
+    ]
+   }
+  },
+  "seat-attribution": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The seat-attribution rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.attribution_"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "seat-attribution"
+    ]
+   }
+  },
+  "shared-checkout": {
+   "kind": "plug-in",
+   "doc": "the shared-checkout rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.rail_profile"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "shared-checkout"
+    ]
+   }
+  },
+  "stash-lane": {
+   "kind": "plug-in",
+   "doc": "the stash-lane rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "stash-lane"
+    ]
+   }
+  },
+  "owner-door": {
+   "kind": "plug-in",
+   "doc": "the owner-door rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.owner_"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "owner-door"
+    ]
+   }
+  },
+  "sidechain-beacon": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The sidechain-beacon rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "chat"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "sidechain-beacon"
+    ]
+   }
+  },
+  "actions": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The actions rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.actions_",
+    "argv_guard.actions_workflow_runs"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "actions"
+    ]
+   }
+  },
+  "pane-typing": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The pane-typing rung and the send custody it admits its own Enter on; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "pane.custody_"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "pane-typing"
+    ]
+   }
+  },
+  "hub-cost": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The hub-cost rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "hub_cost",
+    "hub_compute",
+    "tools"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "hub-cost"
+    ]
+   }
+  },
+  "call-nice": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The call-nice rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.call_nice"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "call-nice"
+    ]
+   }
+  },
+  "subagent-cap": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The subagent-cap rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "subagent_cap"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "subagent-cap"
+    ]
+   }
+  },
+  "fable-spawn": {
+   "kind": "plug-in",
+   "doc": "the fable-spawn rung, which refuses a spawn naming a Fable model while capacity.fable_lanes_allowed is off; on by default; docs/hook-rungs.md says why it is on",
+   "needs": [
+    "hooks",
+    "mood"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "fable-spawn"
+    ]
+   }
+  },
+  "class-brief": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The class-brief rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "classbrief"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "class-brief"
+    ]
+   }
+  },
+  "spawn-lastgood": {
+   "kind": "plug-in",
+   "doc": "The spawn door's last-good note (rules/spawn_lastgood.ts over the git.path_log fact): a build or fix brief that names repository paths gets one note with the last commits on each, a revert marked; it never refuses and never waits (spawn_door.lastgood.budget_ms). On through the arc culture's adds; spawn_door.lastgood.enabled is its rollback",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "spawn_door"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "spawn-lastgood"
+    ]
+   }
+  },
+  "angle-wait": {
+   "kind": "plug-in",
+   "doc": "The angle-wait rung: a session waiting on one job past angles.wait_s reads one line naming the diagnosis angles its own calls have not used this hour, with the command for each; on through the arc culture's adds. docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "angles"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "angle-wait"
+    ]
+   }
+  },
+  "file-write": {
+   "kind": "plug-in",
+   "doc": "Protected host/Judge writes, destructive Git operations and shared checkout writes",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "judge.check_ignore_timeout_ms",
+    "judge.protected_write_paths",
+    "judge.authorized_write_paths",
+    "judge.node_host_writes",
+    "judge.hub_host_writes",
+    "judge.stale_git_lock_min_age_s",
+    "instructions.max_lines"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "file-write"
+    ]
+   }
+  },
+  "quote-check": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The quote-check rung and the record of the owner's own words it reads; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "quote_check"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "quote-check"
+    ]
+   }
+  },
+  "mood-ask": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The mood-ask rung: a seat whose check-in is older than mood.ask_every_s is asked for its mood once per span; docs/hook-rungs.md \"Mood steers\" records its scope",
+   "needs": [
+    "hooks",
+    "mood"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "mood-ask"
+    ]
+   }
+  },
+  "capacity-note": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The capacity-note rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "mood"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "capacity-note"
+    ]
+   }
+  },
+  "drain-note": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The drain-note rung: a TaskStop on a working builder with uncommitted work says what it holds; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "drain-note"
+    ]
+   }
+  },
+  "stop-midland": {
+   "kind": "plug-in",
+   "doc": "the stop-midland rung: a TaskStop on a subagent whose lane has a land in flight is refused, naming the lane and the land's age; docs/hook-rungs.md says why it is on",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "stop-midland"
+    ]
+   }
+  },
+  "stop-quiet": {
+   "kind": "plug-in",
+   "doc": "the stop-quiet rung: a TaskStop on a lane that said something inside lane_ledger.stop_quiet_min is refused, naming its last line and that line's age, unless the stop carries --force; docs/hook-rungs.md says why it is on",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "stop-quiet"
+    ]
+   }
+  },
+  "plan-pace": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The plan-pace rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "planpace."
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "plan-pace"
+    ]
+   }
+  },
+  "door-notes": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The door-notes rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "door",
+    "doors"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "door-notes"
+    ]
+   }
+  },
+  "record": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The record rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "record"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "record"
+    ]
+   }
+  },
+  "transcript-read": {
+   "kind": "plug-in",
+   "doc": "the transcript-read rung: a hand grep or read of a transcript home is answered with the `cv` verb that does the job; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "transcript-read"
+    ]
+   }
+  },
+  "skill-cue": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The skill-cue rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "skills",
+    "door.skill_rows"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "skill-cue"
+    ]
+   }
+  },
+  "meld-first": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The meld-first rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "meetings"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "meld-first"
+    ]
+   }
+  },
+  "owed-asks": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The owed-asks rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "owner"
+   ],
+   "settings": [
+    "owed_asks"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "owed-asks"
+    ]
+   }
+  },
+  "lead-hand": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The lead-hand rung: a lead seat past its hand acts in a window reads one line routing the build to a subagent; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "lead"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "lead-hand"
+    ]
+   }
+  },
+  "chat-delivery": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The chat-delivery rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "chat"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "chat-delivery"
+    ]
+   }
+  },
+  "silent-drop": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The silent-drop rung, which offers a proxy seat's turn end to the silent-drop pass in place of the retired fleet-silent-drop timer; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "seats"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "silent-drop"
+    ]
+   }
+  },
+  "stop-clean": {
+   "kind": "plug-in",
+   "doc": "Retains configured inbox and beacon safety holds in every culture; reply style and sensor blocks remain opt-in. The stop-clean rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "stop_guard",
+    "stopguard"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "stop-clean"
+    ]
+   }
+  },
+  "session-start": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The session-start rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [
+    "seats_advice"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "session-start"
+    ]
+   }
+  },
+  "compaction-block": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The compaction-block rung; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "compaction"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "compaction-block"
+    ]
+   }
+  },
+  "refocus": {
+   "kind": "plug-in",
+   "doc": "Legacy opt-in; inactive by default. The refocus rung: the owner's open directives on every prompt and the goal on its cadence, and the owner's questions a closed card or his words may answer; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "compaction"
+   ],
+   "settings": [
+    "refocus",
+    "owner_directives",
+    "owner_asks"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "refocus"
+    ]
+   }
+  },
+  "throughput": {
+   "kind": "plug-in",
+   "doc": "the launched-job reflex: `fleet throughput`'s open obligations, a transcript's rate readings and the measured reference per job class, both stores under this release's state root",
+   "needs": [
+    "seats"
+   ],
+   "settings": [],
+   "routes": [
+    "fleet throughput"
+   ]
+  },
+  "superfan": {
+   "kind": "plug-in",
+   "doc": "the anomaly watchers fleetd runs over its own store (`fleet superfan`): the pass, its outcomes and overlay files, the local model router a judge call reaches, and the door's fleet-superfan timer",
+   "needs": [
+    "seats"
+   ],
+   "settings": [
+    "superfan"
+   ],
+   "routes": [
+    "fleet superfan"
+   ]
+  },
+  "utilization": {
+   "kind": "plug-in",
+   "doc": "the node utilization pass: one pass reads `fab capacity --json` and `fab status --json`, records every node's cores granted against its claim ceiling, free cores and slots, load, memory, CPU pressure and GPUs in a bounded ring, and pages the routing rule when work ran on a secondary node while a build-primary node had room; the door's fab-utilization timer",
+   "needs": [
+    "fabd",
+    "chat"
+   ],
+   "settings": [
+    "utilization"
+   ],
+   "routes": [
+    "fleet utilization"
+   ]
+  },
+  "vitals": {
+   "kind": "plug-in",
+   "doc": "every box's schema-1 vitals: the publishing pass (`fleet vitals collect` with its on-box probe), its cores state and its optional timer, and the fab program the pass runs (forge.fab_cli)",
+   "needs": [
+    "seats"
+   ],
+   "settings": [
+    "vitals",
+    "forge.fab_cli"
+   ],
+   "routes": [
+    "fleet vitals"
+   ]
+  },
+  "queue": {
+   "kind": "plug-in",
+   "doc": "Passive authored task queue and its custody writer, the placement door that puts a listed row on a seat with room as a claim on the row (`fab task place`, the book `fleet q places`), with main's planner read-out carried read-only and the lead tick; no scheduling or staging.",
+   "needs": [],
+   "settings": [
+    "runnext",
+    "burst",
+    "custody",
+    "plan",
+    "planner",
+    "places"
+   ],
+   "routes": [
+    "fleet plan"
+   ]
+  },
+  "notary": {
+   "kind": "plug-in",
+   "doc": "the notary read (`fleet notary status|digest`, the console Seats page's Notary card): a seat's proxy notary log, checked against the heads fabd's witness keeps",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "notary"
+   ],
+   "routes": [
+    "fleet notary"
+   ]
+  },
+  "keeper": {
+   "kind": "plug-in",
+   "doc": "A recut's keeper writer and a seat's standing helpers: the keeper session's background results reach the lead by code (the prompt door blocks the notice before any model request), its drain ends by itself, and a declared helper moves to the lead at the instant of the recut with one owner of the inbox at a time. The rung's Stop note asks the seat's session to start a declared helper; docs/hook-rungs.md records its scope",
+   "needs": [
+    "hooks",
+    "seats"
+   ],
+   "settings": [
+    "keeper",
+    "helpers"
+   ],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "keeper"
+    ]
+   }
+  },
+  "fire": {
+   "kind": "plug-in",
+   "doc": "supervised trajectories (fire/: `fleet fire`, the driver, the SDK bridge, competencies; records under <fleet home>/_global/fire), and the cure-a-red trigger",
+   "needs": [],
+   "settings": [
+    "fire"
+   ],
+   "routes": [
+    "fleet fire"
+   ]
+  },
+  "memory-stamp": {
+   "kind": "plug-in",
+   "doc": "the memory-stamp rung: stamps each Claude Code memory write with its date and source so the memory sweep can age circumstantial notes; docs/hook-rungs.md says why it is on",
+   "needs": [
+    "hooks"
+   ],
+   "settings": [],
+   "routes": [],
+   "members": {
+    "judge.rungs": [
+     "memory-stamp"
+    ]
+   }
+  },
+  "removal-witness": {
+   "kind": "plug-in",
+   "doc": "the removal witness: `fleet toy witness --absent PROGRAM` runs the toy fleet with a program unreachable and counts every call that still reaches it, and the front switch's apply refuses without a fresh witness reading 0",
+   "needs": [
+    "fleetd"
+   ],
+   "settings": [
+    "removal_witness"
+   ],
+   "routes": [
+    "fleet toy witness"
+   ]
+  }
+ }
+}

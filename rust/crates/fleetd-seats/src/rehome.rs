@@ -1,0 +1,80 @@
+//! The pool-seat rehome law (meta row 89ac837f, 12-11 04:05Z): a pool seat lives on the fleet home, and `fleet seat
+//! rehome` moves it anywhere else only under a pin with an end and a reason.
+//!
+//! THE INCIDENT (12-10 10:56Z): two pool seats were rehomed by hand onto an Orca profile's config dir. Nothing said how
+//! long they were to stay, so they sat off the fleet home, and autoswitch, which moves an off-home seat back only at its
+//! wall or by reset order, kept being refused while they had background work. gen3's rehome (`fleetd/seats/verbs.py:1417`)
+//! and gen5's port took any absolute directory.
+//!
+//! WHO IS A POOL SEAT: every seat that is not project-homed. A seat is project-homed when its record's `project` is a
+//! `project=` word of `capacity.homed_pools`, or when the account its current home is on is one of the owner's
+//! `switchrule.excluded_homes`. Those are the settings autoswitch's own project-homed exclusion reads, so this law
+//! declares no second list. The second clause covers a project whose seats' project name is not the pool's (seats
+//! on `d@` under a project name that pool does not carry).
+//!
+//! THE PIN: `rehome_pin` on the seat record, `{until, because, home, at, by}` with `until` in epoch seconds. Autoswitch
+//! (fleetd-planner `autoswitch::off_home`) does not count a seat as off-home while its pin holds, and moves it back onto
+//! the fleet home at its turn end once the pin has expired. Any move onto the fleet home ends the pin.
+
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+
+/// The seat record field a pinned rehome writes and autoswitch reads.
+pub const PIN_FIELD: &str = "rehome_pin";
+
+/// The projects homed to their own team accounts: each `project=` word of `capacity.homed_pools`
+/// (`POOL=FAMILY:ACCOUNT[+ACCOUNT]:project=NAME`, the shape fleetd-planner's publisher reads).
+pub fn homed_projects(pools: Option<&Value>) -> Vec<String> {
+    words(pools).iter().filter_map(|w| w.split_once('=').map(|(_, spec)| spec))
+        .filter_map(|spec| spec.split(':').skip(2).find_map(|p| p.trim().strip_prefix("project=")).map(str::to_owned))
+        .filter(|p| !p.is_empty()).collect()
+}
+
+/// A words setting's entries, trimmed, empties dropped.
+pub fn words(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// The account a Claude config dir's own `.claude.json` names (`oauthAccount.emailAddress`), lowercased; None when it
+/// does not read or names none. Metadata only: no credential file is opened.
+pub fn account_of(home: &Path) -> Option<String> {
+    let bytes = crate::wake::read::read_regular(&home.join(".claude.json")).ok().flatten()?;
+    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
+    doc.get("oauthAccount")?.get("emailAddress")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase)
+}
+
+/// Why `record` is a project-homed seat, or None for a pool seat.
+pub fn project_homed(record: &Map<String, Value>, homed_projects: &[String], excluded_accounts: &[String]) -> Option<String> {
+    if let Some(p) = record.get("project").and_then(Value::as_str).filter(|p| homed_projects.iter().any(|h| h == p)) {
+        return Some(format!("its project {p} is homed (capacity.homed_pools)"));
+    }
+    let home = record.get("config_home").and_then(Value::as_str).filter(|h| !h.is_empty())?;
+    let account = account_of(Path::new(home))?;
+    excluded_accounts.iter().any(|e| e.eq_ignore_ascii_case(&account))
+        .then(|| format!("its home {home} is on {account}, a project-homed account (switchrule.excluded_homes)"))
+}
+
+/// The fleet home `accounts.fleet_home_path` names, `{fleet}` expanded to the fleet home (the global dir's parent) and a
+/// leading `~` to the user's home; None when unset.
+pub fn fleet_home(raw: Option<&Value>, global: &Path) -> Option<PathBuf> {
+    let raw = raw.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let fleet = global.parent().unwrap_or(global).to_string_lossy().into_owned();
+    let raw = raw.replace("{fleet}", &fleet);
+    Some(match raw.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+        None => PathBuf::from(raw),
+    })
+}
+
+/// Whether two paths name the same directory: by real path when both resolve, else as written.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// The pin record a pinned rehome writes.
+pub fn pin(until: f64, because: &str, home: &str, at: f64, by: &str) -> Value {
+    json!({"until": until, "because": because, "home": home, "at": at, "by": by})
+}

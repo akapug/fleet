@@ -1,0 +1,932 @@
+//! `fleet seat mood` (gen3 fleetd/seats/verbs.py `mood` 511-595, over fleetd/mood.py): a seat's check-in, happy to
+//! unhappy, and the face each reader shows for it.
+//!
+//! - `set <word> [--rating 1-5] [--why] [--win] [--blocker] [--lane] [--axis A=N --evidence A=LINE]...` records the CALLER's
+//!   check-in: its latest file `<state>/seat-mood/<key>.json` (left alone for a `--lane` check-in, which is the lane's) under
+//!   `<key>.checkin`'s lock, and one row in the history `<state>/seat-mood.jsonl` under the ledger's lock, rolled to `.1` past
+//!   `mood.ledger_roll_bytes` and sealed by its chain (gen3 `mood.record`, `_append`).
+//! - `rank [--days N] [--json]` counts each `pain:<slug>` a check-in's blocker, why or win names (`PainRank`).
+//! - `kudos <seat> <sticker> [--for REF] [--why TEXT]` gives a `mood.stickers` sticker to a seat, a kudos row in the same
+//!   history (gen3 `mood.give`). The seat's spelling is the register's; a seat the register lacks stands when the front's
+//!   roster knows the name (gen3 reads the chat roster, then the enrolled label).
+//! - bare `[SEAT] [--json]` rolls every registered seat up (`rollup`, `lines`, `dumps`): the newest reading, lane or not,
+//!   its measured reading past `mood.fresh_s`, and the fleet's count.
+//!
+//! The layout is gen3's, so the hooks' mood-ask (fleetd-hooks facts/mood.rs) and the old release read what this writes.
+//! `alive.mood` off answers `{"status": "disabled", "toggle": "mood"}` and writes nothing. Not here: the mood-obligations
+//! subscription (gen3 fleetd/bones/mood.py), a clock body of its own.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use fleetd_infra::duty::{CliAnswer, Roster};
+use fleetd_infra::fs::{chain, read_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{json, Map, Value};
+
+/// gen3 `verbs.py:358` `MOOD_USAGE`.
+pub const USAGE: &str = "usage: fleet seat mood [SEAT] [--json]\n       fleet seat mood set <word> [--rating 1-5] [--why \"...\"] [--win \"...\"] [--blocker \"...\"] [--lane NAME]\n                          [--axis <axis>=<1-100> --evidence <axis>=\"<one line>\"]...\n       fleet seat mood kudos <seat> <sticker> [--for <task/N|sha|row>] [--why \"...\"]\n       fleet seat mood rank [--days N] [--json]";
+
+/// level -> (word, face): the page's drawing, not policy (`mood.LEVELS`, `NO_READING`). The console's Home tile and Seats
+/// column draw the same faces (fleetd-console roster.rs `mood_rollup`).
+pub const LEVELS: [(i64, &str, &str); 5] = [
+    (5, "happy", "\u{1F604}"),
+    (4, "content", "\u{1F642}"),
+    (3, "so-so", "\u{1F610}"),
+    (2, "unhappy", "\u{1F641}"),
+    (1, "very unhappy", "\u{1F623}"),
+];
+const NO_READING: (&str, &str) = ("no reading", "\u{2754}");
+const WORD_MAX: usize = 24;
+const LINE_MAX: usize = 200;
+const KUDOS_KIND: &str = "kudos";
+/// One seat file read whole, and one history file (the live one or its `.1` roll), as the hooks' reader bounds them.
+const SEAT_FILE_MAX: u64 = 1 << 20;
+const HISTORY_MAX: u64 = 32 << 20;
+/// The most `mood.ledger_roll_bytes` takes, whatever the catalog allows: a ledger rolls once it is past the setting, so
+/// it grows past it by one row at most, and a seat file's worth of room keeps that row under HISTORY_MAX, the bound this
+/// verb's readers and the hooks' reader read a history file whole within.
+const ROLL_MAX: u64 = HISTORY_MAX - SEAT_FILE_MAX;
+const LOCK_POLL: Duration = Duration::from_millis(5);
+const SCORECARD: &str = "fleet seat mood scorecard: not in 0.1 as its own verb; `fleet seat mood` reads every seat's face and `fleet seat mood rank` the causes their blockers name";
+
+/// The `mood.*` settings this verb reads, each at the shipped catalog's default (fleetd/defaults.d/mood.json) when the
+/// flat settings hold no value in its range.
+pub struct Knobs {
+    pub enabled: bool,
+    pub fresh_s: f64,
+    pub lock_wait: Duration,
+    pub roll_bytes: u64,
+    pub happy: Vec<String>,
+    pub unhappy: Vec<String>,
+    pub measured_levels: BTreeMap<String, i64>,
+    pub axes: Vec<String>,
+    pub stickers: Vec<String>,
+}
+
+impl Knobs {
+    pub fn read(settings: &Map<String, Value>) -> Knobs {
+        let int = |key: &str, default: i64, min: i64, max: i64| {
+            settings.get(key).and_then(Value::as_i64).filter(|n| (min..=max).contains(n)).unwrap_or(default)
+        };
+        let words = |key: &str, default: &[&str]| match settings.get(key).and_then(Value::as_array) {
+            Some(items) if items.iter().all(Value::is_string) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            _ => default.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>(),
+        };
+        Knobs {
+            enabled: settings.get("alive.mood") != Some(&Value::Bool(false)),
+            fresh_s: int("mood.fresh_s", 86400, 60, 2_592_000) as f64,
+            lock_wait: Duration::from_millis(int("mood.lock_wait_ms", 1000, 10, 30000) as u64),
+            roll_bytes: (int("mood.ledger_roll_bytes", 262_144, 65536, 67_108_864) as u64).min(ROLL_MAX),
+            happy: words("mood.happy_words", &["happy", "great", "good", "glad", "fine", "ok", "okay", "smooth", "flowing", "satisfied", "relieved", "productive", "content"]),
+            unhappy: words("mood.unhappy_words", &["stuck", "blocked", "frustrated", "walled", "annoyed", "angry", "lost", "confused", "unhappy", "sad", "tired", "chagrined"]),
+            measured_levels: measured_levels(&words("mood.measured_levels", &["flowing=4", "grinding=2", "stuck=1", "idle=4", "walled=3", "blocked-on-owner=3"])),
+            axes: words("mood.axes", &["landing", "hooks", "guards", "delegation", "release", "test-speed", "owner-surface", "seat-health", "ledger-reads", "review", "agent-chat"]),
+            stickers: words("mood.stickers", &["gold-star", "rocket", "fixed-the-door", "generalized"]),
+        }
+    }
+}
+
+/// What one call hands the verb: where the files are, who called, what the register holds and who the front knows.
+pub struct Ctx<'a> {
+    pub state_dir: PathBuf,
+    pub knobs: Knobs,
+    pub caller: Option<&'a str>,
+    /// Every registered seat with its record's `project`, or why the register did not read.
+    pub seats: &'a dyn Fn() -> Result<Vec<(String, Value)>, String>,
+    pub roster: &'a dyn Roster,
+    pub now: f64,
+}
+
+/// `fleet seat mood ...`: the words after `mood`.
+pub fn verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
+    if !ctx.knobs.enabled {
+        return json_answer(&json!({"status": "disabled", "toggle": "mood"}));
+    }
+    if asks_help(args) {
+        return usage();
+    }
+    match args.first().map(String::as_str) {
+        Some("scorecard") => CliAnswer::refuse(2, SCORECARD.into()),
+        Some("rank") => rank_verb(ctx, &args[1..]),
+        Some("kudos") => kudos_verb(ctx, &args[1..]),
+        Some("set") => set_verb(ctx, args),
+        _ => rollup_verb(ctx, args),
+    }
+}
+
+fn usage() -> CliAnswer {
+    CliAnswer { lines: Vec::new(), notes: USAGE.split('\n').map(str::to_owned).collect(), rc: 2 }
+}
+
+fn asks_help(words: &[String]) -> bool {
+    words.iter().take_while(|w| w.as_str() != "--").any(|w| w == "--help" || w == "-h")
+}
+
+/// gen3 `verbs.py json_answer`: `json.dumps(value, indent=2, sort_keys=True)` as lines.
+fn json_answer(value: &Value) -> CliAnswer {
+    CliAnswer::out(0, pyjson::dumps_value(value, Some(2), true).split('\n').map(str::to_owned).collect())
+}
+
+enum Parsed {
+    Ok(Vec<String>, BTreeMap<String, String>, BTreeSet<String>),
+    Usage,
+    Unknown(String),
+}
+
+/// gen3 `verbs.py parse`: positionals, valued flags (each once, with a value) and bare flags; a help word or a valued flag
+/// with no value is the usage; any other `--` word is a flag this verb does not take.
+fn parse(args: &[String], valued: &[&str], flags: &[&str]) -> Parsed {
+    let (mut out, mut values, mut seen) = (Vec::new(), BTreeMap::new(), BTreeSet::new());
+    let mut i = 0;
+    while i < args.len() {
+        let word = args[i].as_str();
+        if word == "--help" || word == "-h" {
+            return Parsed::Usage;
+        }
+        if valued.contains(&word) {
+            if i + 1 >= args.len() || values.contains_key(word) {
+                return Parsed::Usage;
+            }
+            values.insert(word.to_owned(), args[i + 1].clone());
+            i += 2;
+        } else if flags.contains(&word) {
+            seen.insert(word.to_owned());
+            i += 1;
+        } else if word.starts_with("--") {
+            return if asks_help(&args[i..]) { Parsed::Usage } else { Parsed::Unknown(word.to_owned()) };
+        } else {
+            out.push(word.to_owned());
+            i += 1;
+        }
+    }
+    Parsed::Ok(out, values, seen)
+}
+
+fn unknown(flag: &str) -> CliAnswer {
+    CliAnswer::refuse(2, format!("fleet seat mood: {flag} is not a flag it takes"))
+}
+
+// ---- the grammar (gen3 mood.py _WORD, _SEAT, LANE, _one_line, _line, check, check_axes) ----
+
+fn is_word(w: &str) -> bool {
+    let b = w.as_bytes();
+    !b.is_empty() && b.len() <= WORD_MAX && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || *c == b'-')
+}
+
+fn token(s: &str, extra: &[u8]) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= 64 && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// `mood._file`'s key: the seat lowercased when it is a seat token. The seat-tools files (crate::toolmix) key by it too.
+pub fn seat_key(seat: &str) -> Option<String> {
+    let key = seat.to_lowercase();
+    token(&key, b"._-").then_some(key)
+}
+
+fn is_lane(lane: &str) -> bool {
+    token(lane, b"._/-")
+}
+
+/// No character of Unicode categories Cc, Cf, Zl or Zp (`mood._one_line`).
+fn one_line(text: &str) -> bool {
+    !text.chars().any(|c| {
+        let n = c as u32;
+        c.is_control()
+            || matches!(n, 0x2028 | 0x2029 | 0x00AD | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E | 0xFEFF | 0x110BD | 0x110CD | 0xE0001)
+            || (0x0600..=0x0605).contains(&n)
+            || (0x0890..=0x0891).contains(&n)
+            || (0x200B..=0x200F).contains(&n)
+            || (0x202A..=0x202E).contains(&n)
+            || (0x2060..=0x2064).contains(&n)
+            || (0x2066..=0x206F).contains(&n)
+            || (0xFFF9..=0xFFFB).contains(&n)
+            || (0x13430..=0x1343F).contains(&n)
+            || (0x1BCA0..=0x1BCA3).contains(&n)
+            || (0x1D173..=0x1D17A).contains(&n)
+            || (0xE0020..=0xE007F).contains(&n)
+    })
+}
+
+/// `mood._line`: one printable line, its whitespace runs folded to one space.
+fn line(value: Option<&str>, flag: &str) -> Result<Option<String>, String> {
+    let Some(raw) = value else { return Ok(None) };
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.chars().count() > LINE_MAX || !one_line(raw) {
+        return Err(format!("{flag} is one printable line of {LINE_MAX} characters or fewer"));
+    }
+    Ok(Some(text))
+}
+
+struct Fields {
+    word: String,
+    why: Option<String>,
+    rating: Option<i64>,
+    blocker: Option<String>,
+    win: Option<String>,
+    lane: Option<String>,
+    axes: BTreeMap<String, (i64, String)>,
+}
+
+/// `mood.check`.
+fn check(word: &str, rating: Option<&str>, why: Option<&str>, win: Option<&str>) -> Result<Fields, String> {
+    let w = word.trim().to_lowercase();
+    if !is_word(&w) {
+        return Err(format!("the mood is ONE word of {WORD_MAX} letters or fewer (a-z and hyphens), e.g. happy, flowing, fine, grinding, stuck, frustrated"));
+    }
+    let rating = match rating {
+        None => None,
+        Some(r) => match r.parse::<i64>() {
+            Ok(n) if r.len() == 1 && (1..=5).contains(&n) => Some(n),
+            _ => return Err("--rating is a whole number from 1 to 5 (5 is happy, 1 very unhappy)".into()),
+        },
+    };
+    Ok(Fields { word: w, why: line(why, "--why")?, rating, blocker: None, win: line(win, "--win")?, lane: None, axes: BTreeMap::new() })
+}
+
+/// `mood._PAIR`: `name = value`, the name before the first `=` (non-empty), the value's leading space dropped.
+fn pair(spec: &str) -> Option<(&str, &str)> {
+    let (name, value) = spec.split_once('=')?;
+    (!name.is_empty()).then(|| (name, value.trim_start()))
+}
+
+/// `mood.check_axes`: every rating carries its evidence and every evidence its rating.
+fn check_axes(axis_specs: &[String], evidence_specs: &[String], slugs: &[String]) -> Result<BTreeMap<String, (i64, String)>, String> {
+    let axis = |name: &str| {
+        let word = name.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
+        slugs.contains(&word).then_some(word)
+    };
+    let (mut ratings, mut evidence) = (BTreeMap::new(), BTreeMap::new());
+    for spec in axis_specs {
+        let Some((slug, raw)) = pair(spec).and_then(|(name, raw)| axis(name).map(|slug| (slug, raw.trim()))) else {
+            return Err(format!("--axis is <axis>=<score>; the axes are: {}", slugs.join(", ")));
+        };
+        let score = raw.parse::<i64>().ok().filter(|n| (1..=3).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit()) && (1..=100).contains(n));
+        match score {
+            Some(n) if !ratings.contains_key(&slug) => ratings.insert(slug, n),
+            _ => return Err(format!("--axis {slug}=<score> is given once, a whole number from 1 to 100")),
+        };
+    }
+    for spec in evidence_specs {
+        let slug = pair(spec).and_then(|(name, value)| axis(name).map(|slug| (slug, value)));
+        let Some((slug, value)) = slug.filter(|(slug, _)| !evidence.contains_key(slug)) else {
+            return Err("--evidence is <axis>=<one line>, once per axis, keyed to an --axis rating on the same command".into());
+        };
+        match line(Some(value), "--evidence")? {
+            Some(text) => evidence.insert(slug, text),
+            None => return Err("--evidence is one printable line".into()),
+        };
+    }
+    let (r, e): (BTreeSet<&String>, BTreeSet<&String>) = (ratings.keys().collect(), evidence.keys().collect());
+    if r != e {
+        let odd: Vec<&str> = r.symmetric_difference(&e).map(|s| s.as_str()).collect();
+        return Err(format!("every --axis rating carries its --evidence line, and every --evidence line its rating (axes: {})", odd.join(", ")));
+    }
+    Ok(ratings.into_iter().map(|(slug, n)| { let ev = evidence.remove(&slug).unwrap_or_default(); (slug, (n, ev)) }).collect())
+}
+
+// ---- set ----
+
+fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
+    // --axis and --evidence may repeat, so they are taken out before the one-value parse (gen3 verbs.py:556-574).
+    let (mut rest, mut axis_specs, mut evidence_specs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut i = 0;
+    while i + 1 < args.len() {
+        let word = &args[i + 1];
+        let (name, value) = match word.split_once('=') { Some((n, v)) => (n, Some(v)), None => (word.as_str(), None) };
+        if name == "--axis" || name == "--evidence" {
+            let into = if name == "--axis" { &mut axis_specs } else { &mut evidence_specs };
+            if let Some(value) = value {
+                into.push(value.to_owned());
+                i += 1;
+                continue;
+            }
+            if i + 2 >= args.len() {
+                return usage();
+            }
+            into.push(args[i + 2].clone());
+            i += 2;
+            continue;
+        }
+        match value {
+            Some(value) if ["--rating", "--why", "--win", "--blocker", "--lane"].contains(&name) => rest.extend([name.to_owned(), value.to_owned()]),
+            _ => rest.push(word.clone()),
+        }
+        i += 1;
+    }
+    let (words, values) = match parse(&rest, &["--rating", "--why", "--win", "--blocker", "--lane"], &[]) {
+        Parsed::Ok(words, values, _) if words.len() == 1 => (words, values),
+        Parsed::Unknown(flag) => return unknown(&flag),
+        _ => return usage(),
+    };
+    let get = |k: &str| values.get(k).map(String::as_str);
+    let checked = check(&words[0], get("--rating"), get("--why"), get("--win")).and_then(|mut fields| {
+        fields.blocker = line(get("--blocker").filter(|b| !b.is_empty()), "--blocker")?;
+        fields.axes = check_axes(&axis_specs, &evidence_specs, &ctx.knobs.axes)?;
+        match get("--lane") {
+            Some(lane) if !is_lane(lane) => Err("--lane is one token of 64 characters or fewer (letters, digits, . _ / -)".to_owned()),
+            lane => { fields.lane = lane.map(str::to_owned); Ok(fields) }
+        }
+    });
+    let fields = match checked {
+        Ok(fields) => fields,
+        Err(why) => return CliAnswer::refuse(2, format!("fleet seat mood: {why}")),
+    };
+    let Some(seat) = ctx.caller.filter(|s| !s.is_empty()) else {
+        return CliAnswer::refuse(1, "fleet seat mood: not recorded: this call names no seat".into());
+    };
+    let why = match record(&ctx.state_dir, seat, &fields, &ctx.knobs, ctx.now) {
+        Ok(why) => why,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet seat mood: not recorded: {why}")),
+    };
+    let report = Report { word: fields.word.clone(), at: json!(ctx.now), rating: fields.rating, why: None, blocker: None, win: None, lane: None };
+    let (word, face) = face(level(Some(&report), &ctx.knobs));
+    let lane = fields.lane.as_deref().map(|l| format!(" lane {l}")).unwrap_or_default();
+    let said = if fields.word != word { format!(" ({})", fields.word) } else { String::new() };
+    let mut lines = vec![format!("{face} {seat}{lane}: {word}{said}")];
+    if let Some(blocker) = &fields.blocker {
+        lines.push(format!("  blocker: {blocker}"));
+    }
+    if !fields.axes.is_empty() {
+        lines.push(format!("  axes: {}", fields.axes.iter().map(|(slug, (n, _))| format!("{slug}={n}")).collect::<Vec<_>>().join(", ")));
+    }
+    CliAnswer { lines, notes: why.map(|w| vec![format!("fleet seat mood: {w}")]).unwrap_or_default(), rc: 0 }
+}
+
+fn mood_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("seat-mood")
+}
+
+fn ledger_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("seat-mood.jsonl")
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn epoch_ts(now: f64) -> String {
+    UtcTimestamp::from_unix_parts(now.floor() as i64, 0).map(UtcTimestamp::format_utc_seconds).unwrap_or_default()
+}
+
+fn event_id() -> String {
+    fleetd_infra::crypto::random_bytes::<8>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default()
+}
+
+/// `mood.record`: the seat's latest file (not for a lane's check-in) under `<key>.checkin`'s lock, then the history row.
+/// -> a note when the seat's latest file was written but its history row did not land, or why nothing was recorded: a
+/// lane's check-in lives only in the history, so its row not landing records nothing.
+fn record(state_dir: &Path, seat: &str, f: &Fields, knobs: &Knobs, now: f64) -> Result<Option<String>, String> {
+    let key = seat_key(seat).ok_or_else(|| format!("'{seat}' cannot name a mood file"))?;
+    let opt = |v: &Option<String>| v.as_deref().map(PyJson::str).unwrap_or(PyJson::Null);
+    let mut row = PyJson::obj([
+        ("seat", PyJson::str(seat)),
+        ("at", PyJson::Float(now)),
+        ("word", PyJson::str(&f.word)),
+        ("why", opt(&f.why)),
+        ("rating", f.rating.map(PyJson::int).unwrap_or(PyJson::Null)),
+        ("blocker", opt(&f.blocker)),
+        ("win", opt(&f.win)),
+    ]);
+    if let Some(lane) = f.lane.as_deref().filter(|l| !l.is_empty()) {
+        row.set("lane", PyJson::str(lane));
+    }
+    if !f.axes.is_empty() {
+        let axes = f.axes.iter().map(|(slug, (n, ev))| (slug.clone(), PyJson::obj([("score", PyJson::int(*n)), ("evidence", PyJson::str(ev))]))).collect();
+        row.set("axes", PyJson::Object(axes));
+    }
+    let dir = mood_dir(state_dir);
+    let written = |e: &dyn std::fmt::Display| format!("the seat's mood file could not be written: {e}");
+    fleetd_infra::fs::create_private_dirs(&dir).map_err(|e| written(&e))?;
+    let lock_deadline = Instant::now()
+        .checked_add(knobs.lock_wait.min(Duration::from_secs(86_400)))
+        .unwrap_or_else(Instant::now);
+    let Ok(_held) = chain::lock(&dir.join(format!("{key}.checkin")), lock_deadline, LOCK_POLL) else {
+        return Err("the seat's check-in lock could not be had; retry the check-in".into());
+    };
+    if f.lane.as_deref().is_none_or(str::is_empty) {
+        let text = pyjson::dumps_indented_utf8(&row, 2) + "\n";
+        replace_atomic(&dir.join(format!("{key}.json")), text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| written(&e))?;
+    }
+    if let PyJson::Object(pairs) = &mut row {
+        pairs.retain(|(k, _)| k != "at");
+    }
+    row.set("id", PyJson::str(&event_id()));
+    row.set("ts", PyJson::str(&epoch_ts(now)));
+    match append(&ledger_path(state_dir), &row, knobs) {
+        Ok(()) => Ok(None),
+        Err(why) if f.lane.as_deref().is_some_and(|l| !l.is_empty()) => Err(format!("the lane's check-in lives only in the history, and its row did not land: {why}")),
+        Err(why) => Ok(Some(format!("recorded as the seat's latest, but the history row did not land: {why}"))),
+    }
+}
+
+/// `mood._append`: under the ledger's lock, roll it (and its chain) to `.1` past `mood.ledger_roll_bytes`, then append the
+/// row and seal it. Err: why the row is not known to have landed. Only the ledger itself rolls, never what a link at its
+/// path points to (the append refuses a link as well).
+fn append(dest: &Path, row: &PyJson, knobs: &Knobs) -> Result<(), String> {
+    let lock_deadline = Instant::now()
+        .checked_add(knobs.lock_wait.min(Duration::from_secs(86_400)))
+        .unwrap_or_else(Instant::now);
+    let Ok(_held) = chain::lock(dest, lock_deadline, LOCK_POLL) else {
+        return Err("the mood ledger's lock was never held".into());
+    };
+    if std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file() && m.len() > knobs.roll_bytes) {
+        let rolled = sibling(dest, ".1");
+        if std::fs::rename(dest, &rolled).is_ok() {
+            let _ = std::fs::rename(chain::chain_path(dest), chain::chain_path(&rolled));
+        }
+    }
+    let line = pyjson::dumps_utf8(row) + "\n";
+    chain::append_bytes(dest, &mut None, line.as_bytes()).map_err(|e| format!("the mood ledger did not take the row: {e}"))
+}
+
+// ---- reads (gen3 mood.py _reading, _last_rows, checkins, latest, level, measured, rollup) ----
+
+/// One check-in as the readers see it; `at` keeps the number's spelling (an int from a `ts`, the float a file holds).
+struct Report {
+    word: String,
+    at: Value,
+    rating: Option<i64>,
+    why: Option<String>,
+    blocker: Option<String>,
+    win: Option<String>,
+    lane: Option<String>,
+}
+
+impl Report {
+    fn at_f64(&self) -> f64 {
+        self.at.as_f64().unwrap_or(0.0)
+    }
+
+    fn to_value(&self) -> Value {
+        json!({"word": self.word, "at": self.at, "rating": self.rating, "why": self.why, "blocker": self.blocker, "win": self.win, "lane": self.lane})
+    }
+}
+
+/// `mood._reading`: a check-in's fields, or None; a field of the wrong shape reads as absent.
+fn reading(got: &Map<String, Value>, at: &Value, lane: Option<String>) -> Option<Report> {
+    let word = got.get("word").and_then(Value::as_str).filter(|w| is_word(w))?;
+    if !at.is_number() {
+        return None;
+    }
+    let text = |key: &str| got.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && one_line(s)).map(|s| s.chars().take(LINE_MAX).collect::<String>());
+    Some(Report {
+        word: word.to_owned(),
+        at: at.clone(),
+        rating: got.get("rating").and_then(Value::as_i64).filter(|r| (1..=5).contains(r)),
+        why: text("why"),
+        blocker: text("blocker"),
+        win: text("win"),
+        lane,
+    })
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let (bytes, _) = read_no_follow(path, SEAT_FILE_MAX, false).ok()?;
+    fleetd_infra::json::decode::<Value>(&bytes).ok()
+}
+
+/// `pk.parse_ts_epoch` for the spelling the writers use (`YYYY-MM-DDTHH:MM:SS[Z]`): whole UTC seconds, or None.
+fn ts_epoch(text: &str) -> Option<i64> {
+    UtcTimestamp::parse_rfc3339(text).or_else(|| UtcTimestamp::parse_iso_utc(text)).map(|t| t.as_unix_f64().floor() as i64)
+}
+
+/// The history's rows, the rolled `.1` before the live file, each whole JSON line that is an object; and why a file did
+/// not read, when one did not.
+fn history_rows(state_dir: &Path) -> (Vec<Map<String, Value>>, Option<String>) {
+    let (mut rows, mut why) = (Vec::new(), None);
+    let live = ledger_path(state_dir);
+    for path in [sibling(&live, ".1"), live] {
+        let bytes = match read_no_follow(&path, HISTORY_MAX, false) {
+            Ok((bytes, _)) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                why.get_or_insert_with(|| format!("{} did not read: {e}", path.display()));
+                continue;
+            }
+        };
+        for raw in bytes.split_inclusive(|b| *b == b'\n').filter(|raw| raw.ends_with(b"\n")) {
+            if let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(raw) {
+                rows.push(row);
+            }
+        }
+    }
+    (rows, why)
+}
+
+
+type Checkins = BTreeMap<String, (Map<String, Value>, Value)>;
+
+/// `mood.checkins`: each seat key's last check-in row by append order, with its time. A kudos row is no check-in.
+fn checkins(rows: &[Map<String, Value>]) -> Checkins {
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let Some(seat) = row.get("seat").and_then(Value::as_str).filter(|_| !fleetd_infra::json::truthy_opt(row.get("kind"))) else { continue };
+        let at = match row.get("ts") {
+            Some(Value::String(ts)) => ts_epoch(ts).map(Value::from),
+            _ => row.get("at").filter(|v| v.is_number()).cloned(),
+        };
+        if let Some(at) = at {
+            out.insert(seat.to_lowercase(), (row.clone(), at));
+        }
+    }
+    out
+}
+
+/// `mood.latest`: the seat's newest reading, lane or not. A lane's check-in leaves the seat's own file alone, so the
+/// history's last row decides when it is a lane's and not older than the file.
+fn latest(state_dir: &Path, seat: &str, history: &Checkins) -> Option<Report> {
+    let key = seat_key(seat)?;
+    let own = match read_json(&mood_dir(state_dir).join(format!("{key}.json"))) {
+        Some(Value::Object(got)) => reading(&got, got.get("at").unwrap_or(&Value::Null), None),
+        _ => None,
+    };
+    if let Some((row, at)) = history.get(&key) {
+        if let Some(lane) = row.get("lane").and_then(Value::as_str).filter(|l| is_lane(l)) {
+            if own.as_ref().is_none_or(|own| at.as_f64().unwrap_or(0.0) >= own.at_f64().trunc()) {
+                return reading(row, at, Some(lane.to_owned())).or(own);
+            }
+        }
+    }
+    own
+}
+
+/// The capacity board's mood clause for each seat, over one read of the history: its newest reading's time ([`latest`]),
+/// the asks mood-ask marked inside `[since, now]` (the `.asked` file's `asks`, the last 8 kept, each marked only once the
+/// ask reached the seat), and how many of those the seat answered: a check-in of its own after the ask and before the
+/// next one. Keyed by the seat as given; the second value names a history file that did not read.
+pub fn ask_reads(state_dir: &Path, seats: &[String], since: f64, now: f64) -> (BTreeMap<String, Value>, Option<String>) {
+    let (rows, why) = history_rows(state_dir);
+    let history = checkins(&rows);
+    let mut times: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for row in rows.iter().filter(|r| !fleetd_infra::json::truthy_opt(r.get("kind"))) {
+        let Some(seat) = row.get("seat").and_then(Value::as_str) else { continue };
+        let at = match row.get("ts") {
+            Some(Value::String(ts)) => ts_epoch(ts).map(|t| t as f64),
+            _ => row.get("at").and_then(Value::as_f64),
+        };
+        if let Some(at) = at {
+            times.entry(seat.to_lowercase()).or_default().push(at);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for seat in seats {
+        let Some(key) = seat_key(seat) else { continue };
+        let last = latest(state_dir, seat, &history).map(|r| r.at_f64());
+        let mut said: Vec<f64> = times.get(&key).cloned().unwrap_or_default();
+        said.extend(last);
+        let mut asks: Vec<f64> = read_json(&mood_dir(state_dir).join(format!("{key}.asked")))
+            .and_then(|d| d.get("asks").and_then(Value::as_array).cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_f64())
+            .filter(|a| (since..=now).contains(a))
+            .collect();
+        asks.sort_by(f64::total_cmp);
+        let answered = asks.iter().enumerate().filter(|(i, a)| {
+            let until = asks.get(i + 1).copied().unwrap_or(now);
+            said.iter().any(|t| t > *a && *t <= until)
+        }).count();
+        out.insert(seat.clone(), json!({"last_report_at": last, "last_report_age_s": last.map(|l| (now - l).max(0.0).round()),
+            "asks": asks.len(), "answered": answered}));
+    }
+    (out, why)
+}
+
+/// The board's words for one seat's [`ask_reads`] entry: `mood: last report 3 h ago, asks answered K/L`.
+pub fn ask_words(got: &Value) -> String {
+    let last = got["last_report_age_s"].as_f64().map_or_else(|| "none".to_owned(), |a| format!("{} ago", fleetd_infra::time::ago_words(a)));
+    format!("mood: last report {last}, asks answered {}/{}", got["answered"].as_u64().unwrap_or(0), got["asks"].as_u64().unwrap_or(0))
+}
+
+/// `mood.level`: a rating decides; else a happy word is content, an unhappy one unhappy, any other so-so.
+fn level(report: Option<&Report>, knobs: &Knobs) -> Option<i64> {
+    let report = report?;
+    Some(report.rating.unwrap_or(if knobs.happy.contains(&report.word) { 4 } else if knobs.unhappy.contains(&report.word) { 2 } else { 3 }))
+}
+
+fn face(level: Option<i64>) -> (&'static str, &'static str) {
+    level.and_then(|l| LEVELS.iter().find(|(n, _, _)| *n == l)).map_or(NO_READING, |(_, word, face)| (*word, *face))
+}
+
+/// `mood.measured_levels`: `state=1..5` words.
+fn measured_levels(words: &[String]) -> BTreeMap<String, i64> {
+    words.iter().filter_map(|w| {
+        let (state, value) = w.split_once('=')?;
+        let n = value.trim().parse::<i64>().ok().filter(|n| value.trim().bytes().all(|b| b.is_ascii_digit()) && (1..=5).contains(n))?;
+        Some((state.trim().to_owned(), n))
+    }).collect()
+}
+
+/// `mood.measured`: the seat's latest measured reading (`<key>.measured`), when its state is one the levels map.
+fn measured(state_dir: &Path, seat: &str, levels: &BTreeMap<String, i64>) -> Option<(i64, Value)> {
+    let key = seat_key(seat)?;
+    let Some(Value::Object(got)) = read_json(&mood_dir(state_dir).join(format!("{key}.measured"))) else { return None };
+    let state = got.get("state").and_then(Value::as_str)?;
+    let at = got.get("at").filter(|v| v.is_number())?;
+    let lvl = *levels.get(state)?;
+    let reason = got.get("reason").and_then(Value::as_str).filter(|r| !r.is_empty() && one_line(r)).map(|r| r.chars().take(LINE_MAX).collect::<String>());
+    let score = got.get("score").filter(|s| s.is_i64() || s.is_u64()).cloned().unwrap_or(Value::Null);
+    Some((lvl, json!({"state": state, "level": lvl, "at": at, "score": score, "reason": reason})))
+}
+
+/// `mood.rollup`: every seat's face and the fleet's count per level. A reading past `mood.fresh_s` still shows, with its
+/// age, and counts as stale; then a fresh measured reading decides. The console reads it too: Home's Fleet mood tile and the
+/// Seats page's Mood column (fleetd-console roster.rs `mood_rollup`), so the CLI and the page count one way.
+pub fn rollup(state_dir: &Path, seats: &[(String, Value)], knobs: &Knobs, now: f64) -> Value {
+    let (rows_read, _) = history_rows(state_dir);
+    let history = checkins(&rows_read);
+    let (mut rows, mut counts) = (Vec::new(), BTreeMap::<i64, i64>::new());
+    let (mut stale, mut none, mut by_measure) = (0, 0, 0);
+    for (seat, project) in seats {
+        let report = latest(state_dir, seat, &history);
+        let mut lvl = level(report.as_ref(), knobs);
+        let mut age = report.as_ref().map(|r| (now - r.at_f64()).max(0.0));
+        let mut is_stale = age.is_some_and(|a| a > knobs.fresh_s);
+        let (mut source, mut meter) = (report.as_ref().map(|_| "check-in"), Value::Null);
+        if report.is_none() || is_stale {
+            if let Some((m_lvl, m)) = measured(state_dir, seat, &knobs.measured_levels) {
+                let m_age = (now - m["at"].as_f64().unwrap_or(0.0)).max(0.0);
+                if m_age <= knobs.fresh_s {
+                    (lvl, age, is_stale, source) = (Some(m_lvl), Some(m_age), false, Some("measured"));
+                    by_measure += 1;
+                }
+                meter = m;
+            }
+        }
+        match lvl {
+            None => none += 1,
+            Some(_) if is_stale => stale += 1,
+            Some(l) => *counts.entry(l).or_default() += 1,
+        }
+        let (word, glyph) = face(lvl);
+        rows.push(json!({"seat": seat, "project": project, "level": lvl, "mood": word, "face": glyph, "stale": is_stale, "age_s": age,
+            "report": report.as_ref().map(Report::to_value), "source": source, "measured": meter}));
+    }
+    rows.sort_by(|a, b| {
+        let k = |r: &Value| (r["level"].is_null(), r["stale"].as_bool().unwrap_or(false), r["level"].as_i64().unwrap_or(0), r["seat"].as_str().unwrap_or("").to_owned());
+        k(a).cmp(&k(b))
+    });
+    let counts: Map<String, Value> = LEVELS.iter().map(|(l, _, _)| (l.to_string(), json!(counts.get(l).copied().unwrap_or(0)))).collect();
+    json!({"at": now, "seats": rows, "counts": counts, "stale": stale, "no_reading": none, "measured": by_measure, "fresh_s": knobs.fresh_s as i64})
+}
+
+
+fn pad(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(text.chars().count())))
+}
+
+/// `mood.lines`: one line per seat, unhappiest first, then the fleet's count.
+fn rollup_lines(roll: &Value) -> Vec<String> {
+    let s = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let mut out = Vec::new();
+    for row in roll["seats"].as_array().into_iter().flatten() {
+        let report = &row["report"];
+        let rating = report["rating"].as_i64().filter(|r| *r != 0).map(|r| format!("{r}/5"));
+        let lane = s(&report["lane"]).map(|l| format!("lane {l}"));
+        let mut said = [s(&report["word"]), rating, lane].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let mut tail = [s(&report["blocker"]).map(|b| format!("blocker: {b}")), s(&report["why"])].into_iter().flatten().collect::<Vec<_>>().join("; ");
+        if row["source"] == "measured" {
+            said = format!("measured {}", row["measured"]["state"].as_str().unwrap_or(""));
+            tail = s(&row["measured"]["reason"]).unwrap_or_default();
+        }
+        let age = row["age_s"].as_f64().map(|a| format!(" {} ago{}", fleetd_infra::time::ago_words(a), if row["stale"] == true { ", stale" } else { "" })).unwrap_or_default();
+        let tail = if tail.is_empty() { String::new() } else { format!(" - {tail}") };
+        out.push(format!("{} {} {} {said}{age}{tail}", row["face"].as_str().unwrap_or(""), pad(row["seat"].as_str().unwrap_or(""), 28), pad(row["mood"].as_str().unwrap_or(""), 12)));
+    }
+    let counts = LEVELS.iter().map(|(l, word, _)| format!("{} {word}", roll["counts"][l.to_string()].as_i64().unwrap_or(0))).collect::<Vec<_>>().join(", ");
+    out.push(format!("fleet: {counts}; {} stale, {} no reading; {} of the levels measured, not checked in", roll["stale"], roll["no_reading"], roll["measured"]));
+    out
+}
+
+fn rollup_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
+    let (words, flags) = match parse(args, &[], &["--json"]) {
+        Parsed::Ok(words, _, flags) if words.len() <= 1 => (words, flags),
+        Parsed::Unknown(flag) => return unknown(&flag),
+        _ => return usage(),
+    };
+    let registered = match (ctx.seats)() {
+        Ok(seats) => seats,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet seat mood: the register did not read: {why}")),
+    };
+    let seats: Vec<(String, Value)> = if words.is_empty() {
+        registered
+    } else {
+        let project = registered.iter().find(|(s, _)| *s == words[0]).map_or(Value::Null, |(_, p)| p.clone());
+        vec![(words[0].clone(), project)]
+    };
+    let roll = rollup(&ctx.state_dir, &seats, &ctx.knobs, ctx.now);
+    if flags.contains("--json") {
+        // gen3 mood.dumps: json.dumps(roll, indent=2, sort_keys=True, ensure_ascii=False).
+        return CliAnswer::out(0, pyjson::dumps_indented_utf8(&PyJson::from(&roll), 2).split('\n').map(str::to_owned).collect());
+    }
+    CliAnswer::out(0, rollup_lines(&roll))
+}
+
+// ---- rank (gen3 mood.py PAIN, pains_of, pain_text, PainRank) ----
+
+/// `mood.pains_of`: the `pain:<slug>` tags one text names, lower case, each once (`(?<![a-z0-9])pain:([a-z0-9][a-z0-9-]{1,47})\b`,
+/// case-insensitive).
+fn pains_of(text: &str) -> BTreeSet<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i + 5 <= chars.len() {
+        let head: String = chars[i..i + 5].iter().collect::<String>().to_lowercase();
+        if head != "pain:" || (i > 0 && chars[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let start = i + 5;
+        let mut end = start;
+        while end < chars.len() && end - start < 48 && (chars[end].is_ascii_alphanumeric() || (end > start && chars[end] == '-')) {
+            end += 1;
+        }
+        match (start + 2..=end).rev().find(|&e| word(chars[e - 1]) != chars.get(e).is_some_and(|c| word(*c))) {
+            Some(e) => {
+                out.insert(chars[start..e].iter().collect::<String>().to_lowercase());
+                i = e;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// `mood.PainRank.rank`: the slugs check-ins named inside [since, now], most first, then by name; and why a history file
+/// did not read.
+fn pain_rank(state_dir: &Path, since: f64, now: f64) -> (Vec<Value>, Option<String>) {
+    let (rows, why) = history_rows(state_dir);
+    let mut hits: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in rows.iter().filter(|r| r.get("kind").and_then(Value::as_str) != Some(KUDOS_KIND)) {
+        let text = ["blocker", "why", "win"].iter().map(|f| match row.get(*f) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        }).collect::<Vec<_>>().join(" ");
+        let at = match row.get("ts") {
+            Some(Value::String(ts)) => ts_epoch(ts).map(|t| t as f64),
+            Some(Value::Number(n)) => n.as_f64(),
+            _ => None,
+        };
+        let Some(_) = at.filter(|at| since <= *at && *at <= now) else { continue };
+        let seat = row.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
+        for slug in pains_of(&text) {
+            hits.entry(slug).or_default().push(seat.clone());
+        }
+    }
+    let mut out: Vec<Value> = hits.into_iter().map(|(slug, seats)| {
+        let named: BTreeSet<&String> = seats.iter().filter(|s| !s.is_empty()).collect();
+        json!({"slug": slug, "count": seats.len(), "seats": named})
+    }).collect();
+    out.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()).then_with(|| a["slug"].as_str().cmp(&b["slug"].as_str())));
+    (out, why)
+}
+
+fn rank_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
+    let (values, flags) = match parse(args, &["--days"], &["--json"]) {
+        Parsed::Ok(words, values, flags) if words.is_empty() => (values, flags),
+        Parsed::Unknown(flag) => return unknown(&flag),
+        _ => return usage(),
+    };
+    let days_text = values.get("--days").map_or("7", String::as_str);
+    let Some(days) = days_text.parse::<i64>().ok().filter(|d| *d >= 1 && days_text.bytes().all(|b| b.is_ascii_digit())) else { return usage() };
+    let (rows, why) = pain_rank(&ctx.state_dir, ctx.now - (days * 86400) as f64, ctx.now);
+    if flags.contains("--json") {
+        return json_answer(&json!({"days": days, "causes": rows, "unreadable": why}));
+    }
+    let mut lines: Vec<String> = rows.iter().map(|r| {
+        let seats = r["seats"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+        format!("{:>4}  pain:{}  ({seats})", r["count"].as_u64().unwrap_or(0), r["slug"].as_str().unwrap_or(""))
+    }).collect();
+    if lines.is_empty() {
+        lines.push(format!("fleet seat mood rank: no check-in named a pain:<slug> in {days} day(s)"));
+    }
+    CliAnswer { lines, notes: why.map(|w| vec![format!("fleet seat mood rank: {w}")]).unwrap_or_default(), rc: 0 }
+}
+
+// ---- kudos (gen3 mood.give) ----
+
+/// Python's `%r` of a plain string.
+fn repr(s: &str) -> String {
+    if s.contains('\'') && !s.contains('"') { format!("\"{s}\"") } else { format!("'{}'", s.replace('\'', "\\'")) }
+}
+
+fn kudos_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
+    let (words, values) = match parse(args, &["--for", "--why"], &[]) {
+        Parsed::Ok(words, values, _) if words.len() == 2 => (words, values),
+        Parsed::Unknown(flag) => return unknown(&flag),
+        _ => return usage(),
+    };
+    match give(ctx, &words[0], &words[1], values.get("--for").map(String::as_str), values.get("--why").map(String::as_str)) {
+        Ok((seat, sticker)) => CliAnswer::out(0, vec![format!("{} gave {seat} a {sticker}", ctx.caller.unwrap_or(""))]),
+        Err(why) => CliAnswer::refuse(1, format!("fleet seat mood kudos: {why}")),
+    }
+}
+
+/// -> (the seat as the row names it, the sticker), or why nothing was written.
+fn give(ctx: &Ctx<'_>, seat: &str, sticker: &str, for_ref: Option<&str>, why: Option<&str>) -> Result<(String, String), String> {
+    let word = sticker.trim().to_lowercase();
+    let catalog: Vec<String> = ctx.knobs.stickers.iter().map(|s| s.to_lowercase()).collect();
+    if !is_word(&word) || !catalog.contains(&word) {
+        let held = if catalog.is_empty() { "nothing, so giving is off".to_owned() } else { catalog.join(", ") };
+        return Err(format!("{} is not a sticker: the catalog (mood.stickers) holds {held}", repr(&word)));
+    }
+    let mut extra = Vec::new();
+    for (key, value) in [("for", for_ref), ("why", why)] {
+        if let Some(text) = line(value.filter(|v| !v.is_empty()), &format!("--{key}"))? {
+            extra.push((key, text));
+        }
+    }
+    let giver = ctx.caller.filter(|g| !g.is_empty()).ok_or("this call names no giver")?;
+    let registered = (ctx.seats)().map_err(|why| format!("the register did not read: {why}"))?;
+    let matches: Vec<&String> = registered.iter().map(|(s, _)| s).filter(|s| s.to_lowercase() == seat.to_lowercase()).collect();
+    let chosen = match (matches.as_slice(), ctx.roster.seat_label(seat)) {
+        ([one], _) => (*one).clone(),
+        ([_, _, ..], _) => return Err(format!("the roster holds more than one row for {seat}")),
+        ([], Some(Some(label))) if seat_key(&label).is_some() => label,
+        ([], None) => return Err("the roster can't be read, so no seat can be named".into()),
+        _ => return Err(format!("{seat} is not a seat on the roster")),
+    };
+    let mut row = PyJson::obj([
+        ("v", PyJson::int(1)),
+        ("kind", PyJson::str(KUDOS_KIND)),
+        ("seat", PyJson::str(&chosen)),
+        ("from", PyJson::str(giver)),
+        ("sticker", PyJson::str(&word)),
+        ("ts", PyJson::str(&epoch_ts(ctx.now))),
+        ("id", PyJson::str(&event_id())),
+    ]);
+    for (key, text) in extra {
+        row.set(key, PyJson::str(&text));
+    }
+    fleetd_infra::fs::create_private_dirs(&ctx.state_dir).map_err(|e| format!("the mood ledger could not be written: {e}"))?;
+    append(&ledger_path(&ctx.state_dir), &row, &ctx.knobs).map_err(|why| format!("{why}, so nothing was written"))?;
+    Ok((chosen, word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_roll_ceiling_keeps_the_ledger_readable() {
+        let knobs = |n: u64| Knobs::read(serde_json::json!({"mood.ledger_roll_bytes": n}).as_object().unwrap()).roll_bytes;
+        assert!(knobs(67_108_864) + SEAT_FILE_MAX <= HISTORY_MAX, "a roll past HISTORY_MAX leaves a ledger no reader reads");
+        assert_eq!(knobs(1 << 20), 1 << 20, "a roll under the ceiling is the setting's");
+    }
+
+    #[test]
+    fn pain_tags_follow_gen3s_pattern() {
+        let got = |t: &str| pains_of(t).into_iter().collect::<Vec<_>>();
+        assert_eq!(got("x pain:replay, and PAIN:Gate-Timeout."), vec!["gate-timeout", "replay"]);
+        assert_eq!(got("nopain:replay pain:a pain:ab_c"), Vec::<String>::new());
+        assert_eq!(got("pain:release-moves- now"), vec!["release-moves"]);
+    }
+
+    #[test]
+    fn a_line_folds_its_whitespace_and_refuses_a_control_character() {
+        assert_eq!(line(Some(" a    b "), "--why"), Ok(Some("a b".to_owned())));
+        assert!(line(Some("a\tb"), "--why").is_err(), "a tab is Cc, refused as gen3's _one_line refuses it");
+        assert!(line(Some(""), "--why").is_err());
+        assert!(line(Some("a\u{200B}b"), "--why").is_err());
+        assert_eq!(line(None, "--why"), Ok(None));
+    }
+
+    #[test]
+    fn ages_read_like_gen3s() {
+        assert_eq!((fleetd_infra::time::ago_words(59.9), fleetd_infra::time::ago_words(61.0), fleetd_infra::time::ago_words(7200.0), fleetd_infra::time::ago_words(90000.0)), ("59s".into(), "1m".into(), "2h".into(), "1d".into()));
+    }
+}
+
+#[cfg(test)]
+mod hardening_w2_tests {
+    use super::*;
+
+    #[test]
+    fn record_and_append_handle_duration_max_lock_wait_without_panic() {
+        let dir = std::env::temp_dir().join(format!("g5-w2-mood-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut knobs = Knobs::read(&Map::new());
+        knobs.lock_wait = Duration::MAX;
+        let fields = Fields {
+            word: "happy".into(),
+            why: None,
+            rating: Some(5),
+            blocker: None,
+            win: None,
+            lane: None,
+            axes: BTreeMap::new(),
+        };
+        let res = record(&dir, "alpha", &fields, &knobs, 1_700_000_000.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_ok(), "record must not panic on Duration::MAX lock_wait: {res:?}");
+    }
+}

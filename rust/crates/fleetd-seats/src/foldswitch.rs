@@ -1,0 +1,701 @@
+//! `fleet seat fold <seat> --switch`: move a seat onto a fold of its own session without losing the work its old process
+//! still has in flight. The behaviour is gen3's recut (fleetd/recut.py and fleetd/seats/recut.py, also spelled molt
+//! there); gen5 gives it no word of its own (owner 12-08 2:10pm PT): it is an option of `fleet seat fold`, and the words a
+//! person reads say "switch".
+//!
+//! THE SHAPE (gen3 fleetd/recut.py:1-16). The seat keeps its identity; what changes is which SESSION of the seat is the seat:
+//! * a Claude seat (gen5, owner: "a live fold using /resume"): `/resume <fold>` is typed into the seat's own pane and
+//!   runs at its turn end; the process is not restarted, so its background agents and shells keep running and report
+//!   into the new session (measured 11-17/11-18), and no keeper is needed whatever runs;
+//! * a family with no `/resume` (gen3's two moves): nothing running, the fold is relaunched in place; background work
+//!   running, the fold is launched in a NEW pane under the seat's own name (the lead) and the old process is kept as the
+//!   keeper for the work it had in flight. Placing such a family's fold is not ported, so neither move runs here yet.
+//!
+//! This module holds what both sides read: the switch's record (`<global>/.state/recuts/<seat>.json`, the file gen3 writes
+//! and gen5's chat and hook readers already read), the one fence every act on it holds, the running-work reading that picks
+//! between the two moves (gen3 `running_background`), and the two texts each side is told.
+
+use crate::pytext::py_truthy as truthy;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// A notification that says the agent still waits on work of its own: it will resume by itself (gen3 `WAITING_WORDS`).
+const WAITING_WORDS: [&str; 2] = ["waiting on its own background work", "waiting on its own background"];
+/// A background shell that IS the seat's waiter: the move re-arms it, so it never holds a switch (gen3 `WAITER_WORDS`).
+const WAITER_WORDS: [&str; 2] = ["fleet chat wait", "chat wait --seat"];
+/// How the harness records a call that failed: it ran nothing, so it launched nothing (gen3 `FAILED_CALL`).
+const FAILED_CALL: [&str; 2] = ["Error:", "InputValidationError:"];
+/// The content blocks an MCP tool answers with: an MCP call never launches harness work (gen3 `MCP_CONTENT`).
+const MCP_CONTENT: [&str; 5] = ["text", "image", "resource", "resource_link", "audio"];
+
+/// `<global>/.state/recuts` (gen3 `record_dir`).
+pub fn record_dir(global: &Path) -> PathBuf {
+    crate::identity::state_dir_of(global).join("recuts")
+}
+
+/// `<global>/.state/recuts/<seat>.json`: the switch's own record, never the seat record (`record.rs` keeps that one).
+pub fn recut_path(global: &Path, seat: &str) -> PathBuf {
+    record_dir(global).join(format!("{seat}.json"))
+}
+
+const MAX_RECORD_BYTES: u64 = 1 << 20;
+const RECUT_CACHE_CAP: usize = 128;
+const RECUT_RACY_NS: i64 = 2_000_000_000;
+
+type RecutStamp = (u64, u64, u64, i64, i64);
+type RecutCacheMap = std::collections::HashMap<PathBuf, (RecutStamp, Option<Map<String, Value>>)>;
+
+static RECUT_READ_CACHE: std::sync::OnceLock<std::sync::Mutex<RecutCacheMap>> =
+    std::sync::OnceLock::new();
+
+fn settled_recut_stamp(meta: &std::fs::Metadata) -> Option<RecutStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_ns = meta.mtime().checked_mul(1_000_000_000)?.checked_add(meta.mtime_nsec())?;
+    let ctime_ns = meta.ctime().checked_mul(1_000_000_000)?.checked_add(meta.ctime_nsec())?;
+    let now = i64::try_from(fleetd_infra::time::unix_now_ns()?).ok()?;
+    (i128::from(now) - i128::from(mtime_ns.max(ctime_ns)) > i128::from(RECUT_RACY_NS))
+        .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
+}
+
+/// Process-wide heap census reading for the settled stat-keyed recut read cache.
+pub fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::{bytes_of, shallow_hash, Reading};
+    let Some(cache) = RECUT_READ_CACHE.get() else {
+        return Vec::new();
+    };
+    vec![Reading::new(
+        "seats.foldswitch.recut_cache",
+        "foldswitch.rs:RECUT_READ_CACHE",
+        "RECUT_CACHE_CAP",
+    )
+    .bound(RECUT_CACHE_CAP)
+    .read(cache, |r, held| {
+        let bytes: usize = shallow_hash(held)
+            + held
+                .keys()
+                .map(|p| bytes_of(p) as usize + 512)
+                .sum::<usize>();
+        r.entries(held.len()).bytes(bytes as u64).estimate()
+    })]
+}
+
+/// The seat's switch record, or None (gen3 `read`): a file that does not read, or names another seat, is no record.
+/// Always reads fresh from disk (used by fenced writers).
+pub fn read(global: &Path, seat: &str) -> Option<Map<String, Value>> {
+    // A seat name is a path component here: one that is not a valid seat name (`../x`, a slash) names no record.
+    if !crate::record::valid_name(seat) {
+        return None;
+    }
+    let (bytes, cut) = fleetd_infra::fs::read_no_follow(&recut_path(global, seat), MAX_RECORD_BYTES, false).ok()?; // fail-open-allow: gen3 recut.read answers None for a record that does not read
+    if cut {
+        return None;
+    }
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    doc.as_object().filter(|d| d.get("seat").and_then(Value::as_str) == Some(seat)).cloned()
+}
+
+/// Stat-cached read of a seat's switch record for hot read-only rename/listing callers
+/// (`as_keeper`, `keeper_of`, `recut_led_names`). Enforces a 2 s racy-clean window so any recent
+/// write reads fresh, and never caches missing or unreadable files.
+pub fn read_cached(global: &Path, seat: &str) -> Option<Map<String, Value>> {
+    if !crate::record::valid_name(seat) {
+        return None;
+    }
+    let path = recut_path(global, seat);
+    let pre_stamp = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => settled_recut_stamp(&m),
+        _ => return None,
+    };
+    if let Some(stamp) = pre_stamp {
+        if let Ok(guard) = RECUT_READ_CACHE.get_or_init(Default::default).lock() {
+            if let Some((held_stamp, cached)) = guard.get(&path) {
+                if *held_stamp == stamp {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(&path, MAX_RECORD_BYTES, false).ok()?; // fail-open-allow: gen3 recut.read answers None for a record that does not read
+    let parsed = if cut {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.as_object().filter(|d| d.get("seat").and_then(Value::as_str) == Some(seat)).cloned())
+    };
+    if let Some(stamp) = settled_recut_stamp(&meta) {
+        if let Ok(mut guard) = RECUT_READ_CACHE.get_or_init(Default::default).lock() {
+            if guard.len() >= RECUT_CACHE_CAP && !guard.contains_key(&path) {
+                guard.clear();
+            }
+            guard.insert(path, (stamp, parsed.clone()));
+        }
+    }
+    parsed
+}
+
+/// A record whose keeper has not ended (gen3 `active`).
+pub fn active(doc: Option<&Map<String, Value>>) -> bool {
+    doc.is_some_and(|d| !truthy(d.get("ended")))
+}
+
+/// How long an act waits for another act on the same seat (gen3 `FENCE_WAIT_S`: a close can wait on a process exit).
+pub const FENCE_WAIT: Duration = Duration::from_secs(120);
+
+/// THE ONE FENCE of a seat's switch (gen3 `fenced`): every write, undo, close, note and done holds it and re-reads the record
+/// inside it. A bounded flock on `<recuts>/<seat>.lock`.
+pub fn fenced(global: &Path, seat: &str) -> Result<fleetd_infra::fs::LockGuard, String> {
+    if !crate::record::valid_name(seat) {
+        return Err(format!("{seat:?} is not a seat name, so it has no switch fence"));
+    }
+    crate::home::create_private_dir(&record_dir(global)).map_err(|e| format!("{}: {e}", record_dir(global).display()))?;
+    fleetd_infra::fs::LockGuard::exclusive_until(&record_dir(global).join(format!("{seat}.lock")), Instant::now() + FENCE_WAIT, Duration::from_millis(50))
+        .map_err(|e| format!("the switch fence of {seat} was not taken: {e}"))
+}
+
+/// Write the seat's record whole (gen3 `write`: indent 1, sorted keys, one newline). The caller holds [`fenced`].
+pub fn write(global: &Path, seat: &str, mut doc: Map<String, Value>) -> Result<(), String> {
+    if !crate::record::valid_name(seat) {
+        return Err(format!("{seat:?} is not a seat name, so no switch record is written for it"));
+    }
+    doc.insert("seat".into(), Value::from(seat));
+    let text = fleetd_infra::pyjson::dumps_value(&Value::Object(doc), Some(1), true) + "\n";
+    fleetd_infra::fs::replace_atomic(&recut_path(global, seat), text.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+        .map_err(|e| format!("{}: {e}", recut_path(global, seat).display()))
+}
+
+/// The keeper's label: the seat's old session, named apart from the seat (gen3 `KEEPER_SUFFIX`).
+pub const KEEPER_SUFFIX: &str = ".keeper";
+
+pub fn keeper_name(seat: &str) -> String {
+    format!("{seat}{KEEPER_SUFFIX}")
+}
+
+/// The record when `session` is the keeper session of `seat`'s live switch (gen3 `keeper_of`).
+pub fn keeper_of(global: &Path, seat: &str, session: &str) -> Option<Map<String, Value>> {
+    if session.is_empty() {
+        return None;
+    }
+    read_cached(global, seat).filter(|d| active(Some(d)) && d.get("keeper_session").and_then(Value::as_str) == Some(session))
+}
+
+/// `seat`, or `<seat>.keeper` when `session` is that seat's keeper (gen3 `as_keeper`): the one rename the door's
+/// `cli.run` and every hook ask. The keeper's name has no inbox, no waiter and no stop hold.
+pub fn as_keeper(global: &Path, seat: &str, session: &str) -> String {
+    if keeper_of(global, seat, session).is_some() { keeper_name(seat) } else { seat.to_owned() }
+}
+
+/// The keeper's role, said once (gen3 `keeper_brief`): a row before the lead starts, and the answer to any wait it arms.
+pub fn keeper_brief(seat: &str, old: &str, new: &str, keeper_file: &str, running: &[Running]) -> String {
+    let work = running.iter().map(|r| format!("{} {} ({})", r.kind, r.what, r.id)).collect::<Vec<_>>().join("; ");
+    let work = if work.is_empty() { "none".to_owned() } else { work };
+    format!(
+        "[ACT] [fleet switch] @{seat} this is for the keeper (session {old}) only: run `echo $CLAUDE_CODE_SESSION_ID`; if it \
+         prints {old}, this is YOU, whatever an earlier turn told you about rows for a keeper. Seat {seat} was switched: the lead \
+         now runs session {new} in a new pane under the seat's own name, and you are the keeper. You take no new work and no \
+         conversation. Write each result of your running work ({work}) with `fleet seat fold note \"<one line>\"` (it goes to \
+         {keeper_file} and to the lead as an [ACT] row), then `fleet seat fold done`, and end your turn. Do not re-arm a \
+         waiter: your rows go to the lead."
+    )
+}
+
+/// The brief a keeper's record says (gen3 ops.py `_keeper_wait`: the record's sessions, keeper file and running work).
+pub fn keeper_brief_of(seat: &str, doc: &Map<String, Value>) -> String {
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let running: Vec<Running> = doc.get("running").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    keeper_brief(seat, &text("keeper_session"), &text("lead_session"), &text("keeper_file"), &running)
+}
+
+/// One live background call of a session (gen3 `running_background`'s rows).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Running {
+    pub id: String,
+    pub kind: String,
+    pub what: String,
+    pub task: Option<String>,
+}
+
+/// Python's `str(x)` of a JSON id.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Each lowercase uuid in `text` (gen3 `_SESSION_ID.findall`).
+fn uuids_in(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    let shape = [8usize, 4, 4, 4, 12];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 36 <= b.len() {
+        let mut at = i;
+        let ok = shape.iter().enumerate().all(|(k, n)| {
+            let run = b[at..at + n].iter().all(|c| hex(*c));
+            at += n;
+            let dash = k == 4 || b.get(at) == Some(&b'-');
+            if k < 4 {
+                at += 1;
+            }
+            run && dash
+        });
+        if ok {
+            out.push(text[i..i + 36].to_owned());
+            i += 36;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The `<tag>…</tag>` fields of each `<task-notification>` body in `text` (gen3 `_NOTICE` and `_FIELD`).
+fn notices(text: &str) -> Vec<BTreeMap<&'static str, String>> {
+    const OPEN: &str = "<task-notification>";
+    const CLOSE: &str = "</task-notification>";
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start + OPEN.len()..];
+        let Some(end) = after.find(CLOSE) else { break };
+        let body = &after[..end];
+        let mut fields = BTreeMap::new();
+        for tag in ["task-id", "tool-use-id", "status", "summary"] {
+            let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+            if let Some(s) = body.find(&open) {
+                if let Some(e) = body[s + open.len()..].find(&close) {
+                    fields.insert(tag, body[s + open.len()..s + open.len() + e].to_owned());
+                }
+            }
+        }
+        out.push(fields);
+        rest = &after[end + CLOSE.len()..];
+    }
+    out
+}
+
+fn sidecar(path: &Path) -> Option<PathBuf> {
+    let s = path.to_str()?;
+    s.strip_suffix(".jsonl").map(|stem| PathBuf::from(format!("{stem}.rewind.json")))
+}
+
+/// How many of the transcript's first lines `cv rewind` copied from another session (gen3 `_copied_lines`): 0 with no
+/// sidecar; Err for a sidecar that does not prove its count.
+fn copied_lines(path: &Path) -> Result<i64, String> {
+    let Some(side) = sidecar(path) else { return Ok(0) };
+    let bytes = match std::fs::read(&side) { // fail-open-allow: only an absent sidecar is 0; any other failure is Err below
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", side.display())),
+    };
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", side.display()))?;
+    let doc = doc.as_object().ok_or("fold sidecar is not an object")?;
+    let count = ["lines_written", "end_line"].iter().find_map(|k| doc.get(*k).filter(|v| truthy(Some(v))));
+    count.and_then(Value::as_i64).ok_or_else(|| "fold has no readable source-line count".to_owned())
+}
+
+/// The session ids a `cv rewind` sidecar names as this fold's source (gen3 `_copied_sources`).
+fn copied_sources(path: &Path) -> Vec<String> {
+    let Some(side) = sidecar(path) else { return Vec::new() };
+    match std::fs::read(&side) { // fail-open-allow: gen3 answers () for a sidecar that does not read; extra ids only widen the census
+        Ok(bytes) => uuids_in(&String::from_utf8_lossy(&bytes[..bytes.len().min(1 << 20)])),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// gen3 `answered_without_launch`: a non-object tool result that provably launched nothing.
+fn answered_without_launch(result: Option<&Value>, blocks: &[Value]) -> bool {
+    match result {
+        Some(Value::String(s)) => {
+            FAILED_CALL.iter().any(|p| s.starts_with(p))
+                || blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result") && b.get("is_error") == Some(&Value::Bool(true)))
+        }
+        Some(Value::Array(a)) => !a.is_empty() && a.iter().all(|b| b.get("type").and_then(Value::as_str).is_some_and(|t| MCP_CONTENT.contains(&t))),
+        _ => false,
+    }
+}
+
+/// Whether an agent is alive by its own census (gen3 `alive(agent_id)`): Some(true), Some(false), or None for unknown.
+pub type Alive<'a> = &'a dyn Fn(Option<&str>) -> Option<bool>;
+/// The live census of a copied prefix's sessions (gen3 `settle`): Some(names of the live work it found), empty when the
+/// prefix is settled; None when it does not read (UNKNOWN). Work it finds is named, never read as UNKNOWN.
+pub type Settle<'a> = &'a dyn Fn(&BTreeSet<String>) -> Option<Vec<String>>;
+
+/// The two censuses [`running_background`] asks of the live system, per transcript (gen3 fleetd/seats/recut.py `_agent_alive`
+/// and `_prefix_settle`, passed at both of gen3's callers, :303 and :442). The front binds the real readers from duty 10's
+/// census (`fleetd_planner::census::background_censuses`); this crate cannot reach them, as gen3's fleetd/recut.py kept
+/// fleetd/hooks out of its own imports. Unbound, a fold with copied launches or a copied prefix answers UNKNOWN, which is
+/// what the relaunch drain read on every folded seat (12-11 G4 drill, one worker seat) until both callers passed them again.
+/// `(transcript, agent id)` -> running, the alive census [`Censuses::alive`] binds.
+pub type AliveCensus = std::sync::Arc<dyn Fn(&Path, Option<&str>) -> Option<bool> + Send + Sync>;
+/// `(transcript, sessions)` -> the live work's names, the settle census [`Censuses::settle`] binds.
+pub type SettleCensus = std::sync::Arc<dyn Fn(&Path, &BTreeSet<String>) -> Option<Vec<String>> + Send + Sync>;
+/// `(transcript)` -> when the live harness holding it started, epoch seconds. None when that does not read.
+pub type StartedCensus = std::sync::Arc<dyn Fn(&Path) -> Option<f64> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Censuses {
+    /// `(transcript, agent id)`: `<transcript stem>/subagents/agent-<id>.jsonl` read running by the census; None (UNKNOWN)
+    /// with no id or no such transcript, never a dead agent.
+    pub alive: AliveCensus,
+    /// `(transcript, sessions)`: the live background work of the copied prefix's sessions (gen3 `prefix_census`), by name;
+    /// only an empty answer settles it, and named work is named in the answer.
+    pub settle: SettleCensus,
+    /// When the live harness holding this transcript started. A launch older than that ran in a process that is gone: it
+    /// holds a relaunch only when [`Censuses::alive`] proves it running. An alive that came from a waiting notice holds
+    /// unless the census proves it dead.
+    pub started: StartedCensus,
+}
+
+/// [`running_background`] with the bound censuses of `path`, or with none when `censuses` is unbound.
+pub fn running_background_of(path: &Path, censuses: Option<&Censuses>) -> Result<Option<Vec<Running>>, String> {
+    let Some(c) = censuses else { return running_background(path, None, None) };
+    let alive = |agent: Option<&str>| (c.alive)(path, agent);
+    let settle = |sessions: &BTreeSet<String>| (c.settle)(path, sessions);
+    running_background_with(path, Some(&alive), Some(&settle), (c.started)(path))
+}
+
+/// gen3 fleetd/recut.py:236-394 `running_background`: the complete list of this session's live background calls, Ok(None)
+/// for an unknown answer (never a zero that would end a process with work in it), Err when the transcript does not read.
+/// Each call's whole story decides: a background Agent or Bash launch, a terminal notice or TaskStop, SendMessage resuming an
+/// agent, and `alive`'s census. A copied fold's background shells are its source's; a copied unfinished agent needs
+/// `alive`'s proof; a copied prefix that lost its evidence needs `settle`'s clean zero. The seat's own waiter and Monitor
+/// watches never count. Each tool input is kept only as the two words the answer prints, so a large session's reading holds
+/// its calls, not its inputs.
+pub fn running_background(path: &Path, alive: Option<Alive<'_>>, settle: Option<Settle<'_>>) -> Result<Option<Vec<Running>>, String> {
+    running_background_with(path, alive, settle, None)
+}
+
+/// [`running_background`] plus the live harness's start. A call its own story ended (a terminal notice, a TaskStop) stays
+/// ended unless `alive` proves its agent running. A launch older than `harness_started` ran in a process that is gone
+/// (the harness now holding the session started after it), so it holds only when `alive` proves it running: an unread
+/// census does not resurrect it (12-12, one worker seat: two shells and every agent launched before its 12-09 resume read
+/// live through an unread census, and its relaunch was refused for work no process ran). An alive that came from a waiting
+/// notice after that start holds unless `alive` proves it dead. A copied prefix's live work is named, never UNKNOWN.
+pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Option<Settle<'_>>, harness_started: Option<f64>) -> Result<Option<Vec<Running>>, String> {
+    let Ok(inherited) = copied_lines(path) else { return Ok(None) };
+    let mut calls: BTreeMap<String, (Option<String>, String, Option<String>)> = BTreeMap::new();
+    let mut launched: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut state: BTreeMap<String, &'static str> = BTreeMap::new();
+    // gen3's `ids` dict, in insertion order (agent_of and the task name read its order).
+    let mut ids: Vec<(String, String)> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut lineage: BTreeSet<String> = BTreeSet::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut inherited_agents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut waiting_hold: BTreeSet<String> = BTreeSet::new();
+    let mut born: BTreeMap<String, f64> = BTreeMap::new();
+    let mut uncertain = false;
+    let mut prefix_live: Vec<String> = Vec::new();
+    let id_of = |ids: &[(String, String)], key: &str| ids.iter().find(|(k, _)| k == key).map(|(_, t)| t.clone());
+    let set_id = |ids: &mut Vec<(String, String)>, key: String, tool: String, keep: bool| match ids.iter_mut().find(|(k, _)| *k == key) {
+        Some(slot) if !keep => slot.1 = tool,
+        Some(_) => {}
+        None => ids.push((key, tool)),
+    };
+    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut raw = Vec::new();
+    let mut number = 0i64;
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw).map_err(|e| format!("{}: {e}", path.display()))? == 0 {
+            break;
+        }
+        number += 1;
+        let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(&raw) else { continue };
+        let kind = rec.get("type").and_then(Value::as_str).unwrap_or_default();
+        let by_any = |launched: &BTreeMap<String, &str>, ids: &[(String, String)], key: &str| {
+            if launched.contains_key(key) { Some(key.to_owned()) } else { id_of(ids, key) }
+        };
+        // A notice counts only where the harness DELIVERS one, never in a record that replays history.
+        if raw.windows(19).any(|w| w == b"<task-notification>") && matches!(kind, "user" | "attachment" | "queue-operation")
+            && !truthy(rec.get("isCompactSummary"))
+        {
+            let text = String::from_utf8_lossy(&raw).replace("\\n", "\n").replace("\\\"", "\"");
+            for fields in notices(&text) {
+                let get = |k: &str| fields.get(k).map(String::as_str).unwrap_or_default();
+                let call = by_any(&launched, &ids, get("tool-use-id")).or_else(|| by_any(&launched, &ids, get("task-id")));
+                if let Some(call) = call {
+                    let waiting = WAITING_WORDS.iter().any(|w| get("summary").contains(w));
+                    if waiting {
+                        state.insert(call.clone(), "alive");
+                        waiting_hold.insert(call);
+                    } else {
+                        state.insert(call.clone(), "ended");
+                        waiting_hold.remove(&call);
+                    }
+                }
+            }
+        }
+        let content = rec.get("message").and_then(Value::as_object).and_then(|m| m.get("content"));
+        if kind == "assistant" {
+            for block in content.and_then(Value::as_array).into_iter().flatten() {
+                let Some(id) = block.get("type").and_then(Value::as_str).filter(|t| *t == "tool_use").and(block.get("id")).filter(|i| truthy(Some(i))) else { continue };
+                let name = block.get("name").and_then(Value::as_str).map(str::to_owned);
+                let given = block.get("input").and_then(Value::as_object);
+                let word = |k: &str| given.and_then(|g| g.get(k)).filter(|v| truthy(Some(v))).map(py_str);
+                calls.insert(py_str(id), (name.clone(), word("command").unwrap_or_default(), word("description")));
+                match name.as_deref() {
+                    Some("TaskStop") => {
+                        let key = word("task_id").or_else(|| word("shell_id")).unwrap_or_default();
+                        if let Some(call) = by_any(&launched, &ids, &key) {
+                            state.insert(call.clone(), "ended");
+                            waiting_hold.remove(&call);
+                        }
+                    }
+                    Some("SendMessage") => {
+                        let key = word("to").or_else(|| word("agent_id")).unwrap_or_default();
+                        if let Some(call) = by_any(&launched, &ids, &key) {
+                            if launched.get(&call) == Some(&"agent") {
+                                state.insert(call.clone(), "alive");
+                                waiting_hold.remove(&call);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let result = rec.get("toolUseResult");
+        if number <= inherited && kind == "user" {
+            let blocks: &[Value] = content.and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+            let has_result = blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+            let text = content.and_then(Value::as_str);
+            let folded_run = text.is_some_and(|c| c.contains("[folded ") && c.contains("tool calls"));
+            if (has_result && !result.is_some_and(Value::is_object) && !answered_without_launch(result, blocks)) || folded_run {
+                uncertain = true;
+            }
+            if folded_run {
+                lineage.extend(uuids_in(text.unwrap_or_default()));
+            }
+        }
+        if number <= inherited {
+            if let Some(source) = rec.get("fleetFoldRange").and_then(|r| r.get("source")).and_then(Value::as_str) {
+                if source.len() == 36 && uuids_in(source).len() == 1 {
+                    lineage.insert(source.to_owned());
+                }
+            }
+        }
+        let (Some(Value::Object(result)), Some(Value::Array(blocks))) = (result, content) else { continue };
+        if kind != "user" {
+            continue;
+        }
+        let Some(tool_id) = blocks.iter().find_map(|b| b.get("tool_use_id").filter(|t| truthy(Some(t)))).map(py_str) else { continue };
+        let is_async = truthy(result.get("isAsync")) || result.get("status").and_then(Value::as_str) == Some("async_launched");
+        let agent = result.get("agentId").filter(|a| truthy(Some(a))).map(py_str);
+        if number <= inherited {
+            // A launch the fold copied from its source belongs to the source's process, unless a resumed harness adopted it.
+            if is_async && state.get(&tool_id) != Some(&"ended") {
+                if !unresolved.contains(&tool_id) {
+                    unresolved.push(tool_id.clone());
+                }
+                inherited_agents.insert(tool_id.clone(), agent.clone());
+                if let Some(agent) = agent {
+                    set_id(&mut ids, agent, tool_id.clone(), true);
+                }
+            }
+            continue;
+        }
+        if is_async {
+            launched.insert(tool_id.clone(), "agent");
+            if let Some(agent) = agent {
+                set_id(&mut ids, agent, tool_id.clone(), false);
+            }
+        } else if let Some(task) = result.get("backgroundTaskId").filter(|t| truthy(Some(t))) {
+            launched.insert(tool_id.clone(), "shell");
+            set_id(&mut ids, py_str(task), tool_id.clone(), false);
+        } else {
+            continue;
+        }
+        state.entry(tool_id.clone()).or_insert("alive");
+        if let Some(at) = rec.get("timestamp").and_then(Value::as_str).and_then(|t| fleetd_infra::time::UtcTimestamp::parse_iso_utc(t).map(|t| t.as_unix_f64())) {
+            born.insert(tool_id.clone(), at);
+        }
+        order.push(tool_id);
+    }
+    // gen3 `agent_of`: {tool: key} over ids in order, a later key winning, read once before the census adds agents.
+    let agent_map: BTreeMap<String, String> =
+        ids.iter().filter(|(_, t)| launched.get(t) == Some(&"agent")).map(|(k, t)| (t.clone(), k.clone())).collect();
+    let agent_of = |tool: &str| agent_map.get(tool).cloned();
+    unresolved.retain(|t| state.get(t) != Some(&"ended"));
+    if !unresolved.is_empty() {
+        let Some(alive) = alive else { return Ok(None) };
+        for tool in &unresolved {
+            let agent = agent_of(tool).or_else(|| inherited_agents.get(tool).cloned().flatten());
+            match alive(agent.as_deref()) {
+                Some(false) => continue,
+                Some(true) => {
+                    // The census proved it running: it is live below. gen3 re-asked `alive(agent_of.get(tool_id))`, which has
+                    // no id for an adopted agent (agent_of names only this session's own launches), so a proven-live copied
+                    // agent read None there and was dropped, and the relaunch it should hold went ahead (12-11).
+                    order.push(tool.clone());
+                    launched.insert(tool.clone(), "agent");
+                    state.insert(tool.clone(), "alive");
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+    if uncertain {
+        let Some(settle) = settle else { return Ok(None) };
+        lineage.extend(copied_sources(path));
+        if let Some(own) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl")) {
+            lineage.insert(own.to_owned());
+        }
+        match settle(&lineage) {
+            Some(live) => prefix_live = live,
+            None => return Ok(None),
+        }
+    }
+    let mut out = Vec::new();
+    for tool in &order {
+        let kind = launched.get(tool).copied().unwrap_or("agent");
+        let mut live = state.get(tool) == Some(&"alive");
+        let older = harness_started.is_some_and(|start| born.get(tool).is_some_and(|at| *at < start));
+        if live && older {
+            // Its process is gone: only the census's proof that it still runs holds the relaunch.
+            live = alive.is_some_and(|ask| ask(agent_of(tool).as_deref()) == Some(true));
+        } else if live && waiting_hold.contains(tool) {
+            // Hold unless the census proves it dead. An unread census, or no census, is not proof, so the relaunch keeps the work.
+            live = match alive {
+                Some(ask) => ask(agent_of(tool).as_deref()) != Some(false),
+                None => true,
+            };
+        } else if !live && kind == "agent" {
+            if let Some(alive) = alive {
+                live = alive(agent_of(tool).as_deref()) == Some(true);
+            }
+        }
+        if !live {
+            continue;
+        }
+        let (name, command, description) = calls.get(tool).cloned().unwrap_or((None, String::new(), None));
+        if name.as_deref() == Some("Monitor") || WAITER_WORDS.iter().any(|w| command.contains(w)) {
+            continue;
+        }
+        let what = description
+            .or_else(|| Some(command.chars().take(80).collect::<String>()).filter(|c| !c.is_empty()))
+            .or(name)
+            .unwrap_or_else(|| kind.to_owned());
+        let task = ids.iter().find(|(_, t)| t == tool).map(|(k, _)| k.clone());
+        out.push(Running { id: tool.clone(), kind: kind.to_owned(), what, task });
+    }
+    if let Some(first) = prefix_live.first() {
+        let what = format!("{} live call(s) of the copied prefix's sessions, first {first}", prefix_live.len());
+        out.push(Running { id: "copied-prefix".to_owned(), kind: "copied".to_owned(), what, task: None });
+    }
+    Ok(Some(out))
+}
+
+/// The dry run's plan (gen3 `_plan_lines`).
+pub fn plan_lines(plan: &Value) -> Vec<String> {
+    let s = |k: &str| plan.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let mut out = vec![
+        format!("fleet seat fold {} --switch - plan (the fold was made and checked, nothing placed or started):", s("seat")),
+        format!("  session now {}; the switch copy would be {}", s("old_session"), s("new_session")),
+    ];
+    if let Some(fold) = plan.get("fold").filter(|f| f.is_object()) {
+        let n = |k: &str| fold.get(k).map(|v| v.to_string()).unwrap_or_else(|| "None".to_owned());
+        out.push(format!("  size the harness will read: {} (threshold {}; bound {}); violations {}", n("harness_size"), n("threshold"), n("bound"), n("violation_count")));
+    }
+    if s("mode") == "resume" {
+        let work = match plan.get("running").and_then(Value::as_array) {
+            Some(running) => format!("its {} background call(s) would keep running and report into the new session", running.len()),
+            None => format!("its running work is UNKNOWN ({}), and keeps running whatever it is", plan.get("running_why").and_then(Value::as_str).unwrap_or("unread")),
+        };
+        out.push(format!("  `/resume {}` would be typed into the seat's own pane and run at its turn end; the process is not restarted, so {work}", s("new_session")));
+        for r in plan.get("running").and_then(Value::as_array).into_iter().flatten() {
+            let f = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+            out.push(format!("    {} {} ({})", f("kind"), f("what"), f("id")));
+        }
+        return out;
+    }
+    match plan.get("running").and_then(Value::as_array) {
+        None => out.push(format!("  running work UNKNOWN ({}); no handover prediction", plan.get("running_why").and_then(Value::as_str).unwrap_or("unread"))),
+        Some(_) if s("mode") == "in-place" => out.push(
+            "  nothing runs in the background: the copy would be launched in a new pane at the seat's turn end and the old \
+             process would end (fleet seat relaunch --session)".to_owned(),
+        ),
+        Some(running) => {
+            out.push(format!("  {} background call(s) running, so the old process would NOT be relaunched; it would be the keeper:", running.len()));
+            for r in running {
+                let f = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+                out.push(format!("    {} {} ({})", f("kind"), f("what"), f("id")));
+            }
+            out.push(format!("  the copy would be launched in a new pane as seat {}, as the lead", s("into")));
+        }
+    }
+    out
+}
+
+/// The plan JSON gen3's dry run answers (seats/recut.py:325-329), with gen5's `resume` mode for a seat that resumes.
+pub fn plan(seat: &str, old: &str, new: &str, running: &Result<Option<Vec<Running>>, String>, resumes: bool, fold: Option<&Value>) -> Value {
+    let (list, why) = match running {
+        Ok(Some(list)) => (Some(list.clone()), None),
+        Ok(None) => (None, Some("the running-work count is unreadable".to_owned())),
+        Err(e) => (None, Some(e.clone())),
+    };
+    let mode = match &list {
+        _ if resumes => "resume",
+        None => "unknown",
+        Some(l) if l.is_empty() => "in-place",
+        Some(_) => "recut",
+    };
+    let fold = fold.map(|r| {
+        let mut m = Map::new();
+        for k in ["harness_size", "estimate", "threshold", "bound", "violation_count"] {
+            m.insert(k.into(), r.get(k).cloned().unwrap_or(Value::Null));
+        }
+        Value::Object(m)
+    });
+    json!({"seat": seat, "into": seat, "mode": mode, "old_session": old, "new_session": new, "running": list,
+           "binding_why": Value::Null, "running_why": why, "fold": fold})
+}
+
+/// `fleet seat fold status <seat>`'s switch half (gen3 seats/recut.py:647-655): the record, LIVE or ended.
+pub fn status_lines(global: &Path, seat: &str) -> Option<Vec<String>> {
+    let doc = read(global, seat)?;
+    let mut out = vec![format!("fleet seat fold status {seat}: switch {}", if active(Some(&doc)) { "LIVE" } else { "ended" })];
+    for k in ["keeper_session", "keeper_handle", "lead_seat", "lead_session", "lead_handle", "keeper_file", "started", "done", "ended", "notes", "outcome"] {
+        let v = doc.get(k).cloned().unwrap_or(Value::Null);
+        out.push(format!("  {k}: {}", match v { Value::String(s) => s, Value::Null => "None".to_owned(), other => other.to_string() }));
+    }
+    out.push(format!("  running at the switch: {}", doc.get("running").and_then(Value::as_array).map_or(0, Vec::len)));
+    Some(out)
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn read_refuses_path_traversal_and_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("foldswitch-harden-{}-{nanos}", std::process::id()));
+        let global = root.join("global");
+        let recuts = record_dir(&global);
+        std::fs::create_dir_all(&recuts).unwrap();
+
+        let outside = recuts.parent().unwrap().join("escaped.json");
+        std::fs::write(&outside, json!({"seat": "../escaped", "ended": false}).to_string()).unwrap();
+        assert!(read(&global, "../escaped").is_none(), "path traversal must be refused");
+
+        let target = root.join("symlink-target.json");
+        std::fs::write(&target, json!({"seat": "sym-seat", "ended": false}).to_string()).unwrap();
+        std::os::unix::fs::symlink(&target, recuts.join("sym-seat.json")).unwrap();
+        assert!(read(&global, "sym-seat").is_none(), "symlinked switch record must be refused");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

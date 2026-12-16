@@ -1,0 +1,16 @@
+{
+ "keys": {
+  "seats.archive_sweep.idle_days": {
+   "type": "number",
+   "default": 7,
+   "min": 1,
+   "max": 3650,
+   "doc": "Days a seat's record shows no movement (its record file, the record's updated and ts, its session transcript) before the gc loop's seat-archive step archives it, when it also has no live process (its verdict proves it stopped), no standing archive or owner unarchive, no owner rest and is not seats.integrator_seat. An archive is the archive book's record only: the seat leaves Seats and its record, session and settings stay, so `fleet seat archive <seat> --unarchive` undoes it (fleetd-housekeeping seat_archive.rs; policy: always clear dead records and fix how they piled up). gen5's own."
+  },
+  "seats.archive_sweep.report_only": {
+   "type": "bool",
+   "default": true,
+   "doc": "On, a scheduled gc pass only lists the seats its seat-archive step would archive (`fleet gc --status`, the step's would rows); `fleet gc --step seat-archive --apply` always applies. On for the first release, so one report is read before any scheduled pass archives (fleetd-housekeeping seat_archive.rs). gen5's own."
+  }
+ }
+}

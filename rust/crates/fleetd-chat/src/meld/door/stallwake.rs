@@ -1,0 +1,527 @@
+//! A stalled meeting as an event from the resident's timer (gen3 fleetd/chatread/stallwake.py, docs/meetings.md need 1).
+//! Last week 71 of 162 meetings stalled and 46 got one side's AGREED and never the second, because a stall was only seen
+//! when someone read the room.
+//!
+//! One clock pass looks at a room only when the room was written (the chat plane's stream, `wake.WakePlane::since`) or
+//! its stall is due, so a quiet fleet costs one timer and no room reads. At the first stall it posts one row that wakes
+//! the seat whose move it is with an addressed typed ask (meeting.lifecycle's `owed`); a seat that is resting or has no
+//! live beacon isn't woken, and the wake goes to the other side instead, saying why. At the next stall it invites one
+//! live seat with room from the capacity memos. The rows are the record (a sealed `meld-stall` fact plus one ask per
+//! woken seat), so a restart reads its typed epoch/count and neither repeats nor forgets one.
+//!
+//! Who can be woken reads the beacon registry and the owner-rest record through the post door's one `reach` read
+//! (postop.rs `held_line`/`wake_verdict`, gen3 meld.reach's `posttime._held_line` + `beacons.wake_path`). Who has room
+//! reads the resident's free-slots memos (`stopguard-slots-<seat>.json`, gen3 stallwake.free_seats). Neither is a new
+//! list.
+//!
+//! The same pass reveals a converge meld's blind round when its entry window passes (parts/converge.py `look`), and
+//! ends a rapid meld (door::rapid `look`) that passed its time bound with no party waiting to see it: a room written
+//! or due is also looked at for that, and its time bound is its due time, so the meld's one end record is written even
+//! when every party has gone. Standing rooms hold rapid melds too, though they hold no meeting epochs.
+
+use super::rapid;
+use super::*;
+use crate::beaconcensus::SeatSide;
+use crate::postop::{Caller, Poster};
+use crate::settings::Settings;
+use crate::wait::WakePlane;
+use std::collections::BTreeMap;
+
+pub const LOOK_MAX: &str = "meeting.stall_look_max_s";
+const SLOTS_PREFIX: &str = "stopguard-slots-";
+const SLOTS_VERSION: i64 = 1;
+const SLOTS_FRESH: &str = "stopguard.slots_memo_s";
+/// gen3 stopguard.slots_memo_s's catalog default (defaults.d/stop-clean.json), for a settings document that names none.
+const SLOTS_FRESH_DEFAULT: f64 = 300.0;
+const WAKES: &str = "meeting.stall_wakes";
+const REWAKE: &str = "meeting.stall_rewake_m";
+
+fn cap(settings: &Settings) -> f64 {
+    let c = settings.number(LOOK_MAX);
+    if c > 0.0 { c } else { 60.0 }
+}
+
+/// `free_seats`: [(seat, memo)] with free slots in a fresh memo, freest first; (memos, why none) when none can be read.
+/// Absent or stale is "can't see free seats", never a guessed list.
+fn free_seats(store: &ChatStore, settings: &Settings, now: f64) -> (Vec<(String, Value)>, String) {
+    let dir = store.fleet_global().join(".state");
+    let Ok(read) = std::fs::read_dir(&dir) else { return (Vec::new(), "no capacity memos".into()) };
+    let mut names: Vec<String> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(SLOTS_PREFIX) && n.ends_with(".json"))
+        .collect();
+    names.sort();
+    let window = settings.foreign(SLOTS_FRESH).and_then(|v| v.as_f64()).unwrap_or(SLOTS_FRESH_DEFAULT);
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for name in names {
+        let path = dir.join(&name);
+        let doc: Option<Value> = fleetd_infra::fs::read_regular(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let Some(doc) = doc else { continue };
+        let at = if doc.get("v").and_then(Value::as_i64) == Some(SLOTS_VERSION) { doc.get("at").and_then(Value::as_f64) } else { None };
+        let free = doc.get("free").and_then(Value::as_i64);
+        let (Some(at), Some(_)) = (at, free.filter(|f| *f > 0)) else { continue };
+        if !(0.0..window).contains(&(now - at)) {
+            continue;
+        }
+        let seat = doc
+            .get("seat")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| name[SLOTS_PREFIX.len()..name.len() - ".json".len()].to_string());
+        out.push((seat, doc));
+    }
+    out.sort_by(|a, b| {
+        let fa = a.1.get("free").and_then(Value::as_i64).unwrap_or(0);
+        let fb = b.1.get("free").and_then(Value::as_i64).unwrap_or(0);
+        fb.cmp(&fa).then_with(|| a.0.cmp(&b.0))
+    });
+    if out.is_empty() { (Vec::new(), "no fresh capacity memo shows a free slot".into()) } else { (out, String::new()) }
+}
+
+/// A room a meeting can live in: a minted meld room, a task's room or a pair room. A standing room holds no epochs.
+fn is_meeting_room(room: &str) -> bool {
+    !standing::is_standing_room(room) && (is_minted(room) || is_pair(room))
+}
+
+/// `meld._team_norms` / `_seed_norms` over duty 9's settings (the door's own reads, for a caller with no seat).
+fn team_norms(settings: &Settings) -> meeting::Norms {
+    meeting::Norms {
+        style: Some(settings.text(meeting::STYLE)),
+        stall_m: Some(settings.int(meeting::STALL)),
+        abandon_h: Some(settings.int(meeting::ABANDON)),
+        quote: Some(settings.flag(meeting::QUOTE)),
+        ..meeting::Norms::default()
+    }
+}
+
+fn seed_norms(seed: &str, settings: &Settings) -> meeting::Norms {
+    let fallback = if meeting::norms_search(seed).is_some() { meeting::Norms::default() } else { team_norms(settings) };
+    meeting::read_norms(seed, &fallback)
+}
+
+/// `meld.life_of`: (the lifecycle, its norms, the time of its last move or None) for one epoch, read from every row of
+/// it. A help ask's answer may come from the seat a stall invited (`rescuers`); the agreement record is the door's
+/// per-seat read and the timer passes none, as gen3's `life_of(..., record=None)`.
+fn life_of(room: &Room, epoch: i64, seed: &str, convener: &str, invited: &[String], now: i64, settings: &Settings) -> (meeting::Life, meeting::Norms, Option<i64>) {
+    let spoken: Vec<meeting::Spoken> = room
+        .rows
+        .iter()
+        .zip(&room.said)
+        .filter_map(|(m, s)| {
+            let s = s.as_ref().filter(|s| s.epoch == Some(epoch))?;
+            Some(meeting::Spoken {
+                from: s.from.clone(),
+                text: s.text.clone(),
+                at: meeting::row_time(m.get("ts").and_then(Value::as_str)),
+                marker: s.marker.map(str::to_string),
+                ready: s.ready.map(i128::from),
+            })
+        })
+        .collect();
+    let n = seed_norms(seed, settings);
+    let mut parties: BTreeSet<String> = invited.iter().cloned().collect();
+    parties.insert(convener.to_string());
+    if n.ask() == Some("help") {
+        parties.extend(meeting::rescuers(&room.rows, epoch));
+    }
+    let last = spoken.iter().filter_map(|r| r.at).max();
+    let parties: Vec<String> = parties.into_iter().collect();
+    (meeting::lifecycle(&spoken, &parties, now, &n, None), n, last)
+}
+
+/// `meld.reach`: (Ok, "") when a wake can reach `seat`, else Err(why): resting (or an unreadable rest record, which
+/// holds as resting), or no live beacon — the same two reads the ask door makes, through the post door's Poster.
+fn reach(poster: &Poster, seat: &str, now: f64) -> Result<(), String> {
+    if poster.held_line(seat, now).is_some() {
+        return Err(format!("{seat} is resting"));
+    }
+    match poster.wake_verdict(seat, now) {
+        Some((verdict, _)) if verdict == crate::beacons::DEAF => Err(format!("{seat} has no live beacon")),
+        _ => Ok(()),
+    }
+}
+
+/// `tags.ask`: one sealed ask's text (its field is the text's own `sealed_of`, carried on the row it joins).
+fn ask_text(of: &str, wants: &str, body: &str, id: Option<&str>) -> String {
+    let attrs: Vec<(&str, String)> = [
+        ("id", id.unwrap_or("").to_string()),
+        ("of", of.to_string()),
+        ("wants", wants.to_string()),
+    ]
+    .into_iter()
+    .filter(|(_, v)| !v.is_empty())
+    .collect();
+    crate::tags::render("ask", &attrs, Some(body))
+}
+
+/// `_first`: the first wake's words and seats — the seats whose move it is, or the other side when none of them can be
+/// reached.
+fn first(c: &[(&str, String)], owed: &[String], parties: &[String], poster: &Poster, now: f64) -> (String, Vec<String>) {
+    let got: Vec<(&String, Result<(), String>)> = owed.iter().map(|s| (s, reach(poster, s, now))).collect();
+    let to: Vec<String> = got.iter().filter(|(_, r)| r.is_ok()).map(|(s, _)| (*s).clone()).collect();
+    let skipped: Vec<String> = got.iter().filter_map(|(_, r)| r.as_ref().err().cloned()).collect();
+    if !to.is_empty() {
+        let skip = if skipped.is_empty() { String::new() } else { t("stall_skipped", &[kv("who", skipped.join("; "))]) };
+        let mut kw = c.to_vec();
+        kw.push(kv("skipped", skip));
+        return (t("stall_wake", &kw), to);
+    }
+    let others: Vec<(&String, Result<(), String>)> = parties.iter().filter(|s| !owed.iter().any(|o| o == *s)).map(|s| (s, reach(poster, s, now))).collect();
+    let to: Vec<String> = others.iter().filter(|(_, r)| r.is_ok()).map(|(s, _)| (*s).clone()).collect();
+    if !to.is_empty() {
+        let who = if skipped.is_empty() { "nobody owes the move".to_string() } else { skipped.join("; ") };
+        let mut kw = c.to_vec();
+        kw.push(kv("who", who));
+        return (t("stall_routed", &kw), to);
+    }
+    let mut who = skipped;
+    who.extend(others.iter().filter_map(|(_, r)| r.as_ref().err().cloned()));
+    let mut kw = c.to_vec();
+    kw.push(kv("who", who.join("; ")));
+    (t("stall_nobody", &kw), Vec::new())
+}
+
+/// `_invite`: a later wake's words and seat — one live seat with room, outside the meeting and not asked by an earlier
+/// wake, from the convener's team when its project is known.
+#[allow(clippy::too_many_arguments)]
+fn invite(
+    c: &[(&str, String)],
+    parties: &[String],
+    convener: &str,
+    rows: &[Row],
+    epoch: i64,
+    poster: &Poster,
+    now: f64,
+    n: &meeting::Norms,
+    store: &ChatStore,
+    settings: &Settings,
+) -> (String, Vec<String>) {
+    let (seats, why) = free_seats(store, settings, now);
+    let asked: BTreeSet<String> = rows
+        .iter()
+        .filter(|r| r.get("from").and_then(Value::as_str) == Some(meeting::WAKE_SENDER))
+        .filter_map(|r| crate::tags::form(r))
+        .flatten()
+        .filter(|item| item.get("tag").and_then(Value::as_str) == Some("ask"))
+        .filter_map(|item| item.get("attrs").and_then(Value::as_object).and_then(|a| a.get("of")).and_then(Value::as_str).map(cf))
+        .collect();
+    let (roster_rows, _failed) = crate::roster::roster_checked_shared(store);
+    let project = crate::roster::seat_row(convener, &roster_rows)
+        .and_then(|r| r.get("project"))
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let taken: BTreeSet<String> = parties.iter().map(|p| cf(p)).chain(asked.iter().cloned()).collect();
+    for (seat, memo) in seats {
+        if taken.contains(&cf(&seat)) {
+            continue;
+        }
+        if let Some(proj) = project.as_deref() {
+            let mp = memo.get("project");
+            if !(mp.is_none() || mp.and_then(Value::as_str) == Some(proj)) {
+                continue;
+            }
+        }
+        if reach(poster, &seat, now).is_ok() {
+            let key = if n.ask() == Some("help") { "stall_invite_help" } else { "stall_invite" };
+            let mut kw = c.to_vec();
+            kw.push(kv("free", memo.get("free").and_then(Value::as_i64).unwrap_or(0)));
+            kw.push(kv("parties", parties.join(", ")));
+            kw.push(kv("epoch", epoch));
+            let words = t(key, &kw);
+            return (words, vec![seat]);
+        }
+    }
+    let reason = if why.is_empty() { "every seat with room is in it, resting, deaf or on another team".to_string() } else { why };
+    let mut kw = c.to_vec();
+    kw.push(kv("reason", reason));
+    kw.push(kv("abandon", n.abandon_h()));
+    (t("stall_noroom", &kw), Vec::new())
+}
+
+/// `look`: (the wake row posted or None, when to look again or None) for the newest meeting in `room`.
+fn stall_look(store: &ChatStore, settings: &Settings, plane: &WakePlane, poster: &Poster, room_name: &str, now: f64) -> Result<(Option<crate::types::ChatRow>, Option<f64>), String> {
+    let room = match Room::read(store, room_name) {
+        Ok(room) => room,
+        Err(_) => return Ok((None, None)),
+    };
+    let (epoch, convener, seed) = room.seed(None, false);
+    let (Some(epoch), Some(convener), Some(seed)) = (epoch, convener, seed) else { return Ok((None, None)) };
+    let invited = invited(&seed);
+    let (life, n, last) = life_of(&room, epoch, &seed, &convener, &invited, now as i64, settings);
+    let wakes = meeting::wakes_of(&room.rows, epoch, last);
+    let (stage, again) = meeting::next_wake(&life, last, &wakes, now as i64, &n, settings.int(WAKES), settings.int(REWAKE));
+    let Some(stage) = stage else { return Ok((None, again)) };
+    let mut parties: Vec<String> = std::iter::once(convener.clone()).chain(invited.iter().cloned()).collect();
+    parties.sort();
+    parties.dedup();
+    let c = [kv("via", "meld"), kv("room", room_name), kv("idle", life.idle_m), kv("why", life.why.as_str())];
+    let closed: BTreeSet<String> = room
+        .said()
+        .filter(|s| s.epoch == Some(epoch) && s.marker == Some("DONE"))
+        .map(|s| s.from.clone())
+        .collect();
+    let open_parties: Vec<String> = parties.iter().filter(|p| !closed.contains(*p)).cloned().collect();
+    let (words, to) = if stage == 1 {
+        first(&c, &life.owed, &open_parties, poster, now)
+    } else {
+        invite(&c, &parties, &convener, &room.rows, epoch, poster, now, &n, store, settings)
+    };
+    let fact = crate::tags::render(
+        "fact",
+        &[
+            ("kind", "meld-stall".to_string()),
+            ("about", format!("meld:{epoch}")),
+            ("is", stage.to_string()),
+            ("by", meeting::WAKE_SENDER.to_string()),
+        ],
+        None,
+    );
+    let asks: Vec<String> = to
+        .iter()
+        .map(|seat| {
+            let wants = format!("verdict:meld:{epoch}");
+            let id = format!("meld-stall:{epoch}:{stage}");
+            ask_text(seat, &wants, &words, Some(id.as_str()))
+        })
+        .collect();
+    let asks = if asks.is_empty() { vec![crate::tags::render("say", &[], Some(&words))] } else { asks };
+    let mut parts: Vec<String> = Vec::new();
+    if !to.is_empty() {
+        parts.push(to.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" "));
+    }
+    parts.push(fact);
+    parts.extend(asks);
+    let text = parts.join(" ");
+    let seed_key = agreement::load_machine_seed(store).ok().flatten();
+    let row = crate::post::machine_row_sealed(store, room_name, meeting::WAKE_SENDER, &text, seed_key.as_ref(), None, crate::tags::sealed_of(&text), false)
+        .map_err(|e| e.to_string())?;
+    plane.notify_room(room_name);
+    Ok((Some(row), again))
+}
+
+/// `converge.look`: reveal a converge epoch whose window passed, or whose every required diagnosis is in with no reveal
+/// yet (a race between two last says). -> when to look again, or None.
+fn converge_look(store: &ChatStore, plane: &WakePlane, poster: &Poster, room_name: &str, now: f64) -> Result<Option<f64>, String> {
+    let room = match Room::read(store, room_name) {
+        Ok(room) => room,
+        Err(_) => return Ok(None),
+    };
+    let (epoch, convener, seed) = room.seed(None, false);
+    let Some(w) = seed.as_deref().and_then(converge::blind_window) else { return Ok(None) };
+    let (Some(epoch), Some(convener)) = (epoch, convener) else { return Ok(None) };
+    let invited = invited(seed.as_deref().unwrap_or(""));
+    let mut parties: Vec<String> = vec![convener.clone()];
+    parties.extend(invited.iter().filter(|p| **p != convener).cloned());
+    let req = converge::required_parties(Some(convener.as_str()), &invited);
+    // The door's own reads, on a seat-less door: the REVEAL is the timer's, as gen3's converge.look posts it.
+    let review_fn = |_: &str, _: &[String]| BTreeMap::<String, Value>::new();
+    let door = Door {
+        store,
+        poster,
+        seat: meeting::WAKE_SENDER.to_string(),
+        via: "meld".to_string(),
+        client: Value::Null,
+        session: None,
+        review: &review_fn,
+    };
+    let (sealed, revealed) = converge::state(&door.converge_rows(&room), epoch, &parties);
+    if revealed {
+        return Ok(None);
+    }
+    let due = epoch + w;
+    let sealed_low: BTreeSet<String> = sealed.iter().map(|s| cf(s)).collect();
+    let req_low: BTreeSet<String> = req.iter().map(|p| cf(p)).collect();
+    let every = req_low.iter().all(|p| sealed_low.contains(p));
+    if !every && (now as i64) < due {
+        return Ok(Some(due as f64));
+    }
+    let in_n = req_low.intersection(&sealed_low).count();
+    let why = if every {
+        "every invited party is in".to_string()
+    } else {
+        format!("the {w}s entry window passed; {in_n} of {} in", req_low.len())
+    };
+    let got = door.diagnoses(room_name, epoch, &sealed, None);
+    let text = door.reveal_with_pack(room_name, epoch, &got, &parties, meeting::WAKE_SENDER, &why, &room.rows, &[]);
+    let seed_key = agreement::load_machine_seed(store).ok().flatten();
+    crate::post::machine_row(store, room_name, meeting::WAKE_SENDER, &text, seed_key.as_ref(), None).map_err(|e| e.to_string())?;
+    plane.notify_room(room_name);
+    Ok(None)
+}
+
+/// The timer. `pass_once` is the whole of its work; the clock re-arms at what it answers, or `meeting.stall_look_max_s`
+/// so a meeting opened meanwhile is picked up before its own stall can fall due (gen3 stallwake.Watch).
+#[derive(Default)]
+pub struct Watch {
+    due: BTreeMap<String, f64>,
+    token: Option<u64>,
+}
+
+impl Watch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every meeting room (and every room a rapid meld can run in) that moved inside the abandon window: the first
+    /// pass, or one after the plane lost track.
+    fn candidates(&self, store: &ChatStore, settings: &Settings, now: f64) -> Vec<String> {
+        let since = now - settings.int(meeting::ABANDON) as f64 * 3600.0;
+        let mut out = Vec::new();
+        let Ok(names) = crate::read::list_room_names(store, true) else { return out };
+        for room in names {
+            if !rapid::is_room(&room) {
+                continue;
+            }
+            let mtime = std::fs::metadata(store.room_path(&room))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64());
+            if mtime.is_some_and(|m| m >= since) {
+                out.push(room);
+            }
+        }
+        out
+    }
+
+    /// Look at each meeting room written since the last pass and each whose stall is due. -> seconds until the next look.
+    pub fn pass_once(&mut self, store: &ChatStore, settings: &Settings, plane: &WakePlane, seats: Option<&dyn SeatSide>, now: f64) -> f64 {
+        let written = self.token.and_then(|t| plane.since(t));
+        self.token = Some(plane.token());
+        let mut rooms: BTreeSet<String> = match written {
+            None => self.candidates(store, settings, now).into_iter().collect(),
+            Some(w) => w.into_iter().filter(|r| rapid::is_room(r)).collect(),
+        };
+        rooms.extend(self.due.iter().filter(|(_, at)| **at <= now).map(|(r, _)| r.clone()));
+        let wakes = settings.int(WAKES) > 0;
+        let caller = Caller { name: meeting::WAKE_SENDER.to_string(), public_key_hex: String::new(), principal_id: None, project_id: None };
+        let poster = Poster::new(store, settings, plane, caller).with_seats(seats);
+        for room in rooms {
+            self.due.remove(&room);
+            // gen3's one try per room: a look that raises ends the room's looks, keeps what earlier looks answered,
+            // and re-reads it a cap later; the others go on.
+            let mut due: Vec<f64> = Vec::new();
+            let mut failed = false;
+            match rapid::look(store, &room, now, plane) {
+                Ok(v) => due.extend(v),
+                Err(_) => failed = true,
+            }
+            if !failed && is_meeting_room(&room) {
+                // A converge meld's REVEAL is due whether or not stalls wake; the reveal is read before the
+                // stall, which then sees it.
+                match converge_look(store, plane, &poster, &room, now) {
+                    Ok(v) => due.extend(v),
+                    Err(_) => failed = true,
+                }
+                if !failed && wakes {
+                    match stall_look(store, settings, plane, &poster, &room, now) {
+                        Ok((_, v)) => due.extend(v),
+                        Err(_) => failed = true,
+                    }
+                }
+            }
+            if failed {
+                due.push(now + cap(settings));
+            }
+            if let Some(next) = due.iter().copied().reduce(f64::min) {
+                self.due.insert(room, next);
+            }
+        }
+        let nxt = self.due.values().copied().reduce(f64::min);
+        match nxt {
+            None => cap(settings),
+            Some(n) => (0.0f64).max(cap(settings).min(n - now)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch() -> (std::path::PathBuf, ChatStore, Settings, WakePlane) {
+        let dir = std::env::temp_dir().join(format!("fleet-stallwake-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let chat = dir.join("chat");
+        let global = dir.join("global");
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({
+                "meeting.stall_wakes": 2,
+                "meeting.stall_rewake_m": 30,
+                "meeting.stall_look_max_s": 60,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = ChatStore::new(&chat, &global);
+        let settings = Settings::new(&global);
+        (dir, store, settings, WakePlane::new())
+    }
+
+    /// A stamped meld room: convener's PROBLEM seed inviting `peer`, then `peer`'s READY — every row `age_s` old.
+    fn meeting_room(store: &ChatStore, room: &str, epoch: i64, age_s: i64) {
+        let ts = |e: i64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
+        let seed = format!("[MELD e:{epoch}] PROBLEM: settle the thing | convener=alice invited=bob | NORMS: style=pair stall=1m abandon=24h quote=off");
+        let ready = format!("@alice [MELD e:{epoch}] READY:{epoch} (bob joined the meld)");
+        let rows = [
+            serde_json::json!({"ts": ts(epoch - age_s), "from": "alice", "text": seed, "id": "r1"}),
+            serde_json::json!({"ts": ts(epoch - age_s + 30), "from": "bob", "text": ready, "id": "r2"}),
+        ];
+        let mut text = String::new();
+        for r in rows {
+            text.push_str(&serde_json::to_string(&r).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(store.room_path(room), text).unwrap();
+    }
+
+    /// A live beacon row for `seat`: our own pid waits, so `beacons::wake_path` reads COVERED and reach() passes.
+    fn beacon(store: &ChatStore, seat: &str) {
+        let dir = crate::beacons::registry_dir(&store.global_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = serde_json::json!({"seat": seat, "phase": "waiting", "ended": null}).to_string();
+        std::fs::write(dir.join(format!("{}.{:016}.json", seat, std::process::id())), body).unwrap();
+    }
+
+    fn room_rows(store: &ChatStore, room: &str) -> Vec<Row> {
+        crate::rows::read_checked(store, room).rows.clone()
+    }
+
+    #[test]
+    fn a_meeting_past_its_stall_bar_wakes_the_owed_seat_once() {
+        let (dir, store, settings, plane) = scratch();
+        // Real now: the wake row's own ts is the post's clock, and the rewake is measured from it.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let epoch = now as i64;
+        meeting_room(&store, "meld-1-settle", epoch, 600);
+        beacon(&store, "bob");
+        let mut watch = Watch::new();
+        // First pass: the room is inside the abandon window by mtime; its stall fell due 9 minutes ago.
+        let wait = watch.pass_once(&store, &settings, &plane, None, now);
+        assert!(wait > 0.0 && wait <= 60.0, "wait {wait}");
+        let rows = room_rows(&store, "meld-1-settle");
+        let wakes: Vec<&Row> = rows.iter().filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings")).collect();
+        assert_eq!(wakes.len(), 1, "one stall wake row: {rows:?}");
+        let text = wakes[0].get("text").and_then(Value::as_str).unwrap_or("");
+        assert!(text.contains("<fact kind=\"meld-stall\""), "{text}");
+        assert!(text.contains("<ask"), "{text}");
+        // A second pass inside the rewake window looks again only at the cap and posts nothing new.
+        let wait2 = watch.pass_once(&store, &settings, &plane, None, now + 10.0);
+        assert!(wait2 > 0.0);
+        let rows2 = room_rows(&store, "meld-1-settle");
+        let wakes2: Vec<&Row> = rows2.iter().filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings")).collect();
+        assert_eq!(wakes2.len(), 1, "no second wake inside the rewake window");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

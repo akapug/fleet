@@ -1,0 +1,1706 @@
+//! What a seat's read does beyond printing: the shown rows cross its delivery cursor, its [n] become ack-able, and a
+//! rotation is survived. gen3 `fleetd/chatread/delivery.py`.
+//!
+//! A READ'S RECEIPT. Only the client can tell what reached its reader, so its read answers a `receipt` per room: the rows it
+//! printed whole, by index and id. The client hands it back with what it knows of its stdout (`cut`). Commit is idempotent: a
+//! second call finds the cursor already past those rows. Old processes write the same cursors, so the commit goes through
+//! [`crate::cursor::commit`], under the same locks and journal they use.
+//!
+//! THE ONE TEST of "still owed delivery" is [`reaching`]; the crossing, the hook's event, the stop's pending view and a meld
+//! read's shown-again pass all ask it, so none can call a row owed that another calls delivered.
+
+use crate::cursor::{self, Anchor};
+use crate::deliverable::{self, Scope};
+use crate::error::Result;
+use crate::names::names_match;
+use crate::render::{py_str, truthy, Row};
+use crate::settings::Settings;
+use crate::store::{canonical_json_bytes, seat_key, ChatStore};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+/// The delegate mark's sentence (`MARKED`).
+pub const MARKED: &str = "a delegate of this session (a subagent or a Workflow agent) ran a chat read, ack or search within the last %d minutes, and a read cannot tell its seat's own run from the delegate's";
+
+/// `DELIVERS[(cut, marked)]`: how the rows reach the seat when the discharge delivers nothing.
+pub fn delivers(cut: bool, marked: bool) -> &'static str {
+    match (cut, marked) {
+        (false, false) => "a read",
+        (true, false) => "a read whose output is not piped",
+        (false, true) => "a read once the mark lapses",
+        (true, true) => "a read whose output is not piped, once the mark lapses,",
+    }
+}
+
+/// `read._ROW_ID`: a row id a read prints and a continuation may name (8-64 lowercase hex with an optional short prefix).
+pub fn row_id_ok(id: &str) -> bool {
+    let (head, body) = match id.split_once('-') {
+        Some((h, b)) if h.len() <= 16 => (h, b),
+        Some(_) => return false,
+        None => ("", id),
+    };
+    !body.is_empty()
+        && (8..=64).contains(&body.len())
+        && body.chars().all(|c| c.is_ascii_hexdigit())
+        && head.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// `transport.row_key`: one row's port key, its id or `@<sha256(canonical json)[..12]>` when it has none.
+pub fn row_key(row: &Row) -> String {
+    if let Some(id) = row
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return id.to_string();
+    }
+    let digest = canonical_json_bytes(&Value::Object(row.clone()))
+        .map(|b| fleetd_infra::crypto::sha256_hex(&b))
+        .unwrap_or_default();
+    std::format!("@{}", &digest[..12.min(digest.len())])
+}
+
+// ---------------------------------------------------------------------------
+// the delegate mark
+// ---------------------------------------------------------------------------
+
+fn delegate_path(store: &ChatStore, session: &str) -> PathBuf {
+    let digest = fleetd_infra::crypto::blake2b_hex(session.as_bytes(), 8);
+    store.chat_dir.join(std::format!("pulldelegate.{digest}"))
+}
+
+/// Did a delegate of `session` run a call within the mark? A mark that cannot be read answers yes: the discharge then does
+/// nothing (never a false delivery).
+pub fn delegate_marked(settings: &Settings, store: &ChatStore, session: Option<&str>) -> bool {
+    let Some(session) = session.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let path = delegate_path(store, session);
+    let st = match fs::symlink_metadata(path) {
+        Ok(st) if st.file_type().is_file() => st,
+        Ok(_) => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let window = settings.int("chat.delegate_mark_s") as f64;
+    let mtime = st
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    now_secs() - mtime < window
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// the [n] a read printed (seats_lastread)
+// ---------------------------------------------------------------------------
+
+/// `lastread` state family.
+pub const LASTREAD_FAMILY: &str = "lastread";
+/// `seen` state family.
+pub const SEEN_FAMILY: &str = "seen";
+
+fn lastread_path(store: &ChatStore, reader: &str) -> PathBuf {
+    store.state_path(LASTREAD_FAMILY, &std::format!("{}.json", seat_key(reader)))
+}
+
+/// One row a read printed: its room index, its id, the line it printed (a folded ack run prints only its first row), and
+/// whether that line showed the row only in part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Printed {
+    pub index: usize,
+    pub id: Option<String>,
+    pub text: Option<String>,
+    pub partial: bool,
+}
+
+/// `remember`: record the [n] -> row id pairs one read printed, for the seat it ran as.
+pub fn remember(
+    store: &ChatStore,
+    settings: &Settings,
+    room: &str,
+    ords: &BTreeMap<usize, String>,
+    printed: &[Printed],
+    reader: &str,
+    session: Option<&str>,
+) {
+    let delegate = delegate_marked(settings, store, session);
+    let mut numbers: BTreeMap<String, String> = BTreeMap::new();
+    let mut cut: BTreeMap<String, String> = BTreeMap::new();
+    if !delegate {
+        for p in printed {
+            let Some(ord) = ords.get(&p.index) else {
+                continue;
+            };
+            let Some(id) = p.id.as_deref().filter(|i| row_id_ok(i)) else {
+                continue;
+            };
+            if p.partial {
+                cut.insert(ord.clone(), id.to_string());
+            } else {
+                numbers.insert(ord.clone(), id.to_string());
+            }
+        }
+    }
+    let doc = json!({
+        "room": room,
+        "ts": now_secs(),
+        "session": cursor::sid8(session),
+        "delegate": delegate,
+        "rows": numbers,
+        "cut": cut,
+    });
+    let _ = crate::store::atomic_write(&lastread_path(store, reader), doc.to_string().as_bytes());
+}
+
+/// `saw_whole`: `read --id` printed `rid` whole, so an [n] its last read recorded as cut now names it.
+pub fn saw_whole(
+    store: &ChatStore,
+    settings: &Settings,
+    rid: &str,
+    reader: &str,
+    session: Option<&str>,
+) {
+    if delegate_marked(settings, store, session) {
+        return;
+    }
+    let path = lastread_path(store, reader);
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else {
+        return;
+    };
+    let Ok(Value::Object(mut last)) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    let Some(Value::Object(cut)) = last.get("cut").cloned() else {
+        return;
+    };
+    if !cut.values().any(|v| v.as_str() == Some(rid)) {
+        return;
+    }
+    let mut rows = last
+        .get("rows")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut kept = Map::new();
+    for (n, x) in &cut {
+        if x.as_str() == Some(rid) {
+            rows.insert(n.clone(), x.clone());
+        } else {
+            kept.insert(n.clone(), x.clone());
+        }
+    }
+    last.insert("rows".into(), Value::Object(rows));
+    last.insert("cut".into(), Value::Object(kept));
+    let _ = crate::store::atomic_write(&path, Value::Object(last).to_string().as_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// one bounded window past a cursor (chat_transport_jsonl.window_at)
+// ---------------------------------------------------------------------------
+
+/// One window over a room's log: the file it read, the rows it completed, the offset it starts its next pass after, and the
+/// anchor it parks through when the file was replaced under the cursor.
+#[derive(Debug, Clone, Default)]
+pub struct Window {
+    pub dev: Option<u64>,
+    pub ino: Option<u64>,
+    pub base: u64,
+    /// `(row or None, start, end)` for each complete line the window read.
+    pub entries: Vec<(Option<Row>, u64, u64)>,
+    /// The row id the cursor stands after when it is known.
+    pub ground: Option<String>,
+    /// The row key a park is looking for, carried across windows.
+    pub skip: Option<String>,
+    /// The file's ctime when the window read it, `None` when a write raced the read.
+    pub ct: Option<i64>,
+    /// The row key the window starts after; `anchor_unknown` when the cursor's anchor was not trusted.
+    pub anchor: Option<String>,
+    pub anchor_unknown: bool,
+    pub truncated: bool,
+    pub replaced: bool,
+    /// Room file byte size observed on the same `fh.metadata()` that opened the window.
+    pub file_size: Option<u64>,
+    /// The park reached EOF without its row and reset to zero (gen3 23458b672457): the reader commits base 0 with no skip,
+    /// so the room replays from its start (gen3 chatread/wake.py `commit` writes exactly that wake cursor).
+    pub reset: bool,
+}
+
+fn line_row(chunk: &[u8]) -> Option<Row> {
+    let text = String::from_utf8_lossy(chunk);
+    match serde_json::from_str::<Value>(&text).ok()? {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }
+}
+
+fn int_field(cur: &Value, key: &str) -> Option<u64> {
+    cur.get(key).and_then(Value::as_u64)
+}
+
+/// `window(room, cur, cap)`: complete rows past the cursor, from ONE fstat'd fd, at most `cap` bytes. `None` when there is
+/// nothing to read. The offset is trusted only on the file it names: a rotated or replaced file restarts at zero and parks
+/// every row through the row the cursor names. A complete pass reaching EOF without the row resets once to zero: duplicate
+/// replay is accepted, loss is forbidden.
+const TAIL_CACHE_MAX_ENTRIES: usize = 64;
+const TAIL_CACHE_MAX_BYTES: usize = 1 << 20;
+
+type RoomTails = Mutex<HashMap<PathBuf, (crate::statkey::Stamp, u64, Vec<u8>)>>;
+
+fn room_tails() -> &'static RoomTails {
+    static TAILS: OnceLock<RoomTails> = OnceLock::new();
+    TAILS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn window(
+    store: &ChatStore,
+    room: &str,
+    cur: &Value,
+    cap: Option<usize>,
+) -> Result<Option<Window>> {
+    let cap = cap.unwrap_or_else(|| store.settings().usize("chat.scan_cap_bytes"));
+    let path = store.room_path(room);
+    // No-follow (57d84decbe): a link in the room log's place is an error, never a room; the stat a window reads is
+    // the log's own (symlink_metadata), and the handle the tail is read through is opened no-follow below.
+    let mut st = match fs::symlink_metadata(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !st.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "room log is not a regular file",
+        )
+        .into());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let compute = |s: &fs::Metadata| {
+        let stamp = Some(s.ctime() * 1_000_000_000 + s.ctime_nsec());
+        let mut off = int_field(cur, "off").unwrap_or(0);
+        let mut suppress: Option<String> = cur.get("skip").and_then(|v| v.as_str()).map(str::to_string);
+        if suppress.as_deref() == Some("") {
+            suppress = None;
+        }
+        let fresh = cursor::replaced_in_place(s, cur);
+        let (anchored, mut anchor) = cursor::cursor_row(cur);
+        let mut at_eof = false;
+        if (Some(s.dev()), Some(s.ino())) != (int_field(cur, "dev"), int_field(cur, "ino"))
+            || s.size() < off
+            || fresh
+        {
+            off = 0;
+            suppress = if anchored {
+                anchor.clone()
+            } else {
+                cur.get("rid").and_then(|v| v.as_str()).map(str::to_string)
+            };
+            anchor = None;
+        } else if s.size() == off {
+            at_eof = true;
+        }
+        (stamp, off, suppress, fresh, anchor, at_eof)
+    };
+    let (mut stamp, mut off, mut suppress, mut fresh, mut anchor, at_eof) = compute(&st);
+    if at_eof {
+        return Ok(suppress.map(|_| Window {
+            dev: Some(st.dev()),
+            ino: Some(st.ino()),
+            ct: stamp,
+            replaced: fresh,
+            file_size: Some(st.size()),
+            ..Window::default()
+        }));
+    }
+    // Shared room-tail read cache (gen3 9201abecc6a0): N seats reading the same appended tail read disk once.
+    let file_stamp = crate::statkey::stamp_of(&st);
+    let want_end = st.size().min(off.saturating_add(cap as u64));
+    let cached = room_tails().lock().ok().and_then(|held| {
+        let (s, base, bytes) = held.get(&path)?;
+        let end = *base + bytes.len() as u64;
+        (*s == file_stamp && *base <= off && want_end <= end)
+            .then(|| bytes[(off - *base) as usize..(want_end - *base) as usize].to_vec())
+    });
+    let data = if let Some(hit) = cached {
+        hit
+    } else {
+        let mut fh = match fleetd_infra::fs::open_no_follow(&path, fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let m = fh.metadata()?;
+        if !m.file_type().is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "room log is not a regular file").into());
+        }
+        let open_stamp = crate::statkey::stamp_of(&m);
+        if open_stamp != file_stamp {
+            st = m;
+            let (s2, o2, sup2, f2, a2, open_eof) = compute(&st);
+            stamp = s2;
+            off = o2;
+            suppress = sup2;
+            fresh = f2;
+            anchor = a2;
+            if open_eof {
+                return Ok(suppress.map(|_| Window {
+                    dev: Some(st.dev()),
+                    ino: Some(st.ino()),
+                    ct: stamp,
+                    replaced: fresh,
+                    file_size: Some(st.size()),
+                    ..Window::default()
+                }));
+            }
+        }
+        if fh.seek(std::io::SeekFrom::Start(off)).is_err() {
+            return Ok(None);
+        }
+        let mut buf = Vec::with_capacity(cap.min(st.size().saturating_sub(off) as usize));
+        fh.by_ref().take(cap as u64).read_to_end(&mut buf)?;
+        if buf.len() <= TAIL_CACHE_MAX_BYTES
+            && fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp)
+        {
+            if let Ok(mut held) = room_tails().lock() {
+                let total: usize = held.values().map(|v| v.2.len()).sum();
+                if held.len() >= TAIL_CACHE_MAX_ENTRIES || total + buf.len() > TAIL_CACHE_MAX_BYTES {
+                    held.clear();
+                }
+                held.insert(path, (open_stamp, off, buf.clone()));
+            }
+        }
+        buf
+    };
+    let ct = if off + data.len() as u64 > st.size() {
+        None
+    } else {
+        stamp
+    };
+    let truncated = (off + data.len() as u64) < st.size();
+    let mut entries: Vec<(Option<Row>, u64, u64)> = Vec::new();
+    let mut pos = off;
+    for chunk in data.split(|b| *b == b'\n') {
+        let end = pos + chunk.len() as u64 + 1;
+        if end > off + data.len() as u64 {
+            break;
+        }
+        if !chunk.is_empty() {
+            entries.push((line_row(chunk), pos, end));
+        }
+        pos = end;
+    }
+    let base = off;
+    let ground: Option<String> = cur.get("rid").and_then(|v| v.as_str()).map(str::to_string);
+    let mut out = Window {
+        dev: Some(st.dev()),
+        ino: Some(st.ino()),
+        base,
+        entries: entries.clone(),
+        ground: ground.clone(),
+        skip: None,
+        ct,
+        anchor: None,
+        anchor_unknown: false,
+        truncated,
+        replaced: fresh,
+        file_size: Some(st.size()),
+        reset: false,
+    };
+    let start_anchor = if off > 0 { anchor.clone() } else { None };
+    if let Some(suppress) = suppress {
+        for (i, (row, _start, end)) in entries.iter().enumerate() {
+            if let Some(row) = row {
+                if row_key(row) == suppress {
+                    out.base = *end;
+                    out.entries = entries[i + 1..].to_vec();
+                    if !suppress.starts_with('@') {
+                        out.ground = Some(suppress.clone());
+                    }
+                    out.skip = None;
+                    out.anchor = Some(suppress);
+                    return Ok(Some(out));
+                }
+            }
+        }
+        if off + data.len() as u64 == st.size() && (data.is_empty() || data.ends_with(b"\n")) {
+            // gen3 23458b672457: reaching EOF without the anchor resets once to zero so
+            // surviving unread rows stay recoverable (duplicate replay is accepted, loss is forbidden).
+            out.base = 0;
+            out.entries = if off == 0 { entries } else { Vec::new() };
+            out.ground = None;
+            out.skip = None;
+            out.anchor = None;
+            out.anchor_unknown = false;
+            out.reset = off > 0;
+            return Ok(Some(out));
+        }
+        out.base = entries.last().map(|e| e.2).unwrap_or(off);
+        out.entries = Vec::new();
+        out.ground = ground;
+        out.skip = Some(suppress);
+        out.anchor = None;
+        out.anchor_unknown = true;
+        return Ok(Some(out));
+    }
+    out.anchor = start_anchor;
+    Ok(Some(out))
+}
+
+// ---------------------------------------------------------------------------
+// acks in a window (fleet/chatread/wakeack.py)
+// ---------------------------------------------------------------------------
+
+/// Which session an ack must record: every one (`EVERY_SESSION`), or the named one (and `None` honours none).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SessionKey {
+    Every,
+    Of(Option<String>),
+}
+
+/// The row ids `row` acks for `seat`. With no session fence it is the seat-level ack the ring reads; given one, the ack
+/// counts only when it records that session. A `None` session honours no ack. Sender withdrawals are never recipient acks.
+pub(crate) fn acks_of(row: &Row, seat: &str, session: &SessionKey) -> Vec<String> {
+    if row.get("ackstate").and_then(Value::as_str) == Some("withdrawn") {
+        return Vec::new();
+    }
+    if let SessionKey::Of(want) = session {
+        let ok = match want {
+            None => false,
+            Some(want) => row
+                .get("session")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == cursor::sid8(Some(want)).unwrap_or_default()),
+        };
+        if !ok {
+            return Vec::new();
+        }
+    }
+    if names_match(
+        &py_str(row.get("from").unwrap_or(&Value::Null)),
+        std::iter::once(&seat.to_string()),
+    ) {
+        crate::render::ack_ids(row)
+    } else {
+        Vec::new()
+    }
+}
+
+/// `{ack state path: [stamp, {row id: {sender}} withdrawn, {(seat, session): row ids acked}]}`: what [`recorded`] and
+/// [`withdrawn_by`] derive from a room's ack records, kept while the file stands at the settled stamp it was read at.
+type AckViews = Mutex<
+    HashMap<
+        PathBuf,
+        (
+            crate::statkey::Stamp,
+            HashMap<String, BTreeSet<String>>,
+            HashMap<(String, String), BTreeSet<String>>,
+        ),
+    >,
+>;
+
+/// `chat.ack_view_max` as the last [`ack_view`] that kept an answer read it, for the census (0 until then).
+static ACK_VIEW_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn ack_views() -> &'static AckViews {
+    static VIEWS: OnceLock<AckViews> = OnceLock::new();
+    VIEWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+
+fn withdrawn_of(acts: &[Row]) -> HashMap<String, BTreeSet<String>> {
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for x in acts {
+        if x.get("ackstate").and_then(Value::as_str) != Some("withdrawn") {
+            continue;
+        }
+        let who = crate::names::canonical(&py_str(x.get("from").unwrap_or(&Value::Null)))
+            .unwrap_or_default();
+        for a in crate::render::ack_ids(x) {
+            out.entry(a).or_default().insert(who.clone());
+        }
+    }
+    out
+}
+
+fn session_token(session: &SessionKey) -> String {
+    match session {
+        SessionKey::Every => "*".into(),
+        SessionKey::Of(Some(s)) => cursor::sid8(Some(s)).unwrap_or_default(),
+        SessionKey::Of(None) => "-".into(),
+    }
+}
+
+/// `(row ids this seat or session acked, {row id: {sender}} withdrawn)` by the room's ack records, read once per change.
+pub fn ack_view(
+    store: &ChatStore,
+    room: &str,
+    seat: Option<&str>,
+    session: &SessionKey,
+) -> (BTreeSet<String>, HashMap<String, BTreeSet<String>>) {
+    let path = store.ack_path(room);
+    let stamp = crate::statkey::settled(&path);
+    let key = (seat.unwrap_or("").to_string(), session_token(session));
+    if let Some(stamp) = stamp {
+        if let Ok(held) = ack_views().lock() {
+            if let Some((at, withdrawn, answers)) = held.get(&path) {
+                if *at == stamp {
+                    if let Some(mine) = answers.get(&key) {
+                        return (mine.clone(), withdrawn.clone());
+                    }
+                }
+            }
+        }
+    }
+    let (acts, fault) = crate::pending::ack_acts(store, room);
+    let mine: BTreeSet<String> = match seat {
+        Some(seat) => acts
+            .iter()
+            .flat_map(|x| acks_of(x, seat, session))
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let withdrawn = withdrawn_of(&acts);
+    if fault.is_none() {
+        if let Some(stamp) = stamp {
+            if let Ok(mut held) = ack_views().lock() {
+                let cap = store.settings().int("chat.ack_view_max").max(1) as usize;
+                ACK_VIEW_MAX.store(cap, std::sync::atomic::Ordering::Relaxed);
+                if held.values().map(|v| v.2.len()).sum::<usize>() >= cap {
+                    held.clear();
+                }
+                let entry = held
+                    .entry(path.clone())
+                    .or_insert_with(|| (stamp, HashMap::new(), HashMap::new()));
+                if entry.0 != stamp {
+                    *entry = (stamp, HashMap::new(), HashMap::new());
+                }
+                entry.1 = withdrawn.clone();
+                entry.2.insert(key, mine.clone());
+            }
+        }
+    }
+    (mine, withdrawn)
+}
+
+/// `recorded(room, seat, session)`: the row ids this seat (or its session) acked by the ack records.
+pub fn recorded(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: &SessionKey,
+) -> BTreeSet<String> {
+    ack_view(store, room, Some(seat), session).0
+}
+
+/// `withdrawn_by(room)`: `{row id: {canonical sender}}` withdrawn in the room's ack records.
+pub fn withdrawn_by(store: &ChatStore, room: &str) -> HashMap<String, BTreeSet<String>> {
+    ack_view(store, room, None, &SessionKey::Of(None)).1
+}
+
+/// `acked_at`: the starts of the rows in `entries` this session of `seat` acked (or whose sender withdrew them).
+pub fn acked_at(
+    store: &ChatStore,
+    room: &str,
+    entries: &[(Option<Row>, u64, u64)],
+    seat: &str,
+    session: &SessionKey,
+) -> BTreeSet<u64> {
+    let mut last: HashMap<String, i64> = HashMap::new();
+    for (row, start, _end) in entries {
+        if let Some(row) = row {
+            for a in acks_of(row, seat, session) {
+                last.insert(a, *start as i64);
+            }
+        }
+    }
+    let (seen, withdrawn) = ack_view(store, room, Some(seat), session);
+    let mut out = BTreeSet::new();
+    for (row, start, end) in entries {
+        let Some(row) = row else { continue };
+        let id = row
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let by_ack_row = last.get(&id).is_some_and(|s| *s >= *end as i64);
+        let sender = crate::names::canonical(&py_str(row.get("from").unwrap_or(&Value::Null)))
+            .unwrap_or_default();
+        let by_withdrawal = withdrawn.get(&id).is_some_and(|who| who.contains(&sender));
+        if by_ack_row || seen.contains(&id) || by_withdrawal {
+            out.insert(*start);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// still owed: the one test
+// ---------------------------------------------------------------------------
+
+/// The still-owed test for one window of one room: [`Reaching::reaches`] answers whether one row is still owed.
+pub struct Reaching<'a> {
+    dev: u64,
+    ino: u64,
+    done: BTreeSet<String>,
+    held: BTreeSet<String>,
+    woke: i64,
+    acked: BTreeSet<u64>,
+    seat: &'a str,
+    room: &'a str,
+    settings: &'a Settings,
+    scope: &'a Scope,
+    ambient: bool,
+    beacon: bool,
+    admitted: bool,
+}
+
+impl<'a> Reaching<'a> {
+    /// Build the test from a wake cursor, the seat's acked starts and the window's own file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        dev: u64,
+        ino: u64,
+        wake_cur: &Value,
+        seat: &'a str,
+        room: &'a str,
+        settings: &'a Settings,
+        scope: &'a Scope,
+        acked: BTreeSet<u64>,
+        ambient: bool,
+        beacon: bool,
+        fresh: bool,
+        size: Option<u64>,
+        admitted: bool,
+    ) -> Self {
+        let held: BTreeSet<String> = wake_cur
+            .get("held")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let done: BTreeSet<String> = wake_cur
+            .get("done")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|t| {
+                        !fresh
+                            || cursor::occurrence_parts(t).map(|p| (p.0, p.1)) != Some((dev, ino))
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let same_file = !fresh
+            && (int_field(wake_cur, "dev"), int_field(wake_cur, "ino")) == (Some(dev), Some(ino));
+        let woke = if same_file && size.is_none_or(|s| int_field(wake_cur, "off").unwrap_or(0) <= s)
+        {
+            int_field(wake_cur, "off").unwrap_or(0) as i64
+        } else {
+            -1
+        };
+        Self {
+            dev,
+            ino,
+            done,
+            held,
+            woke,
+            acked,
+            seat,
+            room,
+            settings,
+            scope,
+            ambient,
+            beacon,
+            admitted,
+        }
+    }
+
+    /// Is the row at `(start, end)` still owed delivery?
+    pub fn reaches(&self, row: Option<&Row>, start: u64, end: u64) -> bool {
+        let Some(row) = row else { return false };
+        let token = cursor::occurrence(self.dev, self.ino, start);
+        if self.done.contains(&token) || self.acked.contains(&start) {
+            return false;
+        }
+        if self.held.contains(&token) && !self.beacon {
+            return true;
+        }
+        end as i64 > self.woke
+            && (self.admitted
+                || deliverable::deliverable(
+                    self.settings,
+                    row,
+                    self.seat,
+                    self.room,
+                    self.scope,
+                    self.ambient,
+                    self.beacon,
+                ))
+    }
+}
+
+/// `owed`: the room's rows past this session's delivery cursor that are still owed to `seat`, in room order. `law` bundles
+/// the settings and owner names the classifier reads (gen3 `delivery.owed(room, seat, session, sc)` plus the reader's law);
+/// `scope` is the seat's beacon read for this pass.
+pub fn owed(
+    store: &ChatStore,
+    law: &crate::needs_act::Law<'_>,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    scope: &Scope,
+) -> Result<Vec<(Option<Row>, u64, u64)>> {
+    let Some(session) = session.filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let settings = law.settings;
+    let (delivery_cur, fault) = cursor::checked(store, room, seat, Some(session), false);
+    let (wake_cur, wake_fault) = cursor::checked(store, room, seat, Some(session), true);
+    let (Some(delivery_cur), Some(wake_cur)) = (delivery_cur, wake_cur) else {
+        return Ok(Vec::new());
+    };
+    if fault.is_some() || wake_fault.is_some() {
+        return Ok(Vec::new());
+    }
+    let Some(got) = window(store, room, &delivery_cur, None)? else {
+        return Ok(Vec::new());
+    };
+    let acked = acked_at(
+        store,
+        room,
+        &got.entries,
+        seat,
+        &SessionKey::Of(Some(session.to_string())),
+    );
+    let reaching = Reaching::new(
+        got.dev.unwrap_or(0),
+        got.ino.unwrap_or(0),
+        &wake_cur,
+        seat,
+        room,
+        settings,
+        scope,
+        acked,
+        true,
+        false,
+        got.replaced,
+        None,
+        false,
+    );
+    let rows: Vec<(Option<Row>, u64, u64)> = got
+        .entries
+        .into_iter()
+        .filter(|(row, start, end)| reaching.reaches(row.as_ref(), *start, *end))
+        .collect();
+    Ok(superseded_out(rows))
+}
+
+/// A state row whose head names what it is the state OF: only the newest under one head from one sender is owed.
+pub const STATE_HEADS: [&str; 1] = ["[capacity mode "];
+
+fn state_head(row: &Row) -> Option<(String, String)> {
+    let text = row.get("text").and_then(|v| v.as_str())?;
+    let head = STATE_HEADS.iter().find(|h| text.starts_with(**h))?;
+    let end = text.find(']')?;
+    Some((
+        py_str(row.get("from").unwrap_or(&Value::Null)),
+        text[..=end].to_string() + &head[..0],
+    ))
+}
+
+/// `superseded_out`: the rows without each state row a later row from the same sender under the same head supersedes.
+pub fn superseded_out(rows: Vec<(Option<Row>, u64, u64)>) -> Vec<(Option<Row>, u64, u64)> {
+    let mut newest: HashMap<(String, String), usize> = HashMap::new();
+    for (i, (row, _s, _e)) in rows.iter().enumerate() {
+        if let Some(head) = row.as_ref().and_then(state_head) {
+            newest.insert(head, i);
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter(
+            |(i, (row, _s, _e))| match row.as_ref().and_then(state_head) {
+                None => true,
+                Some(head) => newest.get(&head) == Some(i),
+            },
+        )
+        .map(|(_, r)| r)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// the crossing
+// ---------------------------------------------------------------------------
+
+/// The occurrence tokens of the rows a read showed, as the room stands now. A row that moved under the two calls is no
+/// longer the row the read printed, and is dropped: it stays owed.
+///
+/// The room's row spans come from the bounded incremental span index (`crate::span_index`), so a discharge reads only
+/// what was appended since the last sync and never materializes a whole-room `Checked` parse even when the room's parsed
+/// heap exceeds `chat.rows_hold_bytes` (12-07: 19.4 MB a `fleet chat read`; 12-14 Storm #1: 32 MiB cliff on 13.36 MB).
+pub fn shown_tokens(store: &ChatStore, room: &str, shown: &[Printed]) -> Result<BTreeSet<String>> {
+    let wanted: BTreeSet<&str> = shown.iter().filter_map(|p| p.id.as_deref()).collect();
+    if wanted.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let Ok(Some((dev, ino, starts))) =
+        crate::span_index::first_occurrences_by_ids_path(&store.room_path(room), &wanted)
+    else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(starts
+        .into_iter()
+        .map(|start| cursor::occurrence(dev, ino, start))
+        .collect())
+}
+
+/// One pass of a read's shown delivery: walk one window past the delivery cursor, up to the first row still owed and not
+/// shown, and commit. `true` when the cursor was written.
+pub fn cross_shown(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    shown: &BTreeSet<String>,
+) -> Result<bool> {
+    let _guard = cursor::moving(store, room, seat, session)?;
+    cross_held(store, room, seat, session, shown)
+}
+
+fn cross_held(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    shown: &BTreeSet<String>,
+) -> Result<bool> {
+    let settings = store.settings();
+    let session = session.filter(|s| !s.is_empty());
+    let (delivery_cur, fault) = cursor::checked(store, room, seat, session, false);
+    let (wake_cur, wake_fault) = cursor::checked(store, room, seat, session, true);
+    let (Some(delivery_cur), Some(wake_cur)) = (delivery_cur, wake_cur) else {
+        return Ok(false);
+    };
+    if fault.is_some() || wake_fault.is_some() {
+        return Ok(false);
+    }
+    let Some(got) = window(store, room, &delivery_cur, None)? else {
+        return Ok(false);
+    };
+    let dev = got.dev.unwrap_or(0);
+    let ino = got.ino.unwrap_or(0);
+    let fresh = got.replaced;
+    let mut held: BTreeSet<String> = wake_cur
+        .get("held")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut done: BTreeSet<String> = wake_cur
+        .get("done")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .filter(|t| {
+                    !fresh || cursor::occurrence_parts(t).map(|p| (p.0, p.1)) != Some((dev, ino))
+                })
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let session_key = SessionKey::Of(session.map(str::to_string));
+    let acked = acked_at(store, room, &got.entries, seat, &session_key);
+    let scope = seat_scope(store, seat);
+    let reaching = Reaching::new(
+        dev,
+        ino,
+        &wake_cur,
+        seat,
+        room,
+        &settings,
+        &scope,
+        acked.clone(),
+        true,
+        false,
+        fresh,
+        None,
+        false,
+    );
+    let mut crossed: Vec<(Option<Row>, u64, u64)> = Vec::new();
+    let mut last_end = got.base;
+    let mut last_rid = got.ground.clone();
+    let mut last_key: Option<String> = got.anchor.clone();
+    let mut unknown = got.anchor_unknown;
+    for (row, start, end) in got.entries.clone() {
+        if reaching.reaches(row.as_ref(), start, end)
+            && !shown.contains(&cursor::occurrence(dev, ino, start))
+        {
+            break;
+        }
+        crossed.push((row.clone(), start, end));
+        last_end = end;
+        if let Some(row) = &row {
+            if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+                last_rid = Some(id.to_string());
+            }
+            last_key = Some(row_key(row));
+            unknown = false;
+        }
+    }
+    for (row, start, end) in &crossed {
+        let token = cursor::occurrence(dev, ino, *start);
+        if held.contains(&token)
+            && (reaching.reaches(row.as_ref(), *start, *end) || acked.contains(start))
+        {
+            held.remove(&token);
+        }
+    }
+    for token in shown {
+        held.remove(token);
+    }
+    let same_file = !fresh
+        && (
+            int_field(&delivery_cur, "dev"),
+            int_field(&delivery_cur, "ino"),
+        ) == (Some(dev), Some(ino));
+    let cbase = if same_file {
+        int_field(&delivery_cur, "base").unwrap_or(0)
+    } else {
+        0
+    };
+    let active =
+        delivery_cur.get("active").is_some_and(|v| truthy(Some(v))) || !got.entries.is_empty();
+    let anchor = if unknown {
+        Anchor::Unknown
+    } else {
+        last_key.as_deref().map_or(Anchor::Start, Anchor::Key)
+    };
+    let mut target = cursor::state(
+        dev,
+        ino,
+        last_end,
+        last_rid.as_deref(),
+        got.ct,
+        active,
+        cbase,
+        anchor,
+    );
+    if let Some(skip) = &got.skip {
+        target.insert("skip".into(), json!(skip));
+    }
+    let mut wake = wake_cur.as_object().cloned().unwrap_or_default();
+    let wake_off = int_field(&wake_cur, "off").unwrap_or(0);
+    let ahead = fresh
+        || (int_field(&wake_cur, "dev"), int_field(&wake_cur, "ino")) != (Some(dev), Some(ino))
+        || last_end > wake_off;
+    if ahead && (fresh || held.is_empty()) {
+        wake = target.clone();
+        let was_active = wake_cur.get("active").is_some_and(|v| truthy(Some(v)));
+        wake.insert("active".into(), json!(active || was_active));
+        let keep: BTreeSet<String> = done
+            .into_iter()
+            .filter(|t| match cursor::occurrence_parts(t) {
+                Some(p) => p.0 != dev || p.1 != ino || p.2 >= last_end,
+                None => true,
+            })
+            .collect();
+        done = keep;
+    }
+    if !held.is_empty() {
+        wake.insert(
+            "held".into(),
+            json!(held.iter().cloned().collect::<Vec<_>>()),
+        );
+    } else {
+        wake.remove("held");
+    }
+    if !done.is_empty() {
+        wake.insert(
+            "done".into(),
+            json!(done.iter().cloned().collect::<Vec<_>>()),
+        );
+    } else {
+        wake.remove("done");
+    }
+    cursor::commit(
+        store,
+        room,
+        seat,
+        session,
+        Some(target.clone()),
+        Some(wake.clone()),
+    )?;
+    if session.is_some() {
+        let seat_cur = cursor::checked(store, room, seat, None, false).0;
+        let lagged = seat_cur.as_ref().is_none_or(|c| {
+            (int_field(c, "dev"), int_field(c, "ino")) != (Some(dev), Some(ino))
+                || int_field(c, "off").unwrap_or(0) < last_end
+        });
+        if lagged {
+            cursor::commit(store, room, seat, None, Some(target), Some(wake))?;
+        }
+    }
+    Ok(true)
+}
+
+/// The seat's beacon scope, computed once per pass (gen3 `address.seat_scope`).
+pub fn seat_scope(store: &ChatStore, seat: &str) -> Scope {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let rows = crate::roster::load_roster_shared(store);
+    let row = crate::roster::seat_row(seat, &rows)
+        .cloned()
+        .unwrap_or_default();
+    let home = row
+        .get("home_room")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mute: Vec<String> = row
+        .get("mute")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(crate::store::slug)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tracked = ["joined", "session", "sessions"]
+        .iter()
+        .any(|k| row.get(*k).is_some_and(|v| truthy(Some(v))));
+    let aliases = if seat.is_empty() {
+        Vec::new()
+    } else {
+        crate::roster::alias_names(seat, &rows, now)
+    };
+    Scope {
+        home,
+        mute,
+        tracked,
+        aliases,
+        project_only: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the discharge and the op answer
+// ---------------------------------------------------------------------------
+
+/// `holds_cursor`: does this reader hold a delivery cursor in `room`?
+pub fn holds_cursor(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> bool {
+    cursor::checked(store, room, seat, session, false)
+        .0
+        .is_some()
+}
+
+/// A read's `printed` as what it can later claim (gen3 `receipt`): `rows` shown whole, `had` any row printed, `fits` every
+/// row shown whole and uncut, and `never` a first row no read shows whole.
+pub fn receipt(printed: &[Printed]) -> Map<String, Value> {
+    let had = !printed.is_empty();
+    let texts: Vec<Option<&str>> = printed.iter().map(|p| p.text.as_deref()).collect();
+    let n = crate::render::whole(&texts);
+    let mut part = false;
+    let mut keep = Vec::new();
+    for p in &printed[..n.min(printed.len())] {
+        if p.text.is_some() {
+            part = p.partial;
+        }
+        if !part {
+            keep.push(json!({"i": p.index, "id": p.id}));
+        }
+    }
+    let fits = n == printed.len() && keep.len() == n;
+    let first = printed.first();
+    let never = keep.is_empty()
+        && !first.is_some_and(|p| p.partial)
+        && crate::render::whole(&[first.and_then(|p| p.text.as_deref())]) == 0;
+    let mut out = Map::new();
+    out.insert("rows".into(), json!(keep));
+    out.insert("had".into(), json!(had));
+    out.insert("fits".into(), json!(fits));
+    out.insert("never".into(), json!(never));
+    out
+}
+
+/// An exact file read, not a sequential room delivery: it acknowledges its own [n] and moves no cursor.
+pub fn exact_receipt(had: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("rows".into(), json!([]));
+    out.insert("had".into(), json!(had));
+    out.insert("fits".into(), json!(false));
+    out.insert("never".into(), json!(true));
+    out.insert("exact".into(), json!(true));
+    out
+}
+
+fn delivery_passes(settings: &Settings) -> usize {
+    settings.int("chat.delivery_passes").max(0) as usize
+}
+
+/// `discharge`: deliver, to `seat`, the rows its read showed whole. -> the stderr lines. A commit that does not land raises
+/// (never a silent success); [`delivered`] turns that into the sentence that says the rows stay owed.
+pub fn discharge(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    got: &Map<String, Value>,
+    cut: Option<&str>,
+) -> Result<Vec<String>> {
+    let settings = store.settings();
+    let mut notes = Vec::new();
+    if got.get("exact").is_some_and(|v| truthy(Some(v))) {
+        notes.push("[fleet chat] this export delivers only its exact row; no earlier row was shown, and no room cursor moved; `fleet chat read --deliver` shows earlier rows in room order".to_string());
+        return Ok(notes);
+    }
+    let had = got.get("had").is_some_and(|v| truthy(Some(v)));
+    if session.filter(|s| !s.is_empty()).is_none() || !had {
+        return Ok(notes);
+    }
+    if !holds_cursor(store, room, seat, session)
+        || cursor::checked(store, room, seat, session, true)
+            .0
+            .is_none()
+    {
+        return Ok(notes);
+    }
+    let rows: Vec<Printed> = got
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|r| Printed {
+                    index: r.get("i").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    id: r.get("id").and_then(|v| v.as_str()).map(str::to_string),
+                    text: None,
+                    partial: false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fits = got.get("fits").is_some_and(|v| truthy(Some(v)));
+    let never = got.get("never").is_some_and(|v| truthy(Some(v)));
+    let marked = delegate_marked(&settings, store, session);
+    if cut.is_some() || marked || rows.is_empty() {
+        let mark_s = settings.int("chat.delegate_mark_s");
+        let mut why: Vec<String> = Vec::new();
+        if let Some(cut) = cut {
+            why.push(cut.to_string());
+        }
+        if marked {
+            why.push(MARKED.replace("%d", &(mark_s / 60).to_string()));
+        }
+        if rows.is_empty() {
+            why.push("no printed row was shown whole".to_string());
+        }
+        let why = why.join("; ");
+        if never {
+            notes.push(std::format!(
+                "[fleet chat] this read delivers nothing: {why}; no read shows a row over {kb} KiB or {lines} lines whole, so it stays owed to {seat}'s tool-boundary hook until `fleet chat ack <id>` clears it once you have handled it",
+                kb = crate::render::FULL_BYTES / 1024,
+                lines = crate::render::FULL_LINES
+            ));
+            return Ok(notes);
+        }
+        notes.push(std::format!(
+            "[fleet chat] this read delivers nothing: {why}; its rows stay owed to {seat}'s tool-boundary hook, {delivers} them{fits_note}, and `fleet chat ack <id>` clears a row you already handled (`fleet chat read --deliver` asserts they reached you)",
+            delivers = delivers(cut.is_some(), marked),
+            fits_note = if fits { String::new() } else { fits_note() }
+        ));
+        return Ok(notes);
+    }
+    let shown = shown_tokens(store, room, &rows)?;
+    touch_seen(store, seat);
+    let mut at: Option<(Option<u64>, Option<u64>, u64)> = None;
+    for _ in 0..delivery_passes(&settings) {
+        let cur = cursor::checked(store, room, seat, session, false)
+            .0
+            .unwrap_or(Value::Null);
+        let now = (
+            int_field(&cur, "dev"),
+            int_field(&cur, "ino"),
+            int_field(&cur, "off").unwrap_or(0),
+        );
+        if shown.is_empty() || Some(now) == at {
+            break;
+        }
+        at = Some(now);
+        if !cross_shown(store, room, seat, session, &shown)? {
+            break;
+        }
+    }
+    Ok(notes)
+}
+
+/// `FITS`: the sentence a read that did not print every row whole carries (gen3 delivery.py:35). The numbers are the read
+/// budget's own (`budget.FULL_BYTES // 1024`, `budget.FULL_LINES`), so the sentence and the rule cannot drift apart.
+pub fn fits_note() -> String {
+    std::format!(
+        " if it prints them whole in at most {} KiB and {} lines (`fleet chat read --id <id> --full` prints one row whole)",
+        crate::render::FULL_BYTES / 1024,
+        crate::render::FULL_LINES
+    )
+}
+
+/// `touch_seen`: the presence beat, fleetd's own (the seat is the key it proved).
+pub fn touch_seen(store: &ChatStore, seat: &str) {
+    let path = store.state_path(SEEN_FAMILY, &std::format!(".seen.{}", seat_key(seat)));
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    let Ok(fh) = fleetd_infra::fs::open_no_follow(&path, &mut opts, true) else {
+        return;
+    };
+    if fh.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        let _ = fh.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// `consume`: consume only the unique retained exact target printed whole. Numeric legacy markers and UNKNOWN survive reads.
+pub fn consume(store: &ChatStore, room: &str, shown: &[Printed], notes: &mut Vec<String>) {
+    let mp = owner_marker_path(store, room);
+    let unknown = mp.with_extension("owner-unread.unknown");
+    let mark = owner_mark(store, room);
+    let target = owner_target(mark.as_ref());
+    let unknown_present = !matches!(
+        fs::symlink_metadata(unknown),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if unknown_present || (mark.is_some() && target.is_none()) {
+        notes.push(UNKNOWN_NOTICE.to_string());
+    }
+    let Some(target) = target else { return };
+    let Some(pos) = crate::span_index::unique_pos_by_id(store, room, &target).unwrap_or(None) else {
+        notes.push("fleet chat: owner-unread target identity unproven in current room; marker retained (no missing-ID discharge)".to_string());
+        return;
+    };
+    if !shown
+        .iter()
+        .any(|p| p.index == pos && p.id.as_deref() == Some(target.as_str()))
+    {
+        return;
+    }
+    let _ = fs::remove_file(&mp);
+}
+
+/// The owner-unread marker's UNKNOWN notice (`_UNKNOWN_NOTICE`).
+pub const UNKNOWN_NOTICE: &str = "fleet chat: owner-unread UNKNOWN retained: historical target/order is unproven; fresh exact targets remain readable, but reading or missing IDs cannot clear UNKNOWN (room lifecycle authority only)";
+
+fn owner_marker_path(store: &ChatStore, room: &str) -> PathBuf {
+    store
+        .chat_dir
+        .join(std::format!("{}.owner-unread", crate::store::slug(room)))
+}
+
+fn owner_mark(store: &ChatStore, room: &str) -> Option<Map<String, Value>> {
+    let path = owner_marker_path(store, room);
+    let bytes = match fleetd_infra::fs::read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Map::new()),
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(m)) => Some(m),
+        _ => Some(Map::new()),
+    }
+}
+
+fn owner_target(mark: Option<&Map<String, Value>>) -> Option<String> {
+    let mark = mark?;
+    if mark.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return None;
+    }
+    let id = mark.get("id").and_then(|v| v.as_str())?;
+    row_id_ok(id).then(|| id.to_string())
+}
+
+/// `delivered`: the second half of a seat's read. -> the op's answer notes. A discharge that raised leaves every row owed
+/// and says so; it is never read as a delivery.
+pub fn delivered(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    got: &Map<String, Value>,
+    cut: Option<&str>,
+    whole_ids: &[String],
+) -> Vec<String> {
+    let mut notes = match discharge(store, room, seat, session, got, cut) {
+        Ok(n) => n,
+        Err(exc) => vec![format!(
+            "[fleet chat] the rows this read printed stay owed (ChatError: {exc})"
+        )],
+    };
+    let exact = got.get("exact").is_some_and(|v| truthy(Some(v)));
+    if cut.is_none() && !exact {
+        let shown: Vec<Printed> = got
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|r| Printed {
+                        index: r.get("i").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        id: r.get("id").and_then(|v| v.as_str()).map(str::to_string),
+                        text: None,
+                        partial: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        consume(store, room, &shown, &mut notes);
+    }
+    if cut.is_none() {
+        let settings = store.settings();
+        for rid in whole_ids {
+            saw_whole(store, &settings, rid, seat, session);
+        }
+    }
+    notes
+}
+
+/// The ack views: per room ack file, who acked each row and who withdrew, re-read when the file changes. Its entries are
+/// the (seat, session) answers `chat.ack_view_max` counts: past it every view is dropped and read again ([`ack_view`]).
+/// Each answer's sets are its room's ack records, which the room's own rotation bounds.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    use fleetd_infra::heap::HeapSize;
+    let reading = fleetd_infra::heap::Reading::new("chat.delivery.ack_views", "delivery.rs:VIEWS", "chat.ack_view_max");
+    let reading = match ACK_VIEW_MAX.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => reading,
+        max => reading.bound(max),
+    };
+    vec![reading.read(ack_views(), |r, held| {
+        // Each view's own sets are walked as samples past fleetd_infra::heap::SAMPLE; the views themselves are few (one a room).
+        let bytes: usize = held
+            .iter()
+            .map(|(path, (_, acked, withdrawn))| path.heap_bytes() + acked.heap_bytes() + withdrawn.heap_bytes() + std::mem::size_of::<(PathBuf, crate::statkey::Stamp)>())
+            .sum();
+        r.entries(held.values().map(|v| v.2.len()).sum()).bytes(bytes as u64)
+    })]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // ------------------------------------------------------------------
+    // duty-9 teeth: each one is proven by mutation before it is trusted.
+    // ------------------------------------------------------------------
+
+    fn scratch(label: &str) -> (std::path::PathBuf, ChatStore) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-chat-tooth-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = ChatStore::new(root.join("chat"), root.join("global"));
+        store.ensure_dirs().unwrap();
+        (root, store)
+    }
+
+    /// 12-07 heap census: the ack views read UNBOUNDED though `chat.ack_view_max` bounds them. Its unit is the (seat,
+    /// session) answer: past it every view is dropped first, so a room's view holds one answer at a bound of 1, and the
+    /// census names the key and counts answers.
+    #[test]
+    fn ack_view_answers_are_held_to_chat_ack_view_max() {
+        let (root, store) = scratch("ack-view-max");
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::write(root.join("global").join("settings.json"), br#"{"chat.ack_view_max": 1}"#).unwrap();
+        let room = "ackmax";
+        let path = store.ack_path(room);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{\"row\":\"r1\",\"seat\":\"alice\",\"state\":\"done\"}\n{\"row\":\"r2\",\"seat\":\"bob\",\"state\":\"done\"}\n").unwrap();
+        // A file changed inside the racy window is never kept (statkey::settled).
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        assert_eq!(recorded(&store, room, "alice", &SessionKey::Every), BTreeSet::from(["r1".to_string()]));
+        assert_eq!(recorded(&store, room, "bob", &SessionKey::Every), BTreeSet::from(["r2".to_string()]));
+        let answers = ack_views().lock().unwrap().get(&path).map(|v| v.2.len());
+        assert_eq!(answers, Some(1), "past chat.ack_view_max the kept answers are dropped before the next is kept");
+        let reading = census().into_iter().next().unwrap();
+        assert_eq!(reading.bound_kind, "chat.ack_view_max");
+        assert!(reading.bound.is_some(), "{reading:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// TOOTH 1 (ROUND TRIP): a cursor row carrying a field this crate does not know survives a write it is not part of.
+    #[test]
+    fn tooth1_a_cursor_survives_an_unrelated_write_with_an_unknown_field() {
+        let (root, store) = scratch("roundtrip");
+        let room = "ops";
+        let dev_ino = {
+            fs::write(
+                store.room_path(room),
+                b"{\"id\":\"aaaaaaaa\",\"from\":\"a\",\"text\":\"x\"}\n",
+            )
+            .unwrap();
+            use std::os::unix::fs::MetadataExt;
+            let st = fs::metadata(store.room_path(room)).unwrap();
+            (st.dev(), st.ino())
+        };
+        let mut written = crate::cursor::state(
+            dev_ino.0,
+            dev_ino.1,
+            10,
+            None,
+            None,
+            true,
+            0,
+            crate::cursor::Anchor::Start,
+        );
+        written.insert(
+            "zz_unknown_from_a_newer_writer".into(),
+            json!({"kept": [1, 2, 3]}),
+        );
+        {
+            let _held = crate::cursor::moving(&store, room, "bob", None).unwrap();
+            crate::cursor::commit(&store, room, "bob", None, Some(written.clone()), None).unwrap();
+        }
+        // An unrelated write to a DIFFERENT cursor of the same room must not disturb bob's.
+        {
+            let _held = crate::cursor::moving(&store, room, "carol", None).unwrap();
+            let other = crate::cursor::state(
+                dev_ino.0,
+                dev_ino.1,
+                0,
+                None,
+                None,
+                false,
+                0,
+                crate::cursor::Anchor::Start,
+            );
+            crate::cursor::commit(&store, room, "carol", None, Some(other), None).unwrap();
+        }
+        let (got, fault) = crate::cursor::checked(&store, room, "bob", None, false);
+        assert!(fault.is_none());
+        let got = got.expect("bob's cursor is still there");
+        assert_eq!(
+            got.get("zz_unknown_from_a_newer_writer"),
+            Some(&json!({"kept": [1, 2, 3]})),
+            "the field this crate does not model survives a write it is not part of"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// TOOTH 2 (FAIL CLOSED): the write seam a delivery pass rests on (`cursor::commit`) returns an ERROR when its target
+    /// cannot be published, never a success. The cursor directory is replaced by a regular FILE, so no image can land.
+    #[test]
+    fn tooth2_an_unwritable_cursor_is_an_error_never_success() {
+        let (root, store) = scratch("failclosed");
+        let room = "ops";
+        fs::write(
+            store.room_path(room),
+            b"{\"id\":\"aaaaaaaa\",\"from\":\"a\",\"text\":\"x\"}\n",
+        )
+        .unwrap();
+        let _held = crate::cursor::moving(&store, room, "bob", None)
+            .expect("the lock dir is not the cursor dir");
+        // Now make the cursor directory impossible to write into: it is a regular file.
+        let dir = crate::cursor::cursor_dir(&store);
+        let _ = fs::remove_dir_all(&dir);
+        fs::write(&dir, b"not a directory").unwrap();
+        let row = crate::cursor::state(1, 2, 2, None, None, true, 0, crate::cursor::Anchor::Start);
+        let outcome = crate::cursor::commit(&store, room, "bob", None, Some(row), None);
+        assert!(
+            outcome.is_err(),
+            "an unwritable cursor target returns an error, never success: {outcome:?}"
+        );
+        drop(_held);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// TOOTH 4 (CURSOR COMPARISON boundary): a row reaches the seat only when its END is strictly PAST the wake cursor
+    /// (`end as i64 > woke`). Exactly at the cursor is not reached, one byte past is, one before is not: the `>` that must
+    /// never be `>=`.
+    #[test]
+    fn tooth4_cursor_comparison_boundary() {
+        let (root, store) = scratch("cmp");
+        let scope = crate::delivery::seat_scope(&store, "bob");
+        let settings = store.settings();
+        // Wake cursor stands at offset 100 of file (7, 11); fresh=false keeps it trusted.
+        let wake = json!({"dev": 7, "ino": 11, "off": 100});
+        let mk = || {
+            Reaching::new(
+                7,
+                11,
+                &wake,
+                "bob",
+                "ops",
+                &settings,
+                &scope,
+                BTreeSet::new(),
+                true,
+                false,
+                false,
+                None,
+                true,
+            )
+        };
+        let row = json!({"id": "abcd0001", "from": "alice", "text": "x"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        // admitted=true bypasses deliverable(), so `reaches` is exactly the end-vs-woke comparison.
+        assert!(
+            !mk().reaches(Some(&row), 90, 100),
+            "a row ending EXACTLY at the cursor is not reached (`>` not `>=`)"
+        );
+        assert!(
+            mk().reaches(Some(&row), 100, 101),
+            "a row ending one past the cursor is reached"
+        );
+        assert!(
+            !mk().reaches(Some(&row), 80, 99),
+            "a row ending before the cursor is not reached"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_row_key_is_its_id_or_its_canonical_digest() {
+        let with_id = json!({"id": "abcd1234", "from": "a"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(row_key(&with_id), "abcd1234");
+        let bare = json!({"from": "a", "text": "x"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let key = row_key(&bare);
+        assert!(key.starts_with('@') && key.len() == 13, "{key}");
+        assert_eq!(key, row_key(&bare), "a function of the row alone");
+    }
+
+    #[test]
+    fn the_never_whole_sentence_needs_a_first_row_no_read_shows() {
+        // No rows printed is `had:false` and never `never` (gen3 delivery.py:101: `keep` empty AND a first line that IS shown
+        // but is not whole). A single row over HEAD_BYTES is that case: one printed row, cut before it fits, so `never`.
+        let none: Vec<Printed> = Vec::new();
+        let got = receipt(&none);
+        assert_eq!(
+            got.get("never").and_then(Value::as_bool),
+            Some(false),
+            "an empty read owes nothing"
+        );
+        let big = "x".repeat(20_000); // over FULL_BYTES and HEAD_BYTES, so even the greedy whole() reads none of it
+        let one = vec![Printed {
+            index: 0,
+            id: Some("abcd1234".into()),
+            text: Some(big),
+            partial: false,
+        }];
+        let got = receipt(&one);
+        assert_eq!(got.get("had").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            got.get("never").and_then(Value::as_bool),
+            Some(true),
+            "a first row no read shows whole"
+        );
+    }
+
+    #[test]
+    fn only_the_newest_capacity_mode_row_is_owed() {
+        // The head is the text through its `]`, so `[capacity mode hot]` and `[capacity mode cold]` are DIFFERENT heads and
+        // both survive (gen3 _state_head, delivery.py:488). A seat is owed the newest row under the SAME head.
+        let mk = |text: &str| {
+            json!({"from": "capacity", "text": text})
+                .as_object()
+                .cloned()
+                .unwrap()
+        };
+        let rows = vec![
+            (Some(mk("[capacity mode hot] first")), 0, 10),
+            (Some(mk("hello")), 10, 20),
+            (Some(mk("[capacity mode hot] second")), 20, 30),
+            (Some(mk("[capacity mode cold]")), 30, 40),
+        ];
+        let kept = superseded_out(rows);
+        let texts: Vec<&str> = kept
+            .iter()
+            .filter_map(|(r, _, _)| {
+                r.as_ref()
+                    .and_then(|m| m.get("text"))
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "hello",
+                "[capacity mode hot] second",
+                "[capacity mode cold]"
+            ],
+            "the first hot row is superseded by the second; the other head and the plain row stay"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod fail_open_wave7_tests {
+    use super::*;
+
+    #[test]
+    fn fail_open_wave7_delivery_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-deliv-w7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ChatStore::new(dir.join("chat"), dir.join("global"));
+        store.ensure_dirs().unwrap();
+
+        let out_room = dir.join("out_room.jsonl");
+        fs::write(&out_room, "{\"id\":\"abcdef012345\",\"from\":\"a\",\"text\":\"hi\"}\n").unwrap();
+        std::os::unix::fs::symlink(&out_room, store.room_path("room")).unwrap();
+
+        let r_win = window(&store, "room", &json!({}), None);
+        let printed = vec![Printed { index: 0, id: Some("abcdef012345".into()), text: None, partial: false }];
+        let r_tok = shown_tokens(&store, "room", &printed);
+
+        let out_mark = dir.join("out_mark");
+        fs::write(&out_mark, r#"{"version":1,"id":"abcdef012345"}"#).unwrap();
+        std::os::unix::fs::symlink(&out_mark, owner_marker_path(&store, "room")).unwrap();
+        let mark = owner_mark(&store, "room");
+        let target = owner_target(mark.as_ref());
+
+        let seen_dir = store.state_family_dir(SEEN_FAMILY);
+        fs::create_dir_all(&seen_dir).unwrap();
+        let dangling_target = dir.join("should_not_create");
+        std::os::unix::fs::symlink(&dangling_target, store.state_path(SEEN_FAMILY, &std::format!(".seen.{}", seat_key("alice")))).unwrap();
+        touch_seen(&store, "alice");
+        let created_outside = dangling_target.exists();
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(r_win.is_err(), "window must refuse symlink room log: {r_win:?}");
+        assert!(r_tok.as_ref().is_ok_and(|s| s.is_empty()), "shown_tokens must not trust symlink room log: {r_tok:?}");
+        assert!(target.is_none(), "owner_mark must refuse symlink marker: {mark:?}");
+        assert!(!created_outside, "touch_seen must not follow dangling symlink");
+    }
+}

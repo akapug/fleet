@@ -1,0 +1,1772 @@
+//! Duty 2's seat-health Tick, its projection and its page, on duty 5's clock: gen3 `fleetd/bones/seathealth.py` `mount`,
+//! the `seat-health` projection `fleet q seat-health` reads, the Tick that feeds it `seat.health` readings, and the
+//! `seat-health-page` subscription and remedy that page a broken seat's rescuer or lead once per episode.
+//!
+//! THE TICK (`timer:kernel:tick:seat-health`) runs at start and then every `bones.seathealth.look_s`. Each pass reads
+//! every registered seat and emits one `seat.health` event per sensor that READ, firing or not; a sensor that did not
+//! read emits nothing (gen3: "unread: no evidence either way, and no event to fold"). Each event is folded into
+//! `SeatHealthState` (fleetd-bones `seat_passes::health`, gen3 `seathealth.apply`) and carries `fresh_s` = `look_s * 3`.
+//! `bones.seathealth.enabled` false reads nothing and the projection stays as it was.
+//!
+//! THE SENSORS (gen3 `seathealthread.Reader.__call__`, 209688a8, and gen5's write). A seat HELD ON PURPOSE (`health_read::seat_hold`:
+//! rested, set aside, wanted down, walled, frozen) reads none firing and its pane says whether a live CLI sits under the
+//! hold. Else: api, the seat's trailing run of failed upstream requests on its own session plus its harness's API-error
+//! turn ending, healed by a chat post after an overload run (`Bindings::posted`); pane, an error screen or a stuck pane
+//! while rows are owed (`health::pane_reading` over `Bindings::pane` and the task fold `Bindings::tasks`); fold, the
+//! placed fold's receipt and its first requests (`health::fold_reading`); hang, the seat CLI's main thread spinning a core
+//! without a voluntary sleep (`health_read::HangWatch`); write (gen5, 12-14, meta f3fa1df3), the seat CLI's disk write
+//! rate (`write_bytes`) between two looks at or over `seats.write_mbps_max` (`health_read::WriteWatch`). The proxy-dead
+//! wall (`seats.proxy_dead_wall`, on) is NOT one of these and is not read here: it is its own `timer:pass:proxy-dead-wall` body in `fleetd_planner::proxywall`, which
+//! states its wall row in the stated ledger instead of paging. NOT PORTED: the hold's coordinator-exit arm, and the api
+//! fold remedy, which names what fleet did not do in the page.
+//!
+//! THE CONTINUE REMEDY (gen3 `seathealth.mount` `page` + `resume_after_wall`, `bones.seathealth.continue_remedy`): an
+//! api episode whose reading's remedy is `continue` (a turn that ended on a transient API error, read by
+//! `health::turn_reading` once `bones.seathealth.errored_min` has passed) is typed ONE continue line through the pane
+//! waker's guarded continue (`Bindings::waker`, unbound: duty 2's own `SeatsDuty::resume_wall_turn` over
+//! `wake::panewake::continue_pane`: an ended turn, an empty box, once per key `seat-health-continue/<seat>@<since>`),
+//! at most `bones.seathealth.continues_per_hour` a seat, and the rescuer or lead is told what it did. A wall dated at
+//! least `bones.seathealth.wall_door_min_s` ahead is the wall door's (`walldoor`); a shorter one waits for its reset
+//! (the obligation retries at it, then a fresh read decides), and one past `bones.seathealth.continue_wait_max_s` is
+//! paged. 12-14 01:06Z: this arm was a stub that paged "no pane waker is bound here", and fleet-rebuild-qwen-2 sat 9+
+//! min on "API Error: Connection lost mid-response" until a person typed.
+//!
+//! THE PAGE (`timer:kernel:sub:seat-health-page` after each pass, remedy `seat-health-page`): every fresh firing row opens
+//! ONE obligation `seat-health/<seat>/<sensor>@<since micros>`, due at its own `since`, discharged when the sensor stops
+//! firing, its episode changes or its reading goes stale. Its breach pages the eligible rescuer (`seats.rescuer` through
+//! `bones.seathealth.rescuer_setting`), else the first eligible lead (`Bindings::leads`, unbound: `seats.integrator_seat`),
+//! through `Bindings::tell`; unbound, the page is said undelivered.
+
+use crate::health::{pane_mark, pane_reading, fold_reading, ApiSettings, LedgerInput, MainBinding, PaneSettings, PaneWatch, Reading};
+use crate::health_read::{live_fold, own_row, recorded_failure, seat_api_reading, seat_api_reading_with_aside, seat_hold, ApiFold, HangSettings, HangWatch, HealthReadCache, WriteWatch, SCREEN_CHARS};
+use crate::SeatsDuty;
+use fleetd_bones::bnw::Tell;
+use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
+use fleetd_bones::kernel::{Answer, Breach, Obligation};
+use fleetd_bones::seat_passes::{clock_day_hm, clock_hm, foldable_cause, seathealth_page_text, FiringSensor, IdleIndex, SeatHealthState, NONE_BROKEN, SENSORS};
+use fleetd_bones::seat_passes::DIALOG_SENSOR;
+use fleetd_bones::{Bones, Opener};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The ledger's registration this Tick is the body of (ledger/duty5.jsonl).
+pub const TICK: &str = "timer:kernel:tick:seat-health";
+/// The subscription that opens one page obligation per firing episode, and its remedy.
+pub const SUB: &str = "timer:kernel:sub:seat-health-page";
+pub const REMEDY: &str = "seat-health-page";
+/// The projection `fleet q seat-health` reads.
+pub const PROJECTION: &str = "seat-health";
+/// The page obligations' id prefix (gen3 `seathealth.PREFIX`).
+pub const PREFIX: &str = "seat-health/";
+/// The duty that owns these bodies.
+const DUTY: u8 = 2;
+const DOC: &str = "each seat's four health sensors and the instant each firing episode began";
+
+/// A seat's pane tail `(tail or None, why)`, given its register record.
+/// `fresh` asks for the screen now; otherwise a pane that has not written since its tail was read answers that tail.
+pub type PaneFn = Arc<dyn Fn(&str, &Map<String, Value>, bool) -> (Option<String>, Option<String>) + Send + Sync>;
+/// The task fold's rows by id (the pane sensor's owed rows), or why it did not read.
+pub type RowsFn = Arc<dyn Fn() -> Result<Arc<BTreeMap<String, Arc<Map<String, Value>>>>, String> + Send + Sync>;
+/// The epoch of a seat's newest chat row at or after a floor, or None (gen3 live.py `posted`).
+pub type PostedFn = Arc<dyn Fn(&str, f64) -> Option<f64> + Send + Sync>;
+/// A seat's lead candidates `(name, role)` in paging order (gen3 `ops.lead_candidates`).
+pub type LeadsFn = Arc<dyn Fn(&str, &Map<String, Value>) -> Vec<(String, String)> + Send + Sync>;
+/// Why a candidate may not be paged, or None when it is eligible (gen3 live.py `blocked`).
+pub type BlockedFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// One process census pass (the fold and hang sensors' own-window reads).
+pub type CensusFn = Arc<dyn Fn() -> crate::census::Census + Send + Sync>;
+/// Every seat the account switch left stuck on limit-dialog debt, `{seat: {kind, why, at, debt}}`, read from the state
+/// the switch writes (fleetd-planner `autoswitch::dialog_debt`, bound by the front); `Err` is UNKNOWN.
+pub type DialogDebtFn = Arc<dyn Fn() -> Result<BTreeMap<String, Value>, String> + Send + Sync>;
+/// The pane waker's guarded continue `(seat, line, key, now)` -> `(status, detail)`, `Ok(None)` when it found no record
+/// or pane (gen3 `seathealth.bind_waker`: `panewake.resume`).
+pub type WakeFn = Arc<dyn Fn(&str, &str, &str, f64) -> Result<Option<(String, String)>, String> + Send + Sync>;
+
+/// What the composition binds (gen3 live.py `mount`'s arguments). `mount` fills `pane`, `census`, `proc`, `blocked` and
+/// `waker` from duty 2 itself when unbound; `tasks`, `posted`, `leads` and `tell` are other duties' and read as gen3's unbound.
+#[derive(Clone, Default)]
+pub struct Bindings {
+    pub pane: Option<PaneFn>,
+    pub tasks: Option<RowsFn>,
+    pub posted: Option<PostedFn>,
+    pub census: Option<CensusFn>,
+    pub proc: Option<PathBuf>,
+    pub tell: Option<Tell>,
+    pub leads: Option<LeadsFn>,
+    pub blocked: Option<BlockedFn>,
+    /// The dialog-debt rows (`fleet q seat-health`'s "stuck on limit-dialog debt" section); unbound, none is read.
+    pub dialog: Option<DialogDebtFn>,
+    pub waker: Option<WakeFn>,
+}
+
+/// The settings this pass reads, at the front's start (duty 5's clock reads its settings once); each default is the
+/// shipped catalog's (rust/crates/fleetd-store/src/settings/shipped_fleet.json).
+#[derive(Clone)]
+struct Settings {
+    enabled: bool,
+    look_s: f64,
+    window_s: f64,
+    checkpoint_every_s: f64,
+    api: ApiSettings,
+    pane: PaneSettings,
+    pane_tail_lines: usize,
+    fold_window_s: f64,
+    fold_bound_tokens: i64,
+    freeze_dir: String,
+    hang: HangSettings,
+    /// `seats.write_mbps_max`: the disk write rate (MB/s, write_bytes between two looks) at which a seat's write sensor
+    /// fires; 0 turns it off.
+    write_mbps_max: f64,
+    rescuer: Value,
+    integrator: String,
+    continue_remedy: bool,
+    continues_per_hour: usize,
+    continue_wait_max_s: f64,
+    wall_door: bool,
+    wall_door_min_s: f64,
+    /// `seats.mass_crash_min` (0: no mass-crash row) and `seats.mass_crash_window_s` ([`CrashWatch`]).
+    mass_crash_min: usize,
+    mass_crash_window_s: f64,
+}
+
+impl Settings {
+    fn read(bones: &Bones, duty: &SeatsDuty) -> Settings {
+        let s = bones.settings();
+        let (duty_global, duty_state_root) = (duty.global(), duty.state_root());
+        let num = |key: &str, default: f64| s.raw(key).and_then(Value::as_f64).unwrap_or(default);
+        let flag = |key: &str, default: bool| s.raw(key).and_then(Value::as_bool).unwrap_or(default);
+        let text = |key: &str, default: &str| s.raw(key).and_then(Value::as_str).unwrap_or(default).to_owned();
+        let rescuer_key = text("bones.seathealth.rescuer_setting", crate::fold::RESCUER);
+        Settings {
+            enabled: flag("bones.seathealth.enabled", true),
+            look_s: num("bones.seathealth.look_s", 60.0),
+            window_s: num("bones.seathealth.api_window_s", 1800.0),
+            checkpoint_every_s: num("bones.seathealth.checkpoint_every_s", 300.0),
+            api: ApiSettings {
+                api_errors: num("bones.seathealth.api_errors", 3.0) as i64,
+                api_no_success_s: num("bones.seathealth.api_no_success_s", 600.0),
+                overload_broken_after_s: num("bones.seathealth.overload_broken_after_s", 180.0),
+                errored_min: num("bones.seathealth.errored_min", 5.0),
+                transient_resume_after_s: num("seat.transient_error_resume_after_s", 300.0),
+                dated_wait_grace_s: num("bones.seathealth.dated_wait_grace_s", 60.0),
+                vendor_reset_zone: s
+                    .raw("seats.vendor_reset_zone")
+                    .and_then(Value::as_array)
+                    .map(|ws| ws.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_else(|| vec!["zai=Asia/Shanghai".to_owned()]),
+            },
+            pane: PaneSettings {
+                pane_every_s: num("bones.seathealth.pane_every_s", 60.0),
+                pane_min_s: num("bones.seathealth.pane_min", 10.0) * 60.0,
+                // The one table the relaunch watcher answers from (crate::cliprompt): the sensor reads the same
+                // questions, after the same boxed-dialog stripping. An answered row on a RUNNING vendor seat is typed
+                // back once per dialog appearance through the one gated typer (seats.blocking_prompt_repeat_s bounds
+                // the repeats); a named-only row still only reads blocked. The table
+                // is a fleet catalog key, read as duty 2 reads its settings (the file, else the shipped default):
+                // bones' own spec table does not carry it.
+                prompts: crate::cliprompt::table(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }),
+                prompt_stall_s: num("seats.prompt_stall_s", 300.0),
+                prompt_repeat_s: num("seats.blocking_prompt_repeat_s", 900.0),
+            },
+            pane_tail_lines: num("seats.pane_tail_lines", 40.0) as usize,
+            fold_window_s: num("bones.seathealth.fold_window_s", 1800.0),
+            // gen3 `self.setting("compaction.fold_bound_tokens")` reads the shipped default 650000
+            // (defaults.d/compaction.json), which is `fold::BOUND_DEFAULT` — not a private 400000.
+            fold_bound_tokens: num("compaction.fold_bound_tokens", crate::fold::BOUND_DEFAULT as f64) as i64,
+            freeze_dir: text("proxy.freeze_record_dir", "freeze"),
+            hang: HangSettings {
+                enabled: flag("seats.hang_detect.enabled", true),
+                cpu_share: num("seats.hang_cpu_share", 0.9),
+                min_sleeps_per_s: num("seats.hang_min_sleeps_per_s", 1.0),
+                confirm_s: num("seats.hang_confirm_s", 60.0),
+            },
+            write_mbps_max: num("seats.write_mbps_max", 10.0),
+            rescuer: if rescuer_key.is_empty() { Value::Null } else { s.raw(&rescuer_key).cloned().unwrap_or(Value::Null) },
+            integrator: text("seats.integrator_seat", "").trim().to_owned(),
+            continue_remedy: flag("bones.seathealth.continue_remedy", true),
+            continues_per_hour: num("bones.seathealth.continues_per_hour", 2.0).max(0.0) as usize,
+            continue_wait_max_s: num("bones.seathealth.continue_wait_max_s", 21600.0),
+            wall_door: flag(crate::walldoor::ENABLED_KEY, true),
+            wall_door_min_s: num(crate::walldoor::MIN_KEY, 1800.0),
+            mass_crash_min: num("seats.mass_crash_min", 3.0).max(0.0) as usize,
+            mass_crash_window_s: num("seats.mass_crash_window_s", 300.0),
+        }
+    }
+
+    fn fresh_s(&self) -> f64 {
+        self.look_s * 3.0
+    }
+}
+
+fn epoch(at: SystemTime) -> f64 {
+    at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// One `seat.health` event's data: the reading's fields gen3's Tick carries, absent ones null.
+fn event(seat: &str, sensor: &str, firing: bool, reading: Option<&str>, why: Option<&str>, since: Option<f64>, fresh_s: f64) -> Map<String, Value> {
+    let Value::Object(m) = json!({"seat": seat, "sensor": sensor, "firing": firing, "reading": reading, "why": why,
+        "since": since, "fresh_s": fresh_s}) else { unreachable!("a json object") };
+    m
+}
+
+/// Two list stamps within this many seconds are one last output (matches `crate::panetail::SAME_OUTPUT_S`).
+const SAME_OUTPUT_S: f64 = 0.05;
+/// Maximum concurrent pane-tail subprocesses during one pass prefetch (bounds host fan-out).
+const MAX_PANE_WORKERS: usize = 8;
+
+type PaneTailResult = (Option<String>, Option<String>);
+type PrefetchedPanes = BTreeMap<(String, String), PaneTailResult>;
+type HostListResult = (String, Result<(f64, Vec<crate::host::Pane>), String>);
+type FetchedTail = (String, String, Option<f64>, Result<String, String>);
+type PassSeat = (String, Arc<Map<String, Value>>, Option<String>, bool);
+
+fn last_lines(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.split('\n').collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+fn remote_node_map(record: &Map<String, Value>) -> Option<&str> {
+    let node = record.get("node")?.as_str()?;
+    if node.is_empty() || node == "hub" || node == "local" {
+        None
+    } else {
+        Some(node)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KeptTail {
+    stamp: f64,
+    lines: usize,
+    text: String,
+}
+
+impl fleetd_infra::heap::HeapSize for KeptTail {
+    fn heap_bytes(&self) -> usize {
+        self.text.heap_bytes()
+    }
+}
+
+/// Instance-owned pane-list and pane-tail cache for `Tick` when no custom `Bindings::pane` is bound.
+/// Lists distinct stale hosts in parallel and fetches only changed live pane tails concurrently (never
+/// holding a shared mutex across blocking `orca`/`ssh` subprocess calls), cutting the single-threaded
+/// bones clock wall stall from O(N) sequential subprocesses to bounded parallel batches.
+struct HealthPaneCache {
+    duty: Arc<SeatsDuty>,
+    state_root: PathBuf,
+    lines: usize,
+    /// Per host: `(pass_now, wall_base, panes)`.
+    listed: BTreeMap<String, (f64, f64, Vec<crate::host::Pane>)>,
+    /// Per `(host, handle)`: last read tail + output cursor. Pruned whenever the host's list refreshes.
+    kept: BTreeMap<(String, String), KeptTail>,
+}
+
+impl HealthPaneCache {
+    fn new(duty: Arc<SeatsDuty>, lines: usize) -> Self {
+        let state_root = duty
+            .register()
+            .records_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| duty.global().to_path_buf());
+        Self { duty, state_root, lines, listed: BTreeMap::new(), kept: BTreeMap::new() }
+    }
+
+    fn settings(&self) -> crate::duty::DutyHostSettings<'_> {
+        crate::duty::DutyHostSettings { global: self.duty.global(), state_root: &self.state_root }
+    }
+
+    fn census(&self) -> fleetd_infra::heap::Reading {
+        let count = self.listed.len() + self.kept.len();
+        fleetd_infra::heap::Reading::new(
+            "seats.health.pane_cache",
+            "healthtick.rs:HealthPaneCache",
+            "per-host pane lists and last-output-keyed tails bounded by live panes",
+        )
+        .of(count, &self.kept)
+    }
+
+    /// Prefetch all needed `(host, handle, is_held)` pane looks for this pass:
+    /// 1) list all stale distinct hosts in parallel (using `now` so a list never expires mid-pass),
+    /// 2) answer absent/dead/unchanged panes from memory in O(1),
+    /// 3) fetch only changed live pane tails concurrently with bounded parallelism.
+    fn prefetch(
+        &mut self,
+        needed: &[(String, String, bool)],
+        now: f64,
+    ) -> PrefetchedPanes {
+        let mut out: PrefetchedPanes = BTreeMap::new();
+        if needed.is_empty() {
+            return out;
+        }
+        let max_age_s = self.duty.pane_list_max_age_s();
+        // Deduplicate requests by (host, handle), remembering whether any unheld seat needs it.
+        let mut by_key: BTreeMap<(String, String), bool> = BTreeMap::new();
+        let mut hosts_needed: BTreeSet<String> = BTreeSet::new();
+        for (host, handle, is_held) in needed {
+            hosts_needed.insert(host.clone());
+            let entry = by_key.entry((host.clone(), handle.clone())).or_insert(false);
+            if !*is_held {
+                *entry = true;
+            }
+        }
+
+        // Phase 1: refresh stale host lists concurrently.
+        let mut host_errs: BTreeMap<String, String> = BTreeMap::new();
+        let mut to_list: Vec<String> = Vec::new();
+        let hs = self.settings();
+        for host_name in &hosts_needed {
+            let fresh = self
+                .listed
+                .get(host_name)
+                .is_some_and(|(at, _, _)| now - at < max_age_s && now >= *at);
+            if fresh {
+                continue;
+            }
+            // Unknown hosts (e.g. "held") fail fast in memory with zero subprocesses.
+            match crate::host::host_of(&hs, host_name) {
+                Ok(_) => to_list.push(host_name.clone()),
+                Err(e) => {
+                    host_errs.insert(host_name.clone(), e.to_string());
+                }
+            }
+        }
+
+        let mut list_errs: BTreeMap<String, String> = BTreeMap::new();
+        if !to_list.is_empty() {
+            let global = self.duty.global();
+            let state_root = self.state_root.as_path();
+            let list_results: Vec<HostListResult> = if to_list.len() == 1 {
+                let h = &to_list[0];
+                let settings = crate::duty::DutyHostSettings { global, state_root };
+                let res = crate::host::host_of(&settings, h)
+                    .and_then(|host| host.list(None))
+                    .map(|panes| (epoch(SystemTime::now()), panes))
+                    .map_err(|e| e.to_string());
+                vec![(h.clone(), res)]
+            } else {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = to_list
+                        .iter()
+                        .map(|h| {
+                            let h_name = h.as_str();
+                            s.spawn(move || {
+                                let settings = crate::duty::DutyHostSettings { global, state_root };
+                                let res = crate::host::host_of(&settings, h_name)
+                                    .and_then(|host| host.list(None))
+                                    .map(|panes| (epoch(SystemTime::now()), panes))
+                                    .map_err(|e| e.to_string());
+                                (h_name.to_owned(), res)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|j| j.join().expect("pane list worker")).collect()
+                })
+            };
+            for (h, res) in list_results {
+                match res {
+                    Ok((base, panes)) => {
+                        let live_handles: BTreeSet<&str> = panes.iter().map(|p| p.handle.as_str()).collect();
+                        self.kept.retain(|(kh, handle), _| kh != &h || live_handles.contains(handle.as_str()));
+                        self.listed.insert(h, (now, base, panes));
+                    }
+                    Err(e) => {
+                        list_errs.insert(h, e);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: resolve from fresh lists + kept tails, collecting only changed live panes to fetch.
+        struct FetchTarget {
+            host: String,
+            handle: String,
+            stamp: Option<f64>,
+            use_held: bool,
+        }
+        let mut to_fetch: Vec<FetchTarget> = Vec::new();
+        let lines = self.lines;
+        for ((host_name, handle), any_unheld) in by_key {
+            if let Some(err) = host_errs.get(&host_name) {
+                out.insert((host_name, handle), (None, Some(err.clone())));
+                continue;
+            }
+            if let Some(list_err) = list_errs.get(&host_name) {
+                if any_unheld {
+                    // Unheld owed seat: preserve PaneTails' fail-closed fallback to direct tail read.
+                    to_fetch.push(FetchTarget { host: host_name, handle, stamp: None, use_held: false });
+                } else {
+                    // Held seat on an unreachable host: avoid N redundant fallback SSH calls per tick.
+                    out.insert((host_name, handle), (None, Some(list_err.clone())));
+                }
+                continue;
+            }
+            if let Some((_, base, panes)) = self.listed.get(&host_name) {
+                match panes.iter().find(|p| p.handle == handle) {
+                    Some(p) if !p.alive => {
+                        out.insert(
+                            (host_name.clone(), handle.clone()),
+                            (None, Some(format!("its pane {handle} is not live on {host_name}"))),
+                        );
+                    }
+                    None => {
+                        out.insert(
+                            (host_name.clone(), handle.clone()),
+                            (None, Some(format!("its pane {handle} is not open on {host_name}"))),
+                        );
+                    }
+                    Some(p) => {
+                        let stamp = p.last_output_s.map(|age| *base - age);
+                        let key = (host_name.clone(), handle.clone());
+                        if let Some(st) = stamp {
+                            if let Some(k) = self.kept.get(&key).filter(|k| {
+                                (k.stamp - st).abs() < SAME_OUTPUT_S && k.lines >= lines
+                            }) {
+                                out.insert(key, (Some(last_lines(&k.text, lines)), None));
+                                continue;
+                            }
+                        }
+                        to_fetch.push(FetchTarget {
+                            host: host_name,
+                            handle,
+                            stamp,
+                            use_held: stamp.is_none(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Phase 3: fetch changed live pane tails concurrently (bounded worker pool, zero persistent threads).
+        if !to_fetch.is_empty() {
+            let global = self.duty.global();
+            let state_root = self.state_root.as_path();
+            let fetched: Vec<FetchedTail> = if to_fetch.len() == 1 {
+                let t = &to_fetch[0];
+                let settings = crate::duty::DutyHostSettings { global, state_root };
+                let res = crate::host::host_of(&settings, &t.host)
+                    .and_then(|host| if t.use_held { host.tail_held(&t.handle, lines) } else { host.tail(&t.handle, lines) })
+                    .map_err(|e| e.to_string());
+                vec![(t.host.clone(), t.handle.clone(), t.stamp, res)]
+            } else {
+                let next = AtomicUsize::new(0);
+                let workers = to_fetch.len().min(MAX_PANE_WORKERS);
+                let results = Mutex::new(Vec::with_capacity(to_fetch.len()));
+                let targets = &to_fetch;
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        let next_ref = &next;
+                        let results_ref = &results;
+                        s.spawn(move || {
+                            let settings = crate::duty::DutyHostSettings { global, state_root };
+                            let mut local_hosts: BTreeMap<String, Result<Box<dyn crate::host::PaneHost>, String>> = BTreeMap::new();
+                            let mut local_out = Vec::new();
+                            loop {
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= targets.len() {
+                                    break;
+                                }
+                                let t = &targets[idx];
+                                let host_res = local_hosts
+                                    .entry(t.host.clone())
+                                    .or_insert_with(|| crate::host::host_of(&settings, &t.host).map_err(|e| e.to_string()));
+                                let res = match host_res {
+                                    Ok(host) => (if t.use_held { host.tail_held(&t.handle, lines) } else { host.tail(&t.handle, lines) })
+                                        .map_err(|e| e.to_string()),
+                                    Err(e) => Err(e.clone()),
+                                };
+                                local_out.push((t.host.clone(), t.handle.clone(), t.stamp, res));
+                            }
+                            results_ref.lock().unwrap_or_else(|e| e.into_inner()).extend(local_out);
+                        });
+                    }
+                });
+                results.into_inner().unwrap_or_else(|e| e.into_inner())
+            };
+
+            for (host, handle, stamp, res) in fetched {
+                let key = (host, handle);
+                match res {
+                    Ok(text) => {
+                        if let Some(st) = stamp {
+                            self.kept.insert(key.clone(), KeptTail { stamp: st, lines, text: text.clone() });
+                        } else {
+                            self.kept.remove(&key);
+                        }
+                        out.insert(key, (Some(text), None));
+                    }
+                    Err(e) => {
+                        out.insert(key, (None, Some(e)));
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Direct on-demand read (confirming `fresh == true` re-read, or hang-episode screen capture).
+    fn read_one(&mut self, record: &Map<String, Value>, now: f64, fresh: bool) -> (Option<String>, Option<String>) {
+        let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()) else {
+            return (None, Some("no pane binds this seat".to_owned()));
+        };
+        let host_name = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
+        if !fresh {
+            let mut got = self.prefetch(&[(host_name.to_owned(), handle.to_owned(), false)], now);
+            return got
+                .remove(&(host_name.to_owned(), handle.to_owned()))
+                .unwrap_or((None, Some("the pane did not read".to_owned())));
+        }
+        let hs = self.settings();
+        let host = match crate::host::host_of(&hs, host_name) {
+            Ok(h) => h,
+            Err(e) => return (None, Some(e.to_string())),
+        };
+        match host.tail(handle, self.lines) {
+            Ok(text) => {
+                let key = (host_name.to_owned(), handle.to_owned());
+                if let Some((_, base, panes)) = self.listed.get(host_name) {
+                    if let Some(stamp) = panes.iter().find(|p| p.handle == handle).and_then(|p| p.last_output_s).map(|age| *base - age) {
+                        self.kept.insert(key, KeptTail { stamp, lines: self.lines, text: text.clone() });
+                    } else {
+                        self.kept.remove(&key);
+                    }
+                }
+                (Some(text), None)
+            }
+            Err(e) => (None, Some(e.to_string())),
+        }
+    }
+}
+
+/// What one pass reads once and shares across seats: the task fold's owed index, the process census,
+/// and the prefetched pane tails for this pass.
+#[derive(Default)]
+struct Pass {
+    owed: Option<Result<IdleIndex, String>>,
+    census: Option<crate::census::Census>,
+    prefetched_panes: PrefetchedPanes,
+    vendored: Option<BTreeSet<String>>,
+    state_root: Option<PathBuf>,
+    /// The seats this pass read Crashed and why (the boot pass's own verdict, `SeatsDuty::boot_eval`), for [`CrashWatch`], and
+    /// those whose verdict did not read.
+    crashed: BTreeMap<String, String>,
+    unread: BTreeSet<String>,
+}
+
+/// THE MASS CRASH (12-13, meta 35d3e8f6): at 15:52:50Z Orca's terminal host died (20 sessions host_lost in 30 ms), 13 seats
+/// crashed, and `fleet q seat-health` said nothing, since each of its four sensors reads one seat's own failure and a dead
+/// seat reads none of them. This watch reads the crash ACROSS seats: each pass's Crashed set (every unheld seat with no live
+/// main process, judged by the boot pass's own verdict), the pass each seat was first read Crashed, and ONE row when at
+/// least `seats.mass_crash_min` seats were first read Crashed within `seats.mass_crash_window_s` of the newest. A seat
+/// already Crashed at the watch's first pass has no onset (a restarted fleetd is no crash), and one read Crashed again after
+/// it came back has a new one. The row stays up while any of its seats still reads Crashed; its rise is emitted once as
+/// `seat.mass_crash`, which the seat waker (crate::waketick) hears and resumes from, and a seat first read Crashed while it
+/// is up joins it, emitted as a wave of its own.
+#[derive(Debug)]
+struct CrashEpisode {
+    since: f64,
+    rose_at: f64,
+    seats: BTreeSet<String>,
+    still: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct CrashWatch {
+    onset: BTreeMap<String, Option<f64>>,
+    /// Each seat of `onset` and the verdict's own why, for [`Self::named`].
+    whys: BTreeMap<String, String>,
+    seeded: bool,
+    /// The row up: when its first seat crashed, when the episode rose, its seats, and how many of them still read Crashed.
+    episode: Option<CrashEpisode>,
+}
+
+impl CrashWatch {
+    /// Fold one pass's Crashed set; -> `(since, seats)` on the pass the row rises, else None. A seat the pass could not
+    /// judge (`unread`) keeps the onset it had and gains none (neon 87aadd43 #3: one unread pass must not forget the seats
+    /// already dead, or the next read stamps them crashed now and raises a false mass crash).
+    /// A pass whose census did not read complete (`complete` false) judged nothing: the watch keeps what it had.
+    pub fn observe(&mut self, crashed: &BTreeSet<String>, unread: &BTreeSet<String>, complete: bool, now: f64, min: usize, window_s: f64) -> Option<(f64, BTreeSet<String>)> {
+        if !complete { return None; }
+        let seeded = self.seeded;
+        self.onset.retain(|seat, _| crashed.contains(seat) || unread.contains(seat));
+        for seat in crashed {
+            self.onset.entry(seat.clone()).or_insert(seeded.then_some(now));
+        }
+        self.seeded = true;
+        if let Some(ep) = &mut self.episode {
+            let ep_end = ep.rose_at + window_s;
+            if min > 0 && now <= ep_end {
+                // A SECOND WAVE (neon HOLD 13-12 #4): a seat first read Crashed inside the episode's window while the row is
+                // up (the seat waker's settle, its first wave still dead) joins the row and is raised to the waker as its own
+                // wave, one seat or many; it raised nothing until the first wave came back, so the waker never heard it.
+                let joined: BTreeMap<String, f64> = self.onset.iter()
+                    .filter(|(s, _)| crashed.contains(*s) && !ep.seats.contains(*s))
+                    .filter_map(|(s, at)| at.filter(|a| *a <= ep_end && now - a <= window_s).map(|a| (s.clone(), a)))
+                    .collect();
+                ep.seats.extend(joined.keys().cloned());
+                ep.still = ep.seats.iter().filter(|s| crashed.contains(*s)).count();
+                if !joined.is_empty() {
+                    let since = joined.values().copied().fold(f64::INFINITY, f64::min);
+                    return Some((since, joined.into_keys().collect()));
+                }
+                if ep.still > 0 { return None; }
+                self.episode = None;
+            } else {
+                ep.still = ep.seats.iter().filter(|s| crashed.contains(*s)).count();
+                if ep.still == 0 {
+                    self.episode = None;
+                } else {
+                    // Past the episode's window while earlier seats remain Crashed: a single new crash must not join the old
+                    // episode and bypass `seats.mass_crash_min`, while `min` fresh crashes after the window open a new episode.
+                    if min == 0 { return None; }
+                    let recent: BTreeMap<&String, f64> = self.onset.iter()
+                        .filter(|(s, _)| crashed.contains(*s))
+                        .filter_map(|(s, at)| at.filter(|a| *a > ep_end && now - a <= window_s).map(|a| (s, a)))
+                        .collect();
+                    if recent.len() < min { return None; }
+                    let since = recent.values().copied().fold(f64::INFINITY, f64::min);
+                    let seats: BTreeSet<String> = recent.into_keys().cloned().collect();
+                    self.episode = Some(CrashEpisode { since, rose_at: now, still: seats.len(), seats: seats.clone() });
+                    return Some((since, seats));
+                }
+            }
+        }
+        if min == 0 { return None; }
+        let recent: BTreeMap<&String, f64> = self.onset.iter().filter_map(|(s, at)| at.filter(|a| now - a <= window_s).map(|a| (s, a))).collect();
+        if recent.len() < min { return None; }
+        let since = recent.values().copied().fold(f64::INFINITY, f64::min);
+        let seats: BTreeSet<String> = recent.into_keys().cloned().collect();
+        self.episode = Some(CrashEpisode { since, rose_at: now, still: seats.len(), seats: seats.clone() });
+        Some((since, seats))
+    }
+
+    /// Keep why each seat reads Crashed; a seat this pass could not judge keeps what it had, as its onset does.
+    fn explain(&mut self, crashed: &BTreeMap<String, String>) {
+        self.whys.retain(|seat, _| self.onset.contains_key(seat));
+        self.whys.extend(crashed.iter().filter(|(seat, _)| self.onset.contains_key(*seat)).map(|(seat, why)| (seat.clone(), why.clone())));
+    }
+
+    /// EACH CRASHED SEAT BY NAME (12-15: one seat read Crashed on `fleet seat state`, under `seats.mass_crash_min`, while
+    /// `fleet q seat-health` said no seat reads broken): the seats the mass-crash row does not already name, one line each,
+    /// shaped as a firing sensor's.
+    pub fn named(&self) -> Vec<String> {
+        let rows: Vec<String> = self.onset.iter().filter(|(seat, _)| self.episode.as_ref().is_none_or(|ep| !ep.seats.contains(*seat))).map(|(seat, at)| {
+            let since = at.map_or_else(|| "before this resident's first look".to_owned(), clock_day_hm);
+            format!("  {seat:<20} {:<10} since {since}: reads Crashed on `fleet seat state {seat}`: {}", "crashed", self.whys.get(seat).map_or("", String::as_str))
+        }).collect();
+        if rows.is_empty() {
+            return rows;
+        }
+        std::iter::once(format!("seat-health: {} seat(s) read Crashed (no live process of a seat that is expected to be up)", rows.len())).chain(rows).collect()
+    }
+
+    /// The row `fleet q seat-health` leads with while a mass crash is up.
+    pub fn lines(&self) -> Vec<String> {
+        let Some(ep) = &self.episode else { return Vec::new() };
+        vec![
+            format!("seat-health: MASS CRASH: {} seat(s) read Crashed together from {} ({} still Crashed; seats.mass_crash_min; the seat waker's pass: fleet q seat-wake)", ep.seats.len(), clock_hm(ep.since), ep.still),
+            format!("  {}", ep.seats.iter().map(String::as_str).collect::<Vec<_>>().join(", ")),
+        ]
+    }
+}
+
+/// The Tick: every registered seat's sensors, as `seat.health` events folded into the projection's state.
+struct Tick {
+    duty: Arc<SeatsDuty>,
+    fold: Arc<Mutex<ApiFold>>,
+    state: Arc<Mutex<SeatHealthState>>,
+    settings: Settings,
+    bind: Bindings,
+    pane: PaneWatch,
+    hang: HangWatch,
+    write: WriteWatch,
+    /// {seat: (at, live)}: a held seat's last live-CLI look, kept `pane_every_s` (gen3 `_look` with `live`).
+    rested_look: BTreeMap<String, (f64, Option<bool>)>,
+    /// Stat-keyed bounded cache of per-seat records, rest/archive/counters/fold files.
+    read_cache: HealthReadCache,
+    /// Parallel pass-scoped pane cache when no custom `Bindings::pane` was injected.
+    pane_cache: Option<HealthPaneCache>,
+    crash: Arc<Mutex<CrashWatch>>,
+}
+
+/// One seat's api reading (gen3 `Reader.api_reading`): the Tick reads with `refresh_fold = false` (its pass refreshed
+/// `fold` once) and its stat-keyed `HealthReadCache`, while `Pager::continue_once` refreshes uncached before typing so
+/// a healed or changed episode never fires stale.
+#[allow(clippy::too_many_arguments)]
+fn read_seat_api(
+    duty: &SeatsDuty,
+    fold: &Arc<Mutex<ApiFold>>,
+    settings: &Settings,
+    bind: &Bindings,
+    seat: &str,
+    record: &Map<String, Value>,
+    now: f64,
+    refresh_fold: bool,
+    cached: Option<(&mut HealthReadCache, bool)>,
+) -> (crate::health::ApiReading, Option<Value>) {
+    let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let main = session.map_or(MainBinding::Unnamed, |s| MainBinding::Named(s.to_owned()));
+    let (ended, archive_absent) = match cached {
+        Some((cache, archive_absent)) => (
+            session.and_then(|s| cache.recorded_failure_cached(duty.global(), s, now)),
+            archive_absent,
+        ),
+        None => (session.and_then(|s| recorded_failure(duty.global(), s, now)), false),
+    };
+    let posted = bind.posted.as_ref().and_then(|f| f(seat, now - settings.window_s));
+    let provider_from_record = record.get("provider").and_then(Value::as_str).map(str::to_owned);
+    let mut guard = hold(fold);
+    if refresh_fold {
+        guard.read(now);
+    }
+    let input = LedgerInput {
+        state: guard.state(),
+        why: guard.why.clone(),
+        main,
+        settings: &settings.api,
+        provider_from_record,
+        posted_epoch: posted,
+    };
+    let r = if archive_absent {
+        seat_api_reading_with_aside(seat, now, input, ended.as_ref(), None, None, None, None)
+    } else {
+        seat_api_reading(duty.global(), seat, now, input, ended.as_ref(), None, None, None)
+    };
+    (r, ended)
+}
+
+impl Tick {
+    fn look_pane(
+        pane_cache: &mut Option<HealthPaneCache>,
+        bind_pane: Option<&PaneFn>,
+        pass_panes: &PrefetchedPanes,
+        seat: &str,
+        record: &Map<String, Value>,
+        now: f64,
+        fresh: bool,
+    ) -> PaneTailResult {
+        if let Some(cache) = pane_cache.as_mut() {
+            let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()) else {
+                return (None, Some("no pane binds this seat".to_owned()));
+            };
+            let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
+            if !fresh {
+                if let Some(hit) = pass_panes.get(&(host.to_owned(), handle.to_owned())) {
+                    return hit.clone();
+                }
+            }
+            return cache.read_one(record, now, fresh);
+        }
+        bind_pane.map_or((None, Some("no pane host is bound here".to_owned())), |f| f(seat, record, fresh))
+    }
+
+    /// The api sensor's event for one seat, or None when it did not read (gen3 `seathealth.mount` `tick`).
+    fn api(&mut self, seat: &str, record: &Map<String, Value>, now: f64, archive_absent: bool) -> Option<Map<String, Value>> {
+        let (r, _) = read_seat_api(
+            &self.duty,
+            &self.fold,
+            &self.settings,
+            &self.bind,
+            seat,
+            record,
+            now,
+            false,
+            Some((&mut self.read_cache, archive_absent)),
+        );
+        let firing = match r.reading {
+            Reading::Unknown(_) => return None,
+            Reading::Unwell(_) => true,
+            Reading::Healthy => false,
+        };
+        let mut m = event(seat, "api", firing, Some(&r.text), None, r.since, self.settings.fresh_s());
+        for (k, v) in [("cause", json!(r.cause)), ("last_ok", json!(r.last_ok)), ("last_ok_size", json!(r.last_ok_size)),
+            ("source_session", json!(r.source_session)), ("held", json!(r.held)), ("count", json!(r.count)),
+            ("trying_last", json!(r.trying_last)), ("gates", json!(r.gates)), ("remedy", json!(r.remedy)), ("remedies", json!(r.remedies)), ("wait_until", json!(r.wait_until))] {
+            m.insert(k.into(), v);
+        }
+        Some(m)
+    }
+
+    /// The pane sensor (gen3 `Reader.pane_reading`): the owed rows come from one index a pass.
+    fn pane(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+        let project = record.get("project").and_then(Value::as_str);
+        let bind_pane = self.bind.pane.as_ref();
+        let bind_tasks = self.bind.tasks.as_ref();
+        let pane_settings = &self.settings.pane;
+        let fresh_s = self.settings.fresh_s();
+        let pane_cache = &mut self.pane_cache;
+        let pane_watch = &mut self.pane;
+        let prefetched = &pass.prefetched_panes;
+        let pass_owed = &mut pass.owed;
+        // The first look may answer the tail read before when the pane has not written since; the ladder's second look in
+        // one reading is its confirming re-read before a page, which reads the screen now.
+        let mut looks = 0;
+        let mut look = || {
+            looks += 1;
+            Self::look_pane(pane_cache, bind_pane, prefetched, seat, record, now, looks > 1)
+        };
+        let mut owed = || {
+            let index = pass_owed.get_or_insert_with(|| match bind_tasks {
+                None => Err("no task fold is bound here".to_owned()),
+                Some(rows) => rows().map(|r| IdleIndex::build_maps(&r, false)),
+            });
+            match index {
+                Ok(idx) => (Some(idx.unclaimed(seat, 0, project).0 > 0), None),
+                Err(why) => (None, Some(why.clone())),
+            }
+        };
+        // A shown `seats.blocking_prompts` answer goes back through the one gated typer, at most once per dialog
+        // appearance and never inside `seats.blocking_prompt_repeat_s` of the last try (gen5-first).
+        let duty = Arc::clone(&self.duty);
+        let mut answer = |seat: &str, prompt: &crate::cliprompt::Prompt| crate::duty::seat_prompt_answer(&duty, seat, prompt);
+        let r = pane_reading(pane_watch, seat, now, pane_settings, &mut look, &mut owed, Some(&mut answer));
+        let firing = r.firing?;
+        Some(event(seat, "pane", firing, r.reading.as_deref(), r.why.as_deref(), r.since, fresh_s))
+    }
+
+    fn walk_pass_census<'p>(duty: &SeatsDuty, bind_census: Option<&CensusFn>, pass: &'p mut Pass) -> &'p crate::census::Census {
+        pass.census.get_or_insert_with(|| {
+            if let Some(f) = bind_census {
+                return f();
+            }
+            if duty.proc_root() == Path::new("/proc") {
+                if let (Some(vendored), Some(state_root)) = (pass.vendored.as_ref(), pass.state_root.as_ref()) {
+                    let options = crate::census::WalkOptions {
+                        vendored: vendored.clone(),
+                        state_dir: Some(state_root.clone()),
+                        global_dir: Some(duty.global().to_path_buf()),
+                        ..Default::default()
+                    };
+                    return duty.walk_census_cached_with_options(&options);
+                }
+            }
+            duty.walk_census_cached()
+        })
+    }
+
+    /// The fold sensor (gen3 `Reader.fold_reading`): the placement receipt, then whether the seat runs on it.
+    fn fold(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+        let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let got = session.map_or(Ok(None), |s| self.read_cache.fold_receipt_cached(self.duty.global(), seat, s));
+        let doc = got.as_ref().ok().and_then(|r| r.as_ref().map(|(_, d)| d.clone()));
+        let live = match &got {
+            Ok(Some((r, d))) if now - r.at <= self.settings.fold_window_s => {
+                let c = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+                live_fold(record, d, c, seat)
+            }
+            _ => false,
+        };
+        let r = fold_reading(seat, now, got.map(|r| r.map(|(r, _)| r)), live, hold(&self.fold).state(), self.settings.fold_window_s, self.settings.fold_bound_tokens);
+        let firing = r.firing?;
+        let mut m = event(seat, "fold", firing, Some(&r.reading), r.why.as_deref(), r.since, self.settings.fresh_s());
+        m.insert("cause".into(), json!(r.cause));
+        m.insert("receipt".into(), doc.unwrap_or(Value::Null));
+        Some(m)
+    }
+
+    /// The write sensor (crate::health_read::WriteWatch): the seat CLI's disk write rate between two looks, over its own
+    /// CLI window in the census, firing at `seats.write_mbps_max`.
+    fn write(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+        let cli = if self.settings.write_mbps_max.is_nan() || self.settings.write_mbps_max <= 0.0 {
+            Some(Err("seats.write_mbps_max is 0: the write sensor is off".to_owned()))
+        } else if let Some(node) = remote_node_map(record) {
+            Some(Err(format!("its CLI runs on node {node}, not here")))
+        } else {
+            let c = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+            Some(own_row(record, c, seat)
+                .map(|r| (i64::from(r.pid), r.starttime))
+                .ok_or_else(|| "no live CLI window of it in the process census".to_owned()))
+        };
+        let proc = self.bind.proc.clone().unwrap_or_else(|| self.duty.proc_root().to_path_buf());
+        let r = self.write.reading(seat, now, self.settings.write_mbps_max, &proc, cli);
+        let firing = r.firing?;
+        let mut m = event(seat, "write", firing, r.reading.as_deref(), r.why.as_deref(), r.since, self.settings.fresh_s());
+        m.insert("mbps".into(), json!(r.mbps));
+        Some(m)
+    }
+
+    /// The hang sensor (gen3 `Reader.hang_reading`), over the seat's own CLI window in the census.
+    fn hang(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+        let cli = if !self.settings.hang.enabled {
+            None
+        } else if let Some(node) = remote_node_map(record) {
+            Some(Err(format!("its CLI runs on node {node}, not here")))
+        } else {
+            let c = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+            Some(own_row(record, c, seat)
+                .map(|r| (i64::from(r.pid), r.starttime))
+                .ok_or_else(|| "no live CLI window of it in the process census".to_owned()))
+        };
+        let proc = self.bind.proc.as_deref().unwrap_or_else(|| self.duty.proc_root());
+        let bind_pane = self.bind.pane.as_ref();
+        let pane_cache = &mut self.pane_cache;
+        let prefetched = &pass.prefetched_panes;
+        // The screen is read ONCE, when an episode opens (gen3 `Reader._screen`), never on a pass that does not page.
+        let mut screen = || match Self::look_pane(pane_cache, bind_pane, prefetched, seat, record, now, false) {
+            (Some(t), _) if !t.is_empty() => t.chars().rev().take(SCREEN_CHARS).collect::<Vec<_>>().into_iter().rev().collect(),
+            (_, why) => format!("(its pane did not read: {})", why.as_deref().unwrap_or("empty")),
+        };
+        let r = self.hang.reading(seat, now, &self.settings.hang, proc, cli, &mut screen);
+        let firing = r.firing?;
+        let mut m = event(seat, "hang", firing, r.reading.as_deref(), r.why.as_deref(), r.since, self.settings.fresh_s());
+        m.insert("screen".into(), json!(r.screen));
+        Some(m)
+    }
+
+    /// A seat held on purpose (gen3 `Reader._rested_reading`): none of its four fires, the hold is named, and its pane
+    /// says whether a live CLI sits under the hold (a hold that may be stale: said, never paged).
+    fn rested(&mut self, seat: &str, why: &str, record: &Map<String, Value>, now: f64, pass: &Pass) -> Vec<Map<String, Value>> {
+        self.pane.stuck.remove(seat);
+        self.pane.look.remove(seat);
+        self.hang.forget(seat);
+        self.write.forget(seat);
+        let every = self.settings.pane.pane_every_s;
+        let live = match self.rested_look.get(seat) {
+            Some((at, live)) if every > 0.0 && now - at < every => *live,
+            _ => {
+                let got = Self::look_pane(
+                    &mut self.pane_cache,
+                    self.bind.pane.as_ref(),
+                    &pass.prefetched_panes,
+                    seat,
+                    record,
+                    now,
+                    false,
+                );
+                let live = match got {
+                    (Some(t), _) if !t.trim().is_empty() => Some(pane_mark(&t, &self.settings.pane.prompts).is_none_or(|(kind, _)| kind == "busy")),
+                    _ => None,
+                };
+                self.rested_look.insert(seat.to_owned(), (now, live));
+                live
+            }
+        };
+        let quiet = format!("held on purpose (expected): {why}");
+        SENSORS.iter().map(|sensor| {
+            let pane = *sensor == "pane";
+            let words = if pane && live == Some(true) { format!("held on purpose ({why}), yet its pane shows a live CLI: the hold may be stale") } else { quiet.clone() };
+            let mut m = event(seat, sensor, false, Some(&words), None, None, self.settings.fresh_s());
+            m.insert("rested".into(), json!(why));
+            if pane {
+                m.insert("live".into(), json!(live));
+            }
+            m
+        }).collect()
+    }
+
+    fn read_seat(
+        &mut self,
+        seat: &str,
+        record: &Map<String, Value>,
+        hold_why: Option<&str>,
+        archive_absent: bool,
+        now: f64,
+        pass: &mut Pass,
+    ) -> Vec<Map<String, Value>> {
+        if let Some(why) = hold_why {
+            return self.rested(seat, why, record, now, pass);
+        }
+        self.rested_look.remove(seat);
+        let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        // A seat with a live main process is not Crashed: only the others are judged.
+        let live = census.rows.iter().any(|r| r.seat.as_deref() == Some(seat) && !r.child && !r.headless);
+        if !live {
+            match self.duty.boot_eval(seat, census) {
+                Ok((state, why)) => {
+                    if state == crate::state::CRASHED {
+                        pass.crashed.insert(seat.to_owned(), why);
+                    }
+                }
+                Err(_) => {
+                    pass.unread.insert(seat.to_owned());
+                }
+            }
+        }
+        let api = self.api(seat, record, now, archive_absent);
+        let pane = self.pane(seat, record, now, pass);
+        let fold = self.fold(seat, record, now, pass);
+        let hang = self.hang(seat, record, now, pass);
+        let write = self.write(seat, record, now, pass);
+        [api, pane, fold, hang, write].into_iter().flatten().collect()
+    }
+}
+
+impl Body for Tick {
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        let mut out = vec![
+            hold(&self.fold).census(),
+            fleetd_infra::heap::Reading::new("seats.health.rested_look", "healthtick.rs:Tick::rested_look", "held seats").of(self.rested_look.len(), &self.rested_look),
+            self.read_cache.census(),
+        ];
+        if let Some(pc) = &self.pane_cache {
+            out.push(pc.census());
+        }
+        out
+    }
+
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let look_s = if self.settings.look_s.is_finite() {
+            self.settings.look_s.clamp(1.0, 86_400.0 * 365.0)
+        } else {
+            60.0
+        };
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(look_s));
+        if !self.settings.enabled {
+            return Outcome::Unchanged;
+        }
+        let now = epoch(ctx.now);
+        let register = self.duty.register();
+        let names = match register.names() {
+            Ok(names) => names,
+            Err(e) => return Outcome::Failed(format!("the seat register did not read: {e}")),
+        };
+        hold(&self.fold).read(now);
+        let state_root = register
+            .records_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.duty.global().to_path_buf());
+        let rest_dir = crate::lifecycle::rest_dir(self.duty.global());
+
+        // Phase 1: stat-cached read of seat records and hold states, plus active key sets for pruning.
+        let mut active_seats: BTreeSet<String> = BTreeSet::new();
+        let mut active_counters: BTreeSet<String> = BTreeSet::new();
+        let mut active_folds: BTreeSet<String> = BTreeSet::new();
+        let mut vendored: BTreeSet<String> = BTreeSet::new();
+        let mut seats_in_pass: Vec<PassSeat> = Vec::with_capacity(names.len());
+        for seat in &names {
+            active_seats.insert(seat.clone());
+            // One unreadable record costs only its own seat.
+            let Ok(Some(record)) = self.read_cache.seat_record(&register, seat) else { continue };
+            vendored.extend(crate::census::vendor_names(&record));
+            if let Some(sess) = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                active_counters.insert(HealthReadCache::counter_key(sess));
+                active_folds.insert(HealthReadCache::fold_key(seat, sess));
+            }
+            let (hold_res, archive_absent) = self.read_cache.seat_hold_cached(
+                self.duty.global(),
+                &rest_dir,
+                seat,
+                &record,
+                &self.settings.freeze_dir,
+                now,
+            );
+            let hold_why = hold_res.ok().flatten();
+            seats_in_pass.push((seat.clone(), record, hold_why, archive_absent));
+        }
+        let mut pass = Pass {
+            owed: None,
+            census: None,
+            prefetched_panes: BTreeMap::new(),
+            vendored: Some(vendored),
+            state_root: Some(state_root),
+            crashed: BTreeMap::new(),
+            unread: BTreeSet::new(),
+        };
+
+        // Phase 2: when using the live pane host (no injected test `Bindings::pane`), prefetch all
+        // needed pane tails for this pass concurrently so blocking `orca`/`ssh` calls do not serialize.
+        if self.pane_cache.is_some() {
+            let every = self.settings.pane.pane_every_s;
+            let mut needed: Vec<(String, String, bool)> = Vec::new();
+            for (seat, record, hold_why, _) in &seats_in_pass {
+                let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()) else {
+                    continue;
+                };
+                let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
+                if hold_why.is_some() {
+                    let cached = self
+                        .rested_look
+                        .get(seat)
+                        .is_some_and(|(at, _)| every > 0.0 && now - at < every);
+                    if !cached {
+                        needed.push((host.to_owned(), handle.to_owned(), true));
+                    }
+                } else {
+                    let cached = self
+                        .pane
+                        .look
+                        .get(seat)
+                        .is_some_and(|(at, held)| !held.live && every > 0.0 && now - *at < every);
+                    if cached {
+                        continue;
+                    }
+                    let project = record.get("project").and_then(Value::as_str);
+                    let index = pass.owed.get_or_insert_with(|| match &self.bind.tasks {
+                        None => Err("no task fold is bound here".to_owned()),
+                        Some(rows) => rows().map(|r| IdleIndex::build_maps(&r, false)),
+                    });
+                    if let Ok(idx) = index {
+                        if idx.unclaimed(seat, 0, project).0 > 0 {
+                            needed.push((host.to_owned(), handle.to_owned(), false));
+                        }
+                    }
+                }
+            }
+            if let Some(cache) = self.pane_cache.as_mut() {
+                pass.prefetched_panes = cache.prefetch(&needed, now);
+            }
+        }
+
+        // Phase 3: evaluate all sensors per seat using prefetched panes and cached state.
+        let mut events = Vec::new();
+        for (seat, record, hold_why, archive_absent) in &seats_in_pass {
+            events.extend(self.read_seat(seat, record, hold_why.as_deref(), *archive_absent, now, &mut pass));
+        }
+
+        self.read_cache.prune(&active_seats, &active_counters, &active_folds);
+        self.rested_look.retain(|seat, _| active_seats.contains(seat));
+
+        // The dialog-debt rows: one read a pass. A `dialog` reading goes for each seat the switch's state holds stuck, and a
+        // settling one for each seat the projection still holds stuck that the state no longer names; a seat that never was
+        // stuck gets none, so a quiet fleet adds no seat.health event a pass. An unread state says nothing.
+        if let Some(Ok(stuck)) = self.bind.dialog.as_ref().map(|f| f()) {
+            let fresh_s = self.settings.fresh_s();
+            let held: BTreeSet<String> = hold(&self.state).dialog.keys().cloned().collect();
+            let seats: BTreeSet<&str> = stuck.keys().map(String::as_str).chain(held.iter().map(String::as_str)).collect();
+            for seat in seats {
+                let row = stuck.get(seat);
+                let mut m = event(seat, DIALOG_SENSOR, row.is_some(), row.and_then(|r| r["why"].as_str()), None, row.and_then(|r| r["at"].as_f64()), fresh_s);
+                if let Some(r) = row {
+                    m.insert("kind".into(), r["kind"].clone());
+                    m.insert("debt".into(), r["debt"].clone());
+                }
+                events.push(m);
+            }
+        }
+        // A census that did not read complete judges nothing: the watch keeps what it had (neon 87aadd43 #3).
+        let complete = pass.census.as_ref().is_none_or(crate::census::Census::complete);
+        let rose = {
+            let mut watch = hold(&self.crash);
+            let rose = watch.observe(&pass.crashed.keys().cloned().collect(), &pass.unread, complete, now, self.settings.mass_crash_min, self.settings.mass_crash_window_s);
+            if complete { watch.explain(&pass.crashed); }
+            rose
+        };
+        if let Some((since, seats)) = &rose {
+            let key = format!("mass-crash@{}", (since * 1e6).round() as i64);
+            ctx.emit(crate::waketick::MASS_CRASH_EVENT, &key, json!({"since": since, "seats": seats, "min": self.settings.mass_crash_min, "window_s": self.settings.mass_crash_window_s}));
+            self.duty.raise_mass_crash(*since, seats.iter().cloned().collect());
+        }
+        let events_read = events.len() + usize::from(rose.is_some());
+        let mut state = hold(&self.state);
+        for data in events {
+            let data = Value::Object(data);
+            state.apply(now, &data);
+            let key = format!("{}/{}@{}", data["seat"].as_str().unwrap_or(""), data["sensor"].as_str().unwrap_or(""), (now * 1e6).round() as i64);
+            ctx.emit("seat.health", &key, data);
+        }
+        if events_read == 0 { Outcome::Unchanged } else { Outcome::Changed }
+    }
+}
+
+/// The projection: `fleet q seat-health` over the Tick's fold (gen3 `seathealth.query`).
+struct Projection {
+    state: Arc<Mutex<SeatHealthState>>,
+    crash: Arc<Mutex<CrashWatch>>,
+}
+
+impl Body for Projection {
+    fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+        Outcome::Unchanged
+    }
+
+    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
+        let (mut lines, named) = {
+            let crash = hold(&self.crash);
+            (crash.lines(), crash.named())
+        };
+        let mut read = hold(&self.state).query(epoch(SystemTime::now()));
+        if !named.is_empty() { read.retain(|line| line != NONE_BROKEN); }
+        lines.extend(named);
+        lines.extend(read);
+        Some(lines)
+    }
+}
+
+/// One due page: the seat, the sensor, the episode's start (micros), its reading, fold receipt, and api identity.
+struct Due {
+    seat: String,
+    sensor: String,
+    since: i64,
+    reading: Option<String>,
+    receipt: Option<Value>,
+    cause: Option<String>,
+    source_session: Option<String>,
+    wait_until: Option<f64>,
+}
+
+/// The subscription (gen3 `seathealth.mount` `due` and `fire`): after each pass, every fresh firing row whose episode
+/// has begun opens its page obligation, once per id; the kernel holds it until it is discharged or paged.
+struct Page {
+    state: Arc<Mutex<SeatHealthState>>,
+    opener: Opener,
+    fresh_s: f64,
+}
+
+impl Body for Page {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let (now, fresh_s) = (epoch(ctx.now), self.fresh_s);
+        let due: Vec<Due> = {
+            let st = hold(&self.state);
+            st.seats.iter().flat_map(|(seat, held)| SENSORS.iter().filter_map(move |sensor| {
+                let row = held.get(*sensor)?;
+                (now - row.at < fresh_s && now >= row.since).then(|| Due {
+                    seat: seat.clone(),
+                    sensor: (*sensor).to_owned(),
+                    since: (row.since * 1e6).round() as i64,
+                    reading: row.reading.clone(),
+                    receipt: row.receipt.clone(),
+                    cause: row.cause.clone(),
+                    source_session: row.source_session.clone(),
+                    wait_until: row.wait_until,
+                })
+            })).collect()
+        };
+        let mut failed = Vec::new();
+        for d in due {
+            let (seat, sensor, since) = (d.seat, d.sensor, d.since);
+            let (state, fresh, s2, n2) = (Arc::clone(&self.state), self.fresh_s, seat.clone(), sensor.clone());
+            let ob = Obligation {
+                id: format!("{PREFIX}{seat}/{sensor}@{since}"),
+                owner: seat.clone(),
+                deadline: UNIX_EPOCH + Duration::from_micros(since.max(0) as u64),
+                remedy: REMEDY.into(),
+                args: json!({
+                    "seat": seat, "sensor": sensor, "since": since,
+                    "reading": d.reading, "receipt": d.receipt,
+                    "cause": d.cause, "source_session": d.source_session, "wait_until": d.wait_until,
+                }),
+                why: format!("{seat}'s {sensor} sensor has fired since {}", clock_hm(since as f64 / 1e6)),
+                keep_breached: false,
+                revisable: None,
+                inputs: vec![Input::Job(TICK.into())],
+                discharge: Box::new(move |at| {
+                    let st = hold(&state);
+                    Ok(match st.seats.get(&s2).and_then(|m| m.get(&n2)) {
+                        None => Some(format!("{s2}'s {n2} sensor stopped firing")),
+                        Some(h) if (h.since * 1e6).round() as i64 != since => Some(format!("{s2}'s {n2} episode ended and a new one began")),
+                        Some(h) if epoch(at) - h.at >= fresh => Some(format!("{s2}'s {n2} reading went stale")),
+                        Some(_) => None,
+                    })
+                }),
+            };
+            if let Err(e) = self.opener.obligate(ob) {
+                failed.push(e);
+            }
+        }
+        if failed.is_empty() { Outcome::Unchanged } else { Outcome::Failed(failed.join("; ")) }
+    }
+}
+
+/// gen3 `seathealth.undo_words` with no `fleet seat fold undo` in this release.
+const NO_UNDO: &str = "no `fleet seat fold undo` is bound in this release";
+
+/// The remedy (gen3 `seathealth.mount` `page` and `route`): one row to the eligible rescuer, else the first eligible lead.
+struct Pager {
+    state: Arc<Mutex<SeatHealthState>>,
+    fold: Arc<Mutex<ApiFold>>,
+    duty: Arc<SeatsDuty>,
+    settings: Settings,
+    bind: Bindings,
+    /// {seat: the instants a continue was typed into it}: `bones.seathealth.continues_per_hour` bounds them (gen3 `spend`).
+    continued: BTreeMap<String, Vec<f64>>,
+    /// Dedup keys already posted for a mid-length walled notice (`bones/seat-health-walled/<seat>/api@<since>`).
+    walled_told: BTreeSet<String>,
+}
+
+/// What the continue arm decided: the remedy's whole answer, a continue typed (its detail + fresh reading), or why none was (the page's tail).
+enum Continued {
+    Answer(Answer),
+    Typed { detail: String, reading: String },
+    Not(String),
+}
+
+/// gen3 `seathealth.continue_line`: the one line the continue remedy types into a seat whose turn died on an API error.
+fn continue_line(reading: &str) -> String {
+    let said: String = reading.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+    format!("[fleet seat-health] your last turn ended on an API error and nothing ran after it ({said}). Please continue the work you were doing, and re-arm your beacon if it is down.")
+}
+
+impl Pager {
+    /// The eligible recipients with their roles, and the named candidates passed over (gen3 `route`).
+    fn route(&self, seat: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let (mut chosen, mut missed) = (Vec::new(), Vec::new());
+        let mut choose = |name: String, role: String, missed: &mut Vec<String>| {
+            match self.bind.blocked.as_ref().and_then(|b| b(&name)) {
+                Some(why) => { missed.push(format!("{role} @{name} {why}")); false }
+                None => { chosen.push((name, role)); true }
+            }
+        };
+        match crate::fold::rescuer_for(&self.settings.rescuer, seat) {
+            Some(named) => if choose(named, "its rescuer".into(), &mut missed) { return (chosen, missed) },
+            None => missed.push("no rescuer is named for it".into()),
+        }
+        let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
+        let leads = match &self.bind.leads {
+            Some(f) => f(seat, &record),
+            None => (!self.settings.integrator.is_empty()).then(|| (self.settings.integrator.clone(), "the integrator".to_owned())).into_iter().collect(),
+        };
+        for (name, role) in leads {
+            if choose(name, role, &mut missed) {
+                break;
+            }
+        }
+        (chosen, missed)
+    }
+
+    /// One row to the eligible rescuer, else the first eligible lead under explicit dedup `key`.
+    fn deliver_key(&self, key: &str, seat: &str, text: impl FnOnce(&str) -> String) -> String {
+        let (names, missed) = self.route(seat);
+        let Some((who, role)) = names.first() else {
+            return [format!("page undelivered: no eligible recipient for {seat}")].into_iter().chain(missed).collect::<Vec<_>>().join("; ");
+        };
+        let which = std::iter::once(role.clone()).chain(missed).collect::<Vec<_>>().join("; ");
+        let text = text(&which);
+        match self.bind.tell.as_ref().map_or(Err("no chat door is bound here".to_owned()), |t| t(who, &text, key)) {
+            Ok(()) => format!("paged @{who} ({which})"),
+            Err(err) => format!("page undelivered to @{who} ({which}): {err}"),
+        }
+    }
+
+    /// One row to the eligible rescuer, else the first eligible lead: `text(which)` is the row, given whom it reaches.
+    fn deliver(&self, b: &Breach, seat: &str, text: impl FnOnce(&str) -> String) -> String {
+        self.deliver_key(&format!("bones/{}", b.id), seat, text)
+    }
+
+    /// True when `SeatsDuty::wall_door_turn`'s own empty-ledger read of `ended` opens the wall door for this wall.
+    fn wall_door_owns(&self, seat: &str, record: &Map<String, Value>, ended: Option<&Value>, now: f64) -> bool {
+        if !self.settings.wall_door {
+            return false;
+        }
+        let Some(ending) = ended else { return false };
+        let empty = crate::health::ApiState::new(self.settings.window_s);
+        let provider = record.get("provider").and_then(Value::as_str).map(str::to_owned);
+        let input = LedgerInput { state: &empty, why: None, main: MainBinding::Unbound, settings: &self.settings.api, provider_from_record: provider, posted_epoch: None };
+        let got = crate::health::ledger_reading(seat, now, input);
+        let reading = crate::health::turn_reading(now, got, Some(ending), None, None, None, &self.settings.api, None);
+        crate::walldoor::opens(true, self.settings.wall_door_min_s, &reading, now).is_some()
+    }
+
+    /// gen3 `seathealth.mount` `page`'s continue arm with `still`, `spend` and `resume_after_wall`: re-read the seat's
+    /// hold, record and api episode fresh right before typing (never authorizing a continue from a stale projection row
+    /// when a retry wakes before the next Tick), verify its cause and source_session still match, yield to the wall door
+    /// when the wall door owns the ending, notify once on a wait longer than `seat.transient_error_resume_after_s`, cap
+    /// at `bones.seathealth.continues_per_hour`, and type one line under the episode's key.
+    fn continue_once(&mut self, seat: &str, since: i64, held: &FiringSensor, a: &Value) -> Continued {
+        let now = epoch(SystemTime::now());
+        if now - held.at >= self.settings.fresh_s() {
+            return Continued::Answer(Answer::Done(format!("not continued: {seat}'s api reading is stale")));
+        }
+        if (held.since * 1e6).round() as i64 != since {
+            return Continued::Answer(Answer::Done(format!("not continued: {seat}'s api episode ended and a new one began")));
+        }
+        // gen3 `still(k, a)`: a fresh read of record, holds, counters and api ledger authorizes the continue.
+        let record = match self.duty.register().get_map(seat) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Continued::Answer(Answer::Done(format!("not continued: {seat} has no seat record"))),
+            Err(err) => return Continued::Answer(Answer::Done(format!("not continued: {seat}'s seat record did not read ({err})"))),
+        };
+        if ["retired", "archived"].iter().any(|k| record.get(*k).is_some_and(|v| !v.is_null() && v != &json!(false))) {
+            return Continued::Answer(Answer::Done(format!("not continued: {seat} is retired or archived")));
+        }
+        match seat_hold(self.duty.global(), seat, &record, &self.settings.freeze_dir, now) {
+            Ok(Some(why)) => return Continued::Answer(Answer::Done(format!("not continued: {seat} is held on purpose ({why})"))),
+            Err(why) => return Continued::Answer(Answer::Done(format!("not continued: {seat}'s hold did not read ({why})"))),
+            Ok(None) => {}
+        }
+        let (fresh, ended) = read_seat_api(&self.duty, &self.fold, &self.settings, &self.bind, seat, &record, now, true, None);
+        if !matches!(fresh.reading, Reading::Unwell(_)) {
+            return Continued::Answer(Answer::Done(format!("not continued: {seat}'s api episode is no longer firing")));
+        }
+        if fresh.last_ok.is_some_and(|ok| ok.is_finite() && ok > held.since) {
+            return Continued::Answer(Answer::Done(format!("not continued: {seat} had a successful request after this episode began")));
+        }
+        let prior_source = a["source_session"].as_str().or(held.source_session.as_deref());
+        if let (Some(prev), Some(curr)) = (prior_source, fresh.source_session.as_deref()) {
+            if prev != curr {
+                return Continued::Answer(Answer::Done(format!("not continued: {seat}'s api episode moved to another session")));
+            }
+        }
+        if fresh.remedy.as_deref() != Some("continue") {
+            return Continued::Not(" Fleet did not type a continue: a fresh read no longer calls this wall a continue.".into());
+        }
+        let prior_cause = a["cause"].as_str().or(held.cause.as_deref());
+        if prior_cause.is_none() || fresh.cause.as_deref() != prior_cause || !fresh.since.is_some_and(f64::is_finite) {
+            return Continued::Answer(Answer::Done(format!("not continued: {seat}'s api error identity changed")));
+        }
+        let prior_wait = a["wait_until"].as_f64().filter(|u| u.is_finite());
+        let is_stream = fresh.cause.as_deref().is_some_and(|c| c.starts_with("turn error (stream) "));
+        if fresh.wait_until.is_none_or(|u| !u.is_finite()) && (prior_wait.is_some_and(|u| u > now) || !is_stream) {
+            return Continued::Not(" Fleet did not type a continue: a fresh read could not confirm its wall reset.".into());
+        }
+        if let Some(until) = fresh.wait_until.filter(|u| u.is_finite()) {
+            if self.settings.wall_door && until - now >= self.settings.wall_door_min_s && self.wall_door_owns(seat, &record, ended.as_ref(), now) {
+                return Continued::Answer(Answer::Done(format!(
+                    "not continued: {seat} is walled until {}, which the wall door's own pass rests, reroutes and resumes ({})",
+                    clock_hm(until), crate::walldoor::ENABLED_KEY
+                )));
+            }
+            if until - now > self.settings.continue_wait_max_s {
+                return Continued::Not(format!(" Fleet did not type a continue: its wall resets at {}, past bones.seathealth.continue_wait_max_s.", clock_hm(until)));
+            }
+            if until > now {
+                if until - now > self.settings.api.transient_resume_after_s {
+                    let walled_key = format!("bones/seat-health-walled/{seat}/api@{since}");
+                    if self.walled_told.insert(walled_key.clone()) {
+                        if self.walled_told.len() > 256 {
+                            self.walled_told.clear();
+                            self.walled_told.insert(walled_key.clone());
+                        }
+                        let _ = self.deliver_key(&walled_key, seat, |_which| format!(
+                            "[fleet seat-health] @{seat} is walled until {} by its error's stated wait. A provider refusal reroutes the work, it never holds it: move the work it owns to a seat of another family now. Fleet types one continue into its pane after {}, once a fresh read still shows the same wall. `fleet q seat-health` names every broken seat.",
+                            crate::pytext::epoch_ts(until), clock_hm(until)
+                        ));
+                    }
+                }
+                return Continued::Answer(Answer::Retry {
+                    why: format!("{seat} is walled until {}; one continue follows a fresh read after it", clock_hm(until)),
+                    after: fleetd_infra::time::safe_duration_secs((until - now).clamp(1.0, 86_400.0 * 365.0)),
+                });
+            }
+        }
+        let Some(waker) = self.bind.waker.clone() else {
+            return Continued::Not(" Fleet did not type a continue: no pane waker is bound here.".into());
+        };
+        let cap = self.settings.continues_per_hour;
+        let typed = self.continued.entry(seat.to_owned()).or_default();
+        typed.retain(|t| now - t < 3600.0);
+        if typed.len() >= cap {
+            return Continued::Not(format!(" Fleet did not type a continue: {} continue(s) already typed into it in the last hour (bones.seathealth.continues_per_hour).", typed.len()));
+        }
+        let key = format!("seat-health-continue/{seat}@{since}");
+        let (status, detail) = match waker(seat, &continue_line(&fresh.text), &key, now) {
+            Ok(Some(got)) => got,
+            Ok(None) => ("skipped".to_owned(), "the waker found no record or pane to type into".to_owned()),
+            Err(err) => ("skipped".to_owned(), err),
+        };
+        match status.as_str() {
+            "sent" | "queued" => {
+                typed.push(now);
+                Continued::Typed {
+                    detail: if detail.is_empty() { key } else { format!("{key}: {detail}") },
+                    reading: fresh.text,
+                }
+            }
+            "already" => Continued::Answer(Answer::Done(format!("not continued: {key} was already typed into {seat}'s pane"))),
+            "running" => Continued::Answer(Answer::Done(format!("not continued: {seat}'s turn is running ({detail})"))),
+            // The waker's unjam posted its notice; its Escape and the continue follow on the next look.
+            "noticed" => {
+                let look = if self.settings.look_s.is_finite() { self.settings.look_s.clamp(1.0, 86_400.0 * 365.0) } else { 60.0 };
+                Continued::Answer(Answer::Retry { why: format!("{seat}'s turn is jammed: {detail}"), after: fleetd_infra::time::safe_duration_secs(look) })
+            }
+            _ => Continued::Not(format!(" Fleet could not type a continue into its pane ({status}: {detail}). Check `fleet seat doctor {seat}` for the current hold or pane state.")),
+        }
+    }
+
+    fn page(&mut self, b: &Breach) -> Answer {
+        let a = b.args;
+        let (seat, sensor) = (a["seat"].as_str().unwrap_or(""), a["sensor"].as_str().unwrap_or(""));
+        let held = hold(&self.state).seats.get(seat).and_then(|m| m.get(sensor)).cloned();
+        let Some(held) = held else { return Answer::Done(format!("not paged: {seat}'s {sensor} sensor stopped firing")) };
+        let remedy = if sensor == "api" {
+            held.remedy.clone().or_else(|| held.cause.as_deref().filter(|c| foldable_cause(c)).map(|_| "fold".to_owned()))
+        } else {
+            None
+        };
+        let reading = held.reading.as_deref().or_else(|| a["reading"].as_str()).unwrap_or("?").to_owned();
+        let since = a["since"].as_i64().unwrap_or(0);
+        let mut skipped = String::new();
+        if remedy.as_deref() == Some("continue") && self.settings.continue_remedy {
+            match self.continue_once(seat, since, &held, a) {
+                Continued::Answer(answer) => return answer,
+                Continued::Not(why) => skipped = why,
+                Continued::Typed { detail, reading } => {
+                    let at = clock_hm(since as f64 / 1e6);
+                    return Answer::Done(self.deliver(b, seat, |which| format!(
+                        "[fleet seat-health] @{seat}'s last turn ended on an API error: api since {at} ({reading}). Fleet typed one continue into its pane ({detail}; {which}). `fleet q seat-health` names every broken seat."
+                    )));
+                }
+            }
+        }
+        let undo = if sensor == "fold" {
+            format!("The way back is `fleet seat fold undo {seat}`, which this release does not carry yet: undo the fold by hand (the receipt names the source session and the placed file) and say so on the row. {NO_UNDO}")
+        } else {
+            String::new()
+        };
+        Answer::Done(self.deliver(b, seat, |which| seathealth_page_text(seat, sensor, &reading, since, which, &undo, held.screen.as_deref()) + &skipped))
+    }
+}
+
+/// Mount the `seat-health` projection, its Tick, its page subscription and its remedy on `bones`, all duty 2's: the
+/// projection first, so a `fleet q seat-health` before the Tick's first pass answers from an empty fold.
+pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<(), String> {
+    let settings = Settings::read(bones, &duty);
+    let state = Arc::new(Mutex::new(SeatHealthState::default()));
+    let pane_cache = bind.pane.is_none().then(|| HealthPaneCache::new(Arc::clone(&duty), settings.pane_tail_lines));
+    let crash = Arc::new(Mutex::new(CrashWatch::default()));
+    let fold = Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)));
+    let (hosts, lines) = (Arc::clone(&duty), settings.pane_tail_lines);
+    bind.pane.get_or_insert_with(|| Arc::new(move |_seat: &str, record: &Map<String, Value>, fresh: bool| {
+        hosts.pane_tail(record, lines, epoch(SystemTime::now()), fresh)
+    }));
+    let programs = Arc::clone(&duty);
+    bind.blocked.get_or_insert_with(|| Arc::new(move |name: &str| match programs.programs(&[name.to_owned()]).remove(name) {
+        Some(Ok(word)) if word == crate::state::RUNNING => None,
+        Some(Ok(word)) if word == crate::state::NOT_RUNNING => Some("has no running process".to_owned()),
+        _ => Some("has no confirmed running process".to_owned()),
+    }));
+    let typer = Arc::clone(&duty);
+    bind.waker.get_or_insert_with(|| Arc::new(move |seat: &str, line: &str, key: &str, now: f64| typer.resume_wall_turn(seat, line, key, now)));
+    bones.project(PROJECTION, DUTY, Mount {
+        inputs: Vec::new(),
+        due_in: None,
+        at_start: false,
+        doc: DOC.to_owned(),
+        body: Box::new(Projection { state: Arc::clone(&state), crash: Arc::clone(&crash) }),
+    })?;
+    let pager = Mutex::new(Pager {
+        state: Arc::clone(&state),
+        fold: Arc::clone(&fold),
+        duty: Arc::clone(&duty),
+        settings: settings.clone(),
+        bind: bind.clone(),
+        continued: BTreeMap::new(),
+        walled_told: BTreeSet::new(),
+    });
+    bones.remedy(REMEDY, true, Box::new(move |b: &Breach| hold(&pager).page(b)))?;
+    bones.mount(SUB, Mount {
+        inputs: vec![Input::Job(TICK.into())],
+        due_in: None,
+        at_start: false,
+        doc: "each firing seat-health episode opens seat-health/<seat>/<sensor>@<since> on the seat".to_owned(),
+        body: Box::new(Page { state: Arc::clone(&state), opener: bones.opener(), fresh_s: settings.fresh_s() }),
+    })?;
+    bones.mount(TICK, Mount {
+        inputs: Vec::new(),
+        due_in: None,
+        at_start: true,
+        doc: "every seat's seat-health sensors, each `bones.seathealth.look_s`".to_owned(),
+        body: Box::new(Tick {
+            duty,
+            fold,
+            state,
+            settings,
+            bind,
+            pane: PaneWatch::default(),
+            hang: HangWatch::default(),
+            write: WriteWatch::default(),
+            rested_look: BTreeMap::new(),
+            read_cache: HealthReadCache::default(),
+            pane_cache,
+            crash,
+        }),
+    })
+}
+
+/// THE MASS-CRASH ROW (12-13 host loss): K seats first read Crashed inside the window raise it once; K-1 do not; seats
+/// already Crashed when the watch began never count; it falls when its seats come back and rises again on a new crash.
+#[cfg(test)]
+mod crash_watch_tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn k_seats_crashing_together_raise_one_row_and_k_minus_one_raise_none() {
+        let (k, window) = (3, 300.0);
+        let mut quiet = CrashWatch::default();
+        assert_eq!(quiet.observe(&set(&[]), &BTreeSet::new(), true, 0.0, k, window), None);
+        assert_eq!(quiet.observe(&set(&["a", "b"]), &BTreeSet::new(), true, 60.0, k, window), None, "K-1 crashed seats raise nothing");
+        assert!(quiet.lines().is_empty());
+
+        let mut watch = CrashWatch::default();
+        assert_eq!(watch.observe(&set(&[]), &BTreeSet::new(), true, 0.0, k, window), None);
+        let rose = watch.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 60.0, k, window).expect("K crashed seats raise the row");
+        assert_eq!(rose, (60.0, set(&["a", "b", "c"])));
+        assert!(watch.lines()[0].contains("MASS CRASH: 3 seat(s)"), "{:?}", watch.lines());
+        assert_eq!(watch.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 120.0, k, window), None, "risen once, never again while it is up");
+        assert_eq!(watch.observe(&set(&["c"]), &BTreeSet::new(), true, 180.0, k, window), None);
+        assert!(watch.lines()[0].contains("1 still Crashed"), "{:?}", watch.lines());
+        assert_eq!(watch.observe(&set(&[]), &BTreeSet::new(), true, 240.0, k, window), None);
+        assert!(watch.lines().is_empty(), "every seat back: the row falls");
+        assert!(watch.observe(&set(&["a", "b", "d"]), &BTreeSet::new(), true, 900.0, k, window).is_some(), "a new crash rises again");
+    }
+
+    /// NEON 87AADD43 #3: two seats dead before the watch began, a pass whose census is incomplete (the tick then observes
+    /// nothing) or whose verdicts do not read, then the same two read dead again: no rise.
+    #[test]
+    fn an_unread_pass_between_two_reads_of_the_same_dead_seats_raises_nothing() {
+        let none = BTreeSet::new();
+        let mut watch = CrashWatch::default();
+        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 0.0, 2, 300.0), None, "dead before the watch: no onset");
+        // An incomplete census reads neither seat dead (its verdicts are unproved), and observes nothing.
+        assert_eq!(watch.observe(&none, &none, false, 60.0, 2, 300.0), None);
+        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 120.0, 2, 300.0), None, "complete, incomplete, complete: no rise");
+        // A pass whose verdicts for both did not read keeps their onsets.
+        assert_eq!(watch.observe(&none, &set(&["a", "b"]), true, 180.0, 2, 300.0), None);
+        assert_eq!(watch.observe(&set(&["a", "b"]), &none, true, 240.0, 2, 300.0), None, "an unread pass is no crash");
+        // Without the unread set the same sequence was the false rise neon measured.
+        let mut forgetful = CrashWatch::default();
+        assert_eq!(forgetful.observe(&set(&["a", "b"]), &none, true, 0.0, 2, 300.0), None);
+        assert_eq!(forgetful.observe(&none, &none, true, 60.0, 2, 300.0), None);
+        assert!(forgetful.observe(&set(&["a", "b"]), &none, true, 120.0, 2, 300.0).is_some(), "the shape the guard exists for");
+    }
+
+    /// NEON HOLD 13-12 #4: a second wave that crashes while the row is up (the waker's settle: the first wave still reads
+    /// Crashed) joins the row and is raised to the waker, even one seat; it read nothing until the first wave came back.
+    #[test]
+    fn a_second_wave_while_the_row_is_up_joins_it_and_is_raised() {
+        let none = BTreeSet::new();
+        let mut watch = CrashWatch::default();
+        assert_eq!(watch.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
+        assert!(watch.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0).is_some(), "the first wave rises");
+        let joined = watch.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 120.0, 3, 300.0);
+        assert_eq!(joined, Some((120.0, set(&["d", "e"]))), "the second wave joins the row and reaches the waker");
+        assert!(watch.lines()[0].contains("MASS CRASH: 5 seat(s)"), "{:?}", watch.lines());
+        assert_eq!(watch.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 180.0, 3, 300.0), None, "each wave is raised once");
+        assert_eq!(watch.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 240.0, 3, 300.0), Some((240.0, set(&["f"]))), "one more seat joins too");
+    }
+
+    #[test]
+    fn past_the_episodes_window_a_single_crash_does_not_join_and_a_new_mass_crash_opens_its_own() {
+        let none = BTreeSet::new();
+        let mut watch = CrashWatch::default();
+        assert_eq!(watch.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
+        assert_eq!(watch.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0), Some((60.0, set(&["a", "b", "c"]))));
+        assert_eq!(watch.observe(&set(&["a", "b", "c", "d"]), &none, true, 120.0, 3, 300.0), Some((120.0, set(&["d"]))));
+        // a, b, d recover; c stays Crashed past the episode's window.
+        assert_eq!(watch.observe(&set(&["c"]), &none, true, 180.0, 3, 300.0), None);
+        // Past the window, one unrelated seat crashing must NOT join the stale episode or bypass mass_crash_min.
+        assert_eq!(watch.observe(&set(&["c", "x"]), &none, true, 600.0, 3, 300.0), None, "one seat crashing past the window is no mass crash");
+        // A genuine new mass crash (>= min) past the window opens a new episode without re-counting stale c.
+        assert_eq!(watch.observe(&set(&["c", "x", "y", "z"]), &none, true, 660.0, 3, 300.0), Some((600.0, set(&["x", "y", "z"]))), "new mass crash past the old window rises");
+        assert!(watch.lines()[0].contains("MASS CRASH: 3 seat(s)"), "{:?}", watch.lines());
+
+        // Waves that joined inside the window must not double-fire once the clock steps past the episode's window end.
+        let mut no_repeat = CrashWatch::default();
+        assert_eq!(no_repeat.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
+        assert!(no_repeat.observe(&set(&["a", "b", "c"]), &none, true, 60.0, 3, 300.0).is_some());
+        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e"]), &none, true, 120.0, 3, 300.0), Some((120.0, set(&["d", "e"]))));
+        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 240.0, 3, 300.0), Some((240.0, set(&["f"]))));
+        assert_eq!(no_repeat.observe(&set(&["a", "b", "c", "d", "e", "f"]), &none, true, 361.0, 3, 300.0), None, "already-raised waves must not re-fire after window end");
+
+        // An early lone crash whose onset pulled `since` earlier must not truncate the join window after the episode rises.
+        let mut late_rise = CrashWatch::default();
+        assert_eq!(late_rise.observe(&set(&[]), &none, true, 0.0, 3, 300.0), None);
+        assert_eq!(late_rise.observe(&set(&["a"]), &none, true, 10.0, 3, 300.0), None);
+        assert_eq!(late_rise.observe(&set(&["a", "b", "c"]), &none, true, 300.0, 3, 300.0), Some((10.0, set(&["a", "b", "c"]))));
+        assert_eq!(late_rise.observe(&set(&["a", "b", "c", "d"]), &none, true, 330.0, 3, 300.0), Some((330.0, set(&["d"]))), "second wave 30s after rise joins");
+    }
+
+    #[test]
+    fn seats_already_crashed_at_the_first_pass_and_crashes_spread_past_the_window_count_toward_none() {
+        let mut restarted = CrashWatch::default();
+        assert_eq!(restarted.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 3, 300.0), None, "a restarted fleetd is no crash");
+        assert_eq!(restarted.observe(&set(&["a", "b", "c", "d"]), &BTreeSet::new(), true, 60.0, 3, 300.0), None, "one new crash beside old ones");
+
+        let mut spread = CrashWatch::default();
+        assert_eq!(spread.observe(&set(&[]), &BTreeSet::new(), true, 0.0, 3, 300.0), None);
+        assert_eq!(spread.observe(&set(&["a"]), &BTreeSet::new(), true, 10.0, 3, 300.0), None);
+        assert_eq!(spread.observe(&set(&["a", "b"]), &BTreeSet::new(), true, 400.0, 3, 300.0), None);
+        assert_eq!(spread.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 800.0, 3, 300.0), None, "three crashes 400 s apart are not one crash");
+        assert_eq!(CrashWatch::default().observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 0, 300.0), None, "0 turns the read off");
+    }
+}
+
+#[cfg(test)]
+mod healthtick_zero_clone_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn healthtick_pane_sensor_indexes_5000_borrowed_rows_without_cloning() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("g5-healthtick-5k-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
+        for seat in ["owed-seat", "free-seat"] {
+            let mut rec = Map::new();
+            rec.insert("seat".into(), json!(seat));
+            rec.insert("harness".into(), json!("claude"));
+            crate::record::put_map(&reg, seat, &mut rec).unwrap();
+        }
+        let mut raw: BTreeMap<String, Arc<Map<String, Value>>> = BTreeMap::new();
+        for i in 0..4_950usize {
+            let Value::Object(m) = json!({"id": format!("task/closed-{i:04}"), "status": "closed"}) else { unreachable!() };
+            raw.insert(format!("task/closed-{i:04}"), Arc::new(m));
+        }
+        for i in 0..50usize {
+            let val = if i == 0 {
+                json!({"id": "task/open-00", "status": "open", "refs": ["claimed:owed-seat"]})
+            } else {
+                json!({"id": format!("task/open-{i:02}"), "status": "open", "project": "alpha"})
+            };
+            let Value::Object(m) = val else { unreachable!() };
+            let id = m["id"].as_str().unwrap().to_owned();
+            raw.insert(id, Arc::new(m));
+        }
+        let shared = Arc::new(raw);
+        let rows_arg = Arc::clone(&shared);
+        let bones = Bones::start(&root).unwrap();
+        let duty = Arc::new(SeatsDuty::new(&root, &root, None));
+        mount(&bones, duty, Bindings {
+            pane: Some(Arc::new(|_seat, _r, _fresh| (Some("API Error: 400 {\"type\":\"error\"}".to_owned()), None))),
+            tasks: Some(Arc::new(move || Ok(Arc::clone(&rows_arg)))),
+            census: Some(Arc::new(crate::census::Census::default)),
+            blocked: Some(Arc::new(|_| None)),
+            ..Bindings::default()
+        }).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while bones.job(TICK).is_none_or(|j| j.runs < 1) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let out = bones.cli(&["q".to_owned(), PROJECTION.to_owned()]).lines.join("\n");
+        assert!(out.contains("owed-seat"), "owed-seat must fire on error screen: {out}");
+        assert!(!out.contains("free-seat"), "free-seat has no owed rows and must not fire: {out}");
+        assert_eq!(Arc::strong_count(&shared), 2, "tick must drop its transient Arc clone immediately");
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod hardening_w2_tests {
+    use super::*;
+
+    #[test]
+    fn tick_handles_huge_look_s_without_duration_overflow_panic() {
+        let root = std::env::temp_dir().join(format!("g5-w2-healthtick-dur-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"bones.seathealth.enabled": false, "bones.seathealth.look_s": 1e30}"#,
+        )
+        .unwrap();
+        let bones = Bones::start(&root).unwrap();
+        let duty = Arc::new(SeatsDuty::new(&root, &root, None));
+        mount(&bones, duty, Bindings::default()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while bones.job(TICK).is_none_or(|j| j.runs < 1) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let last = bones.job(TICK).and_then(|j| j.last).expect("tick ran");
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(last.outcome, Outcome::Unchanged),
+            "tick must not panic on huge look_s; got {:?}",
+            last.outcome
+        );
+    }
+}

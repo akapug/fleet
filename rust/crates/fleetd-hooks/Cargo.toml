@@ -1,0 +1,26 @@
+[package]
+name = "fleetd-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Duty 6: hooks engine + rule host (TS rules kept)."
+autotests = false
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+# The stack's layer table, its LAYER: words and its lowest-broken phrase are duty 5's (stack.layer_index, stack.named_layers, stack.phrase).
+fleetd-bones = { path = "../fleetd-bones" }
+# A live Stop's reads record what duty 9 owes the seat (fleetd_chat::stopread), as gen3's stop guard read them.
+fleetd-chat = { path = "../fleetd-chat" }
+# The working-set row records the pane hosts' programs' spellings (host::slots, gen3 workingset._progs).
+fleetd-seats = { path = "../fleetd-seats" }
+fleetd-store = { path = "../fleetd-store" }
+# memory-stamp's duplicate score reads notes as `fleet memory gc` reads them (memory_gc::telling_words, is_index).
+fleetd-housekeeping = { path = "../fleetd-housekeeping" }
+fleetd-tasks = { path = "../fleetd-tasks" }
+rquickjs-sys = { version = "=0.14.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

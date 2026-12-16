@@ -1,0 +1,491 @@
+use super::*;
+
+/// gen3 `fleetd/seats/role.py` `REVOKE`, verbatim: what every refused/answered `seat role` and `seat grant` adds.
+const REVOKE_NOTE: &str = "  Ending a grant ends the key: `fleetc identity-revoke --name <seat> --dry-run` (then --confirm), and\n  `fleetd tick seat_keys --enrol-missing --apply` enrols a new key with its declared role.";
+
+/// gen3 `role.py` `ROLE_USAGE`: the declared roles and the policy key, from the catalogue.
+fn role_usage() -> String {
+    format!(
+        "usage: fleet seat role <seat> <role> [--apply | --dry-run] [--json]\n  Gives an enrolled seat every capability of a declared role (integrator, seat). A preview until --apply.\n  The caller holds {} (default identity.add).\n{REVOKE_NOTE}",
+        crate::identity::PROMOTE_BY
+    )
+}
+
+/// gen3 `role.py` `GRANT_USAGE`, in catalogue order, excluding dedicated grant capabilities.
+fn grant_usage() -> String {
+    let allowed: Vec<_> = crate::identity::store::promote::promotable_capabilities().collect();
+    format!(
+        "usage: fleet seat grant <seat> <capability>[,<capability>...] [--dry-run] [--json]\n  Gives an enrolled seat the named capabilities now ({}).\n  The caller holds {} (default identity.add).\n{REVOKE_NOTE}",
+        allowed.join(", "),
+        crate::identity::PROMOTE_BY
+    )
+}
+
+/// `seats.promote_by` through duty 11's authority read, bound by the front. A display fallback,
+/// an unbound fold, or a value that is not a catalogue capability cannot authorize promotion.
+fn promotion_policy(duty: &SeatsDuty) -> Result<&'static str, crate::Error> {
+    use crate::identity::SettingRead;
+    crate::identity::promotion_policy(&mut |key| {
+        duty.fact_settings.as_ref()
+            .and_then(|fold| fold.get_authority(key).ok())
+            .map_or(SettingRead::Absent, SettingRead::Value)
+    })
+}
+
+/// gen3 `role.py` `_preview`: the two plan lines, the apply that would do it, and nothing written.
+fn promotion_preview(seat: &str, plan: &Value, then: &str) -> Vec<String> {
+    let enrolled = plan.get("enrolled_role").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let held = plan.get("held").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    let added = plan.get("added").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    let joined = |items: &[&str]| if items.is_empty() { "nothing".to_owned() } else { items.join(", ") };
+    let mut lines = vec![
+        "preview, nothing written".to_owned(),
+        format!("  {seat} enrolled as {}; holds {}", enrolled.unwrap_or("no recorded role"), joined(&held)),
+        format!("  would add {}", joined(&added)),
+    ];
+    if !added.is_empty() {
+        lines.push(format!("  {then} does it"));
+    }
+    lines
+}
+
+/// `fleet seat role <seat> <role> [--apply | --dry-run] [--json]` and `fleet seat grant <seat> <cap>[,<cap>] [--dry-run]
+/// [--json]` (gen3 `fleetd/seats/role.py` `serve_role`/`serve_grant` over `seatauth.promote`): widen an enrolled seat's
+/// grants in one journaled identity operation. `role` previews until `--apply`; `grant` applies unless `--dry-run`.
+/// The promotion key is the store's (`<verb>:<32 hex>`); this front reads `seats.promote_by` per call.
+pub(super) fn seat_promote(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], which: &str) -> CliAnswer {
+    use crate::identity::store::{promote, promote::Promoted, shared, Context};
+    let role_verb = which == "role";
+    let usage = if role_verb { role_usage() } else { grant_usage() };
+    let (words, flags) = match parse(rest, &["--apply", "--dry-run", "--json"]) {
+        Scan::Help => return CliAnswer::refuse(2, usage),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat {which}: {flag} is not a flag it takes")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if words.len() != 2 {
+        return CliAnswer::refuse(2, usage);
+    }
+    let context = call.caller.and_then(|caller| Context::from_caller(caller).ok());
+    let Some(context) = context else {
+        return CliAnswer::refuse(1, format!("fleet seat {which}: this caller has no proved identity"));
+    };
+    let by = match promotion_policy(duty) {
+        Ok(by) => by,
+        Err(why) => {
+            let text = match why {
+                crate::Error::Refused(text) => text,
+                other => other.to_string(),
+            };
+            return CliAnswer::refuse(1, format!("fleet seat {which}: {}", text.strip_prefix("INVALID_CONFIGURATION: ").unwrap_or(&text)));
+        }
+    };
+    let (seat, what) = (words[0].as_str(), words[1].as_str());
+    let dry_run = flags.contains("--dry-run") || (role_verb && !flags.contains("--apply"));
+    let key = match crate::identity::store::model::fresh_id() {
+        Ok(id) => format!("{which}:{id}"),
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat {which}: {err}")),
+    };
+    let mut request = Map::new();
+    request.insert("name".to_owned(), Value::String(seat.to_owned()));
+    request.insert("by".to_owned(), Value::String(by.to_owned()));
+    request.insert("key".to_owned(), Value::String(key));
+    request.insert("dry_run".to_owned(), Value::Bool(dry_run));
+    if role_verb {
+        request.insert("role".to_owned(), Value::String(what.to_owned()));
+    } else {
+        let caps: Vec<Value> = what.split(',').filter(|cap| !cap.is_empty()).map(|cap| Value::String(cap.to_owned())).collect();
+        request.insert("capabilities".to_owned(), Value::Array(caps));
+    }
+    let Some(store) = shared::at(&duty.state_root).ok() else {
+        return CliAnswer::refuse(1, format!("fleet seat {which}: the identity store would not open"));
+    };
+    let limits = *store.limits();
+    // A preview only reads (as gen3's `_transaction` dry-run does); a promotion is a write.
+    let answer = if dry_run {
+        store.read(|opened| promote::promote(opened, &context, &request, &limits))
+    } else {
+        store.write(|opened| promote::promote(opened, &context, &request, &limits))
+    };
+    let as_json = flags.contains("--json");
+    match answer {
+        Err(err) => {
+            let why = err.detail.clone().unwrap_or_else(|| err.code.to_owned());
+            CliAnswer::refuse(1, format!("fleet seat {which}: refused - {why}"))
+        }
+        Ok(Promoted::Unchanged(line)) => CliAnswer::out(0, vec![line]),
+        Ok(Promoted::Preview(plan)) => {
+            if as_json {
+                return CliAnswer::out(0, pretty_lines(&plan));
+            }
+            let then = if role_verb {
+                format!("`fleet seat role {seat} {what} --apply`")
+            } else {
+                "the same words without --dry-run".to_owned()
+            };
+            CliAnswer::out(0, promotion_preview(seat, &plan, &then))
+        }
+        Ok(Promoted::Committed(receipt)) => {
+            let data = receipt.result;
+            if as_json {
+                return CliAnswer::out(0, pretty_lines(&data));
+            }
+            let added = data
+                .get("added")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let line = if role_verb {
+                format!("fleet seat role: {seat} promoted to {what}; added {added}")
+            } else {
+                format!("fleet seat grant: {seat} granted {added}")
+            };
+            CliAnswer::out(0, vec![line])
+        }
+    }
+}
+
+pub(super) fn require_manage(duty: &SeatsDuty, call: &Call<'_>, label: &str, target: Option<&str>) -> Result<(), CliAnswer> {
+    let actor = call.caller_text("name");
+    if target.is_some() && actor == target { return Ok(()); }
+    let held: BTreeSet<String> = call.caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    match duty.may_manage(&held) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CliAnswer::refuse(2, format!("{label}: refused - {} holds no seats.manage", actor.unwrap_or("caller")))),
+        Err(err) => Err(CliAnswer::refuse(1, format!("{label}: refused - {}", err.detail.unwrap_or_else(|| err.reason.to_owned())))),
+    }
+}
+
+/// gen3 `_may_act` (`verbs.py:317-329`) for the `add` verb, with its exact refusal: a seat acts on itself and reads
+/// `Ok`; another seat's add needs `seats.manage`, which the deny policy can strike (then a fail-closed `Err`).
+pub(super) fn add_may_act(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Option<CliAnswer> { may_act(duty, call, "add", seat) }
+
+fn deny_gate(global_dir: &Path) -> Result<identity::Deny, Refusal> {
+    match identity::deny_policy(identity::flat_deny_read(global_dir)) {
+        identity::Deny::All => Err(Refusal::with("AUTH_DENIED", "capability policy failed closed; cli.run is refused until seats.denied_capabilities is valid")),
+        deny => Ok(deny),
+    }
+}
+
+fn may_manage(global_dir: &Path, held: &BTreeSet<String>) -> Result<bool, Refusal> {
+    Ok(identity::effective(held, &deny_gate(global_dir)?).contains("seats.manage"))
+}
+
+/// Seat-add authority (gen3 `_may_act`, `verbs.py:317-329`) for a validated seat name and an attested caller row.
+/// Self, otherwise effective `seats.manage`. The seat register is neither read nor written.
+pub fn may_act_on_seat(global_dir: &Path, caller: Option<&Value>, seat: &str) -> Result<bool, Refusal> {
+    // gen3's `ctx.name` has already been through `recut.as_keeper` at the door (`ops.py:345`); gen5 makes no keeper
+    // rename, so the caller's name is compared as the front proved it, the same comparison `require_manage` makes.
+    if caller.and_then(|c| c.get("name")).and_then(Value::as_str) == Some(seat) { return Ok(true); }
+    let held: BTreeSet<String> = caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    may_manage(global_dir, &held)
+}
+
+pub(super) fn may_act(duty: &SeatsDuty, call: &Call<'_>, verb: &str, seat: &str) -> Option<CliAnswer> {
+    match may_act_on_seat(&duty.global_dir, call.caller, seat) {
+        Ok(true) => None,
+        Ok(false) => Some(CliAnswer::refuse(2, format!(
+            "fleet seat {verb}: refused - {} may not act on {seat}: it holds no seats.manage",
+            call.caller_text("name").filter(|s| !s.is_empty()).unwrap_or("caller"),
+        ))),
+        Err(err) => Some(CliAnswer::refuse(1, format!("fleet seat {verb}: refused - {}", err.detail.unwrap_or_else(|| err.reason.to_owned())))),
+    }
+}
+
+/// gen3 `verbs.py` `key`'s usage, both forms, its keys read off the one table.
+fn key_usage() -> String {
+    let names = key_names("|");
+    format!("usage: fleet seat key <seat> [{names}] [--json]\n       fleet seat key <seat> {names} - type one named key into its pane")
+}
+
+fn key_names(between: &str) -> String {
+    crate::host::keys::KEYS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(between)
+}
+/// gen3 `verbs.py` `key --apply`: the mint is the seat_keys check's, never this verb's; the binary is named by its full
+/// path because it is not always on a seat's PATH.
+fn key_apply() -> String {
+    let word = super::fleetd_word();
+    format!("fleet seat key --apply: not in 0.1 as its own verb; `{word} tick seat_keys --enrol-missing --apply` mints and enrols a key for every catalog seat with no enrolled key, and `{word} tick seat_keys --seat <seat> --enrol-only --public-half FILE --apply` enrols an existing public key file")
+}
+const IDENTITY_STATUS_USAGE: &str = "usage: fleet seat identity-status [--json]";
+
+/// `seats.key_dir` as gen3 `verbs.py` `key` reads it: the flat settings.json word joined under the global dir when relative
+/// (absolute stands); ABSENT or a non-string reads the catalog default `keys`, EMPTY is "no key dir" (None). The same law
+/// as rename.rs `key_dir`, kept apart so this read-only verb shares no code with the rename's key-link step.
+fn seat_key_dir(global_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let doc = read_settings_map(global_dir)?;
+    let dir = match doc.get("seats.key_dir") {
+        Some(Value::String(raw)) if raw.is_empty() => return Ok(None),
+        Some(Value::String(raw)) => raw.clone(),
+        _ => "keys".to_owned(),
+    };
+    let dir = Path::new(&dir);
+    Ok(Some(if dir.is_absolute() { dir.to_path_buf() } else { global_dir.join(dir) }))
+}
+
+/// `fleet seat identity-status [--json]` (gen3 `seatwords.py` `identity_status`): the enforcement mode and the caller's own
+/// proof, the name and capabilities its key proved. Read-only. The mode is the one `identity.stats` reports
+/// ([`identity::flat_enforcement_mode`]); gen5 makes no keeper rename (see [`add_may_act`]). With no proved caller it
+/// refuses, as gen3's door builds its caller only from an admitted identity.
+pub(super) fn seat_identity_status(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Result<CliAnswer, Refusal> {
+    let (words, flags) = match parse(rest, &["--json"]) {
+        Scan::Help => return Ok(CliAnswer::refuse(2, IDENTITY_STATUS_USAGE.into())),
+        Scan::Unknown(flag) => return Ok(not_served_flag(&flag)),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if !words.is_empty() { return Ok(CliAnswer::refuse(2, IDENTITY_STATUS_USAGE.into())); }
+    let Some(caller) = call.caller else { return Err(Refusal::new("authentication_required")) };
+    let name = caller.get("name").cloned().unwrap_or(Value::Null);
+    let held: BTreeSet<String> = caller.get("capabilities").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str).map(str::to_owned).collect();
+    let mode = identity::flat_enforcement_mode(&duty.global_dir);
+    if flags.contains("--json") {
+        return Ok(json_answer(&json!({"mode": mode, "this_process": {"enrolled_as": name, "capabilities": held}})));
+    }
+    let shown = name.as_str().map_or_else(|| "None".to_owned(), str::to_owned);
+    let caps = if held.is_empty() { "no capabilities".to_owned() } else { held.into_iter().collect::<Vec<_>>().join(", ") };
+    Ok(CliAnswer::out(0, vec![format!("identity enforcement: {mode}"), format!("this process: enrolled as {shown} ({caps})")]))
+}
+
+/// `fleet seat key <seat> [--json]` (gen3 `verbs.py` `key`, the one-word form): whether a regular key file sits where a
+/// mint would put one, `<seats.key_dir>/<seat>.json` under the fleet global dir. A no-follow lstat only: symlinks are
+/// never followed, and the file is never opened, read or minted.
+fn seat_key_presence(duty: &SeatsDuty, seat: &str, as_json: bool) -> CliAnswer {
+    let dir = match seat_key_dir(&duty.global_dir) {
+        Ok(dir) => dir,
+        Err(e) => return CliAnswer::refuse(1, format!("fleet seat key {seat}: settings did not read: {e}")),
+    };
+    let present = record::valid_name(seat)
+        && dir.is_some_and(|dir| {
+            std::fs::symlink_metadata(dir.join(format!("{seat}.json")))
+                .is_ok_and(|meta| meta.file_type().is_file())
+        });
+    if as_json { return json_answer(&json!({"seat": seat, "has_key": present, "basic": true})); }
+    CliAnswer::out(0, vec![format!("fleet seat key: {seat} {} (basic: existence only; nothing read or minted)",
+        if present { "already has a key file" } else { "has no key file" })])
+}
+
+type Looked = Result<Option<crate::cliprompt::Asked>, String>;
+
+/// Where the typed key left the cursor of its CLI's question, so the next key is chosen from what is there; UNKNOWN, with why,
+/// when that does not read. None: no question shows, and the key was no arrow.
+fn cursor_line(name: &str, before: &Looked, now: &Looked) -> Option<String> {
+    let arrow = matches!(crate::host::keys::name_of(name).as_str(), "up" | "down");
+    Some(match now {
+        Ok(Some((question, Ok(row)))) => format!("its page asks {question:?}; the cursor is on {row:?}{}", if now == before { ", the row it was on before the key" } else { "" }),
+        Ok(Some((question, Err(why)))) => format!("its page asks {question:?}; the cursor's row is UNKNOWN ({why})"),
+        Ok(None) if arrow => "the cursor's row is UNKNOWN: no seats.blocking_prompts question shows on its screen".to_owned(),
+        Ok(None) => return None,
+        Err(why) => format!("the cursor's row is UNKNOWN: its screen did not read ({why})"),
+    })
+}
+
+/// `fleet seat key <seat> <key>` (gen3 `verbs.py:1137` `_type_key` over `fleetd/seats/keys.py`): type ONE named key into
+/// the seat's pane. The name is resolved to bytes here, so no command text carries a control byte. A turn-ending key
+/// (`esc`, `esc-esc`) is refused: it is typed only through the note door, so the seat reads that fleet typed it. A menu's
+/// cursor is moved by `up` and `down`, one row a call, and the answer names the row it is on ([`cursor_line`]). The
+/// one-word form is gen3's key-file existence read ([`seat_key_presence`]); `--apply` names the mint's own door.
+pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Result<CliAnswer, Refusal> {
+    if asks_help(rest) { return Ok(refuse_lines(2, &key_usage())); }
+    if rest.iter().any(|w| w == "--apply") { return Ok(CliAnswer::refuse(2, key_apply())); }
+    let (words, flags) = match parse(rest, &["--json"]) {
+        Scan::Help => return Ok(refuse_lines(2, &key_usage())),
+        Scan::Unknown(flag) => return Ok(not_served_flag(&flag)),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if let [seat] = &words[..] { return Ok(seat_key_presence(duty, seat, flags.contains("--json"))); }
+    let [seat, name] = &words[..] else { return Ok(refuse_lines(2, &key_usage())) };
+    let (seat, name) = (seat.as_str(), name.as_str());
+    let Some(data) = crate::host::keys::key_bytes(name) else {
+        return Ok(CliAnswer::refuse(2, format!("fleet seat key {seat}: '{name}' is not a key this verb types ({})", key_names(", "))));
+    };
+    let record = match duty.register().get_map(seat) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat}: no seat record names it, so its pane is unknown"))),
+        Err(e) => return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat}: the register did not read: {e}"))),
+    };
+    if crate::host::keys::is_turn_ending(name) {
+        return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} {name}: the key that ends a turn is typed only through the interrupt note door, so the seat knows fleet typed it rather than the user; that door serves `fleet seat rest` and `fleet seat relaunch --now`. Ctrl+B backgrounds the subagent and keeps its work: `fleet seat key {seat} ctrl+b`")));
+    }
+    if let Err(ans) = require_manage(duty, call, "fleet seat key", Some(seat)) { return Ok(ans); }
+    let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat}: no live pane is its; nothing was typed")));
+    };
+    let host = match resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "key") { Ok(h) => h, Err(e) => return Ok(CliAnswer::refuse(1, e)) };
+    // A key a person names is their own answer to whatever the pane shows, its CLI's question among them.
+    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
+    let questions = crate::cliprompt::guarding(&hs);
+    let read = || if questions.is_empty() { Ok(String::new()) } else { host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string()) };
+    let before = read().map(|screen| crate::cliprompt::cursor(&screen, &questions));
+    // An Enter takes the row the cursor is on, and grok's limit page, whose first row buys credits, marks none (12-15).
+    if let ("enter", Ok(Some((question, Err(why))))) = (crate::host::keys::name_of(name).as_str(), &before) {
+        return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} enter: its page asks {question:?} and the cursor's row is UNKNOWN ({why}), so what Enter would choose is unknown; nothing was typed. `up` or `down` moves the cursor and names its row; else a person answers in the pane")));
+    }
+    Ok(match host.answer(handle, &crate::host::keys::text_of(data)) {
+        Ok(()) => {
+            let mut lines = vec![format!("fleet seat key: typed {name} ({} byte{}) into {handle} ({seat})", data.len(), if data.len() == 1 { "" } else { "s" })];
+            let settle_s = if questions.is_empty() { 0.0 } else { crate::host::Submit::from_settings(&hs).settle_s };
+            let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
+            let now = crate::cliprompt::after_key(&questions, &before, settle_s, &read, &mut sleep);
+            lines.extend(cursor_line(name, &before, &now));
+            CliAnswer::out(0, lines)
+        }
+        Err(e) => CliAnswer::refuse(1, format!("fleet seat key {seat}: the pane host refused {name} ({e}); nothing was typed")),
+    })
+}
+
+#[cfg(test)]
+#[path = "seat_key_tests.rs"]
+mod seat_key_tests;
+
+impl SeatsDuty {
+    fn identity_grant(
+        &self,
+        store: &crate::identity::store::shared::Shared,
+        context: &crate::identity::store::Context,
+        request: &Map<String, Value>,
+        name: &str,
+        limits: &crate::identity::store::Limits,
+    ) -> Result<Value, crate::identity::store::StoreError> {
+        use crate::identity::store::grant;
+        let admin_public = fleetd_infra::fs::read_regular(&self.state_root.join("admin-key.json"))
+            .ok()
+            .and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok())
+            .and_then(|v| v.get("public_key_hex").and_then(Value::as_str).map(str::to_owned));
+        let members_ok = match read_setting(&self.global_dir, "seats.project_member_scoped_settings") {
+            None => true,
+            Some(Value::Bool(b)) => b,
+            Some(_) => false,
+        };
+        let fab_global = (self.global_dir.file_name().and_then(|n| n.to_str()) == Some("_global"))
+            .then(|| self.global_dir.parent().and_then(Path::parent).map(|p| p.join(".fab/_global")))
+            .flatten()
+            .unwrap_or_else(|| self.global_dir.clone());
+        let want = name.to_lowercase();
+        let eligible_projects = authored_teams(&self.global_dir, &fab_global)
+            .map_err(|why| crate::identity::store::StoreError::new(crate::identity::store::code::STORAGE_IO, why))?
+            .into_iter()
+            .filter(|(_, team)| {
+                team.iter().any(|m| {
+                    m["seat"].as_str().is_some_and(|s| s.to_lowercase() == want)
+                        && (members_ok || m["role"] == json!("lead"))
+                })
+            })
+            .map(|(proj, _)| proj)
+            .collect();
+        let autoswitch_unit = if request.get("capabilities").and_then(Value::as_array).is_some_and(|caps| {
+            matches!(caps.as_slice(), [cap] if cap.as_str() == Some(crate::identity::AUTOSWITCH_RUN))
+        }) && request.get("revoke").and_then(Value::as_bool) != Some(true) {
+            grant::autoswitch_unit(&self.global_dir)
+        } else {
+            Err("the request does not bestow autoswitch.run".into())
+        };
+        let seams = grant::GrantSeams { admin_public, eligible_projects, autoswitch_unit };
+        match store.write(|s| grant::grant(s, context, request, &seams, limits))? {
+            grant::Granted::Committed(receipt) => Ok(receipt.result),
+            grant::Granted::Unchanged(line) => Ok(json!({"name": name, "added": [], "unchanged": line})),
+        }
+    }
+}
+
+impl SeatsDuty {
+    /// Unauthenticated `identity.stats` (`seatauth.Gate.handlers`, `seatauth.py:349-357`): live enforcement mode,
+    /// process-local gate counters, and active enrolled seat count (`seat_id IS NOT NULL`).
+    pub(super) fn identity_stats(&self) -> Result<Value, Refusal> {
+        use crate::identity::store::{shared, Sql};
+        let refused = |e: crate::identity::store::StoreError| e.detail.map_or_else(|| Refusal::new(e.code), |d| Refusal::with(e.code, d));
+        let store = shared::at(&self.state_root).map_err(refused)?;
+        let seats_enrolled = store.read(|s| s.identities()).map_err(refused)?.iter().filter(|r| r.get(6).and_then(Sql::as_text).is_some()).count();
+        let (proved, would_deny, refused_counts) = store.gate_stats();
+        Ok(json!({"mode": identity::flat_enforcement_mode(&self.global_dir), "proved": proved, "would_deny": would_deny, "refused": refused_counts, "seats_enrolled": seats_enrolled}))
+    }
+
+    /// One `identity.*` op (`add`, `grant`, `reconcile`, `revoke`) on this front's store as the proved caller.
+    pub(super) fn identity_op(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        use crate::identity::store::{add, reconcile, revoke, shared};
+        let caller = call.caller.ok_or_else(|| Refusal::new("authentication_required"))?;
+        let refused = |err: crate::identity::store::StoreError| match err.detail {
+            Some(detail) => Refusal::with(err.code, detail),
+            None => Refusal::new(err.code),
+        };
+        let context = crate::identity::store::Context::from_caller(caller).map_err(refused)?;
+        let store = shared::at(&self.state_root).map_err(refused)?;
+        let limits = *store.limits();
+        let name = call.request.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        match call.op {
+            scope::ISSUE | scope::RETIRE => {
+                let admin = self.scope_admin.as_ref().and_then(|read| read());
+                let admin = admin.as_deref().filter(|key| Some(*key) == context.public_key_hex.as_deref())
+                    .ok_or_else(|| Refusal::new("AUTH_DENIED"))?;
+                let result = if call.op == scope::ISSUE {
+                    store.write(|s| scope::issue(s, &context, Some(admin), call.request, &limits))
+                } else {
+                    let lease = store.hold().map_err(refused)?;
+                    let mut done = Err(crate::identity::store::StoreError::bare("session_busy"));
+                    for _ in 0..8 {
+                        let target = store.read_under(&lease, |s| scope::plan_retire(s, &context, Some(admin), call.request, &limits)).map_err(refused)?;
+                        let _gates = fleetd_infra::session_gate::enter_write_many(store.root(), &target.sessions);
+                        match store.write_under(&lease, |s| scope::retire_gated(s, &context, Some(admin), call.request, &limits, &target)) {
+                            Err(err) if err.code == revoke::REVALIDATE_RETRY => continue,
+                            result => { done = result; break; }
+                        }
+                    }
+                    done
+                };
+                result.map(|receipt| json!({"op_id": receipt.op_id, "operation_project": receipt.project_id, "result": receipt.result})).map_err(refused)
+            }
+            "identity.add" => {
+                let defaults = match self.default_grants.as_ref().map(|read| identity::enrolment_grants(read())) {
+                    Some(Ok(set)) => Some(set.into_iter().collect::<Vec<String>>()),
+                    _ => None,
+                };
+                let added = store.write(|s| add::add(s, &context, call.request, defaults.as_deref(), &limits));
+                added.map(|added| added.data(&name)).map_err(refused)
+            }
+            "identity.grant" => self.identity_grant(&store, &context, call.request, &name, &limits).map_err(refused),
+            "identity.reconcile" => match store.write(|s| reconcile::reconcile(s, &context, call.request, &limits)) {
+                Ok(reconcile::Reconciled::Committed(receipt)) => Ok(receipt.result),
+                Ok(reconcile::Reconciled::Unchanged(line)) => {
+                    Ok(json!({"name": name, "role": call.request.get("role"), "added": [], "unchanged": line}))
+                }
+                Err(err) => Err(refused(err)),
+            },
+            _ if call.request.get("dry_run") == Some(&Value::Bool(true)) => {
+                let seen = store.read(|s| revoke::preview(s, &context, call.request)).map_err(refused)?;
+                Ok(match seen.revoked {
+                    Some(line) => json!({"name": seen.name, "dry_run": true, "revoked": true, "unchanged": line}),
+                    None => json!({"name": seen.name, "dry_run": true, "revoked": false, "public_key_hex": seen.public_key_hex,
+                                   "principal_id": seen.principal_id, "seat_id": seen.seat_id}),
+                })
+            }
+            _ => {
+                let lease = store.hold().map_err(refused)?;
+                for _ in 0..8 {
+                    let Some(target) = store.read_under(&lease, |s| revoke::target_sessions(s, &context, call.request)).map_err(refused)? else {
+                        return Ok(json!({"name": name, "unchanged": revoke::unchanged_line(&name)}));
+                    };
+                    let outcome = {
+                        let _gate = fleetd_infra::session_gate::enter_write_many(store.root(), &target.sessions);
+                        store.write_under(&lease, |s| revoke::revoke_gated(s, &context, call.request, &limits, &target))
+                    };
+                    match outcome {
+                        Ok(revoke::Revoked::Committed(receipt)) => return Ok(receipt.result),
+                        Ok(revoke::Revoked::Unchanged(line)) => return Ok(json!({"name": name, "unchanged": line})),
+                        Err(err) if err.code == revoke::REVALIDATE_RETRY => continue,
+                        Err(err) => return Err(refused(err)),
+                    }
+                }
+                Err(Refusal::with("session_busy", "identity.revoke: target session set changed concurrently; retry"))
+            }
+        }
+    }
+
+    pub(super) fn deny_gate(&self) -> Result<identity::Deny, Refusal> {
+        deny_gate(&self.global_dir)
+    }
+
+    pub fn may_manage(&self, held: &BTreeSet<String>) -> Result<bool, Refusal> {
+        may_manage(&self.global_dir, held)
+    }
+}

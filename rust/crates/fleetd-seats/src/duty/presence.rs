@@ -1,0 +1,269 @@
+use super::*;
+
+/// gen3 `verbs.py:364` `FACE_USAGE` (a two-line usage; the client prints it as two lines when asked for help).
+const FACE_USAGE: &str = "usage: fleet seat face <glyph> [--rechoose]\n\
+Claim the one face this seat wears: the calling seat invents its own glyph; --rechoose replants a \
+previously chosen face, once.";
+
+/// `fleet seat mood ...` (crate::mood): the caller's check-in, the pain rank, kudos and every seat's face, over gen3's
+/// seat-mood files under `<global>/.state`.
+pub(super) fn seat_mood(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
+    let register = duty.register();
+    let seats = || -> Result<Vec<(String, Value)>, String> {
+        let names = register.names().map_err(|e| e.to_string())?;
+        Ok(names.into_iter().map(|seat| {
+            let project = register.get_map(&seat).ok().flatten().and_then(|m| m.get("project").cloned()).unwrap_or(Value::Null);
+            (seat, project)
+        }).collect())
+    };
+    // A settings file that does not read is surfaced, never read as the defaults (an owner's alive.mood off would turn on).
+    let settings = match read_settings_map(&duty.global_dir) {
+        Ok(map) => map,
+        Err(e) => return CliAnswer::refuse(1, format!("fleet seat mood: {e}")),
+    };
+    let ctx = crate::mood::Ctx {
+        state_dir: duty.global_dir.join(".state"),
+        knobs: crate::mood::Knobs::read(&settings),
+        caller: call.caller_text("name"),
+        seats: &seats,
+        roster: call.roster,
+        now: UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64),
+    };
+    crate::mood::verb(&ctx, rest)
+}
+
+pub(super) fn face(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
+    let (words, flags) = match parse(rest, &["--rechoose"]) {
+        Scan::Help => return CliAnswer::refuse(2, FACE_USAGE.into()),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat face: {flag} is not a flag it takes")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    if words.is_empty() { return CliAnswer::refuse(2, FACE_USAGE.into()); }
+    let (Some(seat_id), Some(key)) = (call.caller_text("seat_id"), call.caller_text("public_key_hex")) else {
+        return CliAnswer::refuse(1, "fleet seat face: this caller has no enrolled seat key".into());
+    };
+    if seat_id.is_empty() { return CliAnswer::refuse(1, "fleet seat face: this caller has no enrolled seat key".into()); }
+    let name = call.caller_text("name").unwrap_or("").to_owned();
+    let Some(now) = UtcTimestamp::now().map(|t| t.as_unix_f64() as i64) else {
+        return CliAnswer::refuse(1, "fleet seat face: the wall clock reads no UTC instant".into());
+    };
+    let state_dir = duty.faces_state_dir();
+    let _ = crate::home::create_private_dir(&state_dir);
+    let rules = match face_rules(&duty.global_dir, &duty.state_root) {
+        Ok(rules) => rules,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet seat face: {why}")),
+    };
+    let (glyph, session) = (words.join(" "), call.request.get("session").and_then(Value::as_str));
+    if flags.contains("--rechoose") {
+        return match identity::rechoose(&state_dir, key, &name, &glyph, &rules, now, session) {
+            Ok(row) => {
+                mirror_face(&duty.register(), &name, &row);
+                let mut answer = CliAnswer::out(0, vec![format!("{name} re-chose {}, was {}", row.face.as_deref().unwrap_or("one"), row.previous_face.as_deref().filter(|f| !f.is_empty()).unwrap_or("one"))]);
+                agentmint_face(duty, &name, row.face.as_deref(), &mut answer);
+                answer
+            }
+            Err(err) => CliAnswer::refuse(1, rechoose_refusal(&name, &err, current_face(&state_dir, key).as_ref())),
+        };
+    }
+    match identity::claim(&state_dir, key, &name, &glyph, &rules, now, session) {
+        Ok(row) => {
+            mirror_face(&duty.register(), &name, &row);
+            let mut answer = CliAnswer::out(0, vec![format!("{name} wears {}", row.face.as_deref().unwrap_or(""))]);
+            agentmint_face(duty, &name, row.face.as_deref(), &mut answer);
+            answer
+        }
+        Err(err) => CliAnswer::refuse(1, claim_refusal(&name, &err, current_face(&state_dir, key).as_ref())),
+    }
+}
+
+fn claim_refusal(name: &str, err: &FaceError, row: Option<&identity::FaceRow>) -> String {
+    match err {
+        FaceError::Immutable => format!("fleet seat face: a face is claimed once; {name} already wears {}", worn(row, true)),
+        FaceError::Taken { namespace, holder } => taken_line(namespace, holder.as_deref()),
+        other => format!("fleet seat face: {}", other.word()),
+    }
+}
+
+/// The `kaomoji_taken` refusal, naming the namespace that holds the face and, under the pair binding, the holder.
+fn taken_line(namespace: &str, holder: Option<&str>) -> String {
+    match holder {
+        Some(holder) => format!("fleet seat face: that face is already claimed in {namespace} by {holder}, a name that looks like yours"),
+        None => format!("fleet seat face: that face is already claimed in {namespace}"),
+    }
+}
+
+fn worn(row: Option<&identity::FaceRow>, face: bool) -> String {
+    row.and_then(|r| if face { r.face.as_ref() } else { r.previous_face.as_ref() }).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| "one".to_owned())
+}
+
+fn rechoose_refusal(name: &str, err: &FaceError, row: Option<&identity::FaceRow>) -> String {
+    match err {
+        FaceError::RechooseUsed => format!("fleet seat face --rechoose: {name} already re-chose once, from {} to {}; a face is re-chosen once", worn(row, false), worn(row, true)),
+        FaceError::RechooseTooLate => format!("fleet seat face --rechoose: {name} planted {} after 2026-11-22T21:45Z, inventing its own face; only a face planted before then may be re-chosen", worn(row, true)),
+        FaceError::RechooseSame => format!("fleet seat face --rechoose: {name} already wears {}; name a different face to re-choose", worn(row, true)),
+        FaceError::NoFace => format!("fleet seat face --rechoose: {name} wears no face yet; claim one with `fleet seat face <glyph>`"),
+        FaceError::Taken { namespace, holder } => taken_line(namespace, holder.as_deref()),
+        other => format!("fleet seat face: {}", other.word()),
+    }
+}
+
+fn current_face(state_dir: &Path, key: &str) -> Option<identity::FaceRow> {
+    match identity::faces_read(&identity::path_for(state_dir)) { FacesRead::Read(rows) => identity::for_key(&rows, key), _ => None }
+}
+
+fn mirror_face(register: &Register, seat: &str, row: &identity::FaceRow) {
+    let Ok(Some(mut map)) = register.get_map(seat) else { return; };
+    if map.get("face").and_then(Value::as_str) == row.face.as_deref() { return; }
+    map.insert("face".into(), row.face.clone().map(Value::from).unwrap_or(Value::Null));
+    map.insert("face_at".into(), row.set_at.clone().map(Value::from).unwrap_or(Value::Null));
+    map.insert("face_session".into(), row.session.clone().map(Value::from).unwrap_or(Value::Null));
+    let _ = record::put_map(register, seat, &mut map);
+}
+
+/// The face claim's settings (`identity::FaceRules`), each read as [`fleet_setting`] reads it.
+fn face_rules(global: &Path, state_root: &Path) -> Result<identity::FaceRules, String> {
+    let file = read_settings_map(global)?;
+    identity::FaceRules::read(&|key| fleet_setting(&file, key, state_root))
+}
+
+/// The agent service's settings (crate::agentmint), each read as [`fleet_setting`] reads it.
+fn agentmint_knobs(duty: &SeatsDuty) -> Result<crate::agentmint::Knobs, String> {
+    let file = read_settings_map(&duty.global_dir)?;
+    crate::agentmint::Knobs::read(&|key| fleet_setting(&file, key, &duty.state_root))
+}
+
+fn minted_line(seat: &str, minted: &crate::agentmint::Minted) -> String {
+    match minted {
+        crate::agentmint::Minted::Wrote { agent, path } => format!("agentmint: {seat} is {agent}; its key is written to {} (mode 600)", path.display()),
+        crate::agentmint::Minted::Held { agent, path } => format!("agentmint: {seat} already holds a key at {}; kept as {agent}, nothing minted", path.display()),
+    }
+}
+
+/// `agentmint.mint_on_add`: the seat just recorded becomes its own agent on the agent service (crate::agentmint). A mint that does not
+/// happen leaves the seat added and says why.
+pub(super) fn agentmint_on_add(duty: &SeatsDuty, register: &Register, seat: &str, record: &Map<String, Value>, answer: &mut CliAnswer) {
+    let knobs = match agentmint_knobs(duty) {
+        Ok(knobs) if !knobs.mint_on_add => return,
+        Ok(knobs) => knobs,
+        Err(why) => return answer.notes.push(format!("agentmint: {seat} is not an agent on the agent service: {why}; the seat is added")),
+    };
+    let minted = register.names().map_err(|e| format!("the register does not read ({e})"))
+        .and_then(|others| crate::agentmint::mint(&duty.global_dir, seat, record, &others, &knobs, &mut crate::agentmint::OwnerSlot::default()));
+    match minted {
+        Ok(minted) => answer.lines.push(minted_line(seat, &minted)),
+        Err(why) => answer.notes.push(format!("agentmint: {seat} is not an agent on the agent service: {why}; the seat is added, and `fleet seat agent-mint {seat}` tries again")),
+    }
+}
+
+/// A face the seat now wears, mirrored to its agent on the agent service with its own key (crate::agentmint::mirror_face). Silent
+/// for a seat that holds no key: it has no agent to wear it.
+fn agentmint_face(duty: &SeatsDuty, seat: &str, face: Option<&str>, answer: &mut CliAnswer) {
+    let Some(face) = face.filter(|f| !f.is_empty()) else { return };
+    // The canonical face (identity::validate, the vendored kaomoji-id rule) at the claim's own limit.
+    let Ok(rules) = face_rules(&duty.global_dir, &duty.state_root) else { return };
+    let Ok(face) = identity::validate(face, rules.max_chars) else { return };
+    match agentmint_knobs(duty) {
+        Ok(knobs) => match crate::agentmint::mirror_face(&duty.global_dir, seat, &face, &knobs) {
+            None => {}
+            Some(Ok(line)) => answer.lines.push(line),
+            Some(Err(why)) => answer.notes.push(why),
+        },
+        Err(why) => answer.notes.push(format!("agentmint: {seat}'s face is not mirrored: {why}")),
+    }
+}
+
+const AGENT_MINT_USAGE: &str = "usage: fleet seat agent-mint <seat> [<seat> ...] [--dry-run]\n\
+Make each recorded seat its own agent on the agent service with its own key, through the owner key agentmint.owner_key_file names (agentmint.*); \
+a seat that already holds a key is kept, and a face it wears is mirrored to its new agent. --dry-run calls nothing.";
+
+/// `fleet seat agent-mint <seat>... [--dry-run]` (crate::agentmint): what `agentmint.mint_on_add` does at add, for seats already
+/// recorded (the backfill). Each seat is the caller's own or needs seats.manage; one owner key serves the batch.
+pub(super) fn seat_agent_mint(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
+    let (seats, flags) = match parse(rest, &["--dry-run"]) {
+        Scan::Words(words, flags) if !words.is_empty() => (words, flags),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat agent-mint: {flag} is not a flag it takes")),
+        _ => return CliAnswer::refuse(2, AGENT_MINT_USAGE.into()),
+    };
+    for seat in &seats {
+        if !record::valid_name(seat) { return CliAnswer::refuse(2, format!("fleet seat agent-mint: {seat:?} is not a seat name")); }
+        if let Some(denied) = may_act(duty, call, "agent-mint", seat) { return denied; }
+    }
+    let register = duty.register();
+    let mut others = match register.names() {
+        Ok(names) => names,
+        Err(e) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: the register does not read ({e})")),
+    };
+    let mut records = Vec::new();
+    for seat in &seats {
+        match register.get_map(seat) {
+            Ok(Some(record)) => records.push((seat.as_str(), record)),
+            Ok(None) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: {seat} has no record; `fleet seat add` records it first")),
+            Err(e) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: {seat}'s record does not read ({e})")),
+        }
+    }
+    // One agent per seat: two seats of this batch, or one and a recorded seat, that fold to one agent id would share it.
+    others.extend(seats.iter().cloned());
+    for seat in &seats {
+        if let Some(why) = crate::agentmint::fold_refusal(seat, &others) { return CliAnswer::refuse(1, format!("fleet seat agent-mint: {why}")); }
+    }
+    let knobs = match agentmint_knobs(duty) {
+        Ok(knobs) => knobs,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet seat agent-mint: {why}")),
+    };
+    let mut answer = CliAnswer::out(0, Vec::new());
+    let mut owner = crate::agentmint::OwnerSlot::default();
+    for (seat, record) in &records {
+        if flags.contains("--dry-run") {
+            let planned = crate::agentmint::held(&duty.global_dir, seat, &knobs).and_then(|held| match held {
+                Some(held) => Ok(minted_line(seat, &held)),
+                None => Ok(format!("plan: {seat} -> agent:{} external, owner {}, key {}, cli_preference {}", crate::agentmint::seat_slug(seat).unwrap_or_default(),
+                    if knobs.owner.is_empty() { "(agentmint.owner unset)" } else { knobs.owner.as_str() },
+                    knobs.key_path(&duty.global_dir, seat).map_or_else(|why| why, |p| p.display().to_string()),
+                    crate::agentmint::cli_preference(&knobs, record)?)),
+            });
+            let line = match planned {
+                Ok(line) => line,
+                Err(why) => { answer.rc = 1; answer.notes.push(format!("agentmint: {seat}: {why}")); continue; }
+            };
+            answer.lines.push(line);
+            continue;
+        }
+        match crate::agentmint::mint(&duty.global_dir, seat, record, &others, &knobs, &mut owner) {
+            Ok(minted) => {
+                let wrote = matches!(minted, crate::agentmint::Minted::Wrote { .. });
+                answer.lines.push(minted_line(seat, &minted));
+                if wrote { agentmint_face(duty, seat, record.get("face").and_then(Value::as_str), &mut answer); }
+            }
+            Err(why) => { answer.rc = 1; answer.notes.push(format!("agentmint: {seat} is not an agent on the agent service: {why}")); }
+        }
+    }
+    answer
+}
+
+impl SeatsDuty {
+    pub(super) fn faces_state_dir(&self) -> PathBuf { identity::state_dir_of(&self.global_dir) }
+
+    /// The claimed faces, each under the name its key's seat has now. A claim is stored with the name of that day and a
+    /// rename does not touch it, so a read by the stored name misses every seat renamed since. A key no seat holds keeps
+    /// the stored name. The second value says why the names could not be checked, when the identity store did not read.
+    pub(super) fn faces_now(&self) -> (FacesRead, Option<String>) {
+        let mut read = identity::faces_read(&identity::path_for(&self.faces_state_dir()));
+        let FacesRead::Read(rows) = &mut read else { return (read, None) };
+        let Some(store) = identity::store::shared::held_at(&self.state_root) else {
+            // No store on this estate is nobody enrolled, so nobody renamed; one that is there and not open is unread.
+            let there = std::fs::symlink_metadata(self.state_root.join("state.sqlite3")).is_ok();
+            return (read, there.then(|| "the identity store is not open in this process".to_owned()));
+        };
+        let keys = match store.read(|opened| opened.identities()) {
+            Ok(keys) => keys,
+            Err(err) => return (read, Some(format!("the identity store did not read ({})", err.text()))),
+        };
+        for key in &keys {
+            let text = |i: usize| key.get(i).and_then(identity::store::Sql::as_text);
+            if let (Some(row), Some(name)) = (text(0).and_then(|k| rows.get_mut(k)), text(1)) {
+                row.name = Some(name.to_owned());
+            }
+        }
+        (read, None)
+    }
+}

@@ -1,0 +1,695 @@
+//! Forced-command SSH door bridge framing and half-close stream pump (`fabd/bridge.py`).
+//!
+//! Gen3 source: `fabd/bridge.py` at `4eb323f0e9` (72 lines).
+
+use crate::{base64_encode, FabConfig, FabError};
+use fleetd_infra::crypto::hex_decode_lower;
+use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOptions};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+pub const BRIDGE_CHUNK: usize = 1 << 20;
+pub const BRIDGE_UNAVAILABLE_EXIT: i32 = 75;
+pub const DOOR_BRIDGE_FLAG: &str = "--door-bridge";
+const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const BRIDGE_PROBE_CAP: usize = 16 << 10;
+
+fn is_safe_word(w: &str) -> bool {
+    !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+}
+
+fn is_safe_directive_word(w: &str) -> bool {
+    !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./[]-".contains(&b))
+}
+
+/// Normalize an SSH Ed25519 public key (or 64-char hex Ed25519 key) into `ssh-ed25519 <base64>`
+/// with comments and options stripped (`fabd/gateway.py::clean_public_key`).
+pub fn clean_public_key_for_sshd(raw: &str) -> Option<String> {
+    if raw.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut parts = raw.split_ascii_whitespace();
+    if let (Some("ssh-ed25519"), Some(blob)) = (parts.next(), parts.next()) {
+        let valid_b64 = !blob.is_empty()
+            && blob.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            && blob.trim_end_matches('=').len() + 2 >= blob.len();
+        if valid_b64 {
+            return Some(format!("ssh-ed25519 {blob}"));
+        }
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 {
+        let raw_bytes = hex_decode_lower(trimmed)?;
+        if raw_bytes.len() == 32 {
+            const PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
+            let mut blob = [0u8; 51];
+            blob[..PREFIX.len()].copy_from_slice(PREFIX);
+            blob[PREFIX.len()..].copy_from_slice(&raw_bytes);
+            return Some(format!("ssh-ed25519 {}", base64_encode(&blob)));
+        }
+    }
+    None
+}
+
+fn service_user() -> Result<String, FabError> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") { // fail-open-allow: procfs virtual file for effective uid lookup
+        if let Some(euid) = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+        {
+            if let Some(passwd) = read_regular(Path::new("/etc/passwd")).ok().and_then(|b| String::from_utf8(b).ok()) {
+                for line in passwd.lines() {
+                    let mut fields = line.split(':');
+                    let (Some(name), Some(_), Some(uid)) = (fields.next(), fields.next(), fields.next()) else {
+                        continue;
+                    };
+                    if uid == euid && !name.is_empty() {
+                        return Ok(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    std::env::var("USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FabError::internal("unable to determine gateway service user"))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+fn probe_door_bridge_support(path: &Path) -> Result<(), String> {
+    if !is_executable_file(path) {
+        return Err(format!("gateway bridge '{}' is not an executable file", path.display()));
+    }
+    let mut cmd = Command::new(path);
+    cmd.arg(DOOR_BRIDGE_FLAG);
+    let out = fleetd_infra::child::capped(&mut cmd, None, BRIDGE_PROBE_TIMEOUT, BRIDGE_PROBE_CAP)
+        .map_err(|e| format!("gateway bridge '{}' could not be probed: {e}", path.display()))?;
+    if !out.finished() {
+        return Err(format!(
+            "gateway bridge '{}' timed out probing {DOOR_BRIDGE_FLAG}",
+            path.display()
+        ));
+    }
+    let combined = format!("{}\n{}", out.out_text(), out.err_text());
+    let lower = combined.to_ascii_lowercase();
+    let rejected_opt = [
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "illegal option",
+        "unexpected argument",
+        "unknown flag",
+        "flag provided but not defined",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let mentions_flag = lower.contains(DOOR_BRIDGE_FLAG);
+    if !rejected_opt && (mentions_flag || (out.ok() && !lower.contains("usage:"))) {
+        return Ok(());
+    }
+    let sample = combined.trim().lines().next().unwrap_or("");
+    if sample.is_empty() {
+        Err(format!(
+            "gateway bridge '{}' does not support {DOOR_BRIDGE_FLAG} (exit {:?})",
+            path.display(),
+            out.code()
+        ))
+    } else {
+        Err(format!(
+            "gateway bridge '{}' does not support {DOOR_BRIDGE_FLAG}: {sample}",
+            path.display()
+        ))
+    }
+}
+
+fn resolve_default_bridge_argv(explicit: Option<&str>) -> Result<Vec<String>, FabError> {
+    if let Some(path_str) = explicit {
+        probe_door_bridge_support(Path::new(path_str)).map_err(FabError::bad_request)?;
+        return Ok(vec![path_str.to_owned(), DOOR_BRIDGE_FLAG.to_owned()]);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        return Ok(vec![exe.to_string_lossy().into_owned(), DOOR_BRIDGE_FLAG.to_owned()]);
+    }
+    Err(FabError::internal("unable to resolve gateway bridge executable"))
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub state_root: PathBuf,
+    pub bridge_socket: PathBuf,
+    pub bind: String,
+    pub port: u16,
+    pub strict_modes: bool,
+    pub sshd_bin: String,
+    pub bridge_argv: Vec<String>,
+    pub log_level: String,
+    pub login_grace_s: u64,
+    pub max_sessions: u64,
+    pub max_startups: u64,
+    pub client_alive_s: u64,
+    pub ipqos: String,
+    pub restart_backoff_s: u64,
+    pub max_consecutive_failures: u32,
+}
+
+impl GatewayConfig {
+    pub fn from_fab_config(cfg: &FabConfig, bridge_socket: PathBuf) -> Result<Option<Self>, FabError> {
+        let Some(gw_val) = cfg.extra.get("gateway").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let gw = gw_val
+            .as_object()
+            .ok_or_else(|| FabError::bad_request("fabd.json gateway must be a JSON object"))?;
+        let port_u64 = gw
+            .get("port")
+            .filter(|v| !v.is_boolean())
+            .and_then(Value::as_u64)
+            .filter(|p| (1..=65535).contains(p))
+            .ok_or_else(|| FabError::bad_request("gateway.port must be an integer in 1..=65535"))?;
+        let port = port_u64 as u16;
+        let bind = gw
+            .get("bind")
+            .and_then(Value::as_str)
+            .unwrap_or("127.0.0.1")
+            .to_owned();
+        if !is_safe_directive_word(&bind) {
+            return Err(FabError::bad_request(format!("'{bind}' cannot appear in sshd_config ListenAddress")));
+        }
+        let strict_modes = gw.get("strict_modes").and_then(Value::as_bool).unwrap_or(true);
+        let sshd_bin = gw
+            .get("sshd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/usr/sbin/sshd")
+            .to_owned();
+        let explicit_bridge = gw.get("bridge").and_then(Value::as_str);
+        let bridge_argv = resolve_default_bridge_argv(explicit_bridge)?;
+        let str_pol = |k: &str, d: &str| -> String {
+            cfg.extra.get(k).and_then(Value::as_str).unwrap_or(d).to_owned()
+        };
+        let u64_pol = |k: &str, d: u64| -> u64 {
+            cfg.extra.get(k).and_then(Value::as_u64).unwrap_or(d)
+        };
+        let log_level = str_pol("gateway.log_level", "ERROR");
+        if !is_safe_directive_word(&log_level) {
+            return Err(FabError::bad_request(format!("'{log_level}' cannot appear in sshd_config LogLevel")));
+        }
+        let ipqos = str_pol("gateway.ipqos", "none");
+        let qos_words: Vec<&str> = ipqos.split_whitespace().collect();
+        if ipqos.contains(['\n', '\r'])
+            || !(1..=2).contains(&qos_words.len())
+            || !qos_words.iter().all(|w| is_safe_word(w))
+        {
+            return Err(FabError::bad_request(format!("'{ipqos}' cannot appear in sshd_config IPQoS")));
+        }
+        Ok(Some(Self {
+            state_root: cfg.data_dir.clone(),
+            bridge_socket,
+            bind,
+            port,
+            strict_modes,
+            sshd_bin,
+            bridge_argv,
+            log_level,
+            login_grace_s: u64_pol("gateway.login_grace_s", 20),
+            max_sessions: u64_pol("gateway.max_sessions", 64),
+            max_startups: u64_pol("gateway.max_startups", 64),
+            client_alive_s: u64_pol("gateway.client_alive_s", 30),
+            ipqos,
+            restart_backoff_s: u64_pol("gateway.restart_backoff_s", 2).max(1),
+            max_consecutive_failures: u64_pol("gateway.max_consecutive_failures", 5) as u32,
+        }))
+    }
+}
+
+struct GatewayRuntime {
+    stopping: bool,
+    child_pid: Option<u32>,
+}
+
+/// Unprivileged per-domain gateway `sshd` child supervisor (`fabd/gateway.py::Gateway`).
+pub struct GatewayDaemon {
+    cfg: GatewayConfig,
+    dir: PathBuf,
+    host_key: PathBuf,
+    keys_file: PathBuf,
+    config_file: PathBuf,
+    pid_file: PathBuf,
+    runtime: Mutex<GatewayRuntime>,
+    wake: Condvar,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl GatewayDaemon {
+    pub fn new(cfg: GatewayConfig) -> Self {
+        let dir = cfg.state_root.join("gateway");
+        Self {
+            host_key: dir.join("host_ed25519_key"),
+            keys_file: dir.join("authorized_keys"),
+            config_file: dir.join("sshd_config"),
+            pid_file: dir.join("sshd.pid"),
+            dir,
+            cfg,
+            runtime: Mutex::new(GatewayRuntime { stopping: false, child_pid: None }),
+            wake: Condvar::new(),
+            supervisor: Mutex::new(None),
+        }
+    }
+
+    pub fn config(&self) -> &GatewayConfig { &self.cfg }
+
+    pub fn sshd_pid(&self) -> Option<u32> {
+        self.runtime.lock().ok().and_then(|g| g.child_pid)
+    }
+
+    pub fn host_public_key(&self) -> Option<String> {
+        let pub_path = PathBuf::from(format!("{}.pub", self.host_key.display()));
+        let text = read_regular(&pub_path).ok().and_then(|b| String::from_utf8(b).ok())?;
+        let mut parts = text.split_ascii_whitespace();
+        Some(format!("{} {}", parts.next()?, parts.next()?))
+    }
+
+    pub fn prepare(&self) -> Result<(), FabError> {
+        if !self.dir.exists() {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
+        }
+        if !self.host_key.exists() {
+            let out = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "fabd-gateway", "-f"])
+                .arg(&self.host_key)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| FabError::internal(format!("ssh-keygen failed: {e}")))?;
+            if !out.status.success() {
+                return Err(FabError::internal(format!(
+                    "ssh-keygen exited {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+        }
+        if !self.keys_file.exists() {
+            self.write_keys(&[])?;
+        }
+        let user = service_user()?;
+        let (hk, kf, pf) = (
+            self.host_key.to_string_lossy(),
+            self.keys_file.to_string_lossy(),
+            self.pid_file.to_string_lossy(),
+        );
+        for word in [self.cfg.bind.as_str(), hk.as_ref(), kf.as_ref(), pf.as_ref(), user.as_str(), self.cfg.log_level.as_str()] {
+            if !is_safe_directive_word(word) {
+                return Err(FabError::bad_request(format!("'{word}' cannot appear in sshd_config")));
+            }
+        }
+        let body = format!(
+            concat!(
+                "Port {port}\nListenAddress {bind}\nHostKey {hk}\nAuthorizedKeysFile {kf}\nPidFile {pf}\n",
+                "StrictModes {strict}\nAllowUsers {user}\nAuthenticationMethods publickey\nPubkeyAuthentication yes\n",
+                "PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin no\n",
+                "PermitUserEnvironment no\nPermitUserRC no\nPermitTTY no\nPermitTunnel no\n",
+                "AllowTcpForwarding no\nAllowStreamLocalForwarding no\nAllowAgentForwarding no\nX11Forwarding no\n",
+                "GatewayPorts no\nDisableForwarding yes\nPrintMotd no\nPrintLastLog no\nUseDNS no\n",
+                "LogLevel {log_level}\nLoginGraceTime {grace}\nMaxSessions {max_sess}\nMaxStartups {max_start}\n",
+                "ClientAliveInterval {alive}\nIPQoS {ipqos}\n"
+            ),
+            port = self.cfg.port,
+            bind = self.cfg.bind,
+            hk = hk,
+            kf = kf,
+            pf = pf,
+            user = user,
+            strict = if self.cfg.strict_modes { "yes" } else { "no" },
+            log_level = self.cfg.log_level,
+            grace = self.cfg.login_grace_s,
+            max_sess = self.cfg.max_sessions,
+            max_start = self.cfg.max_startups,
+            alive = self.cfg.client_alive_s,
+            ipqos = self.cfg.ipqos,
+        );
+        replace_atomic(&self.config_file, body.as_bytes(), ReplaceOptions { mode: 0o600 })
+            .map_err(|e| FabError::internal(format!("write sshd_config: {e}")))
+    }
+
+    pub fn write_keys(&self, rows: &[(String, String)]) -> Result<(), FabError> {
+        let sock = self.cfg.bridge_socket.to_string_lossy();
+        let mut out = String::new();
+        for (key_id, raw_pk) in rows {
+            if let Some(clean_pk) = clean_public_key_for_sshd(raw_pk) {
+                out.push_str(&gateway_key_line(&self.cfg.bridge_argv, &sock, key_id, &clean_pk)?);
+            }
+        }
+        replace_atomic(&self.keys_file, out.as_bytes(), ReplaceOptions { mode: 0o600 })
+            .map_err(|e| FabError::internal(format!("write authorized_keys: {e}")))
+    }
+
+    fn spawn_sshd(&self) -> Result<Child, FabError> {
+        let log_path = self.dir.join("sshd.log");
+        let log_out = open_no_follow(&log_path, OpenOptions::new().create(true).append(true), false)?;
+        let log_err = log_out.try_clone()?;
+        let mut cmd = Command::new(&self.cfg.sshd_bin);
+        cmd.args(["-D", "-e", "-f"])
+            .arg(&self.config_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err));
+        // Bind sshd lifetime to the supervisor thread so SIGKILL on fabd never orphans sshd.
+        fleetd_infra::proc::configure_pdeathsig_term(&mut cmd);
+        cmd.spawn()
+            .map_err(|e| FabError::internal(format!("spawn gateway sshd '{}': {e}", self.cfg.sshd_bin)))
+    }
+
+    pub fn start(self: &Arc<Self>) -> Result<(), FabError> {
+        self.prepare()?;
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.stopping = false;
+            rt.child_pid = None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), FabError>>(1);
+        let me = Arc::clone(self);
+        let handle = thread::Builder::new()
+            .name("fabd-gateway".to_owned())
+            .spawn(move || {
+                // Spawn initial sshd on the long-lived supervisor thread so PR_SET_PDEATHSIG tracks
+                // this thread rather than a transient caller thread.
+                match me.spawn_sshd() {
+                    Ok(initial) => {
+                        if let Ok(mut rt) = me.runtime.lock() {
+                            rt.child_pid = Some(initial.id());
+                        }
+                        let _ = tx.send(Ok(()));
+                        me.supervise(initial);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| FabError::internal(format!("spawn fabd-gateway thread: {e}")))?;
+        match rx.recv() {
+            Ok(Ok(())) => {
+                if let Ok(mut sup) = self.supervisor.lock() {
+                    *sup = Some(handle);
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(FabError::internal("fabd-gateway supervisor exited before starting sshd"))
+            }
+        }
+    }
+
+    fn supervise(&self, mut child: Child) {
+        let backoff = fleetd_infra::time::safe_duration_secs(self.cfg.restart_backoff_s as f64);
+        let mut failures: u32 = 0;
+        let mut started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Ok(mut rt) = self.runtime.lock() {
+                        rt.child_pid = None;
+                        if rt.stopping {
+                            return;
+                        }
+                    }
+                    failures = if started.elapsed() >= backoff { 0 } else { failures.saturating_add(1) };
+                    eprintln!("fabd: gateway sshd exited {status}; restarting");
+                    if failures >= self.cfg.max_consecutive_failures {
+                        eprintln!("fabd: gateway sshd failed {failures} times consecutively; giving up");
+                        return;
+                    }
+                    if let Ok(rt) = self.runtime.lock() {
+                        let (rt, _) = self.wake.wait_timeout_while(rt, backoff, |r| !r.stopping).unwrap_or_else(|e| e.into_inner());
+                        if rt.stopping {
+                            return;
+                        }
+                    }
+                    match self.spawn_sshd() {
+                        Ok(next) => {
+                            started = Instant::now();
+                            if let Ok(mut rt) = self.runtime.lock() {
+                                rt.child_pid = Some(next.id());
+                            }
+                            child = next;
+                        }
+                        Err(e) => {
+                            eprintln!("fabd: gateway sshd restart failed: {e}");
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let stopping = self.runtime.lock().map(|r| r.stopping).unwrap_or(true);
+                    if stopping {
+                        let pid = child.id();
+                        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                        let deadline = Instant::now() + backoff;
+                        while Instant::now() < deadline {
+                            if matches!(child.try_wait(), Ok(Some(_))) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        if matches!(child.try_wait(), Ok(None)) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        if let Ok(mut rt) = self.runtime.lock() {
+                            rt.child_pid = None;
+                        }
+                        return;
+                    }
+                    if let Ok(rt) = self.runtime.lock() {
+                        let _ = self.wake.wait_timeout_while(rt, Duration::from_millis(50), |r| !r.stopping);
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut rt) = self.runtime.lock() {
+                        rt.child_pid = None;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.stopping = true;
+            self.wake.notify_all();
+        }
+        if let Ok(mut sup) = self.supervisor.lock() {
+            if let Some(handle) = sup.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for GatewayDaemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Resolve forced-command bridge argv (`fabd/gateway.py::bridge_argv`).
+pub fn gateway_bridge_argv(python: &str, compiled: &Path, fallback_script: &Path, named: bool) -> Result<Vec<String>, FabError> {
+    match probe_door_bridge_support(compiled) {
+        Ok(()) => return Ok(vec![compiled.to_string_lossy().into_owned(), DOOR_BRIDGE_FLAG.to_owned()]),
+        Err(msg) if named => return Err(FabError::bad_request(msg)),
+        Err(_) => {}
+    }
+    Ok(vec![python.to_owned(), "-I".to_owned(), "-S".to_owned(), fallback_script.to_string_lossy().into_owned()])
+}
+
+/// Format one `authorized_keys` forced-command line (`fabd/gateway.py::key_line`).
+pub fn gateway_key_line(bridge_argv: &[String], bridge_socket: &str, key_id: &str, public_key: &str) -> Result<String, FabError> {
+    let words: Vec<&str> = bridge_argv.iter().map(String::as_str).chain([bridge_socket, key_id]).collect();
+    if let Some(bad) = words.iter().find(|w| !is_safe_word(w)) {
+        return Err(FabError::bad_request(format!("'{bad}' cannot appear in a forced command")));
+    }
+    let pk = public_key.trim();
+    if pk.is_empty() || pk.contains(['\n', '\r']) {
+        return Err(FabError::bad_request("invalid public key for gateway authorized_keys"));
+    }
+    Ok(format!("restrict,command=\"exec {}\" {pk}\n", words.join(" ")))
+}
+
+/// Run compiled `--door-bridge <socket> <key_id>` entrypoint (`client/cmd/fabc/doorbridge.go`).
+pub fn run_door_bridge(socket_path: &Path, key_id: &str) -> i32 {
+    match connect_bridge(socket_path, key_id) {
+        Ok(sock) => pump_bidirectional(io::stdin(), io::stdout(), sock).unwrap_or_else(|rc| rc),
+        Err((rc, msg)) => { eprintln!("{msg}"); rc }
+    }
+}
+
+/// Build the length-prefixed (`u32` big-endian) bridge handshake frame.
+pub fn build_bridge_frame(key_id: &str) -> Vec<u8> {
+    let body = json!({"op": "bridge", "key": key_id}).to_string();
+    let bytes = body.as_bytes();
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+/// Connect to `socket_path`, send the bridge handshake for `key_id`, and return the live stream.
+pub fn connect_bridge(socket_path: &Path, key_id: &str) -> Result<UnixStream, (i32, String)> {
+    connect_bridge_with_timeout(socket_path, key_id, BRIDGE_HANDSHAKE_TIMEOUT)
+}
+
+/// Connect to `socket_path` with a bounded handshake timeout, then clear timeouts for streaming pump I/O.
+fn connect_bridge_with_timeout(
+    socket_path: &Path,
+    key_id: &str,
+    timeout: Duration,
+) -> Result<UnixStream, (i32, String)> {
+    let mut sock = fleetd_infra::accept::connect(socket_path)
+        .map_err(|e| (BRIDGE_UNAVAILABLE_EXIT, format!("fabd is not answering: {e}")))?;
+    sock.set_write_timeout(Some(timeout))
+        .map_err(|e| (BRIDGE_UNAVAILABLE_EXIT, format!("fabd handshake timeout setup failed: {e}")))?;
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| (BRIDGE_UNAVAILABLE_EXIT, format!("fabd handshake timeout setup failed: {e}")))?;
+    let frame = build_bridge_frame(key_id);
+    sock.write_all(&frame)
+        .map_err(|e| (BRIDGE_UNAVAILABLE_EXIT, format!("fabd handshake failed: {e}")))?;
+    sock.set_write_timeout(None)
+        .map_err(|e| (BRIDGE_UNAVAILABLE_EXIT, format!("fabd handshake timeout clear failed: {e}")))?;
+    sock.set_read_timeout(None)
+        .map_err(|e| (BRIDGE_UNAVAILABLE_EXIT, format!("fabd handshake timeout clear failed: {e}")))?;
+    Ok(sock)
+}
+
+/// Pump bytes bidirectionally between `(client_in, client_out)` and `fabd_sock`.
+/// Client EOF half-closes the write side of `fabd_sock` so any trailing reply still reaches `client_out`.
+pub fn pump_bidirectional<R, W>(
+    mut client_in: R,
+    mut client_out: W,
+    mut fabd_sock: UnixStream,
+) -> Result<i32, i32>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
+    let mut sock_writer = fabd_sock.try_clone().map_err(|_| BRIDGE_UNAVAILABLE_EXIT)?;
+    // Detached on purpose: gen3 `pump` returns 0 the moment fabd closes and never
+    // waits for client stdin; a blocking `client_in.read` cannot be cancelled, so
+    // joining here would hang the bridge until the client hangs up.
+    let _uplink = thread::spawn(move || {
+        let mut buf = vec![0u8; BRIDGE_CHUNK];
+        loop {
+            match client_in.read(&mut buf) {
+                Ok(0) => {
+                    let _ = sock_writer.shutdown(Shutdown::Write);
+                    break;
+                }
+                Ok(n) => {
+                    if sock_writer.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut buf = vec![0u8; BRIDGE_CHUNK];
+    let rc = loop {
+        match fabd_sock.read(&mut buf) {
+            Ok(0) => break Ok(0),
+            Ok(n) => {
+                if client_out.write_all(&buf[..n]).is_err() {
+                    break Err(BRIDGE_UNAVAILABLE_EXIT);
+                }
+                let _ = client_out.flush();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break Err(BRIDGE_UNAVAILABLE_EXIT),
+        }
+    };
+    // `_uplink` detaches here: see the spawn-site comment for the gen3 parity reason.
+    rc
+}
+
+#[cfg(test)]
+mod hang_timeout_wave2_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    #[test]
+    fn connect_bridge_bounds_stalled_handshake_socket() {
+        let dir = std::env::temp_dir().join(format!("door-bridge-wave2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("stalled.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (hold_tx, hold_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let _accepted = listener.accept().ok();
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let sock_clone = sock_path.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let big_key = "k".repeat(4 << 20);
+            let _ = tx.send(connect_bridge_with_timeout(
+                &sock_clone,
+                &big_key,
+                Duration::from_millis(250),
+            ));
+        });
+        let res = rx.recv_timeout(Duration::from_secs(2));
+        let _ = hold_tx.send(());
+        let _ = server.join();
+        let err = match res {
+            Ok(Err(e)) => e,
+            Ok(Ok(_)) => panic!("stalled socket unexpectedly succeeded"),
+            Err(_) => panic!("connect_bridge_with_timeout hung >2s writing handshake to stalled UnixStream"),
+        };
+        assert_eq!(err.0, BRIDGE_UNAVAILABLE_EXIT);
+
+        // A live peer handshake clears socket timeouts before returning the stream for streaming pump I/O.
+        let live_sock = dir.join("live.sock");
+        let live_listener = UnixListener::bind(&live_sock).unwrap();
+        let live_srv = thread::spawn(move || {
+            if let Ok((mut st, _)) = live_listener.accept() {
+                let mut hdr = [0u8; 4];
+                if st.read_exact(&mut hdr).is_ok() {
+                    let n = u32::from_be_bytes(hdr) as usize;
+                    let mut body = vec![0u8; n];
+                    let _ = st.read_exact(&mut body);
+                }
+            }
+        });
+        let stream = connect_bridge(&live_sock, "k-live").expect("live handshake succeeds");
+        assert_eq!(stream.read_timeout().unwrap(), None, "read timeout must be restored for pump");
+        assert_eq!(stream.write_timeout().unwrap(), None, "write timeout must be restored for pump");
+        drop(stream);
+        let _ = live_srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

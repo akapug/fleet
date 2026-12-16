@@ -1,0 +1,1123 @@
+//! The spawn door's capacity reading and its one line (gen3 fleetd/capacity.py `read` and `line`; facts `capacity.read`,
+//! `capacity.line`, `capacity.seat_record`, read by the kept rule rules/capacity_note.ts): the asking seat's running
+//! children and limit, its own pool's wall, its family's burn mode, its family's lanes against their budget, and the seats
+//! with room.
+//!
+//! The pools, the seats' free-slots memos and the modes ledger's last rows are read once per resident round (`Room`, held
+//! in `resident::Held`); the reading is computed from them at the call, with the call's now, and the running count is the
+//! census's for the calling session. Nothing is rescanned per call.
+//!
+//! The memos are gen3's (`stopguard-slots-<seat>.json`, fleetd/hooks/seatlive.py writes them at each hook event that can move
+//! a seat's count): no memo, a stale one or one over `capacity.slots_memo_max` reads UNKNOWN naming why, never 0. A seat
+//! row's liveness is not read in gen5 yet (gen3's resident outbound projection): `live` is null with why, so the spawn
+//! guard names no other seat, as gen3's reads with no liveness reader bound.
+
+use crate::capacity::Inputs;
+use crate::modes::{self, family_word, hours, RosterSeat, Spender};
+use crate::pools::{read_pools, vendor_pools, Pool};
+use crate::settings::Settings;
+use crate::{orcaread, stated, tokencost, vendorread};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+use fleetd_infra::json::truthy;
+
+/// gen3 seatlive MEMO_PREFIX and MEMO_VERSION: the memo file's name and the version every reader checks.
+pub const MEMO_PREFIX: &str = "stopguard-slots-";
+const MEMO_VERSION: i64 = 1;
+/// What the spawn line says in place of the pool paragraph (gen3 `SPAWN_POINTER`, the lead's words 2026-11-19).
+const SPAWN_POINTER: &str = "Pool readings are gauges with ages: `fleet capacity board`. What each family did in the last hour: \
+                             `fleet q context-cost --hours 1`.";
+
+/// One seat's free-slots memo as it read.
+#[derive(Clone, Debug)]
+pub struct Memo {
+    pub name: String,
+    pub family: Option<String>,
+    pub project: Option<String>,
+    pub free: Option<i64>,
+    pub running: Option<i64>,
+    pub cap: Value,
+    pub at: f64,
+}
+
+/// One round's capacity inputs: the record's pools, the memos (or the state and why they did not read), the ledger's last
+/// row per family (an absent ledger has none; one that does not read is UNKNOWN, its holds unread).
+pub struct Room {
+    pub pools: Result<Vec<Pool>, String>,
+    pub memos: Result<Vec<Memo>, (&'static str, String)>,
+    pub prev: Result<BTreeMap<String, Value>, String>,
+    /// Seats proven gone by duty 2's process census (`NOT_RUNNING`, gen3 `_gone` / `3a14592de230`).
+    pub gone: BTreeSet<String>,
+    /// A longtail layer (pane host, vendor meter, stated readings) that read nothing and says why: the board names each
+    /// in `unread`, so a layer that failed is never a clean absence (gen3 `_orca_rooms`' `why`).
+    pub unread: Vec<String>,
+}
+
+impl Room {
+    /// The round's records under `settings`; settings that do not read leave every record unread (UNKNOWN naming why),
+    /// never read under the defaults.
+    pub fn load(root: &Path, settings: &Result<Settings, String>, now: f64) -> Room {
+        Self::load_with_shared(root, settings, now, None)
+    }
+
+    pub(crate) fn load_with_shared(
+        root: &Path,
+        settings: &Result<Settings, String>,
+        now: f64,
+        shared: Option<crate::capacity::SharedRoundReads>,
+    ) -> Room {
+        let s = match settings {
+            Ok(s) => s,
+            Err(why) => {
+                let why = format!("settings unread ({why})");
+                return Room { pools: Err(why.clone()), memos: Err(("UNKNOWN", why.clone())), prev: Err(why.clone()), gone: BTreeSet::new(), unread: vec![why] };
+            }
+        };
+        let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
+        let reader = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, now));
+        let max_age = s.number("vendorread.max_age_s").unwrap_or(2400.0);
+        let (published, shared_agy) = match shared {
+            Some(pre) => (pre.published_pools, Some(pre.agy_doc)),
+            None => (read_pools(&s.path(root, "planner.pace_record"), now, bound("planner.pace_record_max_bytes"), max_age, Some(&reader)), None),
+        };
+        // The one pool source the board and the modes read: the published record's pools plus the pane-host layer, the
+        // vendor meter merged OVER the pane host by name, and the stated readings merged over that (gen3 `_orca_rooms`
+        // :2283-2285, usagestated `merge_rooms`; `_pools`' `native + orca_rooms`). Each record and its staleness is read
+        // here, once; a layer that read nothing names itself in `unread`, never a clean absence.
+        let pane = orcaread::pools(orcaread::load(root, s).as_ref(), s, now);
+        let vendor = match vendorread::load(root, s) {
+            Ok(record) => vendor_pools(record.as_ref(), None, now, max_age),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        let (rows, stated_why) = stated::load_at(&stated::path(root));
+        let stated = match rows.is_empty() {
+            true => Vec::new(),
+            false => {
+                // The programmatic families the stated ledger stands in for are the published record's (gen3 `pools`'
+                // `programmatic`): a record that did not read names none, so every stated family reads as its own room.
+                let prog: Vec<String> = published.as_ref().map(|v| v.iter().map(|p| family_word(&p.family, s)).collect()).unwrap_or_default();
+                let most = s.number("usagestated.stand_in_max_age_s").unwrap_or(43_200.0);
+                stated::pools(&rows, now, &|fam| stated::covered_by(fam, &prog, s))
+                    .into_iter()
+                    .map(|mut sp| {
+                        // A stated pool stands in for a meter only while young: past the bound it reads expired, UNKNOWN
+                        // naming its age (gen3 fleetd/usagestated.py:527 `merge_rooms` let key429's 11-27 zai wall, its
+                        // reset passed so `_effective` read it refilled, stand in for the failed vendor meter at 9 days
+                        // old, and its 100% ended both zai seats' hard-reserve parks at 12-06 13:03:55Z). `from_room`
+                        // reads the expired flag as unread, so a stale stated room never displaces a published one.
+                        if let Some(age) = sp["age_s"].as_f64().filter(|a| *a > most) {
+                            sp["expired"] = json!(true);
+                            sp["why"] = json!(format!("its newest stated reading is {} old, past usagestated.stand_in_max_age_s \
+                                                       ({}s): a stated reading that old never stands in for a meter",
+                                                      crate::pools::span(age), most as i64));
+                        }
+                        sp
+                    })
+                    .collect()
+            }
+        };
+        let (pools, mut unread) = match crate::pools::assemble(published, pane, vendor, stated, now) {
+            Ok((pools, why)) => (Ok(pools), why),
+            Err(why) => (Err(why), Vec::new()),
+        };
+        // One pool per distinct agy login from the agy usage record (gen3 `_agy_account_rooms` over `native + orca_rooms`).
+        // A valid agy usage record still yields its account pools even if earlier layers (even-pace / longtail / vendor)
+        // have not written yet; the earlier assemble error stays recorded in `unread`.
+        let agy_loaded = match shared_agy {
+            Some(pre) => pre,
+            None => crate::agymeter::load(root, s),
+        };
+        let pools = match agy_loaded {
+            Ok(Some(doc)) => match pools {
+                Ok(p) => Ok(crate::agymeter::account_pools(p, &doc, s, now)),
+                Err(why) => {
+                    let agy = crate::agymeter::account_pools(Vec::new(), &doc, s, now);
+                    if agy.is_empty() {
+                        Err(why)
+                    } else {
+                        unread.push(why);
+                        Ok(agy)
+                    }
+                }
+            },
+            Ok(None) => pools,
+            Err(why) => {
+                unread.push(why);
+                pools
+            }
+        };
+        // Each burst meter paced on its quota's weekly (gen3 `_burst_rooms` over `_agy_account_rooms`' rooms).
+        let pools = pools.map(|p| crate::pools::burst_paced(p, s, now));
+        unread.extend(stated_why.into_iter().filter(|w| !w.is_empty()));
+        let prev = ledger(&s.path(root, "planner.modes_ledger"), bound("planner.modes_tail_bytes"), s);
+        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread }
+    }
+
+    /// The memos that are fresh at `now` (`stopguard.slots_memo_s`), sorted by seat, or the state and why none is.
+    pub fn fresh(&self, s: &Settings, now: f64) -> Result<Vec<&Memo>, (&'static str, String)> {
+        let memos = self.memos.as_ref().map_err(Clone::clone)?;
+        if memos.is_empty() {
+            return Err(("empty", "no resident slots memo".into()));
+        }
+        let window = s.number("stopguard.slots_memo_s").unwrap_or_default();
+        let mut fresh: Vec<&Memo> = memos.iter().filter(|m| (0.0..window).contains(&(now - m.at))).collect();
+        fresh.sort_by(|a, b| a.name.cmp(&b.name));
+        if fresh.is_empty() {
+            return Err(("stale", "resident slots memos stale".into()));
+        }
+        Ok(fresh)
+    }
+
+    /// The next instant a fresh memo ages out: the reading moves then with no input moving.
+    pub fn next_expiry(&self, s: &Settings, now: f64) -> Option<f64> {
+        let window = s.number("stopguard.slots_memo_s").unwrap_or_default();
+        self.memos.as_ref().ok()?.iter().map(|m| m.at + window).filter(|t| *t > now).reduce(f64::min)
+    }
+}
+
+/// The modes ledger's last row per family, read from its tail: an absent ledger has none; any other failure is the
+/// ledger's, said.
+fn ledger(path: &Path, max_bytes: u64, s: &Settings) -> Result<BTreeMap<String, Value>, String> {
+    match fleetd_infra::fs::read_no_follow(path, max_bytes, true) {
+        Ok((tail, cut)) => modes::last_rows(&tail, cut, s).map_err(|e| format!("{} {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("{} did not read ({e})", path.display())),
+    }
+}
+
+/// Every memo in the state dir, each through the base crate's no-follow bounded read. A memo that does not read as a
+/// version-1 memo with a time makes the memos UNKNOWN naming it (gen3 skips it as no fresh memo:
+/// docs/divergences-pending.md); one gone between the listing and its read is no memo.
+fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> {
+    let unread = |why: String| ("UNKNOWN", why);
+    let listed = |e: std::io::Error| unread(format!("resident slots memos unreadable: {}", e.kind()));
+    let mut names: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(listed)? {
+        let entry = entry.map_err(listed)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(MEMO_PREFIX) && name.ends_with(".json") {
+            names.push((name, entry.path()));
+        }
+    }
+    let most = s.number("capacity.slots_memo_max").unwrap_or_default() as usize;
+    if names.len() > most {
+        return Err(unread(format!("resident slots memos over budget: {} files", names.len())));
+    }
+    let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
+    let int = |v: &Value| v.as_i64().filter(|_| v.is_i64() || v.is_u64());
+    let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let mut out = Vec::new();
+    for (name, path) in &names {
+        let bad = |why: String| unread(format!("resident slots memo {name} {why}"));
+        let bytes = match fleetd_infra::fs::read_no_follow(path, max, false) {
+            Ok((bytes, _)) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(bad(format!("did not read ({e})"))),
+        };
+        let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| bad(format!("does not read ({e})")))?;
+        let at = doc["at"]
+            .as_f64()
+            .filter(|_| fleetd_infra::json::py_eq_int(doc.get("v"), MEMO_VERSION))
+            .ok_or_else(|| bad(format!("is not a version-{MEMO_VERSION} memo with a time")))?;
+        let stem = &name[MEMO_PREFIX.len()..name.len() - ".json".len()];
+        out.push(Memo { name: text(&doc["seat"]).unwrap_or_else(|| stem.to_owned()), family: text(&doc["family"]),
+                        project: text(&doc["project"]), free: int(&doc["free"]), running: int(&doc["running"]),
+                        cap: doc["effective"].clone(), at });
+    }
+    Ok(out)
+}
+
+/// The family a seat is counted in, from its register record (gen3 `model_family`): its upstream model matched against its
+/// provider card's per-minute families, else its record family (a native Claude harness is `anthropic`) through
+/// `capacity.provider_families`.
+/// None where the record names none (no provider, no card); a card that is there and does not read is UNKNOWN, said.
+/// `cards` holds each provider card this look already read: a look reads one card once, however many seats name it.
+fn model_family(record: &Value, root: &Path, s: &Settings, cards: &Cards) -> Result<Option<String>, String> {
+    if let Some(model) = record["upstream_model"].as_str().filter(|m| !m.is_empty()) {
+        let Some(provider) = record["provider"].as_str().filter(|p| !p.is_empty() && !p.contains('/') && !p.starts_with('.')) else {
+            return Ok(None);
+        };
+        let mut held = cards.lock().unwrap_or_else(|p| p.into_inner());
+        let card = held.entry(provider.to_owned()).or_insert_with(|| {
+            let max = s.number("planpace.record_max_bytes").unwrap_or_default() as u64;
+            crate::pace::card_families(&root.join("providers").join(provider).join("config.json"), max)
+        });
+        return card.clone().map(|card| card.map(|card| crate::pace::family_of(model, &card)));
+    }
+    let native = record["harness"].as_str() == s.get("seats.native_harness").as_str();
+    Ok(record["family"].as_str().filter(|f| !f.is_empty()).or(native.then_some("anthropic")).map(|f| family_word(f, s)))
+}
+
+/// One seat's family from its record, for a verb that asks one seat rather than a look (gen3 capboard `seat_family`'s
+/// first key): the record's upstream model against its provider card, else its record family through
+/// `capacity.provider_families` (`model_family` above, over a cards map of its own).
+pub fn seat_family(record: &Value, root: &Path, s: &Settings) -> Result<Option<String>, String> {
+    model_family(record, root, s, &Mutex::new(BTreeMap::new()))
+}
+
+/// The provider cards one look read, by provider.
+type Cards = Mutex<BTreeMap<String, Result<Option<crate::pace::Families>, String>>>;
+
+/// The reading when the settings do not read: every figure UNKNOWN naming why, none computed under the defaults.
+fn unread(seat: &str, now: f64, why: &str, record: Value) -> Value {
+    json!({"at": now, "seat": seat, "running": {"count": null, "why": why, "working": null, "waiting": null},
+           "limit": null, "limit_why": why, "pools": {"rooms": null, "why": why}, "own": null,
+           "seats_room": {"count": null, "why": why, "state": "UNKNOWN"}, "family_lanes": null, "modes": null,
+           "modes_why": why, "mode": null, "mode_why": why, "seat_record": record})
+}
+
+/// `capacity.read(seat)` at `now`: `running` is the census's `{live, why, parts}` for the calling session.
+pub fn read(inputs: &Inputs, room: &Room, root: &Path, seat: &str, census: &Value, now: f64) -> Value {
+    read_with(inputs, room, root, seat, census, now, None)
+}
+
+/// `read`, over the burn modes this look already read (`look_modes`), or reading them here when `look` is None.
+pub fn read_with(inputs: &Inputs, room: &Room, root: &Path, seat: &str, census: &Value, now: f64,
+                 look: Option<&BTreeMap<String, modes::Mode>>) -> Value {
+    let record = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.clone()).unwrap_or(Value::Null);
+    let s = match &inputs.settings {
+        Ok(s) => s,
+        Err(why) => return unread(seat, now, &format!("settings unread ({why})"), record),
+    };
+    let look = Look::new(inputs, room, root, s, now, look);
+    let mut out = look.seat(seat, census, now);
+    let shared = look.shared(now);
+    for key in ["pools", "seats_room", "tokens"] {
+        out.insert(key.into(), shared[key].clone());
+    }
+    out.insert("modes".into(), json!(look.modes.values().map(modes::Mode::to_json).collect::<Vec<_>>()));
+    out.insert("modes_why".into(), json!(room.prev.as_ref().err()));
+    Value::Object(out)
+}
+
+/// The burn modes one look reads for every seat's reading (gen3 da853bb65a6d, `publish_native_all`'s modes_doc): the room's
+/// fresh memos, the spend roster and the spenders folded once. None when the settings did not read (each seat's `read`
+/// then says so itself).
+pub fn look_modes(inputs: &Inputs, room: &Room, now: f64) -> Option<BTreeMap<String, modes::Mode>> {
+    let s = inputs.settings.as_ref().ok()?;
+    let fresh = room.fresh(s, now);
+    let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
+    let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
+    let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused));
+    let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
+    Some(modes::modes_with_roster(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, s, now))
+}
+
+/// The planning modes at `now`, including any explicitly labelled recent history.
+pub fn modes_at(root: &Path, now: f64) -> Result<BTreeMap<String, modes::Mode>, String> {
+    read_modes(root, now, false)
+}
+
+/// A planning estimate is not evidence for resting or lifting a seat.
+pub(crate) fn switch_modes_at(root: &Path, now: f64) -> Result<BTreeMap<String, modes::Mode>, String> {
+    read_modes(root, now, true)
+}
+
+fn read_modes(root: &Path, now: f64, switching: bool) -> Result<BTreeMap<String, modes::Mode>, String> {
+    let (inputs, shared) = Inputs::load_with_shared(root, now);
+    let room = Room::load_with_shared(root, &inputs.settings, now, shared);
+    if switching {
+        if let Some(note) = room.pools.as_deref().unwrap_or_default().iter().find_map(|p| p.room.get("last_good_note").and_then(Value::as_str)) {
+            return Err(format!("planning only: {note}"));
+        }
+    }
+    look_modes(&inputs, &room, now).ok_or_else(|| format!("settings unread ({})", inputs.settings.as_ref().err().cloned().unwrap_or_default()))
+}
+
+/// What one look reads ONCE for every seat it publishes (12-07, gen5 memory P0: the live `native-capacity` writer spent
+/// 2.3 CPU-s and read 9 MB a look over 108 seats, re-reading the token-cost record and re-folding the roster, the seats'
+/// room and the modes in every seat's reading, then dropping them): the fresh memos, the burn modes (gen3 da853bb65a6d)
+/// and the provider cards the seats' families are read from.
+struct Look<'a> {
+    inputs: &'a Inputs,
+    room: &'a Room,
+    root: &'a Path,
+    s: &'a Settings,
+    fresh: Result<Vec<&'a Memo>, (&'static str, String)>,
+    modes: BTreeMap<String, modes::Mode>,
+    cards: Cards,
+}
+
+impl<'a> Look<'a> {
+    /// A look over `held` burn modes when its caller already read them (`read_with`), else over the modes read here once.
+    fn new(inputs: &'a Inputs, room: &'a Room, root: &'a Path, s: &'a Settings, now: f64, held: Option<&BTreeMap<String, modes::Mode>>) -> Look<'a> {
+        // `look_modes` reads the settings from `inputs` as `s` was: they read, so the modes are there.
+        let modes = held.cloned().unwrap_or_else(|| look_modes(inputs, room, now).unwrap_or_default());
+        Look { inputs, room, root, s, fresh: room.fresh(s, now), modes, cards: Mutex::new(BTreeMap::new()) }
+    }
+
+    /// The seat-independent half over this look's fresh memos (`shared_half`).
+    fn shared(&self, now: f64) -> Value {
+        shared_half(&self.fresh, self.inputs, self.room, self.root, self.s, now)
+    }
+
+    /// One seat's own half over this look: `seat`, `running`, `limit`, `limit_why`, `own`, `family_lanes`, `mode`,
+    /// `mode_why`, `meter` and `seat_record`. It reads no file but a provider card this look has not read yet.
+    fn seat(&self, seat: &str, census: &Value, now: f64) -> Map<String, Value> {
+        let (inputs, room, root, s) = (self.inputs, self.room, self.root, self.s);
+        let record = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.clone()).unwrap_or(Value::Null);
+        let (limit, limit_why) = match inputs.limit(seat) {
+            Ok(cap) => (cap.limit.json(), Value::Null),
+            Err(raised) => (Value::Null, json!(raised.text)),
+        };
+        let count = census["live"].clone();
+        let running = json!({"count": count, "why": if count.is_null() { json!("count did not read") } else { Value::Null },
+                             "working": census["parts"]["working"], "waiting": census["parts"]["waiting"]});
+        let (mode, mode_why) = match model_family(&record, root, s, &self.cards) {
+            Ok(family) => {
+                let clause = family.and_then(|f| modes::clause(&self.modes, &f, record["project"].as_str(), Some(seat), s));
+                (clause.map_or(Value::Null, Value::from), Value::Null)
+            }
+            Err(why) => (Value::Null, json!(format!("the seat's family UNKNOWN: {why}"))),
+        };
+        let own = self.fresh.as_ref().ok().and_then(|m| m.iter().find(|m| m.name == seat).copied());
+        let family_lanes = own.and_then(|own| {
+            let family = own.family.as_deref()?;
+            let fresh = self.fresh.as_ref().ok()?;
+            let counts: Vec<i64> = fresh.iter().filter(|x| x.family.as_deref().is_some_and(|f| family_word(f, s) == family_word(family, s)))
+                .filter_map(|x| x.running).collect();
+            let in_budget = |b: &crate::words::Budget| inputs.members(b).iter().any(|(n, _)| n == seat);
+            let (budget, why) = modes::family_budget(family, own.project.as_deref(), Some(seat), in_budget, &inputs.budgets, &self.modes, s);
+            Some(json!({"family": family_word(family, s), "running": (!counts.is_empty()).then(|| counts.iter().sum::<i64>()),
+                        "budget": budget, "why": why}))
+        });
+        let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
+        Map::from_iter([
+            ("at".into(), json!(now)), ("seat".into(), json!(seat)), ("running".into(), running), ("limit".into(), limit),
+            ("limit_why".into(), limit_why), ("own".into(), own_pools(inputs, pools, seat, s)), ("family_lanes".into(), family_lanes.unwrap_or(Value::Null)), ("mode".into(), mode),
+            ("mode_why".into(), mode_why), ("meter".into(), Value::Null), ("seat_record".into(), record),
+        ])
+    }
+}
+
+/// The burn modes a recording reader judges from one round's records (gen3 `modes(record=True)` over `_seats_room`): the
+/// fresh memos' spenders and the register's roster, as `read` counts them, against `prev` with the reader's `unread` clock.
+pub(crate) fn judge(inputs: &Inputs, room: &Room, prev: Result<&BTreeMap<String, Value>, &str>, unread: &mut BTreeMap<String, f64>,
+                    s: &Settings, now: f64) -> BTreeMap<String, modes::Mode> {
+    let fresh = room.fresh(s, now);
+    let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
+    let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
+    let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused));
+    let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
+    modes::judge(pools, &spenders, roster.as_deref(), prev, &inputs.budgets, s, now, Some(unread))
+}
+
+/// Token-cost conclusion read from the bound global root (gen3 `capacity._tokens`, 4cf1a9cfd1bd).
+fn tokens_of(root: &Path, s: &Settings, now: f64) -> Value {
+    let home = json!({"global_dir": root.to_string_lossy()});
+    let max_bytes = s.number("planner.pace_record_max_bytes").unwrap_or(4_194_304.0) as u64;
+    tokencost::read_home(&home, now, max_bytes.max(1 << 20), Some(&tokencost::setting_of(s)))
+}
+
+/// gen3 `_refused_of`: why the seat's own register record says it is refused now, a wall park that has not ended (duty 2's
+/// custody check, fleetd_seats::lifecycle). A park whose custody does not validate refuses nothing here (gen3's action:
+/// nothing is walled on a guess); duty 2's own door holds that seat.
+pub fn refused_of(inputs: &Inputs, seat: &str) -> Option<String> {
+    let record = inputs.register.as_ref().ok()?.get(seat)?.record.as_ref()?;
+    fleetd_seats::lifecycle::admission_reason(record).ok().flatten()
+}
+
+/// The fresh memos as the modes count them, each with its refusal (`refused`, by memo).
+pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>]) -> Vec<Spender<'a>> {
+    memos.iter().zip(refused).map(|(m, r)| Spender { name: &m.name, family: m.family.as_deref(), project: m.project.as_deref(),
+                                                       running: m.running, refused: r.as_deref() }).collect()
+}
+
+/// Positive spend evidence from one seat's register record (gen3 `_spend_evidence`, `_agy_account`): an open wall park,
+/// `desired_down`, proven Antigravity model group, and the agy account its `agent_cmd` runs on. An unread or errored
+/// record proves nothing.
+fn spend_evidence(record: Option<&Value>, family: Option<&str>, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
+    let Some(rec) = record.filter(|r| r.is_object() && !r.get("error").is_some_and(truthy)) else {
+        return (false, false, None, None);
+    };
+    let parked = fleetd_seats::lifecycle::admission_reason(rec).ok().flatten().is_some();
+    let down = rec.get("desired_down").is_some_and(|v| !v.is_null());
+    let (agy, group) = if let Some(g) = rec.get("antigravity_group") {
+        (true, g.as_str().filter(|x| !x.is_empty()).map(str::to_lowercase))
+    } else {
+        let known = rec["provider"].as_str() == Some("antigravity")
+            || rec["cli"].as_str() == Some("agy")
+            || rec["family"].as_str().is_some_and(|f| family_word(f, s) == "antigravity")
+            || family.is_some_and(|f| family_word(f, s) == "antigravity")
+            || rec["agent_cmd"].as_str().and_then(crate::autoswitch::agy::binary_of).is_some();
+        (known, None)
+    };
+    let account = agy.then(|| {
+        let cmd = rec["agent_cmd"].as_str().map(str::trim).filter(|c| !c.is_empty())?;
+        let accts = crate::autoswitch::agy::accounts(&s.words("autoswitch.agy_accounts"));
+        crate::autoswitch::agy::account_of(&accts, cmd).map(|a| a.name.clone())
+    }).flatten();
+    (parked, down, group, account)
+}
+
+/// The seats the spent-pools binding asks the process census about (gen3 3a14592de230 `_gone`): every register seat and
+/// every memo's seat, when `capacity.bind_only_spent_pools` holds over a several-pool family; none otherwise. The resident
+/// and the board ask the same set, so both judge a family's binding pool on the same proof of who is gone.
+pub(crate) fn roster_asks(inputs: &Inputs, room: &Room, s: &Settings) -> BTreeSet<String> {
+    let mut ask = BTreeSet::new();
+    if s.flag("capacity.bind_only_spent_pools") && room.pools.as_ref().is_ok_and(|p| modes::has_multi_pool(p, s)) {
+        if let Ok(reg) = &inputs.register {
+            ask.extend(reg.keys().cloned());
+        }
+        if let Ok(memos) = &room.memos {
+            ask.extend(memos.iter().map(|m| m.name.clone()));
+        }
+    }
+    ask
+}
+
+/// The seats a process census's answers prove gone (`NOT_RUNNING`); any other word, or an answer that did not read,
+/// proves nothing.
+/// One seat's liveness for its row, from duty 2's own verdict word (never a second reader), meaning the one thing the
+/// spawn guard needs: can this seat take work? True only for the words that say yes (Working, Listening); false for every
+/// other word duty 2 names, each with the word as why (Gone, Crashed, Asleep, Saved only, Retired, Archived, Unattended,
+/// Parked, Paused, Frozen, Cut off, Not listening, Stuck); null for Unknown and for a verdict that did not read, so an
+/// unread seat is never handed work as if it were live (reviewer 12-16, task/13687).
+fn live_of(answers: &BTreeMap<String, Result<String, String>>, seat: &str) -> (Value, Value) {
+    // The words that mean the seat can take a spawn, exactly as fleetd-seats' state words spell them (state::WORKING,
+    // state::LISTENING), read case-insensitively.
+    const CAN_WORK: [&str; 2] = ["working", "listening"];
+    match answers.get(seat) {
+        Some(Ok(word)) if CAN_WORK.contains(&word.trim().to_lowercase().as_str()) => (json!(true), Value::Null),
+        Some(Ok(word)) if word.trim().is_empty() || word.trim().eq_ignore_ascii_case("unknown") => {
+            (Value::Null, json!(format!("the seat's verdict is {}", if word.trim().is_empty() { "empty" } else { "Unknown" })))
+        }
+        Some(Ok(word)) => (json!(false), json!(format!("the seat reads {}", word.trim()))),
+        Some(Err(why)) => (Value::Null, json!(format!("the seat's verdict did not read: {why}"))),
+        // Not named to the verdict reader: the row says so rather than claiming either.
+        None => (Value::Null, json!("the seat's verdict was not asked")),
+    }
+}
+
+pub(crate) fn proven_gone(answers: BTreeMap<String, Result<String, String>>) -> BTreeSet<String> {
+    answers.into_iter().filter(|(_, word)| word.as_deref() == Ok(fleetd_seats::lifecycle::NOT_RUNNING)).map(|(seat, _)| seat).collect()
+}
+
+/// Every seat that could spend a pool, whatever its memo's age (gen3 `_spend_roster`, 6365a13584d7 + c91801772739):
+/// union of register members and all memos, filling missing register family/project from the memo without displacing
+/// known register values. None when membership or memos did not read.
+pub(crate) fn spend_roster(inputs: &Inputs, room: &Room, s: &Settings) -> Option<Vec<RosterSeat>> {
+    let register = inputs.register.as_ref().ok()?;
+    let all_memos = room.memos.as_ref().ok()?;
+    let by_name: BTreeMap<&str, &Memo> = all_memos.iter().map(|m| (m.name.as_str(), m)).collect();
+    let names: BTreeSet<&str> = register.keys().map(String::as_str).chain(by_name.keys().copied()).collect();
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let memo = by_name.get(name).copied();
+        let record = register.get(name).and_then(|seat| seat.record.as_ref());
+        let known = record.and_then(Value::as_object).filter(|o| !o.get("error").is_some_and(truthy));
+        let family = known.and_then(|o| text(o.get("family"))).or_else(|| memo.and_then(|m| m.family.clone()));
+        let project = known.and_then(|o| text(o.get("project"))).or_else(|| memo.and_then(|m| m.project.clone()));
+        let (parked, down, antigravity_group, account) = spend_evidence(record, family.as_deref(), s);
+        out.push(RosterSeat { name: name.to_owned(), family, project, parked, down, gone: room.gone.contains(name),
+                              antigravity_group, account });
+    }
+    Some(out)
+}
+
+fn seat_row(m: &Memo, s: &Settings, verdicts: &BTreeMap<String, Result<String, String>>) -> Value {
+    let (live, live_why) = live_of(verdicts, &m.name);
+    json!({"name": m.name, "family": m.family, "family_word": m.family.as_deref().map(|f| family_word(f, s)),
+           "project": m.project, "room": m.free, "running": m.running, "cap": m.cap, "at": m.at, "live": live,
+           "live_why": live_why})
+}
+
+fn room_json(p: &Pool) -> Value {
+    json!({"name": p.name, "family": p.family, "scope": p.scope, "left_pct": p.remaining_pct, "capacity_pct": p.capacity_pct,
+           "credit_pct": p.credit_pct, "quota_known": p.quota_known, "burn_pct_h": p.burn_pct_h, "reset_h": p.reset_h,
+           "pace_reset_h": p.pace_reset_h, "act": p.spent.then_some("spent"), "says": p.says})
+}
+
+/// The pools the asking seat itself draws: those whose family word is its family's (gen3 `_own`), preferring the
+/// account/naming-bound Antigravity pool when the seat is Antigravity (af9cd18e3594).
+fn own_pools(inputs: &Inputs, pools: &[Pool], seat: &str, s: &Settings) -> Value {
+    let Ok(family) = inputs.family_of(seat) else { return Value::Null };
+    let want = family_word(&family, s);
+    if want == "antigravity" {
+        let rec = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.as_ref());
+        let (parked, down, antigravity_group, account) = spend_evidence(rec, Some(&family), s);
+        let rs = RosterSeat {
+            name: seat.to_owned(),
+            family: Some(family.clone()),
+            project: rec.and_then(|r| r["project"].as_str()).map(str::to_owned),
+            parked,
+            down,
+            gone: false,
+            antigravity_group,
+            account,
+        };
+        let seat_pool = rec.and_then(|r| r["pool"].as_str());
+        if let Ok(bound) = modes::agy_seat_bound_pool(&rs, seat_pool, pools, s) {
+            if modes::agy_pool_takeability_ok(bound) {
+                return json!({"kind": "pools", "family": want, "rooms": [room_json(bound)]});
+            }
+        }
+    }
+    let mine: Vec<Value> = pools.iter().filter(|p| family_word(&p.family, s) == want).map(room_json).collect();
+    if mine.is_empty() {
+        return Value::Null;
+    }
+    json!({"kind": "pools", "family": want, "rooms": mine})
+}
+
+/// `your pool is at its wall: codex pool spent, next reset 5.0h`, or None (gen3 `wall_text`).
+pub(crate) fn wall(reading: &Value) -> Option<String> {
+    let spent: Vec<String> = reading["own"]["rooms"]
+        .as_array()?
+        .iter()
+        .filter(|r| r["act"] == "spent" || r["left_pct"].as_f64().is_some_and(|l| l <= 0.0))
+        .map(|r| {
+            let reset = r["pace_reset_h"].as_f64().map_or_else(|| "UNKNOWN".to_owned(), hours);
+            format!("{} spent, next reset {reset}", r["name"].as_str().unwrap_or("pool UNKNOWN"))
+        })
+        .collect();
+    (!spent.is_empty()).then(|| format!("your pool is at its wall: {}", spent.join("; ")))
+}
+
+/// `capacity.line(reading)`: the count and the limit, the seat's own pool only at its wall, its family's burn mode while it
+/// constrains, and where the pool readings are (gen3 `line(reading, spawning=True)`). It refuses nothing.
+pub fn line(reading: &Value) -> String {
+    line_with_wall(reading, wall(reading).as_deref())
+}
+
+/// The same line for the hosted fact, which carries the wall text instead of the underlying pools.
+pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
+    let r = &reading["running"];
+    let limit = match (&reading["limit_why"], reading["limit"].as_i64()) {
+        (Value::String(why), _) => format!(", limit UNKNOWN ({why})"),
+        (_, None) => ", no limit".to_owned(),
+        (_, Some(n)) => format!(", limit {n}"),
+    };
+    let head = match r["count"].as_i64() {
+        None => format!("fleet capacity: running UNKNOWN ({}){limit}", r["why"].as_str().unwrap_or("None")),
+        Some(n) => {
+            let waiting = r["waiting"].as_i64().unwrap_or_default();
+            let split = if waiting > 0 {
+                format!(" ({} working, {waiting} waiting on their own background work)", n - waiting)
+            } else {
+                String::new()
+            };
+            format!("fleet capacity: {n} running{split}{limit}; this spawn makes {}", n + 1)
+        }
+    };
+    let wall = wall.map_or_else(String::new, |w| format!("; {w}"));
+    let mode = reading["mode"].as_str().map_or_else(String::new, |m| format!("; burn mode {m}"));
+    format!("{head}{wall}{mode}. {SPAWN_POINTER}")
+}
+
+// -- native capacity publication (gen3 2ea800a560cd, 7c85c255022b, 4015e3ecc9a6) -------------------------------------------
+
+pub const NATIVE_SHARED_FILE: &str = "native-capacity-shared.json";
+const NATIVE_CAPACITY_MAX: u64 = 4 << 20;
+const SHARED_KEYS: [&str; 4] = ["pools", "seats_room", "hub", "tokens"];
+const SEAT_KEYS: [&str; 8] = ["seat", "running", "limit", "limit_why", "own", "family_lanes", "meter", "mode"];
+
+pub fn native_shared_path(out_dir: &Path) -> PathBuf { out_dir.join(NATIVE_SHARED_FILE) }
+
+/// Snapshot path for one seat's native capacity file; refuses empty or unbounded (>1024 bytes) identities before I/O.
+pub fn native_snapshot_path(seat: &str, out_dir: &Path) -> Result<PathBuf, String> {
+    if seat.is_empty() || seat.len() > 1024 { return Err(format!("invalid native capacity seat identity (len {})", seat.len())); }
+    Ok(out_dir.join(format!("native-capacity-{}.json", &fleetd_infra::crypto::sha256_hex(seat.as_bytes())[..24])))
+}
+
+/// Every seat that can spawn (gen3 `subagent_cap.spawn_seats`, 2ea800a560cd): register seats union chat roster seats.
+pub fn spawn_seats(inputs: &Inputs, chat_dir: Option<&Path>) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    if let Ok(reg) = &inputs.register { names.extend(reg.keys().cloned()); }
+    if let Some(dir) = chat_dir {
+        let max = inputs.settings.as_ref().map_or(ROSTER_MAX_UNSET, roster_max);
+        names.extend(roster_rows(dir, max).unwrap_or_default().keys().cloned());
+    }
+    names.into_iter().collect()
+}
+
+/// The chat store a call reads: the one the front bound, else gen3's default beneath the state root
+/// (`<state root>/<fleetd.chat_dir>`, default `chat`, fleetd/chatread/_home.py:144-149).
+pub(crate) fn chat_dir(bound: Option<&Path>, state_root: &Path) -> PathBuf {
+    bound.map_or_else(|| state_root.join("chat"), Path::to_path_buf)
+}
+
+/// The bound one read of the chat roster is held to (`planner.roster_max_bytes`).
+pub(crate) fn roster_max(s: &Settings) -> u64 {
+    s.number("planner.roster_max_bytes").unwrap_or_default() as u64
+}
+
+/// The roster bound when no settings read (the shipped `planner.roster_max_bytes`' order, 1 MiB).
+const ROSTER_MAX_UNSET: u64 = 1 << 20;
+
+/// The chat roster's rows by seat (gen3 fleetd/chatread/roster.py `_parse`, read through `roster_checked`): a missing file
+/// is a proven empty roster; an unreadable, over-bound, malformed or wrong-shaped one is a failed read, which a caller says
+/// is UNKNOWN, never an empty fleet. The one roster reader this duty has: the board's seat list, the spawn seats and the
+/// free-slots memo's project all read it.
+pub fn roster_rows(chat_dir: &Path, max_bytes: u64) -> Result<Map<String, Value>, String> {
+    let path = chat_dir.join(".roster.json");
+    let said = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let real = match std::fs::canonicalize(&path) {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(said(&e)),
+    };
+    // Stat-keyed: an unchanged roster's repeat reads move 0 bytes (gate-2 fleetd-body read rate); the
+    // parse and row validation still run every call, so a same-size rewrite is never served stale.
+    let bytes = fleetd_infra::filecache::read_bounded(&real, max_bytes).map_err(|e| said(&e))?;
+    let Value::Object(rows) = fleetd_infra::json::decode::<Value>(&bytes).map_err(|e| said(&e))? else {
+        return Err(said(&"not an object of seat rows"));
+    };
+    let row_ok = |row: &Value| {
+        row.as_object().is_some_and(|r| {
+            r.get("session").is_none_or(|s| s.is_null() || s.is_string())
+                && r.get("sessions").is_none_or(|h| h.is_null() || h.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+        })
+    };
+    match rows.iter().find(|(_, row)| !row_ok(row)) {
+        Some((seat, _)) => Err(said(&format!("seat {seat}'s row is not a roster row"))),
+        None => Ok(rows),
+    }
+}
+
+/// The seat-independent half of `read` computed once per look (`pools`, `seats_room`, `hub`, `tokens`).
+pub fn shared_read(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Value {
+    let Ok(s) = &inputs.settings else {
+        return json!({"pools": {"rooms": null, "why": "settings unread"}, "seats_room": {"count": null, "state": "UNKNOWN"}, "hub": {}, "tokens": {}});
+    };
+    shared_half(&room.fresh(s, now), inputs, room, root, s, now)
+}
+
+/// The seat-independent half (`pools`, `seats_room`, `hub`, `tokens`) over `fresh` memos: the token-cost record is read here,
+/// once a look.
+fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inputs, room: &Room, root: &Path, s: &Settings, now: f64) -> Value {
+    let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
+    // Each seat's liveness is duty 2's verdict word, asked once per look over every fresh memo's seat (the rows, and the
+    // spawn guard that reads them). A look with no bound verdicts reader says why in each row, never "dead".
+    let verdicts: BTreeMap<String, Result<String, String>> = fresh.as_ref().map(|m| {
+        let names: Vec<String> = m.iter().map(|m| m.name.clone()).collect();
+        inputs.verdicts.as_ref().map_or_else(BTreeMap::new, |ask| ask(&names))
+    }).unwrap_or_default();
+    let seats: Vec<Value> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| seat_row(m, s, &verdicts)).collect());
+    let roster_json: Option<Vec<Value>> = roster.as_ref().map(|r| r.iter().map(|x| {
+        json!({"name": x.name, "family": x.family, "project": x.project, "parked": x.parked,
+               "down": x.down, "gone": x.gone, "antigravity_group": x.antigravity_group, "account": x.account})
+    }).collect());
+    let seats_room = match &fresh {
+        Ok(m) => json!({"count": m.iter().filter(|m| m.free.is_some_and(|f| f > 0)).count(), "why": null, "state": "ok",
+                        "seats": seats, "roster": roster_json}),
+        Err((state, why)) => json!({"count": null, "why": why, "state": state}),
+    };
+    let pools = match &room.pools {
+        Ok(p) => json!({"rooms": p.iter().map(room_json).collect::<Vec<_>>(), "why": null}),
+        Err(why) => json!({"rooms": null, "why": why}),
+    };
+    json!({"pools": pools, "seats_room": seats_room, "hub": {}, "tokens": tokens_of(root, s, now)})
+}
+
+/// What this process last wrote (or last read back unchanged) at each native capacity path: the file's identity then
+/// (device, inode, size, mtime, ctime), its `at` and `seq`, and a digest of the rest. While the file still has that
+/// identity a look compares against this instead of reading the file back (12-07, gen5 memory P0: the live writer read every
+/// unchanged seat file back on every look). A file anything else replaced or touched has another identity and is read as
+/// before. It holds only the paths of each out dir's latest look.
+struct Written { id: FileId, at: f64, seq: i64, digest: String }
+type FileId = (u64, u64, u64, i64, i64, i64, i64);
+static WRITTEN: Mutex<BTreeMap<PathBuf, Written>> = Mutex::new(BTreeMap::new());
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    m.file_type().is_file().then(|| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+fn written() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Written>> {
+    WRITTEN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Write `doc` stamped with `(at, seq)` unless `existing.seq > seq` (4015e3ec: same-seq change IS written) or content
+/// (ignoring `at`, `seq`) is unchanged and younger than `max_age_s / 2` (7c85c255). The existing file is read back only
+/// when it is not the one this process last saw there (`WRITTEN`).
+fn publish_doc(path: &Path, doc: &Map<String, Value>, now: f64, seq: i64, max_age_s: f64) -> Result<bool, String> {
+    // The look's burn-modes evaluation count is a stamp like at and seq (it moves on every look), so an unchanged look
+    // still writes nothing.
+    let mut same = doc.clone();
+    same.remove("modes_evaluations");
+    let digest = fleetd_infra::crypto::sha256_hex(&fleetd_infra::json::encode(&Value::Object(same.clone())).map_err(|e| e.to_string())?);
+    let id = file_id(path);
+    let held = written().get(path).filter(|w| id == Some(w.id)).map(|w| (Some(w.at), Some(w.seq), w.digest == digest));
+    let existing = match held {
+        Some(h) => Some(h),
+        None => match fleetd_infra::fs::read_no_follow(path, NATIVE_CAPACITY_MAX, false) {
+            Ok((bytes, _)) => match fleetd_infra::json::decode::<Value>(&bytes) {
+                Ok(Value::Object(mut existing)) => {
+                    let (at, eseq) = (existing.get("at").and_then(Value::as_f64), existing.get("seq").and_then(Value::as_i64));
+                    existing.remove("at");
+                    existing.remove("seq");
+                    existing.remove("modes_evaluations");
+                    let unchanged = existing == same;
+                    if let (Some(id), Some(at), Some(eseq), true) = (id, at, eseq, unchanged) {
+                        written().insert(path.to_path_buf(), Written { id, at, seq: eseq, digest: digest.clone() });
+                    }
+                    Some((at, eseq, unchanged))
+                }
+                _ => None,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        },
+    };
+    if let Some((at, eseq, unchanged)) = existing {
+        if eseq.is_some_and(|s| s > seq) { return Ok(false); }
+        let fresh = at.is_some_and(|at| now >= at && now - at < max_age_s / 2.0);
+        if unchanged && fresh { return Ok(false); }
+    }
+    let mut out = doc.clone();
+    out.insert("at".into(), json!(now));
+    out.insert("seq".into(), json!(seq));
+    let bytes = fleetd_infra::json::encode(&Value::Object(out)).map_err(|e| e.to_string())?;
+    fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))?;
+    match file_id(path) {
+        Some(id) => { written().insert(path.to_path_buf(), Written { id, at: now, seq, digest }); }
+        None => { written().remove(path); }
+    }
+    Ok(true)
+}
+
+/// Publish one shared file plus one small file per spawning seat over ONE look (`Look`: 2ea800a5 + 7c85c255 + 4015e3ec,
+/// gen3 da853bb65a6d): the seat-independent half and the token-cost record are read once, each seat's file holds its own
+/// half only, and an unchanged file is neither read back nor rewritten.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_native_all(inputs: &Inputs, room: &Room, root: &Path, seats: &[String], now: f64, out_dir: &Path,
+                          max_age_s: f64, seq: Option<i64>) -> Result<BTreeMap<String, PathBuf>, String> {
+    let seats: Vec<&String> = seats.iter().filter(|s| !s.is_empty()).collect();
+    let mut paths = BTreeMap::new();
+    for seat in &seats { paths.insert((*seat).clone(), native_snapshot_path(seat, out_dir)?); }
+    if seats.is_empty() { return Ok(paths); }
+    let seq = seq.unwrap_or((now * 1_000_000.0) as i64);
+    // ONE burn-modes reading per look, not one per seat (gen3 da853bb65a6d, 12-04 on the live front: a look over 57 spawning
+    // seats spent 10.2 of its 10.9 CPU-s recomputing the modes in every seat's family_lanes, and the native capacity writer
+    // held 38% of a core on the 30 s look clock).
+    let look = inputs.settings.as_ref().ok().map(|s| Look::new(inputs, room, root, s, now, None));
+    let shared = match &look {
+        Some(look) => look.shared(now),
+        None => shared_read(inputs, room, root, now),
+    };
+    let mut sdoc = Map::from_iter([("v".into(), json!(1)), ("max_age_s".into(), json!(max_age_s))]);
+    for k in SHARED_KEYS { sdoc.insert(k.into(), shared[k].clone()); }
+    // The burn-modes evaluations this process has made, stamped on the shared half: the count a look's cost is read by
+    // (gen3 da853bb65a6d: one evaluation per look, never one per seat).
+    sdoc.insert("modes_evaluations".into(), json!(modes::evaluations()));
+    let shared_path = native_shared_path(out_dir);
+    publish_doc(&shared_path, &sdoc, now, seq, max_age_s)?;
+    let census = json!({"live": null, "why": "no hook call to count from", "parts": {}});
+    for seat in &seats {
+        let half = match &look {
+            Some(look) => Value::Object(look.seat(seat, &census, now)),
+            None => read(inputs, room, root, seat, &census, now),
+        };
+        let sr: Map<String, Value> = SEAT_KEYS.iter().map(|k| ((*k).into(), half[*k].clone())).collect();
+        let doc = Map::from_iter([("v".into(), json!(1)), ("max_age_s".into(), json!(max_age_s)), ("seat".into(), json!(seat)),
+            ("reading".into(), Value::Object(sr)), ("wall".into(), wall(&half).map_or(Value::Null, Value::String)),
+            ("record".into(), half["seat_record"].clone())]);
+        publish_doc(&paths[*seat], &doc, now, seq, max_age_s)?;
+    }
+    // What is held stays this look's: a seat gone from the look leaves the memo with its file.
+    let kept: BTreeSet<&PathBuf> = paths.values().chain([&shared_path]).collect();
+    written().retain(|p, _| p.parent() != Some(out_dir) || kept.contains(p));
+    Ok(paths)
+}
+
+fn read_fresh_native_doc(path: &Path, now: f64) -> Result<Map<String, Value>, String> {
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(path, NATIVE_CAPACITY_MAX, false).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Value::Object(doc) = fleetd_infra::json::decode::<Value>(&bytes).map_err(|e| format!("{}: {e}", path.display()))? else {
+        return Err(format!("{}: not a JSON object", path.display()));
+    };
+    if doc.get("v").and_then(Value::as_i64) != Some(1) { return Err(format!("{}: unsupported snapshot version", path.display())); }
+    let at = doc.get("at").and_then(Value::as_f64).ok_or_else(|| format!("{}: missing at", path.display()))?;
+    let max_age = doc.get("max_age_s").and_then(Value::as_f64).filter(|m| m.is_finite() && *m > 0.0)
+        .ok_or_else(|| format!("{}: missing max_age_s", path.display()))?;
+    if now < at || now - at > max_age { return Err(format!("{}: stale ({:.1}s > {:.1}s)", path.display(), now - at, max_age)); }
+    Ok(doc)
+}
+
+/// Merge a seat's native capacity file with the shared half (7c85c255 + 4015e3ec); defers (`Err`) on missing/stale half.
+pub fn read_native_capacity(out_dir: &Path, seat: &str, now: f64) -> Result<Value, String> {
+    let published = read_fresh_native_doc(&native_snapshot_path(seat, out_dir)?, now)?;
+    let shared = read_fresh_native_doc(&native_shared_path(out_dir), now)?;
+    let mut reading = published.get("reading").and_then(Value::as_object).cloned().ok_or_else(|| "capacity publication lacks reading".to_owned())?;
+    for key in SHARED_KEYS {
+        reading.insert(key.into(), shared.get(key).cloned().ok_or_else(|| format!("the shared capacity publication lacks {key}"))?);
+    }
+    if let Some(at) = published.get("at").cloned() { reading.insert("at".into(), at); }
+    Ok(Value::Object(reading))
+}
+
+type NativeJob = Box<dyn FnOnce() + Send>;
+struct WriterState { job: Option<NativeJob>, busy: bool, running: bool }
+
+/// Test seam (task/13855): the next writer spawn fails once, so the caller-visible spawn-error path is exercised.
+#[cfg(test)]
+static FAIL_NEXT_WRITER_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct WriterRunningGuard(Arc<(Mutex<WriterState>, Condvar)>);
+
+impl Drop for WriterRunningGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.busy = false;
+        st.running = false;
+        cv.notify_all();
+    }
+}
+
+/// Ordered latest-wins off-lock writer for native capacity snapshots (gen3 `_NativeWriter`, 7c85c255022b).
+#[derive(Clone)]
+pub struct NativeWriter { inner: Arc<(Mutex<WriterState>, Condvar)> }
+
+impl Default for NativeWriter { fn default() -> Self { Self::new() } }
+
+impl NativeWriter {
+    pub fn new() -> Self {
+        Self { inner: Arc::new((Mutex::new(WriterState { job: None, busy: false, running: false }), Condvar::new())) }
+    }
+
+    /// Queue `job` for the writer thread, spawning it when idle. `Err` is the spawn failure itself: the job is
+    /// dropped and the caller says so — a submit that cannot start its writer never reports success (task/13855).
+    pub fn submit(&self, job: NativeJob) -> Result<(), std::io::Error> {
+        let (lock, cv) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.job = Some(job);
+        if !st.running {
+            st.running = true;
+            let inner = Arc::clone(&self.inner);
+            match spawn_writer(inner) {
+                Ok(_) => {}
+                Err(e) => {
+                    st.running = false;
+                    st.job = None;
+                    cv.notify_all();
+                    return Err(e);
+                }
+            }
+        }
+        cv.notify_all();
+        Ok(())
+    }
+
+    pub fn idle(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.inner;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (st, _) = cv.wait_timeout_while(st, timeout, |s| s.job.is_some() || s.busy || s.running).unwrap_or_else(|e| e.into_inner());
+        st.job.is_none() && !st.busy && !st.running
+    }
+}
+
+/// Spawn the writer thread; under `cfg(test)` the `FAIL_NEXT_WRITER_SPAWN` seam fails it once so the
+/// spawn-error path is exercised without resource exhaustion.
+fn spawn_writer(inner: Arc<(Mutex<WriterState>, Condvar)>) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
+    #[cfg(test)]
+    if FAIL_NEXT_WRITER_SPAWN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("injected native-capacity writer spawn failure"));
+    }
+    std::thread::Builder::new().name("native-capacity-writer".into()).spawn(move || {
+        let _guard = WriterRunningGuard(Arc::clone(&inner));
+        loop {
+            let next = {
+                let (lock, cv) = &*inner;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match st.job.take() {
+                    Some(j) => { st.busy = true; j }
+                    None => { st.running = false; cv.notify_all(); return; }
+                }
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(next));
+            let (lock, cv) = &*inner;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+            cv.notify_all();
+        }
+    })
+}
+
+/// seat with no room". The two are different claims and only one of them is evidence.
+/// The idle-seat wake's headroom (duty 8's `Headroom`): each seat's free lanes off the shared read, and 0 for a seat whose
+/// API-credit key is gated (crate::apicredit), so a seat on a spent balance is never woken to start a row.
+pub fn headroom(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, Option<i64>>, String> {
+    let mut out = seat_headroom(&shared_read(inputs, room, root, now))?;
+    for (seat, free) in out.iter_mut() {
+        if inputs.credit_gate(seat).is_some() {
+            *free = Some(0);
+        }
+    }
+    Ok(out)
+}
+
+/// Fast path for `timer:kernel:tick:idle-seat`'s headroom closure: reads only `settings.json`, the fresh slots memos
+/// (extracted through [`seat_headroom`]), and (only when `capacity.api_credit_budgets` is configured) `Inputs::load`
+/// for credit gating — skipping pool, register, vendor, orca, agy, modes-ledger, and token-cost reads when no
+/// API-credit budget is configured.
+pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, Option<i64>>, String> {
+    let Ok(s) = Settings::load(root) else {
+        return Err("the seats' room did not read".to_owned());
+    };
+    let all = memos(&s.path(root, "planner.slots_dir"), &s).map_err(|(_, why)| why)?;
+    if all.is_empty() {
+        return Err("no resident slots memo".to_owned());
+    }
+    let window = s.number("stopguard.slots_memo_s").unwrap_or_default();
+    let mut fresh: Vec<&Memo> = all.iter().filter(|m| (0.0..window).contains(&(now - m.at))).collect();
+    fresh.sort_by(|a, b| a.name.cmp(&b.name));
+    if fresh.is_empty() {
+        return Err("resident slots memos stale".to_owned());
+    }
+    let seats: Vec<Value> = fresh.iter().map(|m| seat_row(m, &s, &BTreeMap::new())).collect();
+    let doc = json!({"seats_room": {"state": "ok", "seats": seats}});
+    let mut out = seat_headroom(&doc)?;
+    let credit = crate::apicredit::Credit::load(root, &s, now);
+    if !credit.accounts.is_empty() {
+        let inputs = Inputs::load(root, now);
+        for (seat, free) in out.iter_mut() {
+            if inputs.credit_gate(seat).is_some() {
+                *free = Some(0);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn seat_headroom(doc: &Value) -> Result<std::collections::BTreeMap<String, Option<i64>>, String> {
+    let room = &doc["seats_room"];
+    if room["state"] != json!("ok") {
+        return Err(room["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("the seats' room did not read").to_owned());
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for seat in room["seats"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let Some(name) = seat["name"].as_str().filter(|n| !n.is_empty()) else { continue };
+        // `room` is the memo's own free-lane count; absent or non-integer stays None.
+        out.insert(name.to_owned(), seat["room"].as_i64());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::*;
+
+    /// task/13687: a row carries duty 2's verdict word as live true/false, and a verdict that does not read stays null
+    /// with its reason, never false (an unread seat is not a dead one).
+    #[test]
+    fn a_seat_row_carries_its_verdict_as_true_false_or_null_with_a_reason() {
+        let memo = Memo { name: "s1".into(), family: Some("anthropic".into()), project: Some("p".into()), free: Some(2),
+                          running: Some(0), cap: Value::Null, at: 5.0 };
+        let s = Settings::empty();
+        let mut answers = BTreeMap::new();
+        answers.insert("s1".to_owned(), Ok("Listening".to_owned()));
+        let live = seat_row(&memo, &s, &answers);
+        assert_eq!((live["live"].clone(), live["live_why"].clone()), (json!(true), Value::Null), "{live}");
+        // Every word that cannot take work is false, each naming itself.
+        for dead in ["Gone", "Crashed", "Asleep", "Saved only", "Retired", "Archived", "Unattended", "Parked", "Paused",
+                     "Frozen", "Cut off", "Not listening", "Stuck"] {
+            answers.insert("s1".to_owned(), Ok(dead.to_owned()));
+            let row = seat_row(&memo, &s, &answers);
+            assert_eq!(row["live"], json!(false), "{dead}: {row}");
+            assert_eq!(row["live_why"], json!(format!("the seat reads {dead}")), "{dead}");
+        }
+        // An unread seat is null with its reason, never true and never false.
+        for unread in [Ok("Unknown".to_owned()), Ok(String::new()), Err("the census did not read".to_owned())] {
+            answers.insert("s1".to_owned(), unread);
+            let row = seat_row(&memo, &s, &answers);
+            assert_eq!(row["live"], Value::Null, "{row}");
+            assert!(row["live_why"].as_str().is_some_and(|w| !w.is_empty()), "{row}");
+        }
+        // Never asked: null with the reason, not dead.
+        let row = seat_row(&memo, &s, &BTreeMap::new());
+        assert_eq!(row["live"], Value::Null);
+        assert!(row["live_why"].as_str().unwrap().contains("not asked"), "{row}");
+    }
+
+    /// capacity.py: `doc.get("v") == SLOTS_MEMO_VERSION`, Python's equality, so a memo of version 1.0 or true reads.
+    #[test]
+    fn a_memo_whose_version_is_a_float_one_reads() {
+        let dir = std::env::temp_dir().join(format!("g5readingv1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = serde_json::Map::new();
+        doc.insert("capacity.slots_memo_max".into(), json!(10));
+        doc.insert("planner.slots_memo_max_bytes".into(), json!(65536));
+        let s = Settings::from_doc(doc);
+        for v in [json!(1.0), json!(true)] {
+            std::fs::write(dir.join(format!("{MEMO_PREFIX}s1.json")), json!({"v": v, "seat": "s1", "at": 5.0}).to_string()).unwrap();
+            assert_eq!(memos(&dir, &s).map(|m| m.len()).ok(), Some(1), "v {v}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headroom_at_matches_full_headroom_without_reading_unrelated_pool_or_register_files() {
+        let dir = std::env::temp_dir().join(format!("g5headroom-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"stopguard.slots_memo_s": 300, "capacity.slots_memo_max": 200, "planner.slots_memo_max_bytes": 65536}).to_string(),
+        )
+        .unwrap();
+        let now = 1_700_000_500.0;
+        std::fs::write(
+            state.join(format!("{MEMO_PREFIX}w1.json")),
+            json!({"v": 1, "seat": "w1", "at": now - 10.0, "free": 2, "running": 1, "effective": 3}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join(format!("{MEMO_PREFIX}w2.json")),
+            json!({"v": 1, "seat": "w2", "at": now - 10.0, "free": 0, "running": 2, "effective": 2}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join(format!("{MEMO_PREFIX}stale.json")),
+            json!({"v": 1, "seat": "stale", "at": now - 900.0, "free": 1, "running": 0, "effective": 1}).to_string(),
+        )
+        .unwrap();
+
+        let inputs = Inputs::load(&dir, now);
+        let room = Room::load(&dir, &inputs.settings, now);
+        let full = headroom(&inputs, &room, &dir, now).unwrap();
+        let fast = headroom_at(&dir, now).unwrap();
+        assert_eq!(fast, full);
+        assert_eq!(fast.get("w1"), Some(&Some(2)));
+        assert_eq!(fast.get("w2"), Some(&Some(0)));
+        assert!(!fast.contains_key("stale"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn native_writer_reports_a_spawn_failure_instead_of_dropping_the_job() {
+        // task/13855 r36 cure: a writer thread that fails to spawn used to drop its job and
+        // return nothing; submit must hand the spawn error to the caller.
+        FAIL_NEXT_WRITER_SPAWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let writer = NativeWriter::new();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_c = Arc::clone(&ran);
+        let failed = writer.submit(Box::new(move || ran_c.store(true, std::sync::atomic::Ordering::SeqCst)));
+        assert!(failed.is_err(), "a writer spawn failure must reach the caller, not drop the job silently");
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "a job whose writer never started must not run");
+        assert!(writer.idle(Duration::from_millis(200)), "a failed spawn must not leave the writer marked running");
+        let ran2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran2_c = Arc::clone(&ran2);
+        writer.submit(Box::new(move || ran2_c.store(true, std::sync::atomic::Ordering::SeqCst))).unwrap();
+        assert!(writer.idle(Duration::from_secs(2)), "the writer did not recover for the next submit");
+        assert!(ran2.load(std::sync::atomic::Ordering::SeqCst), "the follow-up job never ran after the spawn failure");
+    }
+
+    #[test]
+    fn native_writer_recovers_after_panicking_job() {
+        let writer = NativeWriter::new();
+        writer.submit(Box::new(|| panic!("injected capacity writer panic"))).unwrap();
+        assert!(writer.idle(Duration::from_secs(2)), "NativeWriter stayed wedged after a panicking job");
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_c = Arc::clone(&ran);
+        writer.submit(Box::new(move || { ran_c.store(true, std::sync::atomic::Ordering::SeqCst); })).unwrap();
+        assert!(writer.idle(Duration::from_secs(2)), "NativeWriter did not finish follow-up job after panic");
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "follow-up job never executed after panic recovery");
+    }
+
+}

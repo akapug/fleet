@@ -1,0 +1,3 @@
+# Who may sign a release of Fleet. Every installed release carries this file, and its fleet-upgrade installs another
+# release only when a key named here signed it. With no key line nothing is checked, and fleet-upgrade says so.
+# One key a line (ssh-keygen, ALLOWED SIGNERS): fleet-release namespaces="fleet-release" ssh-ed25519 AAAA...

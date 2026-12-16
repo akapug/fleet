@@ -1,0 +1,218 @@
+//! Teeth for `fleet seat key <seat> up|down` (12-15: a lead at Claude Code's account and folder-trust pages, whose safe option is
+//! not under the cursor, sent raw arrow bytes through the terminal host's own CLI). Every case runs the real verb through the
+//! duty's `cli.run` door, over the guarded host every production typer gets, on a fake pane. No live pane is touched.
+use super::*;
+use crate::cliprompt::tests::{Menu, CLAUDE_BOX};
+use crate::host::{HostError, Pane, PaneHost, Start};
+use fleetd_infra::duty::Duty;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const SEAT: &str = "seat-x";
+const PANE: &str = "term_1";
+const ACCOUNT: &str = "This session belongs to another account";
+
+/// A fake pane: `menu` as its CLI draws it, or `page` of the menu's cursor. The first `lag` reads after a key still show the
+/// screen from before it, and `blind` fails every read.
+#[derive(Default)]
+struct Screen { menu: Menu, page: Option<fn(usize) -> String>, lag: usize, stale: Vec<String>, blind: bool, reads: usize }
+
+impl Screen {
+    fn draw(&self) -> String { self.page.map_or_else(|| self.menu.draw(), |page| page(self.menu.cursor)) }
+}
+
+#[derive(Clone)]
+struct FakeHost(Arc<Mutex<Screen>>);
+impl PaneHost for FakeHost {
+    fn name(&self) -> &str { "orca" }
+    fn present(&self) -> bool { true }
+    fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(vec![]) }
+    fn start(&self, _: &Start) -> Result<String, HostError> { panic!("no start") }
+    fn stop(&self, _: &str) -> Result<(), HostError> { panic!("no stop") }
+    fn tail(&self, handle: &str, _: usize) -> Result<String, HostError> {
+        assert_eq!(handle, PANE);
+        let mut screen = self.0.lock().unwrap();
+        screen.reads += 1;
+        if screen.blind { return Err(HostError::unreadable("no screen")); }
+        Ok(screen.stale.pop().unwrap_or_else(|| screen.draw()))
+    }
+    fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
+        assert_eq!((handle, enter), (PANE, false), "a key is never a line");
+        let mut screen = self.0.lock().unwrap();
+        screen.stale = vec![screen.draw(); screen.lag];
+        screen.menu.press(text);
+        Ok(())
+    }
+}
+
+struct World { root: PathBuf, duty: SeatsDuty, screen: Arc<Mutex<Screen>> }
+
+impl World {
+    fn new(screen: Screen) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!("gen5-seat-key-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let global = root.join("_global");
+        let state = global.join("front");
+        std::fs::create_dir_all(state.join("seats")).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"seats.submit_settle_s": 0.8}"#).unwrap();
+        let mut duty = SeatsDuty::new(&global, &state, None);
+        let screen = Arc::new(Mutex::new(screen));
+        let (host, at) = (FakeHost(Arc::clone(&screen)), global);
+        duty.host_fn = Some(Arc::new(move |_| {
+            let settings = DutyHostSettings { global: &at, state_root: &at };
+            Ok(Box::new(crate::host::Typing::over(Box::new(host.clone()), at.clone(), &settings)) as Box<dyn PaneHost>)
+        }));
+        let mut record = json!({"seat": SEAT, "harness": "claude-native", "pane_host": "orca", "handle": PANE});
+        record::put_map(&duty.register(), SEAT, record.as_object_mut().unwrap()).unwrap();
+        World { root, duty, screen }
+    }
+
+    /// The account question over its three options, the cursor on `cursor`.
+    fn account(cursor: usize) -> Self {
+        World::new(Screen { menu: Menu { text: ACCOUNT.into(), options: vec!["Exit Claude Code", "Change login", "Copy to seat-x@example.com (Seat X) and continue"], cursor, ..Menu::default() }, ..Screen::default() })
+    }
+
+    fn run(&self, words: &[&str], capabilities: Value) -> (i64, String) {
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        let request = json!({"words": words});
+        let caller = json!({"name": "lead-x", "capabilities": capabilities});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let answer = self.duty.call(&Call { op: WORDS_OP, request: request.as_object().unwrap(), caller: Some(&caller), roster: &Nobody, deadline }).expect("answered");
+        let said = ["lines", "notes"].iter().filter_map(|k| answer[*k].as_array()).flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        (answer["rc"].as_i64().unwrap(), said)
+    }
+    fn key(&self, name: &str) -> (i64, String) { self.run(&["seat", "key", SEAT, name], json!(["seats.manage"])) }
+    fn pressed(&self) -> Vec<String> { self.screen.lock().unwrap().menu.keys.clone() }
+}
+impl Drop for World {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+}
+
+/// One `down` is one step down, one `up` one step up, each answered with the row the cursor is on now, and no Enter goes with it.
+#[test]
+fn down_and_up_each_move_the_cursor_one_row_and_name_the_row_it_is_on() {
+    let world = World::account(0);
+    for (name, row) in [("down", "Change login"), ("up", "Exit Claude Code"), ("down", "Change login"), ("down", "Copy to seat-x@example.com (Seat X) and continue"), ("UP", "Change login")] {
+        let (rc, said) = world.key(name);
+        assert_eq!(rc, 0, "{said}");
+        assert!(said.contains(&format!("typed {name} (3 bytes) into {PANE}")), "{said}");
+        assert!(said.contains(ACCOUNT) && said.contains(&format!("the cursor is on {row:?}")), "{name}: {said}");
+    }
+    assert_eq!(world.pressed(), ["\x1b[B", "\x1b[A", "\x1b[B", "\x1b[B", "\x1b[A"]);
+    assert_eq!(world.screen.lock().unwrap().menu.chose, None);
+}
+
+#[test]
+fn a_key_the_table_does_not_hold_is_refused_and_the_refusal_lists_the_arrows() {
+    let world = World::account(0);
+    for name in ["left", "down down", "\x1b[B"] {
+        let (rc, said) = world.key(name);
+        assert_eq!(rc, 2, "{said}");
+        assert!(said.contains("is not a key this verb types (ctrl+b, esc, esc-esc, enter, up, down)"), "{said}");
+    }
+    assert!(world.pressed().is_empty());
+}
+
+/// The arrows keep the verb's own gate: a caller that may not manage the seat types nothing.
+#[test]
+fn an_arrow_from_a_caller_without_seats_manage_types_nothing() {
+    let world = World::account(0);
+    let (rc, said) = world.run(&["seat", "key", SEAT, "down"], json!([]));
+    assert_eq!(rc, 2, "{said}");
+    assert!(said.contains("holds no seats.manage"), "{said}");
+    assert!(world.pressed().is_empty());
+}
+
+/// A screen that has not drawn the key yet is not the answer: it is read again. A cursor that never moves is said to stand.
+#[test]
+fn the_row_is_read_after_the_redraw_and_a_cursor_that_stands_still_is_said_so() {
+    let world = World::account(0);
+    world.screen.lock().unwrap().lag = 1;
+    let (_, said) = world.key("down");
+    assert!(said.contains("the cursor is on \"Change login\"") && !said.contains("before the key"), "{said}");
+    world.screen.lock().unwrap().menu.stuck = true;
+    let (rc, said) = world.key("down");
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("the cursor is on \"Change login\", the row it was on before the key"), "{said}");
+}
+
+/// Enter's answer names the page it opened, whose cursor is the next thing to choose by.
+#[test]
+fn an_enter_that_opens_another_page_names_that_pages_row() {
+    let world = World::account(2);
+    world.screen.lock().unwrap().page = Some(|_| " Copy this session to seat-x@example.com?\n\n   Continue\n \u{276f} Go Back\n\n enter to confirm\n".into());
+    let (rc, said) = world.key("enter");
+    assert_eq!((rc, world.pressed()), (0, vec!["\r".to_owned()]), "{said}");
+    assert!(said.contains("the cursor is on \"Go Back\""), "{said}");
+}
+
+/// A row of the table may name an option, not a heading (Claude Code's "Go Back", grok's "Yes, proceed"): the cursor may stand
+/// on that very row or above it.
+#[test]
+fn a_question_that_is_itself_an_option_reads_the_cursor_anywhere_in_its_menu() {
+    let copy = Menu { text: "Copy this session to seat-x@example.com?".into(), options: vec!["Continue", "Go Back"], cursor: 1, ..Menu::default() };
+    let world = World::new(Screen { menu: copy, ..Screen::default() });
+    assert!(world.key("up").1.contains("the cursor is on \"Continue\""));
+    assert!(world.key("down").1.contains("the cursor is on \"Go Back\""));
+
+    fn grok(cursor: usize) -> String {
+        let mark = |at| if at == cursor { '\u{25cf}' } else { '\u{25cb}' };
+        format!(" \u{2503} \u{203a} Run a command\u{2026}\n \u{2503} 1 ({}) Yes, always\n \u{2503} 2 ({}) Yes, proceed\n \u{2503} 3 ({}) No\n 1/4:select\n", mark(0), mark(1), mark(2))
+    }
+    let menu = Menu { options: vec!["Yes, always", "Yes, proceed", "No"], cursor: 1, ..Menu::default() };
+    let world = World::new(Screen { menu, page: Some(grok), ..Screen::default() });
+    for (name, row) in [("up", "Yes, always"), ("down", "Yes, proceed"), ("down", "No")] {
+        let (_, said) = world.key(name);
+        assert!(said.contains(&format!("the cursor is on {row:?}")), "{name}: {said}");
+    }
+}
+
+/// A cursor that cannot be read is UNKNOWN with why, never a guessed row; the key itself went.
+#[test]
+fn a_cursor_that_cannot_be_read_is_unknown() {
+    let two: fn(usize) -> String = |_| format!(" {ACCOUNT}\n\n \u{276f} Exit Claude Code\n \u{276f} Change login\n");
+    let clear: fn(usize) -> String = |_| CLAUDE_BOX.into();
+    for (page, blind, why) in [(Some(two), false, "2 cursors"), (None, true, "did not read"), (Some(clear), false, "no seats.blocking_prompts question")] {
+        let world = World::account(0);
+        { let mut screen = world.screen.lock().unwrap(); screen.page = page; screen.blind = blind; }
+        let (rc, said) = world.key("down");
+        assert_eq!((rc, world.pressed()), (0, vec!["\x1b[B".to_owned()]), "{said}");
+        assert!(said.contains("UNKNOWN") && said.contains(why), "{why}: {said}");
+    }
+    // A key with no menu to choose from says no more than that it was typed.
+    let world = World::new(Screen { page: Some(clear), ..Screen::default() });
+    let (rc, said) = world.key("ctrl+b");
+    assert_eq!((rc, said.lines().count()), (0, 1), "{said}");
+}
+
+/// TOOTH (12-15, on the live release): grok's weekly-limit page sells credits, its Enter submits, and no option is marked until an
+/// arrow is pressed. Enter went in while the verb's own answer said the cursor's row was UNKNOWN. It is typed only once the row reads.
+#[test]
+fn enter_is_not_typed_while_where_it_would_land_is_unknown() {
+    fn limit(cursor: usize) -> String {
+        let mark = |at: usize| if at + 1 == cursor { '\u{25cf}' } else { '\u{25cb}' };
+        format!(" \u{2503}  Weekly usage limit reached. It resets in 2 days.\n \u{2503}\n \u{2503}  Buy credits to keep going now, or upgrade your plan\n \u{2503}  for more weekly usage.\n \u{2503}\n \u{2503}  1 ({}) Buy Credits   example.com/billing\n \u{2503}  2 ({}) Upgrade Plan\n \u{2503}\n \u{2503}  Enter:submit\n", mark(0), mark(1))
+    }
+    let menu = Menu { options: vec!["none marked", "Buy Credits", "Upgrade Plan"], ..Menu::default() };
+    let world = World::new(Screen { menu, page: Some(limit), ..Screen::default() });
+    let (rc, said) = world.key("enter");
+    assert_eq!((rc, world.pressed()), (1, Vec::<String>::new()), "{said}");
+    assert!(said.contains("Buy credits to keep going now") && said.contains("UNKNOWN") && said.contains("nothing was typed"), "{said}");
+    assert!(world.key("down").1.contains("the cursor is on \"Buy Credits"), "an arrow still goes, and names the row");
+    let (rc, said) = world.key("enter");
+    assert_eq!((rc, world.pressed()), (0, vec!["\x1b[B".to_owned(), "\r".to_owned()]), "{said}");
+}
+
+/// One table: the verb's usage names every key it holds, and the seat help every key the verb types.
+#[test]
+fn the_help_texts_name_every_key_of_the_table() {
+    let world = World::account(0);
+    let names: Vec<&str> = crate::host::keys::KEYS.iter().map(|(name, _)| *name).collect();
+    assert!(names.contains(&"up") && names.contains(&"down"), "{names:?}");
+    let (_, usage) = world.run(&["seat", "key", "--help"], json!([]));
+    assert_eq!(usage.matches(&names.join("|")).count(), 2, "{usage}");
+    let (_, help) = world.run(&["seat", "--help"], json!([]));
+    let typed: Vec<&str> = names.into_iter().filter(|name| !crate::host::keys::is_turn_ending(name)).collect();
+    assert!(help.contains(&format!("key <seat> [{}]", typed.join("|"))), "{help}");
+}

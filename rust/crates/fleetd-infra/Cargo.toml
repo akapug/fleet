@@ -1,0 +1,35 @@
+[package]
+name = "fleetd-infra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Fleet primitives without daemon or policy dependencies."
+# Integration tests link into one suite binary (tests/suite.rs); shell_read_work keeps its own: its counting allocator is
+# the binary's #[global_allocator].
+autotests = false
+
+[features]
+# Opt-in only from integration-test dev dependencies, not a default runtime API.
+test-support = []
+
+[dependencies]
+blake3 = { version = "=1.8.5", default-features = false, features = ["pure"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "fast"] }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: an exact float parse, so a record read and rewritten keeps every float it does not own to the bit
+# (measured on duty 8's custody book: 2,543 of 20,000 wall-clock ends drifted one read and write without it; tooth
+# fleetd-tasks tests/custody.rs a_wall_clock_end_reads_back_to_the_bit). Here once: features unify for every crate.
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+sha2 = { version = "=0.10.9" }
+# SHAKE256, under the notary's SLH-DSA verification (slhdsa.rs) and its fingerprints.
+sha3 = { version = "=0.10.9", default-features = false }
+# A notary signature's base64 (gen3 base64.b64decode).
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+# The one regex engine (DECISIONS 12-03): settings-held patterns (the outbound secret guard, the round pack's owner
+# markers) compile here, never in a duty crate. regex-lite: no dependencies, no unsafe, Python's ASCII dialect minus lookaround.
+regex-lite = { version = "=0.1.9" }
+# The config writer's `toml` save type (gen3 configwrite._validate's tomllib check); vendored.
+toml = "=0.8.23"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"

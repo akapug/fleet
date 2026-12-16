@@ -1,0 +1,104 @@
+//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `pulse`,
+//! `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `slice`, `team`,
+//! `trace`, `utilization`, `whispers`, `work`). Every view renders strictly from its `PageData`
+//! model, escapes untrusted text, marks missing/unreadable sources `UNKNOWN`, and draws a write
+//! control only as a link onto the owner door's own origin (`door`, gen3 `console.door_url`,
+//! fleetd/console.py:580-585).
+
+use crate::backing::PageData;
+use crate::render::esc;
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{Map, Value};
+
+pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> Option<String> {
+    match page_key {
+        "sensors" => Some(crate::pages_sensors_util::draw_sensors(data, query)),
+        "utilization" => Some(crate::pages_sensors_util::draw_utilization(data, query)),
+        "roster" | "team" | "seats" | "trace" => Some(crate::pages_people_trace::draw(page_key, data, door, query)),
+        "plan" | "projects" | "pulse" | "quota" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
+        "sessions" | "settings" | "signing" | "slice" | "whispers" | "work" => Some(crate::pages_tail_gen3::draw(page_key, data, door, query)),
+        _ => None,
+    }
+}
+
+/// A write control: a link onto the owner door's own origin, or nothing when the reader has no door.
+pub(crate) fn door_link(door: Option<&str>, path: &str, label: &str) -> String {
+    door.map_or_else(String::new, |d| format!(r#" <a class="pill" href="{}">{}</a>"#, esc(&format!("{d}{path}")), esc(label)))
+}
+
+pub(crate) fn qenc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { o.push(b as char); } else { o.push_str(&format!("%{b:02X}")); }
+    }
+    o
+}
+
+pub(crate) fn unknown_panel(key: &str, title: &str, data: &PageData) -> String {
+    let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable");
+    format!(r#"<section class="panel" data-view="{}"><h1>{} <span class="pill warn">UNKNOWN</span></h1><p class="notice warn">{}</p></section>"#, esc(key), esc(title), esc(why))
+}
+
+pub(crate) fn same_cli(cmds: &[&str]) -> String {
+    format!(r#"<p class="same cli">Same facts from the CLI: {}</p>"#, cmds.iter().map(|c| format!("<code>{}</code>", esc(c))).collect::<Vec<_>>().join(", "))
+}
+
+pub(crate) fn now_epoch() -> f64 { UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64) }
+pub(crate) fn sopt<'a>(v: &'a Value, k: &str) -> Option<&'a str> { v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) }
+pub(crate) fn sv<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
+pub(crate) fn sv_any<'a>(v: &'a Value, keys: &[&str]) -> &'a str { keys.iter().find_map(|&k| sopt(v, k)).unwrap_or("") }
+pub(crate) fn qopt<'a>(q: &'a Map<String, Value>, k: &str) -> Option<&'a str> { q.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) }
+pub(crate) fn qv<'a>(q: &'a Map<String, Value>, k: &str) -> &'a str { q.get(k).and_then(Value::as_str).unwrap_or("") }
+pub(crate) fn bopt(v: &Value, k: &str) -> bool { v.get(k).and_then(Value::as_bool) == Some(true) }
+pub(crate) fn uopt(v: &Value, k: &str) -> Option<u64> { v.get(k).and_then(Value::as_u64) }
+pub(crate) fn fopt(v: &Value, k: &str) -> Option<f64> { v.get(k).and_then(Value::as_f64) }
+pub(crate) fn arr_field<'a>(v: &'a Value, k: &str) -> &'a [Value] { v.get(k).and_then(Value::as_array).map_or(&[], Vec::as_slice) }
+
+pub(crate) fn val_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(a) => a.iter().map(val_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "),
+        Value::Object(_) => v.to_string(),
+    }
+}
+
+pub(crate) fn row_window<'a, T>(rows: &'a [T], query: &Map<String, Value>, key: &str, path: &str, size: usize) -> (&'a [T], String) {
+    if rows.len() <= size || size == 0 { return (rows, String::new()); }
+    let last_p = (rows.len() - 1) / size;
+    let page = qv(query, key).parse::<usize>().unwrap_or(0).min(last_p);
+    let (start, end) = (page * size, ((page + 1) * size).min(rows.len()));
+    let links: Vec<String> = [("Previous", page.checked_sub(1)), ("Next", (page < last_p).then_some(page + 1))].into_iter().filter_map(|(lbl, num)| {
+        let n = num?;
+        let mut qs: Vec<String> = query.iter().filter(|(k, _)| k.as_str() != "format" && k.as_str() != key)
+            .filter_map(|(k, v)| { let s = val_str(v); (!s.is_empty()).then(|| format!("{}={}", qenc(k), qenc(&s))) }).collect();
+        qs.push(format!("{}={n}", qenc(key)));
+        Some(format!(r#"<a href="{}?{}">{lbl}</a>"#, esc(path), esc(&qs.join("&"))))
+    }).collect();
+    (&rows[start..end], format!(r#"<p class="notice">Rows {}-{end} of {}. {}</p>"#, start + 1, rows.len(), links.join(" | ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_window;
+    use serde_json::{json, Map};
+
+    #[test]
+    fn row_window_escapes_path_in_pagination_href() {
+        let rows = [json!(1), json!(2), json!(3)];
+        let mut query = Map::new();
+        query.insert("page".into(), json!("1"));
+        let (shown, nav) = row_window(&rows, &query, "page", r#"/x" onclick="alert(1)"#, 1);
+        assert_eq!(shown.len(), 1);
+        assert!(
+            !nav.contains(r#"onclick="alert(1)""#),
+            "row_window must escape quotes in path attribute: {nav}"
+        );
+        assert!(
+            nav.contains(r#"href="/x&quot; onclick=&quot;alert(1)?page=0""#),
+            "row_window must HTML-escape path inside href: {nav}"
+        );
+    }
+}

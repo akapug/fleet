@@ -1,0 +1,847 @@
+//! Prompt-time lanes beyond pinned and JIT: reflex, owner posture, and bones state pulse
+//! (`gap-prompt-lanes-every-harness`).
+//!
+//! Each lane reads through `fleetd_infra::fs::read_regular` (no raw `std::fs::read`, no symlink
+//! following) and caps its output to whole lines within its configured UTF-8 byte budget.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use fleetd_chat::owneraway;
+use fleetd_infra::fs::read_regular;
+use fleetd_infra::json;
+use fleetd_infra::regex::{python as compile_python_regex, Regex};
+use fleetd_seats::identity::{self, SettingRead, Settings};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const REFLEX_TAG: &str = "REFLEX: ";
+const POSTURE_TAG: &str = "[fleet posture] ";
+const STATE_TAG: &str = "[fleet state] ";
+
+#[derive(Default)]
+struct ReflexEntry {
+    id: String,
+    steer: String,
+    signal: String,
+    pattern: String,
+    arrival: String,
+    status: String,
+    project: String,
+}
+
+enum ReflexParse {
+    Entry(ReflexEntry),
+    Empty,
+    Malformed,
+}
+
+fn parse_reflex_frontmatter(text: &str) -> ReflexParse {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return ReflexParse::Malformed;
+    }
+    let mut entry = ReflexEntry::default();
+    let mut closed = false;
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed == "---" { closed = true; break; }
+        let Some((k, v)) = trimmed.split_once(':') else { continue };
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        match k.trim() {
+            "id" => entry.id = val,
+            "steer" => entry.steer = val,
+            "signal" => entry.signal = val,
+            "pattern" => entry.pattern = val,
+            "arrival" => entry.arrival = val,
+            "status" => entry.status = val,
+            "project" => entry.project = val,
+            _ => {}
+        }
+    }
+    if !closed {
+        ReflexParse::Malformed
+    } else if entry.steer.is_empty() {
+        ReflexParse::Empty
+    } else {
+        ReflexParse::Entry(entry)
+    }
+}
+
+fn cap_line_bytes(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes { return line.to_string(); }
+    let mut end = 0;
+    for (idx, ch) in line.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes { break; }
+        end = next;
+    }
+    line[..end].trim_end().to_string()
+}
+
+/// Join whole lines so the UTF-8 byte length is at most `budget`.
+pub(crate) fn join_within_budget(lines: &[String], budget: usize) -> Option<String> {
+    if budget == 0 || lines.is_empty() { return None; }
+    let (mut kept, mut used) = (Vec::new(), 0usize);
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let sep = usize::from(!kept.is_empty());
+        if used + sep + trimmed.len() <= budget {
+            used += sep + trimmed.len();
+            kept.push(trimmed.to_string());
+        } else if kept.is_empty() {
+            let cut = cap_line_bytes(trimmed, budget);
+            if !cut.is_empty() { kept.push(cut); }
+            break;
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join("\n"))
+}
+
+const REFLEX_DIR_CACHE_CAP: usize = 16;
+
+struct CachedReflex {
+    id: String,
+    project: String,
+    arrivals: Vec<String>,
+    regex: Regex,
+    line: String,
+}
+
+struct HeldReflexDir {
+    dir: PathBuf,
+    files: Vec<fleetd_store::store_jit::FileSig>,
+    entries: std::sync::Arc<Vec<CachedReflex>>,
+}
+
+fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedReflex>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<HeldReflexDir>>> = OnceLock::new();
+    let Ok(read_dir) = fs::read_dir(dir) else { return Arc::new(Vec::new()) };
+    let mut files: Vec<fleetd_store::store_jit::FileSig> = Vec::new();
+    let mut cacheable = true;
+    for item in read_dir {
+        let Ok(item) = item else { cacheable = false; continue };
+        let path = item.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !(name.starts_with("reflex-") && name.ends_with(".md")) { continue; }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => files.push(fleetd_store::store_jit::FileSig::of(path, &meta)),
+            Err(_) => cacheable = false,
+        }
+    }
+    files.sort_by(|a, b| a.path().cmp(b.path()));
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if cacheable {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|h| h.dir == dir && h.files == files) {
+            let entries = Arc::clone(&held[pos].entries);
+            if pos + 1 < held.len() {
+                let hit = held.remove(pos);
+                held.push(hit);
+            }
+            return entries;
+        }
+    }
+    let mut parsed: Vec<CachedReflex> = Vec::new();
+    for sig in &files {
+        let path = sig.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        // fail-open-allow: gen3 reflex.py skips unreadable reflex files
+        let bytes = match read_regular(path) {
+            Ok(b) => b,
+            Err(_) => {
+                cacheable = false;
+                continue;
+            }
+        };
+        let Ok(text) = String::from_utf8(bytes) else { cacheable = false; continue };
+        let entry = match parse_reflex_frontmatter(&text) {
+            ReflexParse::Entry(e) => e,
+            ReflexParse::Empty => continue,
+            ReflexParse::Malformed => { cacheable = false; continue; }
+        };
+        let status = entry.status.trim();
+        let sig_str = entry.signal.trim();
+        let has_sig = sig_str.is_empty() || sig_str.split(',').any(|p| p.trim() == "prompt");
+        if !(status.is_empty() || status == "live") || !has_sig { continue; }
+        let pat = entry.pattern.trim();
+        if pat.is_empty() { continue; }
+        // fail-open-allow: gen3 reflex.py skips invalid regex patterns without panicking
+        let Ok(regex) = compile_python_regex(&format!("(?i){pat}")) else { continue };
+        let arrivals: Vec<String> = entry
+            .arrival
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let steer_one = entry.steer.split_whitespace().collect::<Vec<_>>().join(" ");
+        if steer_one.is_empty() { continue; }
+        let id = if entry.id.is_empty() { name.to_string() } else { entry.id };
+        parsed.push(CachedReflex {
+            id,
+            project: entry.project.trim().to_string(),
+            arrivals,
+            regex,
+            line: format!("{REFLEX_TAG}{steer_one}"),
+        });
+    }
+    let entries = Arc::new(parsed);
+    let wall = fleetd_infra::time::UtcTimestamp::now()
+        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+        .unwrap_or(0.0);
+    let racy = fleetd_store::store_jit::racy_s(global_dir);
+    if cacheable && files.iter().all(|s| wall - s.changed_s() >= racy) {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|h| h.dir != dir);
+        while held.len() >= REFLEX_DIR_CACHE_CAP {
+            held.remove(0);
+        }
+        held.push(HeldReflexDir { dir: dir.to_path_buf(), files, entries: Arc::clone(&entries) });
+    }
+    entries
+}
+
+/// Classify the turn's arrival kind for reflex `arrival:` gating (gen3 `moments.py` + `owner_provenance::hook_prompt`),
+/// purely in memory without reading transcripts: `"typed"` for human-typed prompts, else a non-typed kind.
+pub(crate) fn classify_prompt_arrival(payload: &serde_json::Map<String, Value>, prompt: &str) -> &'static str {
+    if crate::settle::owner_provenance::injected_prompt(payload)
+        || ["isSynthetic", "isSidechain", "isCompactSummary", "agentId", "agent_id"]
+            .iter()
+            .any(|k| json::truthy_opt(payload.get(*k)))
+    {
+        return "non-typed";
+    }
+    if let Some(origin) = payload.get("turnOrigin").filter(|v| !v.is_null()) {
+        if origin.as_str() != Some("human") {
+            return match origin.as_str() {
+                Some("cron") => "cron",
+                _ => "non-typed",
+            };
+        }
+    }
+    let lead = prompt.trim_start();
+    if lead.starts_with("<task-notification>") || lead.starts_with("[Monitor expired") {
+        return "bg-result";
+    }
+    if lead.starts_with("<agent-message") || lead.starts_with("<cross-session-message") {
+        return "agent-message";
+    }
+    if lead.starts_with("[fleet chat")
+        || lead.starts_with("[from ")
+        || lead.starts_with("[ghost tip]")
+        || lead.starts_with("Rows addressed to you from ")
+    {
+        return "peer-wake";
+    }
+    if lead.starts_with("<system-reminder>")
+        || lead.starts_with("This session is being continued")
+        || lead.starts_with("<artifact-content-authored-by-others")
+    {
+        return "non-typed";
+    }
+    "typed"
+}
+
+/// Render live reflexes matching `prompt` and `arrival` under `<global>/reflexes/reflex-*.md`
+/// (and `<fleet>/<project>/reflexes/`), scope-fenced and capped to `budget` UTF-8 bytes.
+pub(crate) fn reflex_lane_for_arrival(
+    global_dir: &Path,
+    project: Option<&str>,
+    prompt: &str,
+    arrival: Option<&str>,
+    budget: usize,
+) -> Option<String> {
+    if budget == 0 || prompt.trim().is_empty() { return None; }
+    let mut dirs: Vec<PathBuf> = vec![global_dir.join("reflexes")];
+    if let (Some(proj), Some(fleet_home)) = (project.filter(|p| !p.is_empty()), global_dir.parent()) {
+        dirs.push(fleet_home.join(proj).join("reflexes"));
+    }
+    let mut matched: Vec<(String, String)> = Vec::new();
+    for dir in dirs {
+        let entries = load_reflex_dir(global_dir, &dir);
+        for entry in entries.iter() {
+            let ep = entry.project.as_str();
+            let in_scope = ep.is_empty() || ep == "*" || ep == "fleet" || project == Some(ep);
+            let arrival_ok = entry.arrivals.is_empty()
+                || arrival.is_none_or(|a| entry.arrivals.iter().any(|allowed| allowed.eq_ignore_ascii_case(a)));
+            if !in_scope || !arrival_ok || !entry.regex.is_match(prompt) { continue; }
+            matched.push((entry.id.clone(), entry.line.clone()));
+        }
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut seen = BTreeSet::new();
+    let lines: Vec<String> = matched.into_iter().filter(|(id, _)| seen.insert(id.clone())).map(|(_, l)| l).collect();
+    join_within_budget(&lines, budget)
+}
+
+/// Render live reflexes matching `prompt` (unfiltered by arrival, for direct callers and tests).
+#[cfg(test)]
+pub(crate) fn reflex_lane(global_dir: &Path, project: Option<&str>, prompt: &str, budget: usize) -> Option<String> {
+    reflex_lane_for_arrival(global_dir, project, prompt, None, budget)
+}
+
+fn read_posture_doc(path: &Path) -> Option<Result<serde_json::Map<String, Value>, String>> {
+    match read_regular(path) {
+        Ok(bytes) => match json::decode::<Value>(&bytes) {
+            Ok(Value::Object(obj)) => Some(Ok(obj)),
+            Ok(_) | Err(_) => Some(Err(format!("{POSTURE_TAG}unread: {} did not decode", path.display()))),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => Some(Err(format!("{POSTURE_TAG}unread: {} ({e})", path.display()))),
+    }
+}
+
+/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status,
+/// capped to `budget` UTF-8 bytes. The away flag itself is no longer posture (gen3 task/11073, ownernotice.turn_lines: "THE
+/// FLAG IS NO LONGER POSTURE ... presence is the prompt"): a standing flag says nothing per turn, so a seat is never
+/// handed "owner away" on every prompt (codex 3a92cdb467a7); the presence line is [`ending_lane`]'s. A flag that cannot be
+/// examined still says so (read through `fleetd_chat::owneraway`, its one reader), and so does a notice that does not read.
+pub(crate) fn posture_lane(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<String> {
+    if budget == 0 { return None; }
+    let dir = chat_dir.map(Path::to_path_buf).unwrap_or_else(|| global_dir.join("chat"));
+    let mut lines: Vec<String> = Vec::new();
+    if let owneraway::Flag::Unknown(why) = owneraway::read(&dir) {
+        lines.push(format!("{POSTURE_TAG}unread: {why}"));
+    }
+    let notice_path = dir.join("owner-notice");
+    if let Some(res) = read_posture_doc(&notice_path) {
+        match res {
+            Ok(obj) => match obj.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(text) => lines.push(format!("{POSTURE_TAG}{}", text.split_whitespace().collect::<Vec<_>>().join(" "))),
+                None => lines.push(format!("{POSTURE_TAG}unread: {} holds no notice text", notice_path.display())),
+            },
+            Err(line) => lines.push(line),
+        }
+    }
+    join_within_budget(&lines, budget)
+}
+
+/// The effective settings map as the identity module reads it.
+struct MapRef<'a>(&'a BTreeMap<String, Value>);
+
+impl Settings for MapRef<'_> {
+    fn read(&self, key: &str) -> SettingRead {
+        self.0.get(key).cloned().map_or(SettingRead::Absent, SettingRead::Value)
+    }
+}
+
+/// What this prompt is, as the posture lane hears it (gen3 `_whisper._posture`'s arms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// A proven owner prompt: this turn is PRESENT and ends normally.
+    Present,
+    /// Words that could be his whose record is not written yet: the Stop settles it.
+    Pending,
+    /// Every other turn: it owes the passive ending.
+    Passive,
+}
+
+/// The posture line this turn says, and the memo pair (`[arm, rule fingerprint]`) its context records once the answer
+/// has left. `memo` None leaves the seen file's pair as it was.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Ending {
+    pub(crate) block: Option<String>,
+    pub(crate) memo: Option<Value>,
+}
+
+/// The owner's posture for this turn and the passive ending it owes, said ONCE PER CHANGE in this context (gen3
+/// `_whisper._posture` and `_ending_said`, task/11073, docs/habits.md cut 2). A PRESENT turn says so every time; the
+/// first passive turn after one, or in a fresh context (no seen file: the SessionStart boundary drops it), or under a
+/// changed rule (mode, face, wording: the fingerprint of the directive) says the passive ending; a passive turn after a
+/// passive turn under the same rule says nothing. A seen file that does not read says the line (fail visible: the memo
+/// written after this answer makes the next turn quiet again).
+///
+/// The directive is signed with the seat's claimed face (gen3 `hooks/away.py` `_face_for` + `FACE_MODES`,
+/// `_common.ending_lever`; owner 11-22). `headline` is the owner's one-line rule with the seat's glyph in place of "your
+/// face" when it wears one; `journal` and `custom` keep their own directive text, so a worn face adds only the signing
+/// clause. `marker`, `count`, `time` and `off` are exact-match or absent: no line. A headless entrypoint has no pane
+/// the owner types into (`away.owner_door`), and a call with no session has no context to remember for: no line.
+/// `face.show_away` off hides the glyph and nothing else.
+///
+/// `arrival` is checked in active modes even without a face: only proven owner prompts get PRESENT.
+/// `heard` is checked only when a passive directive exists and returns the pair the context last recorded
+/// (`settle::prompt::heard_ending`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ending_lane(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    seat: Option<&str>,
+    session: Option<&str>,
+    arrival: impl FnOnce() -> Arrival,
+    heard: impl FnOnce() -> Result<Option<Value>, String>,
+    budget: usize,
+) -> Ending {
+    if budget == 0 || session.is_none_or(str::is_empty) { return Ending::default(); }
+    let mode = settings.get("away.ending_mode").and_then(Value::as_str).unwrap_or("off");
+    if !matches!(mode, "headline" | "journal" | "custom") { return Ending::default(); }
+    let entry = environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("");
+    let headless = settings.get("away.headless_entrypoints").and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(entry)));
+    if !entry.is_empty() && headless { return Ending::default(); }
+    let render = |line: String, memo| {
+        // A clipped line is still visible, but it must not count as heard.
+        let whole = line.len() <= budget;
+        Ending { block: join_within_budget(&[line], budget), memo: whole.then_some(memo) }
+    };
+    let arrival = arrival();
+    if arrival == Arrival::Present {
+        return render(
+            format!("{POSTURE_TAG}PRESENT: the owner just wrote in this pane; answer them directly, and this turn ends normally."),
+            serde_json::json!(["present", null]),
+        );
+    }
+    let face = seat.filter(|_| identity::shown(&MapRef(settings), "away")).and_then(|name| {
+        let path = identity::path_for(&identity::state_dir_of(global_dir));
+        identity::worn_for_display(identity::faces_read(&path), name)
+    });
+    let directive = match (mode, face) {
+        ("headline", Some(f)) => format!("End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face {f}"),
+        ("headline", None) => "End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face".to_string(),
+        (_, Some(f)) => format!("A passive turn's ending line ends with your face {f}."),
+        _ => return Ending::default(),
+    };
+    if arrival == Arrival::Pending {
+        return render(
+            format!("{POSTURE_TAG}pending: this prompt's source is recorded after this hook. If the owner wrote it, answer them and end normally; otherwise the passive ending: {directive}"),
+            serde_json::json!(["pending", null]),
+        );
+    }
+    let fp = fleetd_infra::crypto::sha256_hex(format!("{mode}\0{directive}").as_bytes())[..16].to_string();
+    let memo = serde_json::json!(["passive", fp]);
+    if matches!(heard(), Ok(Some(ref prior)) if *prior == memo) {
+        return Ending { block: None, memo: Some(memo) };
+    }
+    render(format!("{POSTURE_TAG}passive ending: {directive}"), memo)
+}
+
+/// Render the bones pulse state lane (`[fleet state] ...`), never collapsing an unreadable pulse. `owed` is what the
+/// prompting seat started or sent that waits on it (facts/owed_by.rs), counted into the line's obligations so it never
+/// reads 0 while any of them stand: the bones pulse counts only the kernel's own held obligations, for no seat (12-12).
+pub(crate) fn state_lane(global_dir: &Path, budget: usize, active: bool, owed: usize) -> Option<String> {
+    if budget == 0 { return None; }
+    let pulse_path = global_dir.join(".state").join("pulse.json");
+    let line = match read_regular(&pulse_path) {
+        Ok(bytes) => match json::decode::<Value>(&bytes) {
+            Ok(Value::Object(obj)) => match obj.get("line").or_else(|| obj.get("pulse")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(text) => format!("{STATE_TAG}{}", text.split_whitespace().collect::<Vec<_>>().join(" ")),
+                None => format!("{STATE_TAG}unread: pulse file has no line"),
+            },
+            Ok(Value::String(s)) if !s.trim().is_empty() => format!("{STATE_TAG}{}", s.trim()),
+            Ok(_) | Err(_) => format!("{STATE_TAG}unread: pulse file did not decode"),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !active { return None; }
+            format!("{STATE_TAG}unread: bones pulse not published")
+        }
+        Err(e) => format!("{STATE_TAG}unread: pulse read failed ({e})"),
+    };
+    join_within_budget(&[fold_owed(&line, owed)], budget)
+}
+
+/// `obligations: N open` becomes `obligations: N+owed open (owed yours: ...)`; a line with no obligations clause gets one.
+fn fold_owed(line: &str, owed: usize) -> String {
+    if owed == 0 {
+        return line.to_string();
+    }
+    let yours = format!("{owed} yours: fleet chat pending, fleet chat meld status, fleet q lands");
+    const HEAD: &str = "obligations: ";
+    if let Some(at) = line.find(HEAD) {
+        let rest = &line[at + HEAD.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let (Ok(n), Some(tail)) = (digits.parse::<usize>(), rest[digits.len()..].strip_prefix(" open")) {
+            return format!("{}{HEAD}{} open ({yours}){tail}", &line[..at], n + owed);
+        }
+    }
+    let body = line.strip_prefix(STATE_TAG).unwrap_or(line);
+    format!("{STATE_TAG}{HEAD}{owed} open ({yours}) \u{00b7} {body}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ending_lane, posture_lane, state_lane, Arrival, Ending};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    #[test]
+    fn posture_ending_can_be_heard_after_a_clipped_notice() {
+        let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!("headline"))]);
+        let render = |budget, prior| ending_lane(
+            Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
+            || Arrival::Passive, || Ok(prior), budget,
+        );
+        let clipped = render(16, None);
+        assert_eq!(clipped.block.as_deref(), Some("[fleet posture]"));
+        assert!(clipped.memo.is_none(), "a fragment must not count as the full ending");
+        let heard = render(640, clipped.memo);
+        assert!(heard.block.as_deref().is_some_and(|s| s.contains("passive ending: End a passive turn")));
+        assert!(heard.memo.is_some(), "a complete directive must be remembered");
+        assert!(render(640, heard.memo).block.is_none(), "the full ending is said once");
+    }
+
+    #[test]
+    fn posture_ending_says_present_without_a_face() {
+        for mode in ["journal", "custom"] {
+            let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!(mode))]);
+            let render = |arrival| ending_lane(
+                Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
+                || arrival, || panic!("this arm has no passive directive to compare"), 640,
+            );
+            let present = render(Arrival::Present);
+            assert!(present.block.as_deref().is_some_and(|s| s.starts_with("[fleet posture] PRESENT:")), "{mode}");
+            assert_eq!(present.memo, Some(serde_json::json!(["present", null])), "{mode}");
+            assert_eq!(render(Arrival::Passive), Ending::default(), "{mode} without a face adds no directive");
+        }
+    }
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("posture-lane-{label}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 12-07 live: the lane said "[fleet posture] unread: .../owner-away did not decode" on every prompt; then, read
+    /// right, "owner away: declared by ..." on every prompt (codex 3a92cdb467a7). The flag is no longer posture
+    /// (task/11073): its live shape (50 bytes, its owner's name stood in for) says nothing per turn, never "unread".
+    #[test]
+    fn the_live_away_flag_says_nothing_per_turn() {
+        let dir = scratch("flag");
+        let flag = dir.join("owner-away");
+        fs::write(&flag, b"declared by bob (owner-prompt:fleet-front-expert)\n").unwrap();
+        fs::set_permissions(&flag, fs::Permissions::from_mode(0o600)).unwrap();
+        let lane = posture_lane(&dir, Some(&dir), 640);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(lane, None);
+    }
+
+    /// The notice surface stays: a standing owner notice still renders.
+    #[test]
+    fn the_owner_notice_still_renders() {
+        let dir = scratch("notice");
+        fs::write(dir.join("owner-notice"), br#"{"text": "back at  noon"}"#).unwrap();
+        let lane = posture_lane(&dir, Some(&dir), 640);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(lane.as_deref(), Some("[fleet posture] back at noon"));
+    }
+
+    fn hook_home_with_reflexes(label: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = scratch(label);
+        fs::create_dir_all(dir.join("reflexes")).unwrap();
+        for (name, body) in files {
+            fs::write(dir.join("reflexes").join(name), body).unwrap();
+        }
+        fs::create_dir_all(dir.join("rules")).unwrap();
+        fs::write(
+            dir.join("rules/ups_quiet.ts"),
+            "export const descriptor = { id: \"ups-quiet\", phase: \"judge\", events: [\"UserPromptSubmit\"], cost: \"cheap\", facts: [], effects: [] };\nexport function judge(_facts: any) { return { kind: \"abstain\" }; }\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn run_ups(global: &std::path::Path, payload: serde_json::Value) -> String {
+        use crate::duty::HooksDuty;
+        use fleetd_infra::duty::{Call as DutyCall, Duty, Roster};
+        use std::time::{Duration, Instant};
+
+        struct EmptyRoster;
+        impl Roster for EmptyRoster {
+            fn known(&self, _name: &str) -> Option<bool> {
+                None
+            }
+        }
+
+        let duty = HooksDuty::open(global).expect("open hooks duty");
+        let mut env = serde_json::Map::new();
+        env.insert("HOME".into(), serde_json::json!(global.to_string_lossy()));
+        let req = serde_json::json!({
+            "event": "UserPromptSubmit",
+            "payload": payload,
+            "env": env,
+        });
+        let ans = duty
+            .call(&DutyCall {
+                op: "hook.policy",
+                request: req.as_object().unwrap(),
+                caller: None,
+                roster: &EmptyRoster,
+                deadline: Instant::now() + Duration::from_secs(30),
+            })
+            .expect("hook.policy succeeds");
+        ans.to_string()
+    }
+
+    #[test]
+    fn live_regex_patterns_match_owner_corrections() {
+        let dir = hook_home_with_reflexes(
+            "regex-live",
+            &[
+                (
+                    "reflex-correction-language.md",
+                    "---\nmetadata:\n  id: correction-language\n  steer: Correction detected: capture it durably.\n  signal: prompt\n  pattern: \\b(no,? actually|that'?s (wrong|not what)|i told you|(like|as) i said|i (thought i )?said (to|not to|do|don'?t|go|use|stop|no)|stop doing)\\b\n  arrival: typed\n  status: live\n---\n",
+                ),
+                (
+                    "reflex-repeat-correction-means-late-trigger.md",
+                    "---\nmetadata:\n  id: repeat-correction-means-late-trigger\n  steer: The owner is repeating himself: rebind earlier.\n  signal: prompt\n  pattern: (over and over|again and again|for months|[0-9]+\\+? times|keep (saying|telling|asking)|(i've|i have|ive) (said|told|asked|defined)|same things? (over|again)|repeating myself)\n  arrival: typed\n  status: live\n---\n",
+                ),
+            ],
+        );
+
+        let corr = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-corr",
+                "prompt": "No, actually that's wrong — please stop doing that.",
+            }),
+        );
+        let repeat = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-repeat",
+                "prompt": "I feel like I'm repeating myself — I keep saying to check first.",
+            }),
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            corr.contains("Correction detected: capture it durably."),
+            "expected correction-language reflex to fire on typed correction, got: {corr}"
+        );
+        assert!(
+            repeat.contains("The owner is repeating himself: rebind earlier."),
+            "expected repeat-correction reflex to fire on typed repeat, got: {repeat}"
+        );
+    }
+
+    #[test]
+    fn arrival_typed_suppresses_non_typed_arrivals_and_fires_on_typed() {
+        let dir = hook_home_with_reflexes(
+            "arrival-typed",
+            &[(
+                "reflex-typed-only.md",
+                "---\nid: typed-only\nsteer: Typed-only correction reflex.\nsignal: prompt\npattern: \\b(stop doing|that'?s wrong)\\b\narrival: typed\nstatus: live\n---\n",
+            )],
+        );
+
+        let typed = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-arr-1",
+                "prompt": "Please stop doing that.",
+            }),
+        );
+        let peer_wake = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-arr-2",
+                "prompt": "[fleet chat #dev → seat @2026-12-09T17:00:00Z] peer: stop doing that",
+            }),
+        );
+        let bg_notice = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-arr-3",
+                "prompt": "<task-notification><status>completed</status>that's wrong</task-notification>",
+            }),
+        );
+        let cron_turn = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-arr-4",
+                "turnOrigin": "cron",
+                "prompt": "stop doing that",
+            }),
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            typed.contains("Typed-only correction reflex."),
+            "expected typed arrival to fire arrival:typed reflex, got: {typed}"
+        );
+        assert!(
+            !peer_wake.contains("Typed-only correction reflex."),
+            "expected peer-wake arrival to suppress arrival:typed reflex, got: {peer_wake}"
+        );
+        assert!(
+            !bg_notice.contains("Typed-only correction reflex."),
+            "expected bg-result arrival to suppress arrival:typed reflex, got: {bg_notice}"
+        );
+        assert!(
+            !cron_turn.contains("Typed-only correction reflex."),
+            "expected cron arrival to suppress arrival:typed reflex, got: {cron_turn}"
+        );
+    }
+
+    #[test]
+    fn invalid_regex_degrades_safely_without_panic() {
+        let dir = hook_home_with_reflexes(
+            "invalid-regex",
+            &[
+                (
+                    "reflex-bad.md",
+                    "---\nid: bad-regex\nsteer: Should never fire.\nsignal: prompt\npattern: [unclosed(group\nstatus: live\n---\n",
+                ),
+                (
+                    "reflex-good.md",
+                    "---\nid: good-regex\nsteer: Valid sibling still fires.\nsignal: prompt\npattern: \\bhello\\b\nstatus: live\n---\n",
+                ),
+            ],
+        );
+
+        let ans = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-invalid",
+                "prompt": "hello [unclosed(group world",
+            }),
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            !ans.contains("Should never fire."),
+            "invalid regex must be skipped safely, got: {ans}"
+        );
+        assert!(
+            ans.contains("Valid sibling still fires."),
+            "valid sibling reflex must still fire, got: {ans}"
+        );
+    }
+
+    /// Published `.state/pulse.json` from bones renders `[fleet state] <line>` instead of `unread`.
+    #[test]
+    fn state_lane_reads_published_bones_pulse_json() {
+        let dir = scratch("state-published");
+        let state_dir = dir.join(".state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("pulse.json"),
+            br#"{"line":"obligations: 0 open \u00b7 BNW RED: 1 (oldest 65m: task/1)","updated_at":1700000000.0}"#,
+        )
+        .unwrap();
+        let lane = state_lane(&dir, 640, true, 0);
+        let owed = state_lane(&dir, 640, true, 3);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            lane.as_deref(),
+            Some("[fleet state] obligations: 0 open \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+        );
+        // 12-12: what the seat owes counts into the obligations, so the line is never 0 while any of it stands.
+        assert_eq!(
+            owed.as_deref(),
+            Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status, fleet q lands) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+        );
+    }
+
+    /// Absent `.state/pulse.json` stays fail-closed when active and silent when inactive.
+    #[test]
+    fn state_lane_reports_unread_when_pulse_not_published() {
+        let dir = scratch("state-missing");
+        assert_eq!(
+            state_lane(&dir, 640, true, 0).as_deref(),
+            Some("[fleet state] unread: bones pulse not published")
+        );
+        assert_eq!(state_lane(&dir, 640, false, 0), None);
+        assert_eq!(
+            state_lane(&dir, 640, true, 2).as_deref(),
+            Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending, fleet chat meld status, fleet q lands) \u{00b7} unread: bones pulse not published")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `63ce318f1`: `"agent_id": null` / `""` (and `"agentId": null` / `""`) are falsy in gen3
+    /// (`bool(payload.get("agent_id"))`) and classify as `"typed"` (firing `arrival: typed`
+    /// reflexes), while a non-empty subagent id (`"sub-1"`) classifies as `"non-typed"` and
+    /// suppresses them.
+    #[test]
+    fn null_or_empty_agent_id_classifies_typed_and_fires_arrival_typed_reflex() {
+        let prompt = "Please stop doing that.";
+        for payload in [
+            serde_json::json!({ "agent_id": null, "prompt": prompt }),
+            serde_json::json!({ "agent_id": "", "prompt": prompt }),
+            serde_json::json!({ "agentId": null, "prompt": prompt }),
+            serde_json::json!({ "agentId": "", "prompt": prompt }),
+        ] {
+            let map = payload.as_object().unwrap();
+            assert_eq!(
+                super::classify_prompt_arrival(map, prompt),
+                "typed",
+                "falsy agent_id/agentId must classify as typed: {payload}"
+            );
+        }
+        for payload in [
+            serde_json::json!({ "agent_id": "sub-1", "prompt": prompt }),
+            serde_json::json!({ "agentId": "sub-2", "prompt": prompt }),
+        ] {
+            let map = payload.as_object().unwrap();
+            assert_eq!(
+                super::classify_prompt_arrival(map, prompt),
+                "non-typed",
+                "non-empty agent_id/agentId must classify as non-typed: {payload}"
+            );
+        }
+
+        let dir = hook_home_with_reflexes(
+            "arrival-null-agent-id",
+            &[(
+                "reflex-typed-only.md",
+                "---\nid: typed-only\nsteer: Typed-only correction reflex.\nsignal: prompt\npattern: \\b(stop doing)\\b\narrival: typed\nstatus: live\n---\n",
+            )],
+        );
+        let null_id = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-null-aid",
+                "agent_id": null,
+                "prompt": prompt,
+            }),
+        );
+        let empty_id = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-empty-aid",
+                "agent_id": "",
+                "prompt": prompt,
+            }),
+        );
+        let sub_id = run_ups(
+            &dir,
+            serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-sub-aid",
+                "agent_id": "sub-1",
+                "prompt": prompt,
+            }),
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            null_id.contains("Typed-only correction reflex."),
+            "expected agent_id:null to fire arrival:typed reflex, got: {null_id}"
+        );
+        assert!(
+            empty_id.contains("Typed-only correction reflex."),
+            "expected agent_id:\"\" to fire arrival:typed reflex, got: {empty_id}"
+        );
+        assert!(
+            !sub_id.contains("Typed-only correction reflex."),
+            "expected non-empty agent_id to suppress arrival:typed reflex, got: {sub_id}"
+        );
+    }
+}

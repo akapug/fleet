@@ -1,0 +1,1100 @@
+fleet unit enrol: the gen3 scripts/unit_identity.py enrol step, as a verb (fleet/446).
+
+unitkey.go READS an enrolment — a process in a unit's cgroup takes that unit's key out of the fleet global dir's
+unit-identities.json — and nothing in gen5 wrote one, so a unit's `fleet chat post` carried no key and the front
+refused it "no seat key" (the qwen4 gate's code-2 chat lines).
+
+Four steps in gen3's order (`enrol`, unit_identity.py:961-1005): mint the key 0600/O_EXCL; record it at the front
+through identity.add, kind human, with `units.grants`; ask session.whoami who the front attests the key as and
+refuse to record any other name; write unit-identities.json atomically in the shape unitkey.go parses. A key file
+holding only a revoked identity's public half, and a kept public half for a unit whose key lives on another host,
+are refused with gen3's own remedy rather than overwritten.
+
+Sits at 320 because 310 is the highest prefix in this directory and it is ALREADY duplicated
+(310-fab_node_drain.patch and 310-land_door_exec.patch): the step-by-ten convention has been exceeded, so this
+patch takes the next free ten rather than joining a collision. Nothing here edits a shared line: one new patch,
+applied in C-locale name order after the two 310s.
+
+The verb is reachable from both entry points (12-14): `fleet unit enrol` through the front's route row in route.go,
+`fleetc unit enrol` through isDomainVerb. The first cut added only runDomain's `unit` case and tested runUnitEnrol directly,
+so the live release answered `fleet unit enrol` "unknown command" (exit 3) and `fleetc unit enrol` "unknown verb unit"
+(exit 2) with the handler compiled in. Its tests sit in gen5_unit_enrol_test.go so build-kept-fleet's KEPT_CLIENT_TEST runs
+them (unitenrol_test.go matched no gen5_*_test.go glob and ran nowhere), and TestFleetUnitEnrolIsReachableFromTheFront pins
+the route; rust/crates/fleetd-front/tests/staged_kept_fleetc.rs drives the staged release's entry-points/fleet. The unit
+is read with positionalArg, so `fleet unit enrol x.service --name x` binds --name: one Parse stopped at x.service and
+answered the usage line, which the direct tests never saw because they never parsed an argv.
+
+Hardened 12-14 after Neon's cross-family read, each a tooth in rust/crates/fleetd-front/tests/staged_kept_fleetc.rs
+unit_enrol_round_trip: units.grants is read through the front's settings door (settings.get), not fab's catalog, and an
+unreadable, empty or non-list value, or one naming a grant gen3's NEVER list keeps from a unit, refuses before a key is
+minted (gen3 unit_identity.py grants :945-952), so identity.add never gets "capabilities": null and the seat defaults;
+unit-keys is made 0700 on a fresh host and never minted through when it is a symlink; the unit must be a leaf .service
+(unitkey.go unitOf) and --name gen3's LABEL before either becomes a file name; the half and the key are Lstat'd, an error
+other than not-there refuses, and an existing key must be a regular file whose seed derives its 64-hex public half
+(seatkey.Load); session.whoami resolves its deadline as callAndPrint does (a bare -1 ms was the flag default).
+
+Grant first, 12-15: the key reaches unit-keys/<unit>.json only once identity.add has taken it. Live 12-15 00:57Z a seat key
+without identity.add ran `fleet unit enrol ... --apply`, was refused "AUTH_DENIED: identity.add is not held by this key", and
+had already minted the key in place, never recorded (gen3's own order, unit_identity.py enrol :976-986, which the port
+kept). Now it is minted beside its place (.<unit>.json.<pid>.minting, 0600 O_EXCL); a refusal the front decided removes it
+and a unit-keys directory the run made, so a refused enrolment leaves nothing; an add the front took, or one whose outcome
+is unknown, hard-links it into place (never over a key that appeared meanwhile) so a rerun reuses it. An existing key ("WOULD
+USE its existing key") is untouched. Filed as ledger/divergences.jsonl unit-enrol-refused-add-leaves-no-key; teeth in
+gen5_unit_enrol_test.go TestARefusedAddRemovesTheMintedKeyAndAnUnknownOneKeepsIt and staged_kept_fleetc.rs
+unit_enrol_round_trip (a caller without identity.add).
+
+Interrupted placement, 12-15: unlike ordinary scratch, the staging file can be the only copy after the front accepted
+an add but the writer died before local placement. A dead pid alone never authorizes removal. Any enrol seeing uncertain
+staging stops and names it for reconciliation; only a hard link to the same regular final file is redundant. Dry runs
+never unlink. A refused add whose cleanup fails names the path left behind and exits 2. Covered by the inert interrupted
+placement cases in gen5_unit_enrol_test.go and staged_kept_fleetc.rs.
+
+diff --git a/cmd/fleet/gen5_unit_enrol_test.go b/cmd/fleet/gen5_unit_enrol_test.go
+new file mode 100644
+index 0000000..46eb3f1
+--- /dev/null
++++ b/cmd/fleet/gen5_unit_enrol_test.go
+@@ -0,0 +1,412 @@
++package main
++
++// The unit-undentity enrol verb's teeth (fleet/446). unitkey.go already proves the READER: an enrolled unit's process
++// takes its key out of unit-identities.json and an unenrolled one gets nothing. What was missing is the WRITER, so these
++// pin the four things gen3's `enrol` guarantees and that a wrong port would lose:
++//
++//   - a minted key file is 0600 and never lands over an existing one (two enrolments racing must not orphan the first's
++//     identity, which the front has already recorded);
++//   - the record written is exactly the shape unitkey.go parses, so the reader finds it: this is the seam between the two
++//     halves, and each half can be green while the pair is broken;
++//   - a key file holding only a revoked identity's public half is refused, not reused;
++//   - a kept public half for the same name (its key lives on another host) is refused, not overwritten;
++//   - and one thing gen3's enrol did NOT guarantee: a refused identity.add leaves no minted key behind, or names the path
++//     it could not remove; and interrupted placement preserves the sole copy for reconciliation.
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sort"
++	"strings"
++	"testing"
++
++	"github.com/akapug/fleet/client/internal/proto"
++	"github.com/akapug/fleet/client/internal/seatkey"
++)
++
++// identitiesUnder writes and reads the record the way unitkey.go does, which is the only shape that matters.
++func roundTripIdentities(t *testing.T, units map[string]unitRecord) map[string]unitRecord {
++	t.Helper()
++	global := t.TempDir()
++	if err := writeUnitIdentities(global, units); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	raw, err := os.ReadFile(unitIdentitiesPath(global))
++	if err != nil {
++		t.Fatalf("read back: %v", err)
++	}
++	// The reader's own struct, spelled as unitkey.go spells it, so a field this writer renames is a failure here.
++	var doc struct {
++		Units map[string]string `json:"units"`
++	}
++	var probe map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &probe); err != nil {
++		t.Fatalf("not a JSON object: %v", err)
++	}
++	var shaped struct {
++		Units map[string]unitRecord `json:"units"`
++	}
++	if err := json.Unmarshal(raw, &shaped); err != nil {
++		t.Fatalf("the reader would not parse this: %v", err)
++	}
++	if _, ok := probe["units"]; !ok {
++		t.Fatalf("no `units` key, so unitkey.go reads nothing: %s", raw)
++	}
++	_ = doc
++	return shaped.Units
++}
++
++func TestAMintedUnitKeyIs0600AndIsNeverWrittenOverAnExistingOne(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "unit-keys", "fleet-gc.service.json")
++	// A fresh host has no unit-keys directory: the verb makes it (12-14: the first cut minted into a missing one, ENOENT).
++	if err := unitKeyDirReady(filepath.Dir(path)); err != nil {
++		t.Fatal(err)
++	}
++	if info, err := os.Stat(filepath.Dir(path)); err != nil || info.Mode().Perm() != 0o700 {
++		t.Fatalf("unit-keys is %v (%v), want a 0700 directory", info, err)
++	}
++	public, err := seatkey.Mint(path)
++	if err != nil {
++		t.Fatalf("mint: %v", err)
++	}
++	info, err := os.Stat(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := info.Mode().Perm(); got != 0o600 {
++		t.Fatalf("key file mode is %o, want 600: an identity seed must not be group- or world-readable", got)
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var doc struct {
++		SeedHex   string  `json:"seed_hex"`
++		PublicHex string  `json:"public_key_hex"`
++		CreatedAt float64 `json:"created_at"`
++	}
++	if err := json.Unmarshal(raw, &doc); err != nil {
++		t.Fatalf("the key file is not fleet's <seat>.json shape: %v", err)
++	}
++	if len(doc.SeedHex) != 128 {
++		t.Fatalf("seed_hex is %d hex chars, want 128 (64 bytes)", len(doc.SeedHex))
++	}
++	if doc.PublicHex != public {
++		t.Fatalf("recorded public %q does not match the minted %q", doc.PublicHex, public)
++	}
++	// The second mint must be refused. Overwriting would leave the front attesting a key the unit no longer has.
++	if _, err := seatkey.Mint(path); err == nil {
++		t.Fatal("a second mint over an existing key file was allowed; a unit's identity would be silently replaced")
++	}
++}
++
++func TestTheRecordIsTheShapeTheUnitkeyReaderParses(t *testing.T) {
++	keyPath := filepath.Join(t.TempDir(), "fleet-gc.service.json")
++	units := roundTripIdentities(t, map[string]unitRecord{
++		"fleet-gc.service": {Name: "fleet-gc.service", Key: keyPath},
++	})
++	row, ok := units["fleet-gc.service"]
++	if !ok {
++		t.Fatalf("the reader found no record for the unit: %v", units)
++	}
++	if row.Name != "fleet-gc.service" {
++		t.Fatalf("name is %q, want the unit", row.Name)
++	}
++	// unitkey.go refuses a record whose key is not absolute, so a relative one here is silently no key at all.
++	if !filepath.IsAbs(row.Key) || row.Key != keyPath {
++		t.Fatalf("key is %q; unitkey.go requires an absolute path that is exactly where the key was minted", row.Key)
++	}
++}
++
++func TestARevokedPublicHalfIsRefusedNotReused(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "revoked.json")
++	if err := os.WriteFile(path, []byte(`{"public_key_hex": "00"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := unitKeyPublic(path); err == nil {
++		t.Fatal("a key file with no seed_hex was accepted; it is a revoked identity's public half and must be refused")
++	}
++}
++
++func TestAnExistingKeyFileIsReadNotReminted(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "k.json")
++	public, err := seatkey.Mint(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, err := unitKeyPublic(path)
++	if err != nil {
++		t.Fatalf("an existing minted key was not readable: %v", err)
++	}
++	if got != public {
++		t.Fatalf("read %q, want the minted %q", got, public)
++	}
++}
++
++// TestUnitAndNameAreFileNamesAndRefusedOtherwise: both become file names under the fleet global dir, so each is held to
++// the rule its reader uses (unitkey.go unitOf: a leaf .service; gen3 unit_identity.py LABEL) before any path is built.
++func TestUnitAndNameAreFileNamesAndRefusedOtherwise(t *testing.T) {
++	for unit, ok := range map[string]bool{"fleet-gc.service": true, "a@b.service": true, "../x.service": false, "x/y.service": false,
++		"x.timer": false, ".service": false, "x.service.json": false, "": false, "x\x00.service": false} {
++		if validUnitName(unit) != ok {
++			t.Errorf("validUnitName(%q) = %v, want %v", unit, !ok, ok)
++		}
++	}
++	for name, ok := range map[string]bool{"fleet-gc.service": true, "x": true, "../evil": false, "a/b": false, ".hidden": false, "": false} {
++		if unitLabel.MatchString(name) != ok {
++			t.Errorf("unitLabel(%q) = %v, want %v", name, !ok, ok)
++		}
++	}
++}
++
++// TestAnExistingKeyIsTheFileItselfAndItsSeedMustDeriveItsPublicHalf: a symlink is never followed, and a seed that does not
++// derive the recorded public half (a short one included, which once panicked at public[:16]) is refused.
++func TestAnExistingKeyIsTheFileItselfAndItsSeedMustDeriveItsPublicHalf(t *testing.T) {
++	dir := t.TempDir()
++	minted := filepath.Join(dir, "minted.json")
++	if _, err := seatkey.Mint(minted); err != nil {
++		t.Fatal(err)
++	}
++	link := filepath.Join(dir, "link.json")
++	if err := os.Symlink(minted, link); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := unitKeyPublic(link); err == nil {
++		t.Fatal("a symlinked key file was followed")
++	}
++	raw, err := os.ReadFile(minted)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var doc map[string]any
++	if err := json.Unmarshal(raw, &doc); err != nil {
++		t.Fatal(err)
++	}
++	doc["public_key_hex"] = "ab"
++	short := filepath.Join(dir, "short.json")
++	body, _ := json.Marshal(doc)
++	if err := os.WriteFile(short, body, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := unitKeyPublic(short); err == nil {
++		t.Fatal("a key file whose seed does not derive its short public half was accepted")
++	}
++	if gone, err := absent(filepath.Join(dir, "none.json")); !gone || err != nil {
++		t.Fatalf("absent(missing) = %v, %v", gone, err)
++	}
++	if gone, err := absent(link); gone || err != nil {
++		t.Fatalf("absent(symlink) = %v, %v: a dangling or live link is there, never absent", gone, err)
++	}
++	if err := os.Symlink(dir, filepath.Join(dir, "keys-link")); err != nil {
++		t.Fatal(err)
++	}
++	if err := unitKeyDirReady(filepath.Join(dir, "keys-link")); err == nil {
++		t.Fatal("a symlinked unit-keys directory was minted through")
++	}
++}
++
++// TestARefusedAddRemovesTheMintedKeyAndAnUnknownOneKeepsIt: identity.add's answer decides a minted key's fate (live 12-15
++// 00:57Z: a refusal after the mint left unit-keys/<unit>.json minted and never recorded). A refusal the front decided removes
++// it; a lost reply or an unknown outcome may have recorded it, so it moves into place, and never over a key already there.
++func TestARefusedAddRemovesTheMintedKeyAndAnUnknownOneKeepsIt(t *testing.T) {
++	for _, c := range []struct {
++		resp    proto.Response
++		err     error
++		refused bool
++	}{
++		{proto.Response{OK: false, Error: "AUTH_DENIED"}, nil, true},
++		{proto.Response{OK: false, Error: "KEY_TAKEN"}, nil, true},
++		{proto.Response{OK: false, Error: "handler_deadline"}, nil, false},
++		{proto.Response{OK: false, Error: "backend_outcome_unknown"}, nil, false},
++		{proto.Response{}, errors.New("lost reply after connect"), false},
++		{proto.Response{OK: true}, nil, false},
++	} {
++		if got := addRefused(c.resp, c.err); got != c.refused {
++			t.Errorf("addRefused(%+v, %v) = %v, want %v", c.resp, c.err, got, c.refused)
++		}
++	}
++	dir := t.TempDir()
++	keyPath := filepath.Join(dir, "x.service.json")
++	minting := filepath.Join(dir, ".x.service.json.1.minting")
++	public, err := seatkey.Mint(minting)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if placed, err := placeMinted(minting, keyPath); !placed || err != nil {
++		t.Fatalf("place: %v, %v", placed, err)
++	}
++	if got, err := unitKeyPublic(keyPath); err != nil || got != public {
++		t.Fatalf("the placed key reads %q (%v), want the minted %q", got, err, public)
++	}
++	if gone, err := absent(minting); !gone || err != nil {
++		t.Fatalf("the minting name is still there after the key took its place (%v)", err)
++	}
++	other := filepath.Join(dir, ".x.service.json.2.minting")
++	if _, err := seatkey.Mint(other); err != nil {
++		t.Fatal(err)
++	}
++	if placed, err := placeMinted(other, keyPath); placed || !errors.Is(err, os.ErrExist) {
++		t.Fatalf("a second key took the place of one already there: %v, %v", placed, err)
++	}
++	if got, err := unitKeyPublic(keyPath); err != nil || got != public {
++		t.Fatalf("the key in place changed to %q (%v)", got, err)
++	}
++}
++
++// A dead writer may have completed the remote write. Only a second name for the very same
++// regular file proves the staging name redundant; equal bytes in a different file do not.
++func TestInterruptedPlacementPreservesTheOnlyCopy(t *testing.T) {
++	ended := exec.Command(os.Args[0], "-test.run=^$")
++	if err := ended.Run(); err != nil {
++		t.Fatalf("a process to outlive: %v", err)
++	}
++	deadPid := ended.Process.Pid
++	if pidRuns(deadPid) {
++		t.Skipf("pid %d was reused before the probe: no dead pid to plant", deadPid)
++	}
++	livePid := os.Getppid()
++	if !pidRuns(livePid) {
++		t.Fatalf("the test's parent %d reads as not running", livePid)
++	}
++	dir := t.TempDir()
++	dead := mintingPath(dir, "x.service", deadPid)
++	own := mintingPath(dir, "z.service", os.Getpid())
++	live := mintingPath(dir, "y.service", livePid)
++	kept := []string{live, filepath.Join(dir, "x.service.json"), filepath.Join(dir, ".x.service.json.minting")}
++	for _, path := range append([]string{dead, own}, kept...) {
++		if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// Simulate acceptance before local placement: own has no final file, dead has a distinct one.
++	for _, apply := range []bool{false, true} {
++		stale, uncertain, err := staleMinting(dir, apply)
++		if err != nil || len(stale) != 0 || len(uncertain) != 2 || !strings.Contains(strings.Join(uncertain, " "), own) || !strings.Contains(strings.Join(uncertain, " "), dead) {
++			t.Fatalf("apply=%t: reclaimable %v uncertain %v err %v", apply, stale, uncertain, err)
++		}
++		for _, path := range append([]string{dead, own}, kept...) {
++			if data, err := os.ReadFile(path); err != nil || string(data) != "{}\n" {
++				t.Fatalf("apply=%t: changed %s (%v)", apply, path, err)
++			}
++		}
++	}
++	// Complete placement without unlinking either staging name, as after an interrupted link.
++	if err := os.Remove(dead); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Link(kept[1], dead); err != nil {
++		t.Fatal(err)
++	}
++	z := filepath.Join(dir, "z.service.json")
++	if err := os.Link(own, z); err != nil {
++		t.Fatal(err)
++	}
++	kept = append(kept, z)
++	want := []string{dead, own}
++	sort.Strings(want)
++	for _, apply := range []bool{false, true} {
++		stale, failed, err := staleMinting(dir, apply)
++		sort.Strings(stale)
++		if err != nil || len(failed) != 0 || strings.Join(stale, " ") != strings.Join(want, " ") {
++			t.Fatalf("apply=%t: stale %v failed %v err %v, want %v", apply, stale, failed, err, want)
++		}
++		for _, path := range want {
++			if gone, err := absent(path); gone != apply || err != nil {
++				t.Fatalf("apply=%t: gone=%t for %s (%v)", apply, gone, path, err)
++			}
++		}
++		for _, path := range kept {
++			if gone, err := absent(path); gone || err != nil {
++				t.Fatalf("lost %s (%v)", path, err)
++			}
++		}
++	}
++
++	// A stale one that can't be removed (a non-empty directory under that name) is named, not dropped.
++	jammed := mintingPath(dir, "j.service", deadPid)
++	if err := os.MkdirAll(filepath.Join(jammed, "inside"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if _, failed, err := staleMinting(dir, true); err != nil || len(failed) != 1 || !strings.Contains(failed[0], jammed) {
++		t.Fatalf("an unremovable stale file: failed %v err %v, want it named", failed, err)
++	}
++
++	if stale, _, err := staleMinting(filepath.Join(dir, "none"), true); err != nil || len(stale) != 0 {
++		t.Fatalf("a missing unit-keys directory: %v, %v; want none and no error", stale, err)
++	}
++	if _, _, err := staleMinting(filepath.Join(dir, "x.service.json"), true); err == nil {
++		t.Fatal("a unit-keys that is a file read as an empty directory")
++	}
++	if err := os.Symlink(dir, filepath.Join(dir, "keys-link")); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := staleMinting(filepath.Join(dir, "keys-link"), true); err == nil {
++		t.Fatal("a symlinked unit-keys directory was swept through")
++	}
++}
++
++// TestARefusalThatCannotRemoveItsKeySaysSo: a refused add whose minted key can't be removed must not say it left nothing.
++// Its outcome names the path and the error and says the key is left behind; runUnitEnrol exits 2 on every refusal.
++func TestARefusalThatCannotRemoveItsKeySaysSo(t *testing.T) {
++	dir := t.TempDir()
++	keyDir := filepath.Join(dir, "unit-keys")
++	minting := mintingPath(keyDir, "x.service", 1)
++	// A non-empty directory under the minting name: os.Remove fails whoever runs the test (root ignores modes).
++	if err := os.MkdirAll(filepath.Join(minting, "inside"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	said := refusedOutcome("AUTH_DENIED: identity.add is not held by this key", minting, keyDir, true)
++	if !strings.Contains(said, minting) || !strings.Contains(said, "could not be removed") || !strings.Contains(said, "left behind") ||
++		strings.Contains(said, "nothing minted or recorded") {
++		t.Fatalf("an unremoved key's refusal says %q", said)
++	}
++	if gone, err := absent(keyDir); gone || err != nil {
++		t.Fatalf("unit-keys holding the unremoved key went (%v)", err)
++	}
++
++	// The clean case: the key and the directory this run made go, and the line says nothing was left.
++	clean := filepath.Join(dir, "fresh-keys")
++	if err := os.Mkdir(clean, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	minted := mintingPath(clean, "x.service", 1)
++	if _, err := seatkey.Mint(minted); err != nil {
++		t.Fatal(err)
++	}
++	said = refusedOutcome("AUTH_DENIED", minted, clean, true)
++	if !strings.Contains(said, "nothing minted or recorded") {
++		t.Fatalf("a clean refusal says %q", said)
++	}
++	if gone, err := absent(clean); !gone || err != nil {
++		t.Fatalf("the unit-keys directory the run made is still there (%v)", err)
++	}
++}
++
++// TestFleetUnitEnrolIsReachableFromTheFront pins the seam the 12-12 port missed: runUnitEnrol was compiled in and tested
++// directly, but no row of the front named `fleet unit enrol` and isDomainVerb never named "unit", so `fleet unit enrol`
++// answered "unknown command" (exit 3) and `fleetc unit enrol` "unknown verb unit" (exit 2) on the live release. The
++// front's own table reader routes the spelling to this client's handler, and the bare client's dispatch takes the verb.
++func TestFleetUnitEnrolIsReachableFromTheFront(t *testing.T) {
++	release := t.TempDir()
++	if err := os.WriteFile(filepath.Join(release, routesFile), []byte("{}"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	table, err := readRoutes(release)
++	if err != nil {
++		t.Fatal(err)
++	}
++	verb, route := table.route("fleet", []string{"unit", "enrol", "x.service", "--name", "x"})
++	if verb != "fleet unit enrol" || route != routeNew {
++		t.Fatalf("fleet unit enrol routes as %q -> %q, want \"fleet unit enrol\" -> %q", verb, route, routeNew)
++	}
++	if _, ok := routeHandlers[verb]; !ok {
++		t.Fatalf("no route handler serves %q", verb)
++	}
++	if !isDomainVerb("unit") {
++		t.Fatal("fleetc unit enrol: isDomainVerb does not take \"unit\", so runDomain's unit case is unreachable")
++	}
++}
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index 3750f18..a494209 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -845,7 +845,8 @@ func isDomainVerb(verb string) bool {
+ 		"settings-version", "settings-set", "settings-revert",
+ 		"settings-snapshot", "settings-effective", "settings-explain",
+ 		"settings-stamped", "events-append", "events-tail",
+-		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke", "session-open", "records-attest":
++		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke", "session-open", "records-attest",
++		"unit":
+ 		return true
+ 	}
+ 	return false
+@@ -877,6 +878,12 @@ func runDomain(verb string, args []string) {
+ 		runEventsAppend(args)
+ 	case "events-tail":
+ 		runEventsTail(args)
++	case "unit":
++		if len(args) < 2 || args[0] != "enrol" {
++			fmt.Fprintln(os.Stderr, "usage: fleet unit enrol <unit> [--name N] [--apply]")
++			os.Exit(2)
++		}
++		runUnitEnrol(args[1:])
+ 	case "identity-add":
+ 		runIdentityAdd(args)
+ 	case "identity-grant":
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index a55caf0..bfa21a0 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -218,6 +218,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fleet settings revert":      settingsAs("revert"),
+ 	"fleet identity grant":       servedBy(runIdentityGrant),
+ 	"fleet identity reconcile":   servedBy(runIdentityReconcile),
++	"fleet unit enrol":           servedBy(runUnitEnrol),
+ 	"fleet identity free-slots":  serveCLI("identity", "free-slots"),
+ 	// Fab's words whose record the fleet service holds: the fleet socket, never fabd.
+ 	"fab goal":               servedBy(ownerVerb("fab goal")),
+diff --git a/cmd/fleet/unitenrol.go b/cmd/fleet/unitenrol.go
+new file mode 100644
+index 0000000..e704b1b
+--- /dev/null
++++ b/cmd/fleet/unitenrol.go
+@@ -0,0 +1,531 @@
++package main
++
++// `fleet unit enrol <unit> [--name N] [--apply]` — gen3 `scripts/unit_identity.py enrol` (:961-1005) as a verb.
++//
++// unitkey.go already READS an enrolment: a process the kernel places in a unit's cgroup takes that unit's key out of the
++// fleet global dir's unit-identities.json. Nothing in gen5 WROTE that file, which is why a unit's `fleet chat post` had no
++// key and the front refused it "no seat key" (the qwen4 gate's code-2 chat lines, fleet/446).
++//
++// Four steps. Gen3 (`enrol`, unit_identity.py:976-986) minted the key at its place and then asked identity.add, so a caller
++// without that grant was refused AFTER the mint and left a key nobody recorded (live 12-15 00:57Z, a seat key: "AUTH_DENIED:
++// identity.add is not held by this key" beside a fresh unit-keys/<unit>.json). Here the key reaches its place only once the
++// front has taken it (ledger/divergences.jsonl unit-enrol-refused-add-leaves-no-key):
++//  1. mint the unit's key BESIDE its place (unit-keys/.<unit>.json.<pid>.minting), 0600 and O_EXCL, after checking for
++//     interrupted placements (a dead writer does not prove the front refused the add);
++//  2. record it at the front through identity.add (fleetd-seats duty.rs, already served), kind human, with `units.grants` as
++//     the front's settings door answers it, refused unless it is a non-empty list naming nothing a unit never holds. A
++//     refusal removes the minted key (and a unit-keys directory this run made), so a refused enrolment leaves nothing, or
++//     says which path it could not remove and exits non-zero, never ENROLLED; an
++//     add the front took, or one whose outcome is unknown (a lost reply, a handler deadline), links the key into its place,
++//     never over a key that appeared meanwhile, so a rerun reuses it under the same idempotence key;
++//  3. ask the front who it attests that key as, and REFUSE to record any other name;
++//  4. write unit-identities.json atomically in the shape unitkey.go parses.
++//
++// It does not guess. A key file holding only a revoked identity's public half, and a kept public half for a unit whose key
++// lives on another host, are both refused with gen3's own remedy rather than overwritten.
++
++import (
++	"encoding/json"
++	"errors"
++	"flag"
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/envhome"
++	"github.com/akapug/fleet/client/internal/proto"
++	"github.com/akapug/fleet/client/internal/seatkey"
++)
++
++const (
++	// unitEnrolKind is gen3 `KIND` (unit_identity.py:69): identity.add's kind for a caller with no seat.
++	unitEnrolKind = "human"
++	// unitGrantsKey is gen3 `GRANTS_SETTING` (unit_identity.py:62).
++	unitGrantsKey = "units.grants"
++	// unitKeyDir sits under the fleet global dir. unitkey.go accepts any absolute key path, so this verb chooses the
++	// location once and records it; gen3 keeps keys beside the identities file.
++	unitKeyDir = "unit-keys"
++	// unitHalfDir is gen3 `HALF_DIR`: public halves of keys that live on another host.
++	unitHalfDir = "unit-halves"
++)
++
++// unitIdentitiesPath is unitkey.go's own file, from its own constant: the reader and this writer cannot drift.
++func unitIdentitiesPath(global string) string { return filepath.Join(global, unitIdentities) }
++
++// unitLabel is gen3 unit_identity.py LABEL (seatauth.LABEL less `/`): an identity's name, also a file name under unit-halves.
++var unitLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
++
++// unitNever is gen3 unit_identity.py NEVER: what a unit never holds, whatever `units.grants` says.
++var unitNever = []string{"meld.block", "seats.manage", "settings.set", "settings.scoped_set", "settings.revert", "identity.add",
++	"identity.revoke", "identity.bind", "identity.rename", "chat.read_any_lane", "history.rewind"}
++
++// validUnitName is unitOf's own rule (unitkey.go): a leaf systemd .service name, the only shape the reader ever looks up. It is
++// also a file name under unit-keys, so anything with a path separator, a NUL or another suffix is refused, never joined.
++func validUnitName(unit string) bool {
++	return !strings.ContainsAny(unit, "/\x00") && strings.HasSuffix(unit, ".service") && unit != ".service"
++}
++
++// unitKeyPublic is the public half of the existing key file at path, proved: the file itself (never a symlink, never anything
++// but a regular file), a seed that derives the public half it records (seatkey.Load), and so a 64-hex public key. A file with
++// no seed is a revoked identity's public half, which gen3 refuses to reuse (`enrol`, :964-967).
++func unitKeyPublic(path string) (string, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return "", err
++	}
++	if !info.Mode().IsRegular() {
++		return "", fmt.Errorf("%s is not a regular file (a symlink or a special file): a unit's key is the file itself", path)
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return "", err
++	}
++	var doc struct {
++		SeedHex string `json:"seed_hex"`
++	}
++	if err := json.Unmarshal(raw, &doc); err != nil {
++		return "", fmt.Errorf("%s is not a key file", filepath.Base(path))
++	}
++	if doc.SeedHex == "" {
++		return "", fmt.Errorf("%s holds only the public half of a revoked identity, kept so its rows still verify: "+
++			"re-enrol under a new --name, or restore it first (mv %s.revoked %s)", filepath.Base(path), path, path)
++	}
++	key, err := seatkey.Load(path)
++	if err != nil {
++		return "", err
++	}
++	if !isLowerHex64(key.Public) {
++		return "", fmt.Errorf("%s names no 64-hex public key", filepath.Base(path))
++	}
++	return key.Public, nil
++}
++
++// addRefused says identity.add answered a refusal the front decided: nothing was recorded, so a key minted for it is
++// removed. A transport error and an answer whose outcome is unknown (handler_deadline, backend_outcome_unknown, as
++// formatOpRefusal reads them) are not refusals: the front may hold the key, so it is kept for a rerun to reuse.
++func addRefused(resp proto.Response, err error) bool {
++	return err == nil && !resp.OK && resp.Error != "handler_deadline" && resp.Error != "backend_outcome_unknown"
++}
++
++// placeMinted moves a key minted beside its place into it: a hard link, which never lands over a key that appeared
++// meanwhile (EEXIST), then the minting name goes. placed says the key is in its place, which stays true when only the
++// minting name could not be removed afterwards.
++func placeMinted(minting, keyPath string) (placed bool, err error) {
++	if err := os.Link(minting, keyPath); err != nil {
++		return false, err
++	}
++	return true, os.Remove(minting)
++}
++
++// discardMinted removes a key minted for an add the front refused, and the unit-keys directory this run made (rmdir: only
++// when empty, never a key another enrolment put there meanwhile). It answers what it could not remove, naming the path,
++// so a refusal never claims to have left nothing when it did.
++func discardMinted(minting, keyDir string, madeDir bool) error {
++	if err := os.Remove(minting); err != nil && !errors.Is(err, os.ErrNotExist) {
++		return fmt.Errorf("the minted key at %s could not be removed (%v)", minting, err)
++	}
++	if madeDir {
++		if err := os.Remove(keyDir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) &&
++			!errors.Is(err, syscall.EEXIST) {
++			return fmt.Errorf("the unit-keys directory this run made at %s could not be removed (%v)", keyDir, err)
++		}
++	}
++	return nil
++}
++
++// refusedOutcome is the line a refused identity.add ends on, after its minted key is discarded: "nothing minted or
++// recorded" only when the discard left nothing; otherwise the path that needs reconciliation. The
++// caller exits non-zero either way.
++func refusedOutcome(refusal, minting, keyDir string, madeDir bool) string {
++	if err := discardMinted(minting, keyDir, madeDir); err != nil {
++		return refusal + "; " + err.Error() + ": nothing recorded, but it is left behind; reconcile before retrying"
++	}
++	return refusal + "; the minted key is removed: nothing minted or recorded"
++}
++
++// mintingPath is where a fresh key is minted, beside its place, until identity.add's answer decides it.
++func mintingPath(keyDir, unit string, pid int) string {
++	return filepath.Join(keyDir, fmt.Sprintf(".%s.json.%d.minting", unit, pid))
++}
++
++// mintingName matches mintingPath's file names and captures the unit and the minting run's pid.
++var mintingName = regexp.MustCompile(`^\.(.+)\.json\.([0-9]{1,10})\.minting$`)
++
++// pidRuns says a process with this pid may still run (kill 0, gen3 land/station.py _alive): EPERM is another uid's live
++// process, and any answer but ESRCH counts as running, so a file is never reclaimed from a writer that may still hold it.
++// A zombie answers as running too, until it is reaped.
++func pidRuns(pid int) bool {
++	if pid <= 0 {
++		return true // kill(0) and kill(-n) signal process groups: never a judgement about one writer
++	}
++	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
++}
++
++// staleMinting runs before this process mints, so a staging name with our pid is from a previous run.
++// A dead writer could have stopped on either side of the remote commit. Only a completed local link
++// proves its staging name redundant. Never open either file or infer a refusal from a missing final file.
++func staleMinting(keyDir string, apply bool) (stale, failed []string, err error) {
++	// The directory itself, never through a symlink: unitKeyDirReady refuses one, and a sweep through it would remove
++	// files somewhere this verb does not own.
++	info, err := os.Lstat(keyDir)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil, nil, nil
++	}
++	if err != nil {
++		return nil, nil, err
++	}
++	if !info.IsDir() {
++		return nil, nil, fmt.Errorf("not a directory (a symlink or a file)")
++	}
++	entries, err := os.ReadDir(keyDir)
++	if err != nil {
++		return nil, nil, err
++	}
++	for _, entry := range entries {
++		found := mintingName.FindStringSubmatch(entry.Name())
++		if found == nil {
++			continue
++		}
++		pid, perr := strconv.Atoi(found[2])
++		if perr != nil || (pid != os.Getpid() && pidRuns(pid)) {
++			continue
++		}
++		path := filepath.Join(keyDir, entry.Name())
++		stage, serr := os.Lstat(path)
++		if errors.Is(serr, os.ErrNotExist) {
++			continue // another sweep has already removed this name
++		}
++		final, ferr := os.Lstat(filepath.Join(keyDir, found[1]+".json"))
++		if !validUnitName(found[1]) || serr != nil || ferr != nil || !stage.Mode().IsRegular() || !final.Mode().IsRegular() || !os.SameFile(stage, final) {
++			failed = append(failed, path+" (placement unconfirmed; staging preserved)")
++			continue
++		}
++		stale = append(stale, path)
++		if !apply {
++			continue
++		}
++		if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
++			failed = append(failed, fmt.Sprintf("%s (%v)", path, rerr))
++		}
++	}
++	return stale, failed, nil
++}
++
++func isLowerHex64(s string) bool {
++	if len(s) != 64 {
++		return false
++	}
++	for _, c := range s {
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
++			return false
++		}
++	}
++	return true
++}
++
++// absent says path is not there, and refuses anything it cannot prove absent: an Lstat error other than ErrNotExist (a
++// permission, an I/O fault) is never read as "no file", so it can't lead to a mint beside a key that is there.
++func absent(path string) (bool, error) {
++	_, err := os.Lstat(path)
++	switch {
++	case err == nil:
++		return false, nil
++	case errors.Is(err, os.ErrNotExist):
++		return true, nil
++	default:
++		return false, err
++	}
++}
++
++// unitKeyDirReady makes <global>/unit-keys 0700 when a fresh host has none, and refuses one that is a symlink or not a
++// directory: a key is minted only into the directory this verb owns.
++func unitKeyDirReady(dir string) error {
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return err
++	}
++	info, err := os.Lstat(dir)
++	if err != nil {
++		return err
++	}
++	if !info.IsDir() {
++		return fmt.Errorf("%s is not a directory (a symlink or a file): no key is minted through it", dir)
++	}
++	return nil
++}
++
++// readUnitIdentities is the units map, empty when the file is not there yet.
++func readUnitIdentities(global string) (map[string]unitRecord, error) {
++	raw, err := os.ReadFile(unitIdentitiesPath(global))
++	if errors.Is(err, os.ErrNotExist) {
++		return map[string]unitRecord{}, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	var doc struct {
++		Units map[string]unitRecord `json:"units"`
++	}
++	if err := json.Unmarshal(raw, &doc); err != nil {
++		return nil, fmt.Errorf("%s is not JSON", unitIdentities)
++	}
++	if doc.Units == nil {
++		doc.Units = map[string]unitRecord{}
++	}
++	return doc.Units, nil
++}
++
++// writeUnitIdentities replaces the file atomically: a same-directory tmp, fsynced, renamed over. Gen3 writes it indent=1,
++// sort_keys, 0600 (`write_identities`, :638-647); MarshalIndent with one space and a map both sort and indent, and the
++// file's mode is set at creation.
++func writeUnitIdentities(global string, units map[string]unitRecord) error {
++	if err := os.MkdirAll(global, 0o700); err != nil {
++		return err
++	}
++	body, err := json.MarshalIndent(struct {
++		Units map[string]unitRecord `json:"units"`
++	}{units}, "", " ")
++	if err != nil {
++		return err
++	}
++	path := unitIdentitiesPath(global)
++	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
++	fd, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		return err
++	}
++	if _, err := fd.Write(append(body, '\n')); err == nil {
++		err = fd.Sync()
++	}
++	if cerr := fd.Close(); err == nil {
++		err = cerr
++	}
++	if err != nil {
++		os.Remove(tmp)
++		return err
++	}
++	return os.Rename(tmp, path)
++}
++
++// unitGrants is `units.grants` as the front's settings door answers it (settings.get, the read `fleet settings get` makes):
++// units.grants is a fleet setting, and fleetd folds the operator's value over the catalog. Gen3's `grants`
++// (unit_identity.py:945-952): a non-empty list of capability words, none of them one a unit never holds (NEVER), in the
++// setting's order. Anything else refuses the enrolment before a key is minted. It never answers an empty or null list:
++// identity.add takes an omitted or null list as "the estate's default grants", which are a seat's, not a unit's.
++func unitGrants(sockPath, keyFile string, timeoutMs int) ([]string, error) {
++	timeout := time.Duration(opTimeoutMs(sockPath, "settings.get", timeoutMs)) * time.Millisecond
++	resp, err := callOp(sockPath, keyFile, timeout, proto.Request{Op: "settings.get", Fields: map[string]any{"key": unitGrantsKey}})
++	if err != nil {
++		return nil, fmt.Errorf("%s is unreadable: %v", unitGrantsKey, err)
++	}
++	if !resp.OK {
++		return nil, fmt.Errorf("%s is unreadable: %s", unitGrantsKey, resp.Text())
++	}
++	var answer struct {
++		Value any `json:"value"`
++	}
++	if err := json.Unmarshal(resp.Data, &answer); err != nil {
++		return nil, fmt.Errorf("%s is unreadable: settings.get answer: %v", unitGrantsKey, err)
++	}
++	items, ok := answer.Value.([]any)
++	if !ok || len(items) == 0 {
++		return nil, fmt.Errorf("%s isn't a non-empty list of fleetd capabilities: %v", unitGrantsKey, answer.Value)
++	}
++	seen := map[string]bool{}
++	var out []string
++	for _, item := range items {
++		word, ok := item.(string)
++		if !ok || word == "" || strings.ContainsAny(word, ", \t\n") {
++			return nil, fmt.Errorf("%s isn't a non-empty list of fleetd capabilities: %v", unitGrantsKey, answer.Value)
++		}
++		if !seen[word] {
++			seen[word] = true
++			out = append(out, word)
++		}
++	}
++	var wider []string
++	for _, word := range out {
++		for _, never := range unitNever {
++			if word == never {
++				wider = append(wider, word)
++			}
++		}
++	}
++	if len(wider) > 0 {
++		return nil, fmt.Errorf("%s names %s, which a unit never holds: a unit did none of that on the old release",
++			unitGrantsKey, strings.Join(wider, ", "))
++	}
++	return out, nil
++}
++
++// unitAttested is the name the front attests keyFile as, through the same session.whoami the chat facts use.
++func unitAttested(sockPath string, timeoutMs int, keyFile string) (string, string) {
++	// timeoutMs is the flag's value, -1 unless --timeout was given: the op's own deadline resolves it, as callAndPrint does.
++	timeout := time.Duration(opTimeoutMs(sockPath, "session.whoami", timeoutMs)) * time.Millisecond
++	resp, err := callOp(sockPath, keyFile, timeout, proto.Request{Op: "session.whoami", Fields: map[string]any{}})
++	if err != nil {
++		return "", err.Error()
++	}
++	if !resp.OK {
++		return "", resp.Text()
++	}
++	var who struct {
++		Name string `json:"name"`
++	}
++	if err := json.Unmarshal(resp.Data, &who); err != nil {
++		return "", "session.whoami answer: " + err.Error()
++	}
++	return who.Name, ""
++}
++
++func runUnitEnrol(args []string) {
++	fs := flag.NewFlagSet("unit-enrol", flag.ExitOnError)
++	sockPath, timeoutMs, keyFile := domainFlags(fs)
++	name := fs.String("name", "", "the name to enrol the unit under (default: the unit's own name)")
++	apply := fs.Bool("apply", false, "mint the key and record it (without it, says what it would do)")
++	// positionalArg binds flags on either side of the unit, as gen3's argparse did: `enrol x.service --name x` is the
++	// spelling the usage line teaches, and a single Parse would stop at x.service and read --name as a second positional.
++	unit := positionalArg(fs, args, "usage: fleet unit enrol <unit> [--name N] [--apply]")
++	if *name == "" {
++		*name = unit
++	}
++	fail := func(format string, a ...any) {
++		fmt.Fprintf(os.Stderr, "fleet unit enrol: "+format+"\n", a...)
++		os.Exit(2)
++	}
++	// Both words become file names (unit-keys/<unit>.json, unit-halves/<name>.json): refused before any path is built.
++	if !validUnitName(unit) {
++		fail("%q is not a systemd service unit's name (a leaf NAME.service, the name unitkey.go looks up); nothing written", unit)
++	}
++	if !unitLabel.MatchString(*name) {
++		fail("--name %q is no plain name for an identity (%s); nothing written", *name, unitLabel)
++	}
++	global, err := envhome.GlobalDir()
++	if err != nil {
++		fail("%v", err)
++	}
++	keyDir := filepath.Join(global, unitKeyDir)
++	keyPath := filepath.Join(keyDir, unit+".json")
++
++	// A kept public half means this unit's key lives on another host. Minting one here would give the unit a second
++	// identity, and its rows on the other host would stop verifying. Anything that can't be proved absent refuses too.
++	kept := filepath.Join(global, unitHalfDir, *name+".json")
++	if gone, err := absent(kept); err != nil {
++		fail("%s can't be read (%v): nothing minted", kept, err)
++	} else if !gone {
++		fail("%s keeps a public half for %s: its key lives on another host, so no key is minted here; move the half aside first", kept, *name)
++	}
++
++	missing, err := absent(keyPath)
++	if err != nil {
++		fail("%s can't be read (%v): nothing minted", keyPath, err)
++	}
++	exists := !missing
++	var public string
++	if exists {
++		if public, err = unitKeyPublic(keyPath); err != nil {
++			fail("%v", err)
++		}
++	}
++	grants, err := unitGrants(*sockPath, *keyFile, *timeoutMs)
++	if err != nil {
++		fail("%v; nothing minted or recorded", err)
++	}
++	// Stop before any new enrolment if an interrupted write still needs reconciliation.
++	stale, failed, err := staleMinting(keyDir, *apply)
++	if err != nil {
++		fail("%s can't be read (%v): nothing minted", keyDir, err)
++	}
++	if len(failed) > 0 {
++		fail("reconcile interrupted enrolment before retrying: %s; nothing minted", strings.Join(failed, ", "))
++	}
++	for _, path := range stale {
++		if *apply {
++			fmt.Printf("RECLAIMED %s: a redundant staging link\n", path)
++		} else {
++			fmt.Printf("WOULD RECLAIM %s: a redundant staging link\n", path)
++		}
++	}
++
++	if !*apply {
++		verb := "WOULD MINT a key for"
++		if exists {
++			verb = "WOULD USE its existing key for"
++		}
++		fmt.Printf("%s %s as %s: %s, identity.add kind %s with %s; writes nothing\n",
++			verb, unit, *name, keyPath, unitEnrolKind, strings.Join(grants, ","))
++		return
++	}
++
++	// A fresh key is minted beside its place and moves into it only once the front has taken it (step 1 and 2 above).
++	minting, madeDir := "", false
++	if !exists {
++		if madeDir, err = absent(keyDir); err != nil {
++			fail("%s can't be read (%v): nothing minted", keyDir, err)
++		}
++		if err := unitKeyDirReady(keyDir); err != nil {
++			fail("%v", err)
++		}
++		minting = mintingPath(keyDir, unit, os.Getpid())
++		if public, err = seatkey.Mint(minting); err != nil {
++			fail("%v", err)
++		}
++	}
++
++	// identity.add is the front's own door, the one `fleet identity add` calls. The key is the operation's idempotence
++	// key: asking again after a lost reply is the same enrolment, not a second identity.
++	req := proto.Request{Op: "identity.add", Fields: map[string]any{
++		"kind": unitEnrolKind, "name": *name, "public_key": public, "capabilities": grants,
++		"key": "unit:" + unit + ":" + public[:16],
++	}}
++	resp, err := callOp(*sockPath, *keyFile, time.Duration(opTimeoutMs(*sockPath, req.Op, *timeoutMs))*time.Millisecond, req)
++	if minting != "" {
++		if addRefused(resp, err) {
++			fmt.Fprintln(os.Stderr, refusedOutcome(formatOpRefusal(req, resp), minting, keyDir, madeDir))
++			os.Exit(2)
++		}
++		if placed, perr := placeMinted(minting, keyPath); perr != nil {
++			if placed {
++				fail("the key took its place at %s, but its minting name %s could not be removed (%v): nothing recorded; "+
++					"a rerun reclaims the name and records the key", keyPath, minting, perr)
++			}
++			fail("the front took (or may have taken) the key minted at %s, but it can't take its place (%v): nothing recorded; "+
++				"staging preserved; reconcile before retrying", minting, perr)
++		}
++	}
++	if err != nil {
++		fmt.Fprintln(os.Stderr, formatOpError(req, err))
++		os.Exit(2)
++	}
++	if !resp.OK {
++		fmt.Fprintln(os.Stderr, formatOpRefusal(req, resp))
++		os.Exit(2)
++	}
++	if len(resp.Data) > 0 {
++		fmt.Println(string(resp.Data))
++	}
++
++	// The record must name the identity the front knows. A mismatch here would be recorded and then silently refuse every
++	// post the unit makes, which is the failure this whole verb exists to end.
++	attested, why := unitAttested(*sockPath, *timeoutMs, keyPath)
++	if attested == "" || !strings.EqualFold(attested, *name) {
++		fmt.Fprintf(os.Stderr, "fleet unit enrol: enrolled, but the front attests the key as %q (%s); nothing recorded\n", attested, why)
++		os.Exit(2)
++	}
++
++	units, err := readUnitIdentities(global)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "fleet unit enrol: %v\n", err)
++		os.Exit(2)
++	}
++	units[unit] = unitRecord{Name: *name, Key: keyPath}
++	if err := writeUnitIdentities(global, units); err != nil {
++		fmt.Fprintf(os.Stderr, "fleet unit enrol: %v\n", err)
++		os.Exit(2)
++	}
++	fmt.Printf("ENROLLED %s: the front attests %s; recorded in %s\n", unit, attested, unitIdentitiesPath(global))
++}
+diff --git a/internal/seatkey/mint.go b/internal/seatkey/mint.go
+new file mode 100644
+index 0000000..4f6cf4f
+--- /dev/null
++++ b/internal/seatkey/mint.go
+@@ -0,0 +1,49 @@
++package seatkey
++
++import (
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"time"
++)
++
++// Mint writes a NEW key at path in fleet's own `<seat>.json` shape — `{"seed_hex", "public_key_hex", "created_at"}` —
++// 0600 and created, never over a file that appeared meanwhile. It returns the public half as hex.
++//
++// This is gen3 `seatauth.mint_key_file` (: a 64-byte master, the BLAKE3 seed derivation, then the file), and it is the
++// one production writer of that shape: `Load` above only ever reads one. The seed never leaves this package.
++//
++// `key.O_EXCL` is the point, not a detail: two enrolments racing must not have the second overwrite the first unit's
++// key, which would silently orphan the identity the front already recorded.
++func Mint(path string) (string, error) {
++	master := make([]byte, 64)
++	if _, err := rand.Read(master); err != nil {
++		return "", fmt.Errorf("mint %s: %w", filepath.Base(path), err)
++	}
++	signer := ed25519.NewKeyFromSeed(deriveKey(sdkKeyPath, master))
++	public := hex.EncodeToString(signer.Public().(ed25519.PublicKey))
++	fd, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		return "", fmt.Errorf("mint %s: %w", filepath.Base(path), err)
++	}
++	body, err := json.Marshal(map[string]any{"seed_hex": hex.EncodeToString(master), "public_key_hex": public, "created_at": float64(time.Now().Unix())})
++	if err != nil {
++		fd.Close()
++		return "", err
++	}
++	if _, err := fd.Write(append(body, '\n')); err != nil {
++		fd.Close()
++		os.Remove(path)
++		return "", err
++	}
++	if err := fd.Sync(); err != nil {
++		fd.Close()
++		os.Remove(path)
++		return "", err
++	}
++	return public, fd.Close()
++}

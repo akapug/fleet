@@ -1,0 +1,786 @@
+//! Bounded TTL page cache, RAII post-write invalidation, page latency metrics (`page_times`),
+//! and HTML weight/budget enforcement (`page_weight` / `over_budget`).
+
+use crate::backing::PageData;
+use crate::registry::{ACTUATOR_ROUTES, CHAT_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES, MODEL_ROUTES};
+use crate::settings::{ConsoleSettings, PageBudgets};
+use fleetd_infra::time::UtcTimestamp;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+struct MemoEntry {
+    key: String,
+    data: PageData,
+    filled_at: Instant,
+    read_at: Option<UtcTimestamp>,
+    approx_bytes: usize,
+    reread: bool,
+    generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct JsonCacheEntry {
+    cache_key: (String, bool),
+    generation: u64,
+    status: u16,
+    body: Vec<u8>,
+}
+
+struct CacheState {
+    memo: VecDeque<MemoEntry>,
+    memo_bytes: usize,
+    next_gen: u64,
+    inflight: BTreeMap<String, u64>,
+    next_claim: u64,
+    json: VecDeque<JsonCacheEntry>,
+    json_bytes: usize,
+}
+
+/// Outcome of looking up a held page in [`PageCache`] for stale-while-revalidate serving.
+pub enum CacheLookup {
+    /// Entry is present and within TTL; serve immediately with no fill.
+    Fresh(PageData, u64),
+    /// Entry is present past TTL; serve immediately and refresh off-request when `claim` is `Some`.
+    Stale {
+        data: PageData,
+        generation: u64,
+        claim: Option<u64>,
+    },
+    /// Entry is absent or caching is disabled (`ttl_s <= 0`).
+    Miss,
+}
+
+/// Bounded TTL cache for console page reads and encoded `?format=json` payloads.
+pub struct PageCache {
+    max_entries: usize,
+    max_memo_bytes: usize,
+    max_json_bytes: usize,
+    kept_prefixes: Vec<String>,
+    state: Mutex<CacheState>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn key_matches(key: &str, wanted: &BTreeSet<&str>) -> bool {
+    wanted.iter().any(|k| key == *k || key.strip_prefix(*k).is_some_and(|r| r.starts_with(':')))
+}
+
+impl CacheState {
+    fn promote_memo(&mut self, pos: usize) -> Option<(PageData, u64)> {
+        let mut entry = self.memo.remove(pos)?;
+        entry.reread = true;
+        let out = (entry.data.clone(), entry.generation);
+        self.memo.push_back(entry);
+        Some(out)
+    }
+
+    fn remove_memo_at(&mut self, pos: usize) -> Option<MemoEntry> {
+        let old = self.memo.remove(pos)?;
+        self.memo_bytes = self.memo_bytes.saturating_sub(old.approx_bytes);
+        Some(old)
+    }
+
+    fn drop_memo(&mut self, mut pred: impl FnMut(&MemoEntry) -> bool) {
+        let bytes = &mut self.memo_bytes;
+        self.memo.retain(|e| {
+            if pred(e) {
+                *bytes = bytes.saturating_sub(e.approx_bytes);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn remove_json_at(&mut self, pos: usize) -> Option<JsonCacheEntry> {
+        let old = self.json.remove(pos)?;
+        self.json_bytes = self.json_bytes.saturating_sub(old.body.len());
+        Some(old)
+    }
+
+    fn drop_json(&mut self, mut pred: impl FnMut(&JsonCacheEntry) -> bool) {
+        let bytes = &mut self.json_bytes;
+        self.json.retain(|e| {
+            if pred(e) {
+                *bytes = bytes.saturating_sub(e.body.len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+impl PageCache {
+    pub fn from_settings(settings: &ConsoleSettings) -> Self {
+        Self {
+            max_entries: settings.max_memo_entries.max(1),
+            max_memo_bytes: settings.memo_max_bytes.max(1024),
+            max_json_bytes: settings.json_cache_max_bytes.max(1024),
+            kept_prefixes: settings.memo_kept_prefixes.clone(),
+            state: Mutex::new(CacheState {
+                memo: VecDeque::new(), memo_bytes: 0, next_gen: 1,
+                inflight: BTreeMap::new(), next_claim: 1,
+                json: VecDeque::new(), json_bytes: 0,
+            }),
+        }
+    }
+
+    /// Return a cached `(PageData, generation)` if present and within `ttl_s`.
+    /// A hit marks the entry as `reread` and moves it to the MRU end.
+    pub fn get(&self, key: &str, ttl_s: f64) -> Option<(PageData, u64)> {
+        if ttl_s <= 0.0 { return None; }
+        let ttl = fleetd_infra::time::safe_duration_secs(ttl_s);
+        let mut st = self.state.lock().ok()?;
+        let pos = st.memo.iter().position(|e| e.key == key)?;
+        if st.memo[pos].filled_at.elapsed() > ttl { return None; }
+        st.promote_memo(pos)
+    }
+
+    /// Look up `key` for stale-while-revalidate serving (gen3 `Console.cached`):
+    /// a fresh entry answers directly, a stale entry answers immediately while claiming at most
+    /// one off-request background fill for `key`, and a cold miss returns [`CacheLookup::Miss`].
+    pub fn lookup(&self, key: &str, ttl_s: f64) -> CacheLookup {
+        if ttl_s <= 0.0 { return CacheLookup::Miss; }
+        let ttl = fleetd_infra::time::safe_duration_secs(ttl_s);
+        let mut st = lock(&self.state);
+        let Some(pos) = st.memo.iter().position(|e| e.key == key) else { return CacheLookup::Miss; };
+        let fresh = st.memo[pos].filled_at.elapsed() <= ttl;
+        let Some((data, generation)) = st.promote_memo(pos) else { return CacheLookup::Miss; };
+        if fresh { return CacheLookup::Fresh(data, generation); }
+        let claim = (!st.inflight.contains_key(key)).then(|| {
+            let id = st.next_claim;
+            st.next_claim = st.next_claim.saturating_add(1);
+            st.inflight.insert(key.to_owned(), id);
+            id
+        });
+        CacheLookup::Stale { data, generation, claim }
+    }
+
+    /// Whether the held entry for `key` found nothing at all: what was absent at the last look may be there now.
+    pub(crate) fn holds_nothing(&self, key: &str) -> bool {
+        lock(&self.state).memo.iter().any(|e| e.key == key && e.data.found_nothing())
+    }
+
+    /// Commit an off-request background fill if its claim was not superseded by a write invalidation.
+    pub fn finish_fill(&self, key: String, claim: u64, data: PageData) -> bool {
+        let (approx_bytes, kept) = (estimate_page_bytes(&data).max(64), self.is_kept(&key));
+        let mut st = lock(&self.state);
+        if st.inflight.get(&key) != Some(&claim) { return false; }
+        st.inflight.remove(&key);
+        self.put_locked(&mut st, key, data, approx_bytes, kept);
+        true
+    }
+
+    /// Release an in-flight fill claim on cancellation or unwind without replacing the held entry.
+    pub fn cancel_fill(&self, key: &str, claim: u64) {
+        let mut st = lock(&self.state);
+        if st.inflight.get(key) == Some(&claim) { st.inflight.remove(key); }
+    }
+
+    /// Insert or replace a cached page read, enforcing entry and byte bounds.
+    pub fn put(&self, key: String, data: PageData) -> u64 {
+        let (approx_bytes, kept) = (estimate_page_bytes(&data).max(64), self.is_kept(&key));
+        let mut st = lock(&self.state);
+        st.inflight.remove(&key);
+        self.put_locked(&mut st, key, data, approx_bytes, kept)
+    }
+
+    /// Wall-clock time when `key`'s held answer was read (gen3 `Console.read_at`), or `None` if absent.
+    pub fn read_at(&self, key: &str) -> Option<UtcTimestamp> {
+        lock(&self.state).memo.iter().find(|e| e.key == key).and_then(|e| e.read_at)
+    }
+
+    fn is_kept(&self, key: &str) -> bool { self.kept_prefixes.iter().any(|p| key.starts_with(p)) }
+
+    fn put_locked(&self, st: &mut CacheState, key: String, data: PageData, approx_bytes: usize, kept: bool) -> u64 {
+        if let Some(pos) = st.memo.iter().position(|e| e.key == key) {
+            st.remove_memo_at(pos);
+        }
+        let gen = st.next_gen;
+        st.next_gen = st.next_gen.saturating_add(1);
+        st.memo.push_back(MemoEntry { key, data, filled_at: Instant::now(), read_at: UtcTimestamp::now(), approx_bytes, reread: kept, generation: gen });
+        st.memo_bytes = st.memo_bytes.saturating_add(approx_bytes);
+        self.evict_memo_locked(st);
+        gen
+    }
+
+    /// Retrieve a cached `?format=json` encoding matching `(page_key, read_only, generation)`.
+    pub fn get_json(&self, page_key: &str, read_only: bool, generation: u64) -> Option<(u16, Vec<u8>)> {
+        let mut st = self.state.lock().ok()?;
+        let pos = st.json.iter().position(|e| e.cache_key.0 == page_key && e.cache_key.1 == read_only)?;
+        if st.json[pos].generation != generation {
+            st.remove_json_at(pos);
+            return None;
+        }
+        let entry = st.json.remove(pos)?;
+        let out = (entry.status, entry.body.clone());
+        st.json.push_back(entry);
+        Some(out)
+    }
+
+    /// Cache an encoded `?format=json` response under `max_json_bytes`.
+    pub fn put_json(&self, page_key: &str, read_only: bool, generation: u64, status: u16, body: Vec<u8>) {
+        if body.len() > self.max_json_bytes { return; }
+        let mut st = lock(&self.state);
+        if let Some(pos) = st.json.iter().position(|e| e.cache_key.0 == page_key && e.cache_key.1 == read_only) {
+            st.remove_json_at(pos);
+        }
+        let len = body.len();
+        st.json.push_back(JsonCacheEntry { cache_key: (page_key.to_owned(), read_only), generation, status, body });
+        st.json_bytes = st.json_bytes.saturating_add(len);
+        while st.json_bytes > self.max_json_bytes {
+            if st.remove_json_at(0).is_none() { break; }
+        }
+    }
+
+    /// Drop explicit memo keys (exact or prefix match with `:`) and clear encoded JSON cache.
+    pub fn forget(&self, keys: &[&str]) {
+        let mut st = lock(&self.state);
+        let wanted: BTreeSet<&str> = keys.iter().copied().collect();
+        st.drop_memo(|e| key_matches(&e.key, &wanted));
+        st.inflight.retain(|key, _| !key_matches(key, &wanted));
+        st.json.clear();
+        st.json_bytes = 0;
+    }
+
+    /// Drop every `chat:` memo entry and the chat JSON cache entries (`fleetd/console.py:829`).
+    fn forget_chat(&self) {
+        let mut st = lock(&self.state);
+        let is_chat = |k: &str| k == "chat" || k.starts_with("chat:");
+        st.drop_memo(|e| is_chat(&e.key));
+        st.inflight.retain(|key, _| !is_chat(key));
+        st.drop_json(|e| e.cache_key.0 == "chat");
+    }
+
+    /// Invalidate all held reads affected by a write route (`fleetd/console.py:1326-1342`).
+    fn invalidate_for_route(&self, path: &str) {
+        if MODEL_ROUTES.contains(&path) { self.forget(&["models", "models-life"]); }
+        if EXPERT_ROUTES.contains(&path) { self.forget(&["experts"]); }
+        if ACTUATOR_ROUTES.contains(&path) { self.forget(&["actuators", "actuators-state", "actuators-digest", "deps-switches", "health"]); }
+        if CHAT_ROUTES.contains(&path) { self.forget_chat(); }
+        if DECIDE_ROUTES.contains(&path) { self.forget(&["on-you", "home"]); }
+    }
+
+    fn evict_memo_locked(&self, st: &mut CacheState) {
+        while st.memo.len() > self.max_entries || st.memo_bytes > self.max_memo_bytes {
+            let victim = st.memo.iter().position(|e| !e.reread).unwrap_or(0);
+            let Some(old) = st.remove_memo_at(victim) else { break; };
+            st.drop_json(|e| e.generation == old.generation);
+        }
+    }
+}
+
+/// RAII guard that retires the cache keys affected by a write when the write finishes,
+/// fails, times out, or unwinds (`fleetd/console.py:_dispatch_write` `finally:` invariant).
+pub struct PostWriteInvalidator { cache: Arc<PageCache>, route: String }
+impl PostWriteInvalidator {
+    pub fn new(cache: Arc<PageCache>, route: impl Into<String>) -> Self { Self { cache, route: route.into() } }
+}
+impl Drop for PostWriteInvalidator { fn drop(&mut self) { self.cache.invalidate_for_route(&self.route); } }
+
+struct FillQueue { jobs: VecDeque<Box<dyn FnOnce() + Send>>, closed: bool, started: bool, handles: Vec<JoinHandle<()>> }
+
+/// Bounded off-request worker pool (`console.fill_workers`) for stale-while-revalidate page fills.
+pub(crate) struct FillPool { workers: usize, max_queued: usize, shared: Arc<(Mutex<FillQueue>, Condvar)> }
+
+impl FillPool {
+    pub(crate) fn new(workers: usize, max_queued: usize) -> Self {
+        Self {
+            workers: workers.max(1), max_queued: max_queued.max(32),
+            shared: Arc::new((Mutex::new(FillQueue { jobs: VecDeque::new(), closed: false, started: false, handles: Vec::new() }), Condvar::new())),
+        }
+    }
+
+    pub(crate) fn submit(&self, job: Box<dyn FnOnce() + Send>) -> bool {
+        let (mx, cvar) = &*self.shared;
+        let mut q = lock(mx);
+        if q.closed || q.jobs.len() >= self.max_queued { return false; }
+        if !q.started {
+            q.started = true;
+            for _ in 0..self.workers {
+                let shared = Arc::clone(&self.shared);
+                if let Ok(h) = thread::Builder::new().name("fleetd-console-fill".into()).spawn(move || loop {
+                    let task = {
+                        let (mx, cvar) = &*shared;
+                        let mut q = lock(mx);
+                        while q.jobs.is_empty() && !q.closed { q = cvar.wait(q).unwrap_or_else(|p| p.into_inner()); }
+                        match q.jobs.pop_front() { Some(j) => j, None => break }
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                }) { q.handles.push(h); }
+            }
+            if q.handles.is_empty() { q.started = false; return false; }
+        }
+        q.jobs.push_back(job);
+        cvar.notify_one();
+        true
+    }
+}
+
+impl Drop for FillPool {
+    fn drop(&mut self) {
+        let handles = {
+            let (mx, cvar) = &*self.shared;
+            let mut q = lock(mx);
+            q.closed = true;
+            q.jobs.clear();
+            cvar.notify_all();
+            std::mem::take(&mut q.handles)
+        };
+        for h in handles { let _ = h.join(); }
+    }
+}
+
+fn estimate_page_bytes(data: &PageData) -> usize {
+    serde_json::to_vec(data).map(|v| v.len()).unwrap_or(64)
+}
+
+#[derive(Clone, Debug)]
+struct DrawSample {
+    wall_ms: f64,
+    stamp_s: f64,
+    queued_ms: Option<f64>,
+    gauge: bool,
+}
+
+/// Walk slice inside `PageTiming`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WalkTiming {
+    pub draws: usize,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub first_at: f64,
+    pub last_at: f64,
+}
+
+/// Per-page timing report matching Gen3 `Console.page_times()` (`fleetd/console.py:1009-1096`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PageTiming {
+    pub draws: usize,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub cold_ms: Option<f64>,
+    pub warmup: usize,
+    pub warmup_p95_ms: Option<f64>,
+    pub stale: usize,
+    pub queue_p95_ms: Option<f64>,
+    pub at: f64,
+    pub window_s: f64,
+    pub start_grace_s: f64,
+    pub first_at: Option<f64>,
+    pub last_at: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub walks: Vec<WalkTiming>,
+}
+
+struct MetricsState {
+    started_at_s: f64,
+    timings_window: usize,
+    all_timings: VecDeque<f64>,
+    cold_ms: BTreeMap<String, f64>,
+    samples: BTreeMap<String, VecDeque<DrawSample>>,
+    walks: VecDeque<(f64, String)>,
+    overweight: BTreeMap<String, BTreeMap<String, OverBudgetEntry>>,
+}
+
+/// Windowed warm samples for one page, separating cold, start-grace warmup, and expired draws.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageWindowSamples {
+    pub(crate) warm_ms: Vec<f64>,
+    pub(crate) cold_ms: Option<f64>,
+    pub(crate) warmup: usize,
+    pub(crate) stale: usize,
+    /// Seconds since the newest held draw (warm, start-grace or expired), so an empty window still says how old its last sample is.
+    pub(crate) newest_age_s: Option<f64>,
+}
+
+/// Tracks page draw latencies, named walks, overweight pages, and listener-queue refusals.
+pub struct PageMetrics {
+    state: Mutex<MetricsState>,
+    /// Connections the bounded listener queue refused before a worker took them (task/13855 r36 cure):
+    /// the accept loop answers each 503 and counts it here so /health shows the refusal.
+    listener_refusals: AtomicU64,
+}
+
+impl PageMetrics {
+    pub fn new(timings_window: usize) -> Self {
+        Self {
+            state: Mutex::new(MetricsState {
+                started_at_s: now_unix_s(), timings_window: timings_window.max(1),
+                all_timings: VecDeque::new(), cold_ms: BTreeMap::new(),
+                samples: BTreeMap::new(), walks: VecDeque::new(), overweight: BTreeMap::new(),
+            }),
+            listener_refusals: AtomicU64::new(0),
+        }
+    }
+
+    pub fn started_at_s(&self) -> f64 { lock(&self.state).started_at_s }
+
+    /// Record one page build's wall time in ms (`fleetd/console.py:1461-1480`).
+    /// The first draw of a page since start goes to `cold_ms` and NOT into warm samples.
+    pub fn note_page_wall(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool) {
+        self.note_page_wall_at(key, spent_ms, queued_ms, gauge, now_unix_s());
+    }
+
+    /// Deterministic timestamped variant for tests and callers with an explicit clock sample.
+    pub fn note_page_wall_at(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool, stamp_s: f64) {
+        let mut st = lock(&self.state);
+        let cap = st.timings_window;
+        if st.all_timings.len() >= cap { st.all_timings.pop_front(); }
+        st.all_timings.push_back(spent_ms);
+        if st.cold_ms.contains_key(key) {
+            let queue = st.samples.entry(key.to_owned()).or_default();
+            if queue.len() >= cap { queue.pop_front(); }
+            queue.push_back(DrawSample { wall_ms: spent_ms, stamp_s, queued_ms, gauge });
+        } else {
+            st.cold_ms.insert(key.to_owned(), round1(spent_ms));
+            st.samples.entry(key.to_owned()).or_default();
+        }
+    }
+
+    /// Record the start of a named walk (`X-Fleet-Walk`), idempotent per name (`fleetd/console.py:1098`).
+    pub fn note_walk(&self, name: &str) {
+        if !valid_walk_name(name) { return; }
+        let now = now_unix_s();
+        let mut st = lock(&self.state);
+        if st.walks.iter().any(|(_, existing)| existing == name) { return; }
+        let cap = st.timings_window;
+        if st.walks.len() >= cap { st.walks.pop_front(); }
+        st.walks.push_back((now, name.to_owned()));
+    }
+
+    pub fn median_ms(&self) -> Option<f64> {
+        let st = lock(&self.state);
+        if st.all_timings.is_empty() { return None; }
+        let mut vals: Vec<f64> = st.all_timings.iter().copied().collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mid = vals.len() / 2;
+        let med = if vals.len() % 2 == 1 { vals[mid] } else { (vals[mid - 1] + vals[mid]) / 2.0 };
+        Some((med * 100.0).round() / 100.0)
+    }
+
+    /// Warm wall-time samples (in ms) for `key` inside `settings.page_window_s`,
+    /// excluding the one-time cold draw and draws inside `settings.page_start_grace_s`
+    /// (matching `page_times_at`).
+    pub(crate) fn warm_samples_at(&self, key: &str, settings: &ConsoleSettings, now_s: f64) -> PageWindowSamples {
+        let (grace, window) = (settings.page_start_grace_s.max(0.0), settings.page_window_s.max(0.0));
+        let st = lock(&self.state);
+        let started = st.started_at_s;
+        let mut out = PageWindowSamples { cold_ms: st.cold_ms.get(key).copied(), ..Default::default() };
+        if let Some(samples) = st.samples.get(key) {
+            for s in samples.iter().filter(|s| s.wall_ms.is_finite()) {
+                let age = (now_s - s.stamp_s).max(0.0);
+                out.newest_age_s = Some(out.newest_age_s.map_or(age, |a: f64| a.min(age)));
+                if s.stamp_s >= started && s.stamp_s < started + grace { out.warmup += 1; }
+                else if window > 0.0 && now_s - s.stamp_s > window { out.stale += 1; }
+                else { out.warm_ms.push(s.wall_ms); }
+            }
+        }
+        out
+    }
+
+    /// Total draws recorded in the current timing window.
+    pub fn total_draws(&self) -> usize { lock(&self.state).all_timings.len() }
+
+    /// Count one listener-queue refusal (a connection the bounded pool answered 503 before a worker took it).
+    pub fn note_listener_refusal(&self) {
+        self.listener_refusals.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Listener-queue refusals since this console started.
+    pub fn listener_refusals(&self) -> u64 {
+        self.listener_refusals.load(Ordering::SeqCst)
+    }
+
+    pub fn page_times(&self, settings: &ConsoleSettings) -> BTreeMap<String, PageTiming> {
+        self.page_times_at(settings, now_unix_s())
+    }
+
+    fn page_times_at(&self, settings: &ConsoleSettings, now_s: f64) -> BTreeMap<String, PageTiming> {
+        let (grace, window) = (settings.page_start_grace_s.max(0.0), settings.page_window_s.max(0.0));
+        let st = lock(&self.state);
+        let started = st.started_at_s;
+        let walk_starts: Vec<f64> = st.walks.iter().map(|(at, _)| *at).collect();
+        let mut out = BTreeMap::new();
+        for (key, samples) in &st.samples {
+            let (mut warm, mut warmup, mut stale, mut queued, mut warm_stamps, mut walked) =
+                (Vec::new(), Vec::new(), 0usize, Vec::new(), Vec::new(), Vec::<(f64, f64)>::new());
+            for s in samples {
+                if s.stamp_s >= started && s.stamp_s < started + grace {
+                    warmup.push(s.wall_ms);
+                } else if window > 0.0 && now_s - s.stamp_s > window {
+                    stale += 1;
+                } else {
+                    warm.push(s.wall_ms);
+                    warm_stamps.push(s.stamp_s);
+                    if !s.gauge { walked.push((s.stamp_s, s.wall_ms)); }
+                    if let Some(q) = s.queued_ms { queued.push(q); }
+                }
+            }
+            let mut walks = Vec::new();
+            if !walk_starts.is_empty() && !walked.is_empty() {
+                for (i, &start) in walk_starts.iter().enumerate() {
+                    let lo = walked.partition_point(|(ts, _)| *ts < start);
+                    let hi = if i + 1 < walk_starts.len() { walked.partition_point(|(ts, _)| *ts < walk_starts[i + 1]) } else { walked.len() };
+                    if lo < hi {
+                        let slice = &walked[lo..hi];
+                        let walls: Vec<f64> = slice.iter().map(|(_, w)| *w).collect();
+                        walks.push(WalkTiming {
+                            draws: slice.len(), p50_ms: pct(&walls, 0.50).map(round1), p95_ms: pct(&walls, 0.95).map(round1),
+                            first_at: slice.iter().map(|(ts, _)| *ts).reduce(f64::min).unwrap_or(start),
+                            last_at: slice.iter().map(|(ts, _)| *ts).reduce(f64::max).unwrap_or(start),
+                        });
+                    }
+                }
+            }
+            out.insert(key.clone(), PageTiming {
+                draws: warm.len(), p50_ms: pct(&warm, 0.50).map(round1), p95_ms: pct(&warm, 0.95).map(round1),
+                cold_ms: st.cold_ms.get(key).copied(), warmup: warmup.len(), warmup_p95_ms: pct(&warmup, 0.95).map(round1),
+                stale, queue_p95_ms: (!queued.is_empty()).then(|| pct(&queued, 0.95).map(round1)).flatten(),
+                at: now_s, window_s: window, start_grace_s: grace,
+                first_at: warm_stamps.iter().copied().reduce(f64::min),
+                last_at: warm_stamps.iter().copied().reduce(f64::max), walks,
+            });
+        }
+        out
+    }
+
+    pub fn record_overweight(&self, key: &str, over: BTreeMap<String, OverBudgetEntry>) {
+        let mut st = lock(&self.state);
+        if over.is_empty() { st.overweight.remove(key); } else { st.overweight.insert(key.to_owned(), over); }
+    }
+
+    /// Snapshot pages that exceeded their HTML weight/script/link/request/poller budget on their latest render.
+    pub fn overweight(&self) -> BTreeMap<String, BTreeMap<String, OverBudgetEntry>> {
+        lock(&self.state).overweight.clone()
+    }
+}
+
+/// Measured weight of one rendered HTML page (`fleetd/console.py:265-295`).
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct PageWeight {
+    pub bytes: usize,
+    pub script: usize,
+    pub linked: usize,
+    pub requests: usize,
+    pub pollers: usize,
+}
+
+/// One exceeded budget metric returned by `over_budget`.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct OverBudgetEntry {
+    pub actual: usize,
+    pub budget: usize,
+}
+
+/// Measure `{bytes, script, linked, requests, pollers}` of rendered HTML.
+/// Enforces the owner's 0-poller (`setInterval`) and 0-external-links rules.
+pub fn page_weight(html: &str) -> PageWeight {
+    let lower = html.to_ascii_lowercase();
+    let (linked, has_icon, parts) = scan_html_tags(&lower);
+    let (script, pollers) = measure_inline_scripts(html, &lower);
+    PageWeight {
+        bytes: html.len(),
+        script,
+        linked,
+        requests: 1 + linked + parts + usize::from(!has_icon),
+        pollers,
+    }
+}
+
+/// Compare a page's measured weight against `PageBudgets`, returning only exceeded metrics.
+pub fn over_budget(
+    budgets: &PageBudgets,
+    page_key: &str,
+    weight: &PageWeight,
+) -> BTreeMap<String, OverBudgetEntry> {
+    let checks = [
+        ("bytes", weight.bytes, &budgets.bytes),
+        ("script", weight.script, &budgets.script_bytes),
+        ("linked", weight.linked, &budgets.linked),
+        ("requests", weight.requests, &budgets.requests),
+        ("pollers", weight.pollers, &budgets.pollers),
+    ];
+    checks
+        .into_iter()
+        .filter_map(|(name, actual, table)| {
+            let budget = PageBudgets::budget_usize(table, page_key)?;
+            (actual > budget).then(|| (name.to_owned(), OverBudgetEntry { actual, budget }))
+        })
+        .collect()
+}
+
+fn scan_html_tags(lower: &str) -> (usize, bool, usize) {
+    let (mut linked, mut has_icon, mut parts, mut pos) = (0usize, false, 0usize, 0usize);
+    let bytes = lower.as_bytes();
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            if let Some(end) = lower[pos..].find('>') {
+                let tag = &lower[pos + 1..pos + end];
+                let tag_name = tag.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
+                if matches!(tag_name, "script" | "img" | "iframe" | "source" | "audio" | "video") {
+                    if attr_value(tag, "src").is_some_and(|v| !v.starts_with("data:")) { linked += 1; }
+                } else if tag_name == "link" {
+                    if attr_value(tag, "href").is_some_and(|v| !v.starts_with("data:")) { linked += 1; }
+                    if attr_value(tag, "rel").is_some_and(|v| v.split_ascii_whitespace().any(|w| w == "icon")) {
+                        has_icon = true;
+                    }
+                }
+                if bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) && attr_value(tag, "data-part").is_some() {
+                    parts += 1;
+                }
+                pos += end + 1;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    // CSS url(...) and @import external fetches
+    let mut scan = lower;
+    while let Some(idx) = scan.find("url(") {
+        let unquoted = scan[idx + 4..].trim_start().trim_start_matches(['"', '\'']);
+        if !unquoted.starts_with("data:") { linked += 1; }
+        scan = &scan[idx + 4..];
+    }
+    let mut imp = lower;
+    while let Some(idx) = imp.find("@import") {
+        if imp.as_bytes().get(idx + 7).copied().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_') {
+            linked += 1;
+        }
+        imp = &imp[idx + 7..];
+    }
+    (linked, has_icon, parts)
+}
+
+fn measure_inline_scripts(original: &str, lower: &str) -> (usize, usize) {
+    let (mut script_bytes, mut pollers, mut cursor) = (0usize, 0usize, 0usize);
+    while let Some(start_rel) = lower[cursor..].find("<script") {
+        let start = cursor + start_rel;
+        let Some(open_end_rel) = lower[start..].find('>') else { break; };
+        let open_end = start + open_end_rel;
+        let body_start = open_end + 1;
+        let Some(close_rel) = lower[body_start..].find("</script>") else { break; };
+        let body_end = body_start + close_rel;
+        if attr_value(&lower[start + 7..open_end], "src").is_none() {
+            let body = &original[body_start..body_end];
+            script_bytes += body.len();
+            pollers += count_set_intervals(body);
+        }
+        cursor = body_end + 9;
+    }
+    (script_bytes, pollers)
+}
+
+fn count_set_intervals(body: &str) -> usize {
+    let (mut count, mut pos, needle, bytes) = (0usize, 0usize, "setInterval", body.as_bytes());
+    while let Some(rel) = body[pos..].find(needle) {
+        let idx = pos + rel;
+        let prev_ok = idx == 0 || (!bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_');
+        if prev_ok && body[idx + needle.len()..].trim_start().starts_with('(') {
+            count += 1;
+        }
+        pos = idx + needle.len();
+    }
+    count
+}
+
+fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let (bytes, mut pos) = (tag.as_bytes(), 0usize);
+    while let Some(rel) = tag[pos..].find(name) {
+        let idx = pos + rel;
+        let prev_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let trimmed = tag[idx + name.len()..].trim_start();
+        if prev_ok && trimmed.starts_with('=') {
+            let val = trimmed[1..].trim_start();
+            return if let Some(rest) = val.strip_prefix('"') {
+                rest.split('"').next()
+            } else if let Some(rest) = val.strip_prefix('\'') {
+                rest.split('\'').next()
+            } else {
+                val.split_ascii_whitespace().next()
+            };
+        }
+        pos = idx + name.len();
+    }
+    None
+}
+
+fn valid_walk_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn pct(samples: &[f64], q: f64) -> Option<f64> {
+    if samples.is_empty() { return None; }
+    let mut ranked = samples.to_vec();
+    ranked.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((ranked.len() as f64 * q + 0.999) as isize - 1).clamp(0, (ranked.len() - 1) as isize) as usize;
+    Some(ranked[idx])
+}
+
+fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+pub(crate) fn now_unix_s() -> f64 {
+    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
+}
+
+impl PageCache {
+    /// The page memo and the encoded JSON payloads, bounded by their own byte budgets (measured by the cache itself).
+    pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        use fleetd_infra::heap::{peek, Reading};
+        // The cache keeps its own byte counts: a census reads them, never a payload. A fill holding the lock is not waited on.
+        let (memo_entries, memo_bytes, json_entries, json_bytes) = match peek(&self.state) {
+            Ok(st) => (st.memo.len(), st.memo_bytes, st.json.len(), st.json_bytes),
+            Err(why) => {
+                return vec![
+                    Reading::new("console.page_cache.memo", "cache.rs:CacheState::memo", "console memo_max_bytes").skipped(why),
+                    Reading::new("console.page_cache.json", "cache.rs:CacheState::json", "console json_cache_max_bytes").skipped(why),
+                ]
+            }
+        };
+        vec![
+            fleetd_infra::heap::Reading::new("console.page_cache.memo", "cache.rs:CacheState::memo", "console memo_max_bytes")
+                .entries(memo_entries)
+                .bytes(memo_bytes as u64)
+                .bound(self.max_entries)
+                .bound_bytes(self.max_memo_bytes as u64),
+            fleetd_infra::heap::Reading::new("console.page_cache.json", "cache.rs:CacheState::json", "console json_cache_max_bytes")
+                .entries(json_entries)
+                .bytes(json_bytes as u64)
+                .bound_bytes(self.max_json_bytes as u64),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod heap_census_tests {
+    use super::*;
+
+    /// The tooth for the heap census on a real cache: its reported bytes grow with each payload held, stop at the bound
+    /// as the oldest are evicted, and drop to zero once the payloads are gone.
+    #[test]
+    fn the_json_cache_reads_bytes_that_grow_with_entries_and_drop_after_eviction() {
+        let settings = ConsoleSettings { json_cache_max_bytes: 64 * 1024, ..ConsoleSettings::default() };
+        let cache = PageCache::from_settings(&settings);
+        let json = |c: &PageCache| c.census().into_iter().find(|r| r.owner == "console.page_cache.json").expect("json reading");
+        assert_eq!((json(&cache).entries, json(&cache).bytes), (0, Some(0)));
+        for n in 0..4 {
+            cache.put_json(&format!("page-{n}"), false, 1, 200, vec![b'x'; 10_000]);
+        }
+        assert_eq!((json(&cache).entries, json(&cache).bytes), (4, Some(40_000)));
+        for n in 4..10 {
+            cache.put_json(&format!("page-{n}"), false, 1, 200, vec![b'x'; 10_000]);
+        }
+        let bounded = json(&cache);
+        assert_eq!((bounded.entries, bounded.bytes, bounded.bound_bytes), (6, Some(60_000), Some(64 * 1024)));
+        cache.forget(&[]);
+        assert_eq!((json(&cache).entries, json(&cache).bytes), (0, Some(0)));
+    }
+}

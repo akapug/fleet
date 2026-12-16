@@ -1,0 +1,505 @@
+//! The front's handler deadlines, read from the calls the front recorder already wrote: the hub layer's
+//! `handler deadlines` row. Gen3 fleetd/bones/deadlines.py (gen3 ab653ea00ef9 + f7651acad181, under hotfix
+//! 6b1d8bf74fa0's tooth).
+//!
+//! 12-05 6:08pm PT the accept queue on fleetd.sock read 0, 0, 0 while `fleet seat status` and `fleet seat board` each
+//! died after 30 s on `handler_deadline` and chat answered fine: a front that accepts every connection and answers some
+//! ops while others time out. The accept-queue row cannot see it; this row can.
+//!
+//! THE SOURCE, which already exists: the front recorder (fleetd-front recorder.rs) writes one line per answered call to
+//! `<fleet global>/.state/frontrecord/<YYYYMMDDTHH>.jsonl` with its op, its time and the sha256 of the answer's bytes. A
+//! handler_deadline answer is always the same bytes, so its digest names it without any value being recorded. Each look
+//! reads only the bytes appended since the last (a cursor per hour file; the first look reads at most READ_MAX bytes
+//! back), and keeps the calls of the last `stack.hub.deadline_window_s`.
+//!
+//!   judge   per op over the window: BROKEN when its deadlines are at least `stack.hub.deadline_min_count` AND more than
+//!           `stack.hub.deadline_share_pct` of its calls, naming each such op with its counts. Calls answered within
+//!           `stack.hub.accept_start_grace_s` of the front process's start (the pid serve-phase.json names) are kept
+//!           out: a start's own slow answers are its start window. No recorded call in the window reads unmeasured (the
+//!           recorder may be off: `fleetd.front_record_*`), never ok.
+//!   limits  an op the recorder redacts whole carries no digest, so its deadlines are not counted; a multiplexed verb is
+//!           counted under its op; a call the recorder dropped is not seen.
+
+use super::look::LookSettings;
+use super::{LayerState, StackItem};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const NAME: &str = "handler deadlines";
+pub const ATTEMPT_AGE_NAME: &str = "running attempts";
+/// The most bytes one look reads of the recorder's files (a first look on a full hour, or a look after a long gap).
+const READ_MAX: u64 = 8 << 20;
+
+/// Oldest currently running write attempt sampled from the front's attempts table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningAttemptSample {
+    pub age_s: f64,
+    pub running: usize,
+    pub op: String,
+    pub verb: Option<String>,
+}
+
+/// Live reader for the front's oldest running write attempt.
+#[derive(Clone)]
+pub struct AttemptRead(std::sync::Arc<dyn Fn() -> Option<RunningAttemptSample> + Send + Sync>);
+
+impl AttemptRead {
+    pub fn new(f: impl Fn() -> Option<RunningAttemptSample> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    pub fn read(&self) -> Option<RunningAttemptSample> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for AttemptRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AttemptRead(..)")
+    }
+}
+
+/// The digest the recorder keeps of a `handler_deadline` answer: the sha256 of the exact body bytes the front's
+/// `wire::encode` writes for the refusal (gen3 DEADLINE_BODY/DEADLINE_SHA; the front's serde_json map sorts keys, so the
+/// bytes are `{"error":"handler_deadline","ok":false}`).
+pub fn deadline_sha() -> String {
+    use std::sync::OnceLock;
+    static SHA: OnceLock<String> = OnceLock::new();
+    SHA.get_or_init(|| {
+        let answer = serde_json::json!({"ok": false, "error": "handler_deadline"});
+        let body = serde_json::to_vec(&answer).expect("a serde_json Value always encodes");
+        fleetd_infra::crypto::sha256_hex(&body)
+    })
+    .clone()
+}
+
+/// One recorded call inside the window: (at epoch s, op, answered handler_deadline).
+pub type DeadlineCall = (f64, String, bool);
+
+/// What the look carries between looks (gen3 `derive`'s `deadline_calls`, `deadline_cursor`, `deadline_start`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeadlineState {
+    /// A recorder folder was bound and derive ran at least once (gen3's `"deadline_calls" in reading`).
+    pub seen: bool,
+    /// The window's calls, oldest first; None: the folder did not read this look.
+    pub calls: Option<Vec<DeadlineCall>>,
+    /// {hour file name: [inode, offset]} the next look resumes each file at.
+    pub cursor: BTreeMap<String, (u64, u64)>,
+    /// (pid, start epoch) of the process serve-phase.json names, for the start window.
+    pub start: Option<(u32, f64)>,
+    /// Late calls carrying a routed CLI verb (`(at, op, verb)`), for per-verb attribution on `cli.run`.
+    verb_deadlines: Vec<(f64, String, String)>,
+    /// True once a live running-attempts reader has been sampled on this hub.
+    pub attempt_bound: bool,
+    /// Oldest currently running write attempt sampled on the last look, or None when 0 attempts are running.
+    pub oldest_attempt: Option<RunningAttemptSample>,
+}
+
+/// `\A\d{8}T\d{2}\.jsonl\Z` (gen3 HOUR): an hour journal's name.
+fn is_hour(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 17
+        && b[8] == b'T'
+        && name.ends_with(".jsonl")
+        && b[..8].iter().chain(&b[9..11]).all(u8::is_ascii_digit)
+}
+
+/// The hour file name of an epoch (gen3 `_hour`: UTC `%Y%m%dT%H`).
+fn hour_of(epoch: f64) -> String {
+    let days = (epoch / 86400.0).floor() as i64;
+    let secs = epoch - days as f64 * 86400.0;
+    let (y, m, d) = fleetd_infra::time::civil_from_days(days);
+    let hh = (secs / 3600.0) as u64;
+    format!("{y:04}{m:02}{d:02}T{hh:02}")
+}
+
+/// What `read` answers: the window's new calls and the cursor the next look resumes each file at.
+pub type ReadOut = (Vec<DeadlineCall>, BTreeMap<String, (u64, u64)>);
+
+/// -> ([(at, op, deadline)] of calls newer than now - window_s read since `cursor`, the new cursor), or None when the
+/// folder is not there (gen3 `read`). `cursor` is {file name: (inode, offset)}; only hour files the window reaches are
+/// read. Attempt-join continuation polls (`"joined": true` answering `handler_deadline`, e.g. `landServiceCall` polling a
+/// running `fab gate` or `fleet land`) are skipped so one long-running write is counted at its initial deadline, not once
+/// per 30 s poll.
+pub fn read(
+    folder: &Path,
+    cursor: &BTreeMap<String, (u64, u64)>,
+    now: f64,
+    window_s: f64,
+    read_max: u64,
+) -> Option<ReadOut> {
+    let (rows, _verbs, kept) = read_with_verbs(folder, cursor, now, window_s, read_max)?;
+    Some((rows, kept))
+}
+
+type DetailedReadOut = (Vec<DeadlineCall>, Vec<(f64, String, String)>, BTreeMap<String, (u64, u64)>);
+
+fn read_with_verbs(
+    folder: &Path,
+    cursor: &BTreeMap<String, (u64, u64)>,
+    now: f64,
+    window_s: f64,
+    read_max: u64,
+) -> Option<DetailedReadOut> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".jsonl") && is_hour(n))
+        .collect();
+    names.sort();
+    let since = now - window_s;
+    let first = hour_of(since);
+    let deadline_sha = deadline_sha();
+    let mut rows = Vec::new();
+    let mut verbs = Vec::new();
+    let mut kept: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut budget = read_max;
+    for name in names {
+        if &name[..name.len() - 6] < first.as_str() {
+            continue;
+        }
+        let path = folder.join(&name);
+        // fail-open-allow: gen3 deadlines.read skips an hour file that does not read; its calls go uncounted, never a false ok.
+        let Ok(mut fh) = std::fs::File::open(&path) else { continue };
+        let Ok(meta) = fh.metadata() else { continue };
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+        let ino = meta.ino();
+        let size = meta.len();
+        let (cur_ino, offset) = cursor.get(&name).copied().unwrap_or((u64::MAX, u64::MAX));
+        let fresh = cur_ino != ino || offset > size;
+        let mut offset = if fresh {
+            size.saturating_sub(budget)
+        } else {
+            offset
+        };
+        let want = size.saturating_sub(offset).min(budget);
+        if want == 0 {
+            kept.insert(name, (ino, offset));
+            continue;
+        }
+        if fh.seek(SeekFrom::Start(offset)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(want).unwrap_or(0).min(256 * 1024));
+        if fh.take(want).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let data: &[u8] = &buf;
+        budget = budget.saturating_sub(data.len() as u64);
+        let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let mut lines: Vec<&[u8]> = data[..end].split(|&b| b == b'\n').collect();
+        if lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        if fresh && offset > 0 {
+            lines.remove(0); // a first read from the middle starts inside a line
+        }
+        offset += end as u64;
+        kept.insert(name, (ino, offset));
+        for line in lines {
+            if !line.windows(4).any(|w| w == b"\"op\"") {
+                continue;
+            }
+            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+            let (Some(at), Some(op)) = (
+                doc.get("at").and_then(|a| a.as_f64()),
+                doc.get("op").and_then(|o| o.as_str()),
+            ) else {
+                continue;
+            };
+            if (since..=now).contains(&at) {
+                let late = doc.get("answer_sha256").and_then(|s| s.as_str()) == Some(deadline_sha.as_str());
+                let joined = doc.get("joined").and_then(|v| v.as_bool()) == Some(true);
+                if joined && late {
+                    continue;
+                }
+                if late {
+                    if let Some(verb) = doc.get("verb").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                        verbs.push((at, op.to_owned(), verb.to_owned()));
+                    }
+                }
+                rows.push((at, op.to_owned(), late));
+            }
+        }
+    }
+    Some((rows, verbs, kept))
+}
+
+/// Carry the window's calls and the files' cursor, and the front process's start (gen3 `derive`). `phase_pid` is the
+/// pid this look's accept sample names (None when no accept reading was taken: the held start stands).
+pub fn derive(
+    state: &mut DeadlineState,
+    at: f64,
+    look: &LookSettings,
+    folder: Option<&Path>,
+    proc: &Path,
+    phase_pid: Option<u32>,
+) {
+    let Some(folder) = folder else { return };
+    state.seen = true;
+    let window = look.deadline_window_s;
+    let Some((rows, verbs, cursor)) = read_with_verbs(folder, &state.cursor, at, window, READ_MAX) else {
+        state.calls = None;
+        state.verb_deadlines.clear();
+        return;
+    };
+    let mut calls = state
+        .calls
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(when, _, _)| *when >= at - window)
+        .collect::<Vec<_>>();
+    calls.extend(rows);
+    state.calls = Some(calls);
+    state.verb_deadlines.retain(|(when, _, _)| *when >= at - window);
+    state.verb_deadlines.extend(verbs);
+    state.cursor = cursor;
+    if let Some(pid) = phase_pid {
+        if state.start.is_none_or(|(p, _)| p != pid) {
+            // The process's start epoch: /proc/<pid>/stat start ticks and /proc/uptime, the same read acceptq's owner does.
+            state.start = acceptq_start(proc, pid, at);
+        }
+    }
+}
+
+/// (pid's start epoch) from its stat start ticks and /proc/uptime (gen3 deadlines.derive's `deadline_start`).
+fn acceptq_start(proc: &Path, pid: u32, at: f64) -> Option<(u32, f64)> {
+    let raw = super::look::text(&proc.join(pid.to_string()).join("stat"))?;
+    let ticks: f64 = raw.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let up: f64 = super::look::text(&proc.join("uptime"))?.split_whitespace().next()?.parse().ok()?;
+    Some((pid, at - (up - ticks / 100.0).max(0.0)))
+}
+
+/// Record the latest sampled oldest running write attempt for the `running attempts` hub row.
+pub fn derive_attempts(state: &mut DeadlineState, sample: Option<RunningAttemptSample>) {
+    state.attempt_bound = true;
+    state.oldest_attempt = sample;
+}
+
+/// The `running attempts` item: Ok when 0 attempts are running or the oldest is below `front.attempt_age_max_s`,
+/// Broken at or over `front.attempt_age_max_s` so a hung body cannot go quiet after its initial deadline.
+pub fn attempt_age_item(sample: Option<&RunningAttemptSample>, max_s: f64) -> StackItem {
+    let bar = format!(
+        "oldest running attempt < {} (front.attempt_age_max_s)",
+        fleetd_infra::time::ago_words(max_s)
+    );
+    let Some(s) = sample.filter(|s| s.running > 0) else {
+        return StackItem::new(ATTEMPT_AGE_NAME, LayerState::Ok, "0 running attempts", bar);
+    };
+    let age_s = s.age_s.max(0.0);
+    let what = match s.verb.as_deref().filter(|v| !v.is_empty()) {
+        Some(v) => format!("{} [{v}]", s.op),
+        None => s.op.clone(),
+    };
+    let state = if age_s >= max_s { LayerState::Broken } else { LayerState::Ok };
+    StackItem::new(
+        ATTEMPT_AGE_NAME,
+        state,
+        format!(
+            "{} running; oldest {what} running {} ({age_s:.1}s)",
+            s.running,
+            fleetd_infra::time::ago_words(age_s)
+        ),
+        bar,
+    )
+}
+
+/// The `handler deadlines` (and, when bound, `running attempts`) items (gen3 `items`).
+pub fn items(state: &DeadlineState, look: &LookSettings, at: f64) -> Vec<StackItem> {
+    let mut out = Vec::new();
+    if state.seen {
+        out.push(deadline_item(state, look, at));
+    }
+    if state.attempt_bound {
+        out.push(attempt_age_item(state.oldest_attempt.as_ref(), look.attempt_age_max_s));
+    }
+    out
+}
+
+fn deadline_item(state: &DeadlineState, look: &LookSettings, at: f64) -> StackItem {
+    let window = look.deadline_window_s;
+    let bar = format!(
+        "per op: < {} deadlines or <= {}% of its calls over {}",
+        look.deadline_min_count as u64,
+        look.deadline_share_pct,
+        fleetd_infra::time::ago_words(window)
+    );
+    let Some(calls) = &state.calls else {
+        return StackItem::new(
+            NAME,
+            LayerState::Unmeasured,
+            "no front recorder folder".to_owned(),
+            bar,
+        );
+    };
+    let grace = look.accept_start_grace_s;
+    let floor = state.start.map_or(0.0, |(_, s)| s + grace);
+    let mut n: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut d: BTreeMap<&str, u64> = BTreeMap::new();
+    for (when, op, late) in calls {
+        if *when < floor || *when < at - window {
+            continue;
+        }
+        *n.entry(op.as_str()).or_insert(0) += 1;
+        if *late {
+            *d.entry(op.as_str()).or_insert(0) += 1;
+        }
+    }
+    let total: u64 = n.values().sum();
+    if total == 0 {
+        return StackItem::new(
+            NAME,
+            LayerState::Unmeasured,
+            format!(
+                "no recorded call in the last {}{}",
+                fleetd_infra::time::ago_words(window),
+                if state.start.is_some() { " past the front's start window" } else { "" }
+            ),
+            bar,
+        );
+    }
+    let mut worst: Vec<(u64, &str)> = d.iter().map(|(op, &c)| (c, *op)).collect();
+    // gen3 sorted(((c, op) ...), reverse=True): count descending, then op descending.
+    worst.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(a.1)));
+    let over: Vec<(u64, &str)> = worst
+        .iter()
+        .copied()
+        .filter(|(c, op)| *c >= look.deadline_min_count as u64 && 100.0 * *c as f64 > look.deadline_share_pct * n[op] as f64)
+        .collect();
+    let breached = !over.is_empty();
+    let shown: Vec<(u64, &str)> = if breached { over } else { worst };
+    let mut verb_counts: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+    for (when, op, verb) in &state.verb_deadlines {
+        if *when < floor || *when < at - window {
+            continue;
+        }
+        *verb_counts.entry(op.as_str()).or_default().entry(verb.as_str()).or_insert(0) += 1;
+    }
+    let words = shown
+        .iter()
+        .take(6)
+        .map(|(c, op)| {
+            let base = format!("{op} {c} of {} ({:.0}%)", n[op], 100.0 * *c as f64 / n[op] as f64);
+            let Some(by_verb) = verb_counts.get(op) else { return base };
+            if by_verb.is_empty() {
+                return base;
+            }
+            let mut parts: Vec<(&str, u64)> = by_verb.iter().map(|(&v, &vc)| (v, vc)).collect();
+            parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let detail = parts.into_iter().take(4).map(|(v, vc)| format!("{v}: {vc}")).collect::<Vec<_>>().join(", ");
+            format!("{base} [{detail}]")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let deadlines_total: u64 = d.values().sum();
+    if breached {
+        return StackItem::new(
+            NAME,
+            LayerState::Broken,
+            format!("answered handler_deadline over {}: {words}", fleetd_infra::time::ago_words(window)),
+            bar,
+        );
+    }
+    StackItem::new(
+        NAME,
+        LayerState::Ok,
+        format!(
+            "{deadlines_total} deadline(s) in {total} calls over {}{}",
+            fleetd_infra::time::ago_words(window),
+            if words.is_empty() { String::new() } else { format!(": {words}") }
+        ),
+        bar,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[cfg(target_os = "linux")]
+    fn thread_rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+            .unwrap()
+    }
+
+    /// Phase 6 tooth: `deadlines::read` must seek to the file cursor and read only newly appended
+    /// bytes, never calling `std::fs::read` on the entire multi-MB frontrecord hour file every 30s.
+    #[test]
+    fn incremental_read_seeks_cursor_instead_of_rereading_full_hour_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-p6-deadlines-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_797_226_800.0;
+        let hour = hour_of(now);
+        let file = dir.join(format!("{hour}.jsonl"));
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&file).unwrap());
+            let pad = "x".repeat(450);
+            for i in 0..10_000usize {
+                let row = serde_json::json!({
+                    "at": now - 600.0 + (i as f64) * 0.01,
+                    "op": "hook",
+                    "answer_sha256": "ok",
+                    "pad": pad,
+                    "i": i,
+                });
+                writeln!(w, "{row}").unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let file_bytes = std::fs::metadata(&file).unwrap().len();
+        assert!(file_bytes > 4 * 1024 * 1024, "fixture must be > 4 MiB, got {file_bytes}");
+
+        // Cold read establishes cursor at EOF.
+        let (rows0, mut cursor) = read(&dir, &BTreeMap::new(), now, 1800.0, READ_MAX).unwrap();
+        assert_eq!(rows0.len(), 10_000);
+
+        let dl_sha = deadline_sha();
+        #[cfg(target_os = "linux")]
+        let r0 = thread_rchar();
+
+        let mut seen_late = 0usize;
+        for step in 1..=10usize {
+            {
+                let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+                let row = serde_json::json!({
+                    "at": now + step as f64,
+                    "op": "cli.run",
+                    "verb": "seat",
+                    "answer_sha256": dl_sha,
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+            let (rows, next) = read(&dir, &cursor, now + step as f64 + 1.0, 1800.0, READ_MAX).unwrap();
+            assert_eq!(rows.len(), 1, "step {step} must read only the 1 newly appended row");
+            assert!(rows[0].2, "step {step} must detect handler_deadline sha");
+            seen_late += 1;
+            cursor = next;
+        }
+        assert_eq!(seen_late, 10);
+
+        #[cfg(target_os = "linux")]
+        {
+            let delta = thread_rchar().saturating_sub(r0);
+            eprintln!("AB_DEADLINES_STACK_HUB: file_bytes={file_bytes} 10_incremental_reads={delta} B (baseline ~{} B)", file_bytes * 10);
+            assert!(
+                delta < 256 * 1024,
+                "10 incremental deadline reads over {file_bytes} B hour file read {delta} B (expected < 256 KiB)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

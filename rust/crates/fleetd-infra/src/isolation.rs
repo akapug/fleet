@@ -1,0 +1,314 @@
+//! Linux process-group and CPU-affinity isolation primitives for job execution.
+//!
+//! Each `unsafe` block is scoped to a single kernel syscall (`sched_setaffinity`, `setpgid`, `kill`)
+//! with explicit safety invariants so callers (`fleetd-fab`) stay `#![forbid(unsafe_code)]`.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+
+/// Whether `path` lies on a mounted cgroup v2 filesystem (read from /proc/self/mountinfo, never inferred from
+/// file names: a plain directory holding files named cpu.weight or cgroup.procs is not a cgroup).
+pub fn is_cgroup2_dir(path: &Path) -> io::Result<bool> {
+    let real = std::fs::canonicalize(path)?;
+    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let mut best: Option<(usize, bool)> = None;
+    for line in info.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (Some(mount_point), Some(sep)) = (fields.get(4), fields.iter().position(|f| *f == "-")) else {
+            continue;
+        };
+        let Some(fstype) = fields.get(sep + 1) else {
+            continue;
+        };
+        let mp = Path::new(mount_point);
+        if real.starts_with(mp) {
+            let depth = mp.components().count();
+            if best.is_none_or(|(d, _)| depth >= d) {
+                best = Some((depth, *fstype == "cgroup2"));
+            }
+        }
+    }
+    Ok(best.is_some_and(|(_, cg2)| cg2))
+}
+
+/// Upper bound on parsed CPU IDs and total entries per list (well past Linux NR_CPUS and `cpu_set_t`).
+const MAX_CPU_ID: u32 = 65_535;
+const MAX_CPU_ENTRIES: usize = 65_536;
+
+/// Parse a Linux CPU list (`"0-3,6,8-11"`) into a sorted, deduplicated list of CPU IDs.
+pub fn parse_cpu_list(spec: &str) -> Result<Vec<u32>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty CPU list".to_owned());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(format!("invalid empty token in CPU list '{spec}'"));
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start: u32 = start_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid CPU range start in '{token}'"))?;
+            let end: u32 = end_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid CPU range end in '{token}'"))?;
+            if start > end {
+                return Err(format!("reversed CPU range '{token}'"));
+            }
+            if end > MAX_CPU_ID {
+                return Err(format!("CPU range '{token}' exceeds limit ({MAX_CPU_ID})"));
+            }
+            let count = (end - start) as usize + 1;
+            if out.len().saturating_add(count) > MAX_CPU_ENTRIES {
+                return Err(format!("CPU list '{spec}' exceeds entry limit ({MAX_CPU_ENTRIES})"));
+            }
+            for cpu in start..=end {
+                out.push(cpu);
+            }
+        } else {
+            let cpu: u32 = token
+                .parse()
+                .map_err(|_| format!("invalid CPU id '{token}'"))?;
+            if cpu > MAX_CPU_ID || out.len() >= MAX_CPU_ENTRIES {
+                return Err(format!("CPU id '{token}' exceeds limit ({MAX_CPU_ID})"));
+            }
+            out.push(cpu);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Read the calling process's effective allowed CPU IDs from `/proc/self/status` (`Cpus_allowed_list`).
+pub fn effective_cpus() -> io::Result<Vec<u32>> {
+    let text = std::fs::read_to_string("/proc/self/status")?;
+    let raw = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "/proc/self/status missing Cpus_allowed_list",
+            )
+        })?;
+    parse_cpu_list(raw).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))
+}
+
+#[allow(unsafe_code)]
+fn build_cpu_set(cpus: &[u32]) -> io::Result<libc::cpu_set_t> {
+    // SAFETY: `cpu_set_t` is a plain bitset struct; zero-initialization is valid and `CPU_ZERO` clears it.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid, aligned `cpu_set_t`.
+    unsafe { libc::CPU_ZERO(&mut set) };
+    let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+    for &cpu in cpus {
+        let idx = cpu as usize;
+        if idx >= max_cpus {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("CPU id {cpu} exceeds cpu_set_t capacity ({max_cpus})"),
+            ));
+        }
+        // SAFETY: `idx < max_cpus` is checked above and `set` is valid.
+        unsafe { libc::CPU_SET(idx, &mut set) };
+    }
+    Ok(set)
+}
+
+/// Configure `cmd` so the spawned child immediately enters its own process group (`setpgid(0, 0)`),
+/// moves itself into the cgroup whose open `cgroup.procs` is given (writing "0" moves the writer), and
+/// (when `cpus` is non-empty) has its kernel CPU affinity pinned to `cpus`, all before `exec`, so no
+/// process of the job ever runs or forks outside them.
+#[allow(unsafe_code)]
+pub fn configure_child_isolation(
+    cmd: &mut Command,
+    cpus: &[u32],
+    cgroup_procs: Option<File>,
+) -> io::Result<()> {
+    let procs: Option<OwnedFd> = cgroup_procs.map(OwnedFd::from);
+    let maybe_set = if cpus.is_empty() {
+        None
+    } else {
+        Some(build_cpu_set(cpus)?)
+    };
+    let set_size = std::mem::size_of::<libc::cpu_set_t>();
+    // SAFETY: The closure runs in the child between fork and exec and invokes only async-signal-safe
+    // syscalls (`setpgid`, `sched_setaffinity`) on stack-owned data with no allocations.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = &procs {
+                let pid0 = b"0\n";
+                if libc::write(fd.as_raw_fd(), pid0.as_ptr().cast(), pid0.len()) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if let Some(ref set) = maybe_set {
+                if libc::sched_setaffinity(0, set_size, set as *const libc::cpu_set_t) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+fn pgid_kill_target(pgid: u32) -> Option<libc::pid_t> {
+    let raw = libc::pid_t::try_from(pgid).ok()?;
+    if raw <= 1 {
+        return None;
+    }
+    Some(-raw)
+}
+
+/// The nice value [`background`] gives a thread: a CFS weight of 110 against a lane thread's 1024, so on a contended
+/// core a lane takes about nine tenths of it. Not `SCHED_IDLE` (weight 3) or nice 19 (weight 15): under the host's own
+/// load a warm must still finish, since a Rust-alone front refuses the reads it serves until then, and a short lock one
+/// of these threads holds (a swap-in, an allocator arena) must not wait behind every other process on the host.
+/// (gen4 fleetd-core lanes.rs `background`, ported for the duty 11 map index's warm and refresh threads.)
+pub const BACKGROUND_NICE: i32 = 10;
+
+/// Marks the calling thread as background work: work a front starts for itself (the first folds, an index build)
+/// yields a contended core to the lanes that serve callers. Threads it spawns inherit it. Never for work a caller
+/// waits on. A thread already nicer than this is left as it is; a refusal leaves the thread as it was.
+#[allow(unsafe_code)]
+pub fn background() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: who 0 is the calling thread (Linux keeps a nice value per thread). Raising one's own nice value needs no
+    // privilege, and a refusal leaves the thread as it was.
+    unsafe {
+        if libc::getpriority(libc::PRIO_PROCESS, 0) < BACKGROUND_NICE {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_NICE);
+        }
+    }
+}
+
+/// Send `SIGKILL` to every process in process group `pgid`. Returns `Ok(())` if the group is already gone.
+#[allow(unsafe_code)]
+pub fn kill_process_group(pgid: u32) -> io::Result<()> {
+    if pgid == 0 {
+        return Ok(());
+    }
+    let Some(target) = pgid_kill_target(pgid) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pgid {pgid} out of range or protected"),
+        ));
+    };
+    // SAFETY: `kill(-pgid, SIGKILL)` with `raw > 1` targets only that process group (never `-1` or positive pids).
+    let rc = unsafe { libc::kill(target, libc::SIGKILL) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// Send `sig` to the one process `pid` (gen3 `os.kill`; the births seat bar's SIGSTOP signaller). The caller owns the
+/// pid's identity checks; this only delivers.
+#[allow(unsafe_code)]
+pub fn signal_pid(pid: u32, sig: i32) -> io::Result<()> {
+    if pid == 0 || pid > libc::pid_t::MAX as u32 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: `kill(pid, sig)` with a positive pid targets only that process.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// Return `true` if any process in process group `pgid` still exists.
+#[allow(unsafe_code)]
+pub fn process_group_alive(pgid: u32) -> bool {
+    let Some(target) = pgid_kill_target(pgid) else {
+        return false;
+    };
+    // SAFETY: `kill(-pgid, 0)` with `raw > 1` checks only that process group without delivering a signal.
+    let rc = unsafe { libc::kill(target, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cpu_list_handles_singles_ranges_and_rejects_bad_input() {
+        assert_eq!(parse_cpu_list("0-2,5,7-8").unwrap(), vec![0, 1, 2, 5, 7, 8]);
+        assert_eq!(parse_cpu_list("3,1,3").unwrap(), vec![1, 3]);
+        assert!(parse_cpu_list("").is_err());
+        assert!(parse_cpu_list("4-2").is_err());
+        assert!(parse_cpu_list("0,,2").is_err());
+    }
+
+    #[test]
+    fn effective_cpus_and_child_affinity_match_kernel_status() {
+        let avail = effective_cpus().expect("effective_cpus");
+        assert!(!avail.is_empty());
+        let chosen = vec![avail[0]];
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "grep '^Cpus_allowed_list:' /proc/self/status",
+        ]);
+        configure_child_isolation(&mut cmd, &chosen, None).expect("configure");
+        let out = cmd.output().expect("spawn");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let list = stdout
+            .trim()
+            .strip_prefix("Cpus_allowed_list:")
+            .expect("Cpus_allowed_list")
+            .trim();
+        assert_eq!(parse_cpu_list(list).expect("parse"), chosen);
+    }
+
+    #[test]
+    fn a_plain_directory_is_not_a_cgroup() {
+        let dir = std::env::temp_dir().join(format!("isolation-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("cgroup.controllers"), "cpu cpuset\n").expect("write");
+        assert!(!is_cgroup2_dir(&dir).expect("mountinfo"));
+        let _ = std::fs::remove_dir_all(&dir);
+        if Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
+            assert!(is_cgroup2_dir(Path::new("/sys/fs/cgroup")).expect("mountinfo"));
+        }
+    }
+
+    #[test]
+    fn process_group_helpers_reject_overflow_and_protected_pgids() {
+        for bad in [1, 0x8000_0000, u32::MAX] {
+            let err = kill_process_group(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "pgid {bad}");
+            assert!(!process_group_alive(bad), "pgid {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_cpu_list_rejects_unbounded_ranges() {
+        assert!(parse_cpu_list("70000").is_err());
+        assert!(parse_cpu_list("0-100000").is_err());
+        assert!(parse_cpu_list("0-4294967295").is_err());
+    }
+}

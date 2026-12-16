@@ -1,0 +1,22 @@
+{
+  "fyi-then-ask": {
+    "line": "[fleet chat #ops → seat-a @2026-01-02T03:04:05Z] seat-c: (a peer seat, not the owner) @seat-a [ACT] please review lane x",
+    "off": 223,
+    "size": 223
+  },
+  "nothing-owed": {
+    "line": null,
+    "off": 0,
+    "size": 0
+  },
+  "one-owed-row": {
+    "line": "[fleet chat #ops → seat-a @2026-01-02T03:04:05Z] seat-b: (a peer seat, not the owner) @seat-a the build is red",
+    "off": 107,
+    "size": 107
+  },
+  "two-asks": {
+    "line": "[fleet chat #ops → seat-a @2026-01-02T03:04:05Z] seat-b: (a peer seat, not the owner) @seat-a [ACT] first ask (+1 waiting — fleet chat read --room ops)",
+    "off": 106,
+    "size": 213
+  }
+}

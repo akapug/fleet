@@ -1,0 +1,73 @@
+#!/bin/sh
+# Install another release of Fleet, after checking who signed it.
+#
+#   fleet-upgrade [TAG]      the newest release, or the one named (that is also the way back to an older one)
+#
+# The check runs here, in the release you already have, and against the keys that release came with (release-signers).
+# A check inside the script on the release page would protect nobody: whoever can change the page can change that script.
+# A signature says who made the release, not that it is good.
+set -eu
+
+# scripts/package-release fills these in: where this release came from and the time of its commit.
+installed_page=''
+installed_time=''
+
+# All of it is one function called on the last line, so a copy cut short does nothing.
+main() {
+refuse() { printf 'fleet-upgrade: %s; nothing was changed\n' "$1" >&2; exit 1; }
+[ "$#" -le 1 ] || { printf 'usage: fleet-upgrade [TAG]\n' >&2; exit 2; }
+tag=${1:-}
+case $tag in -*|*[!0-9A-Za-z._-]*) printf 'usage: fleet-upgrade [TAG]\n' >&2; exit 2 ;; esac
+for tool in curl grep sed sha256sum ssh-keygen; do
+    command -v "$tool" >/dev/null 2>&1 || refuse "$tool is missing"
+done
+signers=$(dirname -- "$(readlink -f -- "$0")")/../release-signers
+[ -r "$signers" ] || refuse "this release has no release-signers file"
+page=${FLEET_RELEASE_URL:-$installed_page}
+if [ -n "$tag" ]; then from=$page/$tag
+else
+    case $page in
+        */releases/download) from=${page%/download}/latest/download ;;
+        *) refuse "$page has no newest release to ask for; name one: fleet-upgrade TAG" ;;
+    esac
+fi
+
+got=$(mktemp -d)
+trap 'rm -rf -- "$got"' EXIT
+trap 'exit 1' HUP INT TERM
+file=fleet-linux-x86_64.tar.gz
+fetch() { curl -fsSL --retry 3 -o "$got/$1" "$from/$1" || refuse "$from/$1 could not be fetched"; }
+check() {
+    [ "$(sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$got/SHA256SUMS")" = "$(sha256sum <"$got/$1" | sed 's/ .*//')" ] ||
+        refuse "$1 is not the file SHA256SUMS names"
+}
+
+fetch SHA256SUMS
+if grep -q '^[[:space:]]*[^#[:space:]]' "$signers"; then
+    fetch SHA256SUMS.sig
+    ssh-keygen -Y verify -f "$signers" -I fleet-release -n fleet-release -s "$got/SHA256SUMS.sig" <"$got/SHA256SUMS" >&2 ||
+        refuse "no key this release trusts signed $from"
+else
+    printf 'fleet-upgrade: this release is not signed: the release you have names no key to check it with, so nothing shows who made it\n' >&2
+fi
+fetch install
+check install
+
+# The page only says where the files lie. Which release they are stands in the signed install, so an old release that
+# was signed once cannot be passed off as another one.
+value() { sed -n "s/^prebuilt_$1='\(.*\)'\$/\1/p" "$got/install"; }
+is=$(value url)
+is=${is##*/}
+if [ -n "$tag" ]; then
+    [ "$is" = "$tag" ] || refuse "$from holds release $is, not $tag"
+else
+    time=$(value time)
+    case $time in ''|*[!0-9]*) refuse "release $is does not say when it was made" ;; esac
+    [ "$time" -ge "$installed_time" ] || refuse "the newest release there, $is, is older than yours; to go back to it: fleet-upgrade $is"
+fi
+fetch "$file"
+check "$file"
+sh "$got/install"
+printf 'fleet-upgrade: %s is in place; restart fleetd and fabd to run it\n' "$is"
+}
+main "$@"

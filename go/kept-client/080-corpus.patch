@@ -1,0 +1,71 @@
+fleet corpus backup goes to the front's tick corpus (duty 2, fleetd_seats::corpus) instead of the caller's script. Its
+route.go hunk sits on the same lines fire_list.patch edits, so it is applied after the four, never before: applied
+first it conflicts with land.patch's context. applied after, it applies cleanly (verified against the pinned client).
+
+diff --git a/cmd/fleet/gen5_corpus.go b/cmd/fleet/gen5_corpus.go
+new file mode 100644
+index 0000000..36503ff
+--- /dev/null
++++ b/cmd/fleet/gen5_corpus.go
+@@ -0,0 +1,24 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"syscall"
++)
++
++// gen5 runs no Python: `fleet corpus backup` execs this release's fleetd as the fleet-corpus timer does
++// (`{release}/bin/fleetd tick corpus`, gen5 rust/crates/fleetd-seats/src/corpus.rs), in the caller's own process with its
++// working directory, environment and credentials, where gen3's serveScript execed fleetd/corpus.py. The verb's spelling goes
++// first, as serveScript passed it, and the pass reads it as its `backup` word.
++func serveCorpusTick(args []string, call routeCall) routeOutcome {
++	argv := corpusTickArgv(call.release, call.verb, args)
++	err := syscall.Exec(argv[0], argv, os.Environ())
++	routeFail("cannot exec %s, which serves %s: %v", argv[0], call.verb, err)
++	return routeOutcome{}
++}
++
++// corpusTickArgv is the argv `fleet corpus backup ARGS...` execs: the release's fleetd, `tick corpus`, the verb, then ARGS.
++func corpusTickArgv(release, verb string, args []string) []string {
++	bin := filepath.Join(release, "bin", "fleetd")
++	return append([]string{bin, "tick", "corpus", verb}, args...)
++}
+diff --git a/cmd/fleet/gen5_corpus_test.go b/cmd/fleet/gen5_corpus_test.go
+new file mode 100644
+index 0000000..e16a598
+--- /dev/null
++++ b/cmd/fleet/gen5_corpus_test.go
+@@ -0,0 +1,18 @@
++package main
++
++import (
++	"reflect"
++	"testing"
++)
++
++// gen5 has no corpus.py: the verb runs the release's fleetd tick, never the table's script.
++func TestCorpusBackupExecsTheReleasesFleetdTick(t *testing.T) {
++	if routeHandlers["fleet corpus backup"] == nil {
++		t.Fatal("fleet corpus backup has no handler")
++	}
++	got := corpusTickArgv("/rel", "fleet corpus backup", []string{"--dry", "--state-root", "/g"})
++	want := []string{"/rel/bin/fleetd", "tick", "corpus", "fleet corpus backup", "--dry", "--state-root", "/g"}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("argv %q, want %q", got, want)
++	}
++}
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index f49394c..171d4db 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -166,7 +166,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fab train":              serveScript,
+ 	"fleet plainland":        serveLand,
+ 	"fleet land":             serveLandService,
+-	"fleet corpus backup":    serveScript,
++	"fleet corpus backup":    serveCorpusTick,
+ 	"fleet memory check":     serveScript,
+ 	"fleet fire":             serveFire,
+ 	"fleet toy witness":      serveScript,

@@ -1,0 +1,265 @@
+package fabclient
+
+import (
+	"archive/tar"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestCoresRangeAndMinCoreSpeed(t *testing.T) {
+	t.Parallel()
+	for word, want := range map[string][2]any{"12:24": {12, "24"}, "8:24": {8, "24"}, "4": {0, "4"}, "": {0, ""}, "3:3": {3, "3"}} {
+		least, most, err := CoresRange(word)
+		if err != nil || least != want[0] || most != want[1] {
+			t.Fatalf("CoresRange(%q) = %d, %q, %v; want %v", word, least, most, err, want)
+		}
+	}
+	for _, bad := range []string{"0:4", "5:4", "a:b", "1:", ":4"} {
+		if _, _, err := CoresRange(bad); err == nil {
+			t.Fatalf("CoresRange(%q) took a range fabd cannot seat", bad)
+		}
+	}
+	for value, want := range map[string]int64{"0.5": 500, "1": 1000, "0.001": 1, "1.25": 1250, "0.55": 550, "10.1": 10100} {
+		if got, err := MinCoreSpeedMilli(value); err != nil || got != want {
+			t.Fatalf("MinCoreSpeedMilli(%q) = %d, %v; want %d", value, got, err, want)
+		}
+	}
+	for _, bad := range []string{"0", "0.0", "00.5", ".5", "1.", "1.2345", "-1", "+1", "abc", "", "1e3", "99999999999999999999"} {
+		if got, err := MinCoreSpeedMilli(bad); err == nil {
+			t.Fatalf("MinCoreSpeedMilli(%q) = %d; computeoptions.py speed refuses it", bad, got)
+		}
+	}
+}
+
+// fakeFabd answers one op a connection, as fabd does: the hello, then serve's reply frame and any raw bytes after it.
+func fakeFabd(t *testing.T, serve func(req map[string]any) (map[string]any, []byte)) *Binding {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "gen5-fakefabd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "fabd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				if _, err := readDoc(conn); err != nil {
+					return
+				}
+				_ = WriteFrame(conn, map[string]any{"ok": true, "proto": 1, "server": "fake-fabd"})
+				req, err := readDoc(conn)
+				if err != nil {
+					return
+				}
+				reply, raw := serve(req)
+				_ = WriteFrame(conn, reply)
+				_, _ = conn.Write(raw)
+			}(c)
+		}
+	}()
+	tok := "tok"
+	return &Binding{Socket: sock, Token: &tok, Project: "p", Repo: "r"}
+}
+
+// delivery is job.artifacts' stream: the manifest naming each file's digest and the files under tree/.
+func delivery(t *testing.T, digests map[string]string, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := tar.NewWriter(&buf)
+	put := func(name string, body []byte) {
+		if err := w.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, _ := json.Marshal(map[string]any{"files": digests, "failed": map[string]string{}})
+	put(".fabd-artifacts.json", manifest)
+	for name, body := range files {
+		put("tree/"+name, []byte(body))
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func digestOf(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestFetchArtifactsChecksEachFileAndRetriesADamagedStream: scripts/land's regeneration copies its files back from
+// .fab-artifacts/<job>/, so a damaged copy must never take that name, a damaged stream is fetched again, and a refusal is
+// not.
+func TestFetchArtifactsChecksEachFileAndRetriesADamagedStream(t *testing.T) {
+	const body = "{\"rows\": 3}\n"
+	digests := map[string]string{"ledger/verdicts.json": digestOf(body)}
+	var mu sync.Mutex
+	calls, mode := 0, "damaged-once"
+	b := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		if req["op"] != "job.artifacts" || (req["job"] != "job_1" && req["job"] != "job_2") || req["project"] != "p" {
+			return map[string]any{"ok": false, "error": "INVALID", "detail": "unexpected request"}, nil
+		}
+		calls++
+		switch {
+		case mode == "refused":
+			return map[string]any{"ok": false, "error": "NOT_FOUND", "detail": "no such job"}, nil
+		case mode == "damaged" || (mode == "damaged-once" && calls == 1):
+			return map[string]any{"ok": true}, delivery(t, digests, map[string]string{"ledger/verdicts.json": "cut"})
+		}
+		return map[string]any{"ok": true}, delivery(t, digests, map[string]string{"ledger/verdicts.json": body})
+	})
+	t.Setenv("FAB_ARTIFACT_RETRY_S", "0")
+	base := filepath.Join(t.TempDir(), ArtifactBase)
+	t.Setenv("FAB_ARTIFACT_DIR", base)
+	var said []string
+	if !FetchArtifacts(b, "p", "job_1", func(s string) { said = append(said, s) }) {
+		t.Fatal("a stream damaged once and whole on its retry was not delivered")
+	}
+	got, err := os.ReadFile(filepath.Join(base, "job_1", "ledger", "verdicts.json"))
+	if err != nil || string(got) != body || calls != 2 || !strings.Contains(strings.Join(said, "\n"), "artifacts in ") {
+		t.Fatalf("delivered %q (%v) after %d calls, said %q", got, err, calls, said)
+	}
+
+	mu.Lock()
+	calls, mode = 0, "damaged"
+	mu.Unlock()
+	t.Setenv("FAB_ARTIFACT_TRIES", "2")
+	if FetchArtifacts(b, "p", "job_2", nil) {
+		t.Fatal("a stream damaged on every try was called delivered")
+	}
+	if _, err := os.Stat(filepath.Join(base, "job_2")); !os.IsNotExist(err) || calls != 2 {
+		t.Fatalf("a damaged copy took the job's name (%v) or the tries were not 2 (%d)", err, calls)
+	}
+
+	mu.Lock()
+	calls, mode = 0, "refused"
+	mu.Unlock()
+	if FetchArtifacts(b, "p", "job_1", nil) || calls != 1 {
+		t.Fatalf("a refusal was retried (%d calls) or called delivered", calls)
+	}
+}
+
+// TestHoldJobTermCancelsOnlyABoundedCaller: TERM to a --cancel-on-exit client cancels its job under signal-<key> and
+// prints the job's log; without it the job is kept and nothing is cancelled (client.keep_on_loss's default).
+func TestHoldJobTermCancelsOnlyABoundedCaller(t *testing.T) {
+	t.Setenv("FLEET_CHAT_NAME", "seat-a")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+	var mu sync.Mutex
+	var cancels []map[string]any
+	b := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
+		switch req["op"] {
+		case "job.cancel":
+			mu.Lock()
+			cancels = append(cancels, req)
+			mu.Unlock()
+			return map[string]any{"ok": true, "state": "CANCEL_REQUESTED"}, nil
+		case "job.log":
+			return map[string]any{"ok": true, "text": base64.StdEncoding.EncodeToString([]byte("child output\n")),
+				"next": 13, "eof": true, "total": 13, "stored": 13}, nil
+		}
+		return map[string]any{"ok": false, "error": "INVALID", "detail": "unexpected op"}, nil
+	})
+	for _, bounded := range []bool{true, false} {
+		exits := make(chan int, 1)
+		var out bytes.Buffer
+		h := holdJob(b, "p", "job_1", "k1", &out, bounded, 50*time.Millisecond, func(code int) { exits <- code })
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		var code int
+		select {
+		case code = <-exits:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("bounded=%v: TERM never ended the hold", bounded)
+		}
+		mu.Lock()
+		got := append([]map[string]any(nil), cancels...)
+		cancels = nil
+		mu.Unlock()
+		if bounded {
+			if code != ExitCancelled || len(got) != 1 || got[0]["key"] != "signal-k1" || got[0]["job"] != "job_1" ||
+				!strings.Contains(out.String(), "child output") {
+				t.Fatalf("bounded TERM: exit %d, cancels %v, log %q", code, got, out.String())
+			}
+			by, _ := got[0]["by"].(map[string]any)
+			if by["seat"] != "seat-a" || by["session"] != "session-a" || !strings.Contains(Str(got[0]["reason"]), "asked to cancel on exit") {
+				t.Fatalf("signal cancel missing attribution: %v", got[0])
+			}
+			continue
+		}
+		if code != 128+int(syscall.SIGTERM) || len(got) != 0 {
+			t.Fatalf("kept TERM: exit %d, cancels %v", code, got)
+		}
+		h.Release()
+	}
+}
+
+func TestExtractDataRefusesTwoHopSymlinkEscapeAndBadJobID(t *testing.T) {
+	root := t.TempDir()
+	into := filepath.Join(root, "sub1", "sub2", "into")
+	if err := os.MkdirAll(into, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tarPath := filepath.Join(root, "escape.tar")
+	f, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	if err := tw.WriteHeader(&tar.Header{Name: "a/b/sub", Typeflag: tar.TypeSymlink, Linkname: "../.."}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "a/b/sub/esc", Typeflag: tar.TypeSymlink, Linkname: "../.."}); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("outside")
+	if err := tw.WriteHeader(&tar.Header{Name: "esc/out.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractData(tarPath, into); err == nil {
+		t.Fatal("extractData accepted a two-hop symlink tar-slip escape")
+	}
+	if _, err := os.Stat(filepath.Join(root, "sub1", "out.txt")); err == nil {
+		t.Fatal("extractData wrote outside its target directory")
+	}
+
+	t.Setenv("FAB_ARTIFACT_DIR", filepath.Join(root, "arts"))
+	if FetchArtifacts(&Binding{}, "p", "../escape", nil) {
+		t.Fatal("FetchArtifacts accepted a path-traversal jobID")
+	}
+}
